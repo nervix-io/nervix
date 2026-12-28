@@ -40,6 +40,7 @@ pub use data_plane_settings::*;
 mod decimal_type;
 mod domain_clock;
 mod domain_stop;
+mod domain_sync;
 mod duration_text;
 mod duration_value;
 mod emitter;
@@ -91,7 +92,7 @@ pub use node_state::{
     OwnershipStateComponent, StateChangeOperation, StateOrigin, StateReplication, StateTable,
 };
 pub use password_credential::{
-    PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
+    CredentialRevision, PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
 };
 mod mqtt_session_retirement;
 mod processor;
@@ -122,6 +123,7 @@ mod state_inspection_catalog;
 mod state_inspection_settings;
 mod state_table_position;
 mod statement;
+mod sync_report;
 mod timestamp;
 mod udf;
 mod unit_placement;
@@ -179,21 +181,21 @@ pub use connector::{
     ClickHouseTableEmitterChange, ClickHouseTableEmitterMode, ClickHouseTableName,
     ClickHouseTablePublishingMode, ClickHouseValueMapping, ClientConfig, ClientConfigAlias,
     ClientConfigBlock, ClientConfigChoice, ClientConfigEntity, ClientConfigEntry, ClientConfigFile,
-    ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigReader, ClientConfigReaders, ClientConfigSchema, ClientConfigSchemaError,
-    ClientConfigStatementKey, ClientConfigStrippedPrefix, ClientConfigValue, ClientConsumerEmitter,
-    ClientConsumerEmitterChange, ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError,
-    ClientDeclaration, ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode,
-    ClientIngestMode, ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds,
-    ClientPoolBoundsError, ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange,
-    ClientResourceMount, ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration,
-    ConnectorDeclarations, ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
-    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
+    ClientConfigKey, ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigOwner,
+    ClientConfigPresence, ClientConfigReader, ClientConfigReaders, ClientConfigSchema,
+    ClientConfigSchemaError, ClientConfigStatementKey, ClientConfigStrippedPrefix,
+    ClientConfigValue, ClientConsumerEmitter, ClientConsumerEmitterChange,
+    ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError, ClientDeclaration,
+    ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode, ClientIngestMode,
+    ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds, ClientPoolBoundsError,
+    ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange, ClientResourceMount,
+    ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration, ConnectorDeclarations,
+    ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome, CreateClientAzureBlob,
+    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
+    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
+    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_REDIS_COMMAND_TIMEOUT, DeclaredBounds, DeclaredBuffer, DeclaredDelivery,
     DeclaredEvents, DeclaredIntakeBatch, DeclaredPolls, DeclaredPublishing, DeclaredQuiesce,
     DeclaredValueMapping, DeclaredWait, DriverUrl, EmitterBodyForm, EmitterChange,
@@ -301,13 +303,14 @@ pub use connector::{
     RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity, RabbitMqQueueEmitter,
     RabbitMqQueueEmitterChange, RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration,
     RabbitMqQueueIngestorChange, RabbitMqQueueName, RabbitMqQueuePublishingMode, RateLimit,
-    RateLimitBehavior, RateLimitDeclaration, RateLimitPauseRefusal, RateLimitRefusal, RateLimits,
-    RatePeriodError, RateQuantity, RateQuantityError, RedisChannelName, RedisChannelPattern,
-    RedisConfigEntry, RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RedisIngestor,
-    RedisIngestorAlteration, RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange,
-    RedisPubSubEmitterMode, RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
-    RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
-    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
+    RateLimitBehavior, RateLimitDeclaration, RateLimitPauseRefusal, RateLimitRefusal,
+    RateLimitReturn, RateLimits, RatePeriodError, RateQuantity, RateQuantityError,
+    RedisChannelName, RedisChannelPattern, RedisConfigEntry, RedisEmitter, RedisEmitterChange,
+    RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration, RedisIngestorEntity,
+    RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode, RedisPubSubIngestMode,
+    RedisPubSubIngestor, RedisPubSubIngestorChange, RedisPubSubPublishingMode,
+    RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability, S3ConfigEntry,
+    SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
     SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_EMITTER_OUTCOMES, SQS_MESSAGE_SIZE_MAXIMUM,
     SQS_MESSAGE_TOO_LONG_CODE, SQS_NON_EXISTENT_QUEUE_CODE, SQS_QUEUE_DOES_NOT_EXIST_CODE,
     SYSLOG_FRAME_LIMITS, ScalarEncoding, SentryConfigEntry, SentryEmitter, SentryEmitterChange,
@@ -354,6 +357,10 @@ pub use domain_stop::{
     LICENSING_STOP_ENFORCE_AFTER, NodeStopReport, OperatorStopRequest, StopCut, StopCutKind,
     StopCutReason, StopCuts, StopEnding, StopReport, StopRequest, StopRequestAdmission,
     StopRequestId, StopWithdrawal,
+};
+pub use domain_sync::{
+    PartitionOwnership, PartitionSyncLevel, SyncDomain, SyncLevel, SyncReplicas, SyncReplicasError,
+    SyncTarget,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
 pub use duration_value::{
@@ -602,13 +609,17 @@ pub use statement::{
     Model, ModelKind, NodeParametrization, PartitionSeed, ProtobufConfigKey, RelayParametrization,
     Relocation, RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
     RelocationSelection, RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization,
-    RetryPolicy, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
-    ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
-    SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, StartDomain, StateInspectedProcessor, StateInspectionPageRequest,
-    Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,
-    UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup,
-    default_relay_buffer,
+    RetryPolicy, SetUserPassword, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors,
+    ShowNodes, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions,
+    ShowUdfs, SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep,
+    SignalingWaitStep, SignalingWireFormat, StartDomain, StateInspectedProcessor,
+    StateInspectionPageRequest, Statement, StopDomain, SubscriptionBinding,
+    SubscriptionDeliveryBehavior, SubscriptionLiteral, UncordonNode, UniquelyKindedModel,
+    UploadResource, VhostTlsResource, WireSchemaLookup, default_relay_buffer,
+};
+pub use sync_report::{
+    PartitionSync, PartitionSyncOutcome, SyncCancellation, SyncCounts, SyncEnding, SyncFailure,
+    SyncReport, SyncWait, SyncedPartition,
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};

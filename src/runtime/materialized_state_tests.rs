@@ -194,7 +194,6 @@ fn snapshot_installation_keeps_the_newest_revision_of_one_branch_generation() {
         MaterializedGeneration::new(
             1,
             1,
-            1,
             schema.clone(),
             vec![MaterializedGenerationRecord {
                 _identity: None,
@@ -204,12 +203,11 @@ fn snapshot_installation_keeps_the_newest_revision_of_one_branch_generation() {
             }],
         ),
     );
-    let generation = |revision: u64, fence: u64, branch_generation: u64| {
+    let generation = |revision: u64, branch_generation: u64| {
         RestoredMaterializedSnapshot::from_captured_generation(
             &executor,
             MaterializedGeneration::new(
                 revision,
-                fence,
                 branch_generation,
                 schema.clone(),
                 vec![MaterializedGenerationRecord {
@@ -222,7 +220,7 @@ fn snapshot_installation_keeps_the_newest_revision_of_one_branch_generation() {
         )
     };
     installer
-        .install(generation(2, 3, 3))
+        .install(generation(2, 3))
         .assured("a newer snapshot is admissible");
 
     let refusal = installer
@@ -239,25 +237,12 @@ fn snapshot_installation_keeps_the_newest_revision_of_one_branch_generation() {
         "{refusal:?}"
     );
     let refusal = installer
-        .install(generation(4, 3, 2))
+        .install(generation(4, 2))
         .expect_err("a snapshot from an earlier branch lifecycle is refused");
     assert!(
         matches!(
             refusal.current_context(),
             RuntimeStateOperationError::MaterializedSnapshotBranchGeneration {
-                received: 2,
-                current: 3
-            }
-        ),
-        "{refusal:?}"
-    );
-    let refusal = installer
-        .install(generation(4, 2, 3))
-        .expect_err("a snapshot sealed under a superseded fence is refused");
-    assert!(
-        matches!(
-            refusal.current_context(),
-            RuntimeStateOperationError::MaterializedSnapshotFence {
                 received: 2,
                 current: 3
             }
@@ -290,7 +275,6 @@ fn materialized_relay_accepts_a_lower_number_from_a_later_owner_run() {
         let mut restored = RestoredMaterializedSnapshot::from_captured_generation(
             &executor,
             MaterializedGeneration::new(
-                revision,
                 revision,
                 revision,
                 schema.clone(),
@@ -526,7 +510,6 @@ async fn a_later_owner_run_wakes_branch_waiters_with_a_branch_generation_seen_be
         let mut restored = RestoredMaterializedSnapshot::from_captured_generation(
             &executor,
             MaterializedGeneration::new(
-                revision,
                 revision,
                 branch_generation,
                 schema.clone(),
@@ -778,28 +761,30 @@ fn a_save_counts_for_the_rows_it_was_made_of() {
         placement.clone(),
         timestamped_row(1).arrow_schema(),
     ));
-    let replica = ReplicatedMaterializedRelayState::bind(
-        &state,
-        StateReplicationRoles::new(Some(owner), vec![local.clone()], 0),
-        Some(&local),
-        2,
-    );
-    let installer = replica
-        .installer
-        .assured("a replica installs its owner's snapshots");
-    let persistence = replica.persistence;
+    let assign = |owner: &ClusterNodeName, replicas: Vec<ClusterNodeName>| {
+        ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::new(Some(owner.clone()), replicas, 0),
+            Some(&local),
+            2,
+        )
+    };
+    let persistence = assign(&owner, vec![local.clone()]).persistence;
     let read = persistence.read().clone();
     let install = |lineage: CheckpointLineage, revision: u64| {
         let mut snapshot =
             RestoredMaterializedSnapshot::from_captured_generation(&executor, read.capture());
         snapshot.lineage = lineage;
         snapshot.revision = revision;
-        installer
+        assign(&owner, vec![local.clone()])
+            .installer
+            .assured("a replica installs its owner's snapshots")
             .install(snapshot)
             .assured("a newer revision of the owner's rows is installed");
     };
     let first = CheckpointLineage::new(3);
     let later = CheckpointLineage::new(9);
+    let next_owner = CheckpointLineage::new(12);
     assert_eq!(read.persisted_lsm(), Some(0));
 
     install(first, 4);
@@ -813,6 +798,12 @@ fn a_save_counts_for_the_rows_it_was_made_of() {
     assert_eq!(persistence.unoffered_lsm(), None);
 
     placement.checkpoint_lineage.store(later);
+    assert!(
+        !persistence.is_dirty(),
+        "a replica's copy stays filed under the history it came from"
+    );
+    let originator = assign(&local, Vec::new()).originator;
+    assert!(originator.is_some(), "the node owns the rows from now on");
     assert_eq!(
         (read.persisted_lsm(), read.offered_lsm()),
         (Some(4), Some(4)),
@@ -827,7 +818,7 @@ fn a_save_counts_for_the_rows_it_was_made_of() {
     );
     persistence.record_offered();
 
-    install(later, 2);
+    install(next_owner, 2);
     assert_eq!(
         (read.persisted_lsm(), read.offered_lsm()),
         (None, None),

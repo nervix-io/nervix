@@ -2867,7 +2867,9 @@ its leading dashes and the value is written as the command line reads it, for ex
 cluster's own from that node's next launch on, in the order the scenario named them, by rendering
 the node's settings as options, appending the named ones and reading the result with the server's
 own options groups, so a later setting of the same name replaces an earlier one and no setting
-needs a step of its own.
+needs a step of its own. A member of a real-process cluster takes its named settings as options of
+its command line, at its first launch and at every restart, so a scenario names them before the step
+that starts the cluster.
 
 A setting the node refuses fails its launch before the node is spawned, with the refusal's whole
 report, and that failure is terminal. A scenario whose subject is the refusal starts the node with
@@ -3437,7 +3439,7 @@ none ends the draw in about a second.
 A scenario draws its ZeroMQ ingest address, `{{zeromq_ingest_addr}}`, and its syslog ingest address,
 `{{syslog_ingest_addr}}`, with its identity, but a node binds them only once the ingestor that uses
 them starts after `START`, seconds later: a ZeroMQ PULL socket whose client declares
-`'bind' = 'true'`, and a syslog listener, which every node binds on its own loopback address. Until
+`bind = 'true'`, and a syslog listener, which every node binds on its own loopback address. Until
 then the port is free at the operating system, and a socket that took it would fail every bind the
 ingestor retries, while the ingestor's reconnect delay doubles from 250 milliseconds to 30 seconds
 and soon outgrows the step that waits for it. Two measures keep these addresses bindable.
@@ -3713,6 +3715,61 @@ The emulator exercises local data and transport behavior. IAM enforcement, billi
 identity and production performance require their own evidence. The
 [packaged-image fixture](./cluster-chaos.md#bigquery-fixture) uses the same image pins and proxy
 configuration.
+
+### Elasticsearch
+
+`just test-environment --test elasticsearch_contract` runs the local Elasticsearch contract. It
+starts the pinned container lazily on demand. Run the same command with
+`NERVIX_TESTCONTAINERS_MODE=reusable` to exercise reattachment to the same container. The
+[fixture image pin](https://github.com/nervix-io/nervix/blob/main/docker/elasticsearch/images.json)
+selects `docker.elastic.co/elasticsearch/elasticsearch` `9.6.0` by digest
+(`sha256:af6b869f3145a0f58406a780a6a212e50f54ab52f7eee94b402790d45858cb17`) with its built-in Basic
+license, single-node discovery, a 1 GiB container limit (`-Xms512m -Xmx512m`), machine learning and
+the GeoIP downloader disabled, and explicit HTTP TLS and security enabled.
+
+The container runs on an isolated Docker network and publishes only HTTPS port `9200` on a random
+`127.0.0.1` loopback port. It presents the disposable test authority's certificate for `localhost`,
+and the contract checks both untrusted-root rejection and wrong-hostname rejection. Synthetic
+credentials are generated per run from AWS-LC randomness (`nervix-crypto`) and wrapped in a
+redacting type so passwords, API keys and private keys never appear in logs, traces or error
+messages. Under the shared startup budget, readiness requires three live checks together: an
+authenticated root response, healthy primary shards (`green` or `yellow` with active primary shards
+and zero initializing shards), and an active `basic` license (a cold start can report cluster
+health before license readiness). A startup budget failure tears down any ephemeral container before
+returning its diagnostic error.
+
+Each attempt runs inside a unique `Fixture::with_scope` prefix that provisions and tears down its
+own indices (strict mappings, stored `_source`, one primary, zero replicas), standard data streams
+and index templates (`date_nanos` `@timestamp`), explicit refreshes, and scoped API keys—including
+when a setup fails or a future is cancelled. The fixture administrator is used only for setup,
+admin-only observation (such as reading backing indices directly after a rollover), and cleanup.
+Application operations run under independent clients with separate limited roles: a writer role
+(`create_doc` + `view_index_metadata`) that can append and inspect mappings but cannot search or
+multi-get, and a reader role (`read` + `view_index_metadata`) that can read and inspect mappings
+but cannot append. Denied requests leave stored data unchanged, and concurrent scopes cannot read,
+overwrite or delete each other's indices.
+
+The contract verifies mixed newline-delimited `_bulk` creates (`201`, `400`, `201`, `409` inside
+HTTP `200`, exact `_source` shape and order across Unicode, escapes, binary octets, `u64::MAX`,
+`date_nanos`, triples, nested pairs, repeated tags, empty, missing and null values, plus distinct
+server-assigned IDs), the refresh visibility distinction (`_mget` returning `[5, 4, 2, 5]` in order
+with missing position and duplicate copies immediately while `_search` returns zero hits until
+explicit refresh), `_msearch` with `allow_partial_search_results: false` in each sub-request header
+(bounded stably sorted text hits, empty miss in position, exact match, and a `400` subresponse
+inside HTTP `200`), and standard data stream rollover (a missing `@timestamp` rejected between
+accepted writes, pre-rollover `409` conflict, fixture-triggered rollover, and a post-rollover `201`
+for the same ID verified across both backing indices).
+
+`DependencyEnvironment::start_elasticsearch_fault_proxy` places a local verified-HTTPS proxy in
+front of the real Elasticsearch node to exercise a lost connection after acceptance (verified by an
+independent reader before closing the writer, with `409` on supplied-ID replay and `201` on
+generated-ID replay), truncated bulk `items` arrays, deterministic delays, and injected service
+errors while recording sanitized original requests. The proxy never converts a real upstream failure
+into a synthetic success. Evidence limits: this single-node Basic-license fixture validates local
+transport, security-role, mapping, visibility, rollover and failure semantics; multi-node cluster
+distribution, Elastic Cloud features and production performance require their own evidence. The
+[packaged-image fixture](./cluster-chaos.md#elasticsearch-fixture) uses the same pinned image and
+settings.
 
 ### Broker and store fixtures
 

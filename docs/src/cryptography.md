@@ -323,6 +323,11 @@ Nervix refuses input outside the profile before it has any effect:
 - `CREATE USER` names the bound the password misses, for example `a password needs at least 15
   characters`, before any password work, and no user exists afterwards. A retried CREATE USER
   command whose password is outside the profile conflicts with the command its reference admitted.
+- `ALTER USER … SET PASSWORD` gives a typed profile refusal before deriving a credential. A missing
+  account is also refused before derivation. A successful new request always draws a fresh salt,
+  including when the password text repeats. A replay compares with the credential admitted under
+  that request's reference. It never compares with the account's current password or installs the
+  credential again.
 - A node refuses to start when `--initial-user-password` is outside the profile.
 - `ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS` and the `--user-password-pbkdf2-iterations` seed refuse a count below
   1,000.

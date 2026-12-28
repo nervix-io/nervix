@@ -98,8 +98,8 @@ Feature: Parametrized session subscriptions
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-parametrized-subscription-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-parametrized-subscription-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main
@@ -170,8 +170,8 @@ Feature: Parametrized session subscriptions
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-parametrized-subscription-filter-map-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-parametrized-subscription-filter-map-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main

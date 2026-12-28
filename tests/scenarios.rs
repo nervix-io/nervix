@@ -147,10 +147,10 @@ use crate::common::{
         TestSession, TypedBrokerHeader, WebsocketExchangeAction,
         assert_kafka_consumer_group_next_offset_through, bind_rabbitmq_queue,
         client_connect_options, client_domain, command_connect_options, create_redis_user,
-        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_rabbitmq_exchange,
-        ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through, observe_sqs,
-        observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through, publish_sqs,
-        wait_for_redis_channel_subscribers,
+        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_kafka_topic_partitions,
+        ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through,
+        observe_sqs, observe_sqs_fifo_without_content_deduplication, publish_kafka,
+        publish_kafka_record_through, publish_sqs, wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -211,10 +211,10 @@ use crate::common::{
     scenario_shard::{ScenarioShard, ScenarioShardArgs},
     scenario_steps::StepPublisher,
     server_process::{
-        HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessHttpLoad,
-        ServerProcessLaunch, ServerProcessOption, describe_exit,
+        HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessLaunch,
+        ServerProcessOption, describe_exit,
     },
-    server_process_cluster::ServerProcessCluster,
+    server_process_cluster::{ProcessClusterStart, ServerProcessCluster},
     sqs_answer_hold::SqsAnswerHold,
     sqs_answer_script::{SqsAnswerScript, SqsRefusal, SqsRequestRefusal},
     stallable_tcp_proxy::StallableTcpProxy,
@@ -250,6 +250,7 @@ mod delivery_lower_bounds;
 mod describe_summary;
 mod domain_clock_attachment;
 mod domain_resume;
+mod domain_sync;
 mod emitter_destinations;
 mod emitter_finish;
 mod emitter_lifecycle;
@@ -260,6 +261,7 @@ mod entity_label_descriptions;
 mod entity_swap_failure;
 mod generated_payloads;
 mod held_memory;
+mod http_load;
 mod http_transport;
 mod iceberg_delivery;
 mod inferencer_describe;
@@ -601,6 +603,10 @@ struct ScenarioWorld {
     worker_saturation: worker_saturation::SaturatedSemaphores,
     whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
+    /// Native sessions kept open on each node across an account change, by user and node name.
+    credential_sessions: BTreeMap<String, BTreeMap<String, TestSession>>,
+    credential_consoles: BTreeMap<String, password_credentials::HeldCredentialConsole>,
+    credential_backpressure: Option<crate::common::unread_session::UnreadSession>,
     unread_session: Option<session_protocol::UnreadSession>,
     /// A bounded next-row reader installed before the publication whose delay it measures.
     subscription_arrival: Option<ArrivalObservation<SubscriptionReceipt>>,
@@ -899,6 +905,8 @@ struct ScenarioWorld {
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,
     background_command_result:
         Option<AbortOnDropHandle<std::io::Result<nervix_client_wire::CommandOutcome>>>,
+    /// Command requests that named clients run in the background.
+    client_requests: domain_sync::ClientRequests,
     background_http_publish: Option<AbortOnDropHandle<std::io::Result<()>>>,
     background_https_publish: Option<BackgroundHttpsPublish>,
     stallable_tcp_proxies: BTreeMap<String, StallableTcpProxy>,
@@ -959,7 +967,7 @@ struct ScenarioWorld {
     server_process_held_ports: Option<StartupPorts>,
     deadlock_report: Option<deadlock_reports::ReportFixture>,
     node_trace_export: Option<NodeTraceExport>,
-    server_process_http_load: Option<ServerProcessHttpLoad>,
+    http_load: Option<http_load::ScenarioHttpLoad>,
     held_resource_upload: Option<HeldResourceUpload>,
     /// When the last signal was sent to the server process, taken before the signal is delivered
     /// so an exit measured against it can only look later, never earlier.
@@ -1134,7 +1142,7 @@ impl fmt::Debug for ScenarioWorld {
                 &self.client_wire_transport_servers,
             )
             .field("server_process_held_ports", &self.server_process_held_ports)
-            .field("server_process_http_load", &self.server_process_http_load)
+            .field("http_load", &self.http_load)
             .field("held_resource_upload", &self.held_resource_upload.is_some())
             .field("last_server_signal_at", &self.last_server_signal_at)
             .field("client_probe", &self.client_probe)
@@ -5713,49 +5721,6 @@ async fn when_server_process_eventually_accepts_http_payload(
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
-#[when(
-    expr = "HTTP load against the server process begins at id {int} with host {string} path \
-            {string}"
-)]
-fn when_http_load_against_server_process_begins(
-    world: &mut ScenarioWorld,
-    first_id: u64,
-    host: String,
-    path: String,
-    #[step] step: &Step,
-) {
-    assert!(
-        world.server_process_http_load.is_none(),
-        "a scenario starts at most one server process HTTP load"
-    );
-    let host = expand_placeholders(world, &host);
-    let path = expand_placeholders(world, &path);
-    let payload_templates = expand_placeholders(world, docstring(step))
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    let load = world
-        .server_process
-        .as_ref()
-        .expect("a nervix-server process must be started first")
-        .start_http_load(&host, &path, first_id, payload_templates)
-        .unwrap_or_else(|error| panic!("failed to start server process HTTP load: {error}"));
-    world.server_process_http_load = Some(load);
-}
-
-#[then(expr = "the server process load admits at least {int} payloads")]
-async fn then_server_process_load_admits_at_least(world: &mut ScenarioWorld, expected: u64) {
-    world
-        .server_process_http_load
-        .as_mut()
-        .expect("server process HTTP load must be started first")
-        .wait_for_admissions(expected)
-        .await
-        .unwrap_or_else(|error| panic!("{error}"));
-}
-
 #[given(
     regex = r#"^an authenticated upload of resource "([^"]+)" (waiting for its first message|waiting for its next chunk|sending chunks slowly) is held open on the server process$"#
 )]
@@ -5826,7 +5791,7 @@ async fn then_server_process_exits_because_of_signal(world: &mut ScenarioWorld, 
     let expected = expected
         .parse::<nix::sys::signal::Signal>()
         .assured("the scenario names a recognized signal such as SIGKILL");
-    world.server_process_http_load = None;
+    world.http_load = None;
     let process = world
         .server_process
         .as_mut()
@@ -5864,7 +5829,7 @@ async fn then_server_process_is_terminated_by_signal_within(
     let signalled_at = world
         .last_server_signal_at
         .verified("the preceding step delivered a signal to the server process");
-    world.server_process_http_load = None;
+    world.http_load = None;
     let process = world
         .server_process
         .as_mut()
@@ -5895,8 +5860,8 @@ async fn then_server_process_is_terminated_by_signal_within(
 #[when("the server process is restarted")]
 async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
     assert!(
-        world.server_process_http_load.is_none(),
-        "server process HTTP load must stop before the process restarts"
+        !world.http_load_goes_on(),
+        "the HTTP load must stop before the process restarts"
     );
     world
         .server_process
@@ -5910,8 +5875,8 @@ async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
 #[when("the server process is restarted from its existing database")]
 async fn when_server_process_is_restarted_from_existing_database(world: &mut ScenarioWorld) {
     assert!(
-        world.server_process_http_load.is_none(),
-        "server process HTTP load must stop before the process restarts"
+        !world.http_load_goes_on(),
+        "the HTTP load must stop before the process restarts"
     );
     world
         .server_process
@@ -7851,8 +7816,8 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE MQTT CLIENT logic_mqtt
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-logic-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-logic-{{test_id}}'
         };
 "#
             }
@@ -7860,7 +7825,7 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE NATS CLIENT logic_nats
         CONFIG {
-          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_addr}}', max_message_size = 1048576
         };
 "#
             }
@@ -7877,11 +7842,11 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE ZEROMQ CLIENT logic_zeromq
         CONFIG {
-          'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_ingest_addr}}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
 "#
             }
@@ -12187,6 +12152,7 @@ async fn given_memory_pressure_is_configured(
 /// sets it and the value written as the command line reads it. A setting applies over the
 /// cluster's own settings from the node's next start, and tags replace the node's tags, each read
 /// and validated exactly as `nervix-server` reads them, so a scenario needs no step per option.
+/// The members of a real-process cluster take what a scenario names before the cluster starts.
 #[given(regex = r"^(\S+) starts with (\S+) = (\S+)$")]
 fn given_node_starts_with_setting(
     world: &mut ScenarioWorld,
@@ -12194,6 +12160,10 @@ fn given_node_starts_with_setting(
     name: String,
     value: String,
 ) {
+    assert!(
+        world.server_process_cluster.is_none(),
+        "a real-process cluster has read the settings of its members when it started"
+    );
     let node_id = expand_placeholders(world, &node_id);
     if name == NODE_TAGS_OPTION {
         match world.cluster.as_mut() {
@@ -27921,57 +27891,57 @@ impl UnacknowledgedSourceFixture {
             Self::Mqtt => {
                 r#"
       CREATE MQTT CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-unacknowledged-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-unacknowledged-{{test_id}}'
       };"#
             }
             Self::Nats => {
                 r#"
       CREATE NATS CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+        addr = '{{nats_addr}}', max_message_size = 1048576
       };"#
             }
             Self::Pulsar => {
                 r#"
       CREATE PULSAR CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
       };"#
             }
             Self::RabbitMq => {
                 r#"
       CREATE RABBITMQ CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };"#
+        addr = '{{rabbitmq_addr}}'
+      } INGESTOR { max_message_size = 1048576 };"#
             }
             Self::RedisPubSub => {
                 r#"
       CREATE REDIS CLIENT unacknowledged_client POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{redis_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };"#
             }
             Self::Syslog => {
                 r#"
       CREATE SYSLOG CLIENT unacknowledged_client CONFIG {
-        'protocol' = 'udp',
-        'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp',
+        addr = '{{syslog_ingest_addr}}'
       };"#
             }
             Self::WebsocketClient => {
                 r#"
       CREATE WEBSOCKETS CLIENT unacknowledged_client CONFIG {
-        'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+        endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
       };"#
             }
             Self::ZeroMq => {
                 r#"
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };"#
             }
         }
@@ -34863,9 +34833,7 @@ async fn given_kafka_topic_exists_with_partitions(
     let topic = expand_placeholders(world, &topic);
     let partitions =
         i32::try_from(partitions).assured("Kafka partition counts in cucumber features fit i32");
-    world
-        .cluster()
-        .ensure_kafka_topic_partitions(&topic, partitions)
+    ensure_kafka_topic_partitions(world.dependencies.endpoints(), &topic, partitions)
         .await
         .expect("failed to create kafka topic");
 }
@@ -36514,6 +36482,22 @@ async fn when_mqtt_message_is_published(
         .expect("failed to publish mqtt message");
 }
 
+#[when(expr = "One MQTT message is published to topic {string}")]
+async fn when_one_mqtt_message_is_published(
+    world: &mut ScenarioWorld,
+    topic: String,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let payload = expand_placeholders(world, docstring(step));
+    world.last_publish_at = Some(Instant::now());
+    world
+        .cluster()
+        .publish_mqtt(&topic, &payload)
+        .await
+        .expect("failed to publish one MQTT message");
+}
+
 #[when(expr = "these MQTT messages are rapidly published to topic {string}")]
 async fn when_these_mqtt_messages_are_rapidly_published(
     world: &mut ScenarioWorld,
@@ -36760,6 +36744,13 @@ async fn when_readings_flow_through_alterations(
                             .await
                             .assured("Redis accepted one numbered reading");
                     }
+                    "MQTT" => {
+                        world
+                            .cluster()
+                            .publish_mqtt(&source, &payload)
+                            .await
+                            .assured("MQTT accepted one numbered reading");
+                    }
                     _ => panic!("unexpected publication source {broker}"),
                 }
                 next += 1;
@@ -36849,6 +36840,72 @@ async fn then_the_relay_accounts_for_the_stream(
         .insert("stream_drops".into(), (earlier_drops + missing).to_string());
 }
 
+/// Reads until every sequence in `first..=last` has appeared once, in any cross-instance order,
+/// failing immediately on any duplicate or out-of-range sequence.
+#[then(
+    expr = "within {string} the relay receives every reading in the stream from {int} through \
+            {string} exactly once"
+)]
+async fn then_the_relay_receives_every_stream_reading_exactly_once(
+    world: &mut ScenarioWorld,
+    budget: String,
+    first: i64,
+    last: String,
+) {
+    let last = expand_placeholders(world, &last)
+        .parse::<i64>()
+        .assured("the step expanded the final sequence");
+    let expected = usize::try_from(last - first + 1)
+        .assured("the stream has a non-negative number of readings");
+    let budget = parse_duration_text(&budget).assured("the step specifies a receive budget");
+    let session = world
+        .active_session
+        .as_mut()
+        .assured("the scenario subscribed to the relay");
+    let mut seen = BTreeSet::new();
+    let deadline = Instant::now() + budget;
+    let _ = nervix_primitives::time::timeout(budget, async {
+        while seen.len() < expected {
+            nervix_primitives::task::consume_budget().await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Some(event) = session
+                .try_next_subscription(remaining)
+                .await
+                .assured("the output subscription stays connected")
+            else {
+                break;
+            };
+            let payload = match event.payload.split_once(" payload=") {
+                Some((_, payload)) => payload,
+                None => event.payload.as_str(),
+            };
+            let row: serde_json::Value =
+                serde_json::from_str(payload).assured("each reading is a JSON object");
+            let seq = row["seq"].as_i64().assured("the reading has a sequence");
+            assert!(
+                seq >= first && seq <= last,
+                "received out-of-range reading {seq}, expected {first}..={last}"
+            );
+            assert!(seen.insert(seq), "received duplicate reading {seq}");
+        }
+    })
+    .await;
+    if seen.len() < expected {
+        let missing = (first..=last)
+            .filter(|seq| !seen.contains(seq))
+            .take(20)
+            .collect::<Vec<_>>();
+        panic!(
+            "timed out waiting for {expected} readings ({first}..={last}); received {}, missing \
+             (up to 20): {missing:?}",
+            seen.len()
+        );
+    }
+}
+
 /// Publishes once without waiting for a subscriber, and requires that Redis delivered the message
 /// to none: no subscription, the scenario's own included, matches the channel.
 #[when(expr = "Redis message is published to channel {string} that no subscription receives")]
@@ -36897,9 +36954,7 @@ async fn when_kafka_message_is_published(
     let topic = expand_placeholders(world, &topic);
     let payload = expand_placeholders(world, docstring(step));
     world.last_publish_at = Some(Instant::now());
-    world
-        .cluster()
-        .publish_kafka(&topic, &payload)
+    publish_kafka(world.dependencies.endpoints(), &topic, &payload)
         .await
         .expect("failed to publish kafka message");
 }
@@ -47054,7 +47109,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.cli_subscription_lines = None;
                 world.cli_clock_process = None;
                 world.cli_terminal = None;
-                world.server_process_http_load = None;
+                world.http_load = None;
                 world.held_resource_upload = None;
                 world.server_process = None;
                 world.server_process_cluster = None;

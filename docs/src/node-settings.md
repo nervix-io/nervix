@@ -1332,9 +1332,10 @@ is sent once to each replica that takes offers. The publication interval is a de
 a change, a branch's next publication, an entity's next offer of its changed branches, a processor's
 or parametrizer partition's next offer of the lifecycle that names its new branches and the next
 offer of a node's changed metric totals follow no sooner than one interval after the previous one,
-and a state that is not changing holds no timer. A message that `REQUIRED WAIT` holds is released
-when the row it waits for arrives, and a branch restore or a partition claim step that failed waits
-for what ends its failure; none of them takes a cadence from the node's settings
+and a state that is not changing holds no timer. What a `SYNC` asks for is published and offered at
+once, whatever the interval. A message that `REQUIRED WAIT` holds is released when the row it waits
+for arrives, and a branch restore or a partition claim step that failed waits for what ends its
+failure; none of them takes a cadence from the node's settings
 ([Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries)).
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
@@ -2454,7 +2455,10 @@ default user's `--initial-user-password` must be inside the
 [password profile](cryptography.md#the-password-profile), at least 15 characters and at most 128
 bytes, or the node refuses to start.
 The value is cluster policy, because every node must honor the same creation promise.
-Existing users and admitted CREATE USER command executions retain their exact credential.
+The next `CREATE USER` or `ALTER USER … SET PASSWORD` uses the cost that its admission captures.
+Changing the policy preserves existing credentials and the evidence kept by already admitted
+commands. `ALTER USER … SET PASSWORD` replaces only the named account's credential. The account
+keeps its labels and work, and each server ends earlier sign-ins when it applies the change.
 Verification uses a persisted common work count that never falls below any cost the cluster has
 admitted, preserving equal work for known and unknown names across changes, restart and restore.
 Each node draws the salts used for the extra verification work when it starts. The stored salt

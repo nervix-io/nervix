@@ -1652,6 +1652,16 @@ fn bolero_schema_checked_client_entries_round_trip() {
                     schema.effective_block_entries(block, &with_defaults),
                     with_defaults
                 );
+                for entry in authored {
+                    match schema.key_written_form(&entry.key) {
+                        crate::ClientConfigKeyWrittenForm::Keyword => {
+                            assert!(!schema.accepts_quoted_key(block, &entry.key));
+                        }
+                        crate::ClientConfigKeyWrittenForm::Quoted => {
+                            assert!(schema.accepts_quoted_key(block, &entry.key));
+                        }
+                    }
+                }
                 for entries in [authored, &with_defaults] {
                     let inspected = schema.inspection_entries(entries);
                     assert_eq!(schema.inspection_entries(&inspected), inspected);

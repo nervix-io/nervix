@@ -42,7 +42,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO later_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM first_events, later_events
         TO api
@@ -131,7 +131,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -203,7 +203,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -276,7 +276,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -356,7 +356,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -428,7 +428,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         <attachment>
@@ -532,7 +532,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER guarded FROM outgoing
         USING MATERIALIZED STATE routes REQUIRED WAIT
@@ -637,7 +637,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER tenant_events FROM outgoing
         TO api
@@ -737,7 +737,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         TIMESTAMP NOW
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = <timeout_ms>
+        endpoint = '{{http_receiver.api}}', timeout_ms = <timeout_ms>
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -807,7 +807,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -883,7 +883,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE SUSPEND DECODE USING outbound_event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

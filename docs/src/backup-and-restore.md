@@ -3,9 +3,11 @@
 *Plexus, the Nervix graph definition language.*
 
 A backup writes a whole cluster, or one domain, into one archive file on the
-machine of the client that ran it. The archive holds each domain's committed models as Plexus, each
-domain's lifecycle and clock, its resource catalog with the original bytes of every resource
-version, and, for a cluster backup, every user. The archive is a public format: a tar stream whose
+machine of the client that ran it. The archive holds each domain's committed models as canonical
+Plexus, each domain's lifecycle and clock, its resource catalog with the original bytes of every
+resource version, and, for a cluster backup, every user. Because client Nervix settings are now
+written without quotes, create a fresh backup archive rather than restoring an archive produced
+before that syntax change. The archive is a public format: a tar stream whose
 sections standard tools can list and extract, and whose records every reader validates before
 using them.
 
@@ -330,7 +332,7 @@ engagement and release times and quiesce counters, and each resource version wit
 `root_checksum` and `manifest_checksum` that `DESCRIBE RESOURCE` prints for the same version.
 It inventories WASM guest saves by processor and branch fingerprint, Kafka offsets by ingestor with
 their partition count, branch lifecycle records by processor and branch count, and materialized
-relays by schema fingerprint, revision, fence, branch generation, row count and bounded Arrow
+relays by schema fingerprint, revision, branch generation, row count and bounded Arrow
 groups. `FORMAT JSON` also lists every Kafka position by topic and partition. Deduplicator keyspaces
 are listed by branch fingerprint with their key count, groups, branch incarnation, revision and
 schema fingerprint.
@@ -390,6 +392,10 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
   existing user and its password. `REPLACE` gives the existing user the archived credential.
   Every other archived user is created with its archived credential, so its original password
   authenticates.
+  Replacing a password ends the affected account's earlier sessions on each server as it applies
+  the import, even when the password is the same. The destination account keeps its work. If the
+  restoring account is replaced, sign in again and recover the restore with its original execution
+  reference. `FAIL`, `SKIP` and `DRY RUN` keep sessions for the unchanged accounts.
 - `DRY RUN` receives and verifies the archive and plans the whole restore, and changes nothing.
 - `RESUME` makes each restored domain running after its complete state set is published on every
   assigned owner and replica. Its start generation and latest start point stay exactly as archived.
@@ -461,24 +467,23 @@ cluster.
   `SHOW CREATE` prints each restored model as it printed it in the source. `WITHOUT STATE` retains
   these labels; the target cluster's committed acceptance limits still apply to restore.
 
-A restore stages the archive's compatible branch lifecycle, WASM guest saves, Kafka
-positions, materialized relay checkpoints, deduplicator keyspaces, windows and inferencer tensors on
-every newly assigned owner and replica after its models are scheduled. Each node validates the complete staged
-set and durably selects it at once, so its readers see either the complete previous set or the
-complete restored one; nodes without assigned checkpoints publish an empty set. A replicated
-installation gate refuses `START` until every target node has published its complete
-set; it survives failure, lease release and node restart. [State
+A restore stages the archive's compatible branch lifecycle, WASM guest saves, Kafka positions,
+materialized relay checkpoints, deduplicator keyspaces, windows and inferencer tensors on every
+newly assigned owner and replica after its models are scheduled. Each node validates the complete
+staged set and durably selects it at once, so its readers see either the complete previous set or
+the complete restored one; nodes without assigned checkpoints publish an empty set. A replicated
+installation gate refuses `START` until every target node has published its complete set; it
+survives failure, lease release and node restart. [State
 Installation](./backup-and-restore-architecture.md#state-installation) describes the staging,
 publication and gate. An ingestor uses its restored next offset when it starts, clamped to the
 partitions its current ingestor assignment contains and clamped to their live low and high
 watermarks. Materialized state binds to the exact restored schema fingerprint and archived start
 generation before a branch or generator starts. Its rows, typed keys, watermarks, revision and
-branch generation are preserved. A new assignment establishes its own ownership fence.
-Materialized row watermarks are preserved event times, including explicit `TIMESTAMP AT` values.
-They do not decide how long a row lives: a row lives exactly as long as the parametrizer partition
-holds its branch, and the partition restores each branch's incarnation and last activity from its
-own archived registry. A preserved past or future event timestamp therefore cannot expire a
-restored branch early or extend its idle lifetime.
+branch generation are preserved. Materialized row watermarks are preserved event times, including
+explicit `TIMESTAMP AT` values. They do not decide how long a row lives: a row lives exactly as long
+as the parametrizer partition holds its branch, and the partition restores each branch's incarnation
+and last activity from its own archived registry. A preserved past or future event timestamp
+therefore cannot expire a restored branch early or extend its idle lifetime.
 
 A deduplicator branch restores every archived key under the restored schema fingerprint, with the
 time the key was first seen in the source cluster. Each key is normalized as the restored
@@ -601,10 +606,10 @@ Published checkpoint data is outside this quota; leftover receipts remain stagin
 Lowering the allowance on restart preserves retained installations that already exceed it and
 refuses additional staging until usage fits or those attempts end.
 A quota refusal reports the limit, used bytes and requested bytes and leaves the target stopped
-with its installation gate closed. After terminal failure, maintenance reclaims the attempt. An
-uncertain applying restore is recovered by sending it again under its execution reference, as the
-Rust client's `restore_with_reference` does; `nervix-cli restore` starts every restore under a
-fresh reference. A terminal failed restore requires a fresh target domain for another restore.
+with its installation gate closed. After terminal failure, maintenance reclaims the attempt. To
+recover a restore whose outcome is uncertain, send it again under its execution reference with
+the Rust client's `restore_with_reference` or `nervix-cli restore --execution-reference`.
+A terminal failed restore requires a fresh target domain for another restore.
 
 Maintenance runs no sweep on a timer. A node sweeps once at startup, when a domain's committed
 restore installation changes or a restore that installs state stops applying, and when it stages or
@@ -789,10 +794,15 @@ nervix-cli restore cluster --input cluster.nvxb --on-existing-user replace --for
 | `--resume` | Makes the complete restored domain running at its archived generation and clock mapping. |
 | `--without-state` | Installs configuration without runtime checkpoints. |
 | `--without-source-offsets` | Installs WASM, branch and materialized state, and leaves Kafka ingestor positions unset. |
+| `--execution-reference REFERENCE` | Recovers a restore the CLI previously reported as uncertain. Use the same archive and restore options. |
 | `--format text` or `--format json` | How the report is printed. Text is the default. |
 
 While the archive streams, the command shows how much of it was sent on standard error, when
-standard error is a terminal. It exits with a nonzero status whenever the restore did not complete.
+standard error is a terminal. Exit status 0 confirms completion. If Nervix may have applied the
+restore and the result did not arrive, the CLI exits with status 3 and prints its execution
+reference. If the restore replaced the signed-in account's password, sign in with the installed
+password and run the restore again with that reference, archive and options. The server recovers
+the existing result.
 With `--format json` the report is one JSON document:
 
 ```json
@@ -835,9 +845,10 @@ warnings after the steps.
 
 A failure prints `{"error": {"code": "...", "message": "..."}}` instead. The codes are
 `INVALID_ARGUMENTS`, `CONNECTION_FAILED`, `RESTORE_FAILED` for a failure between client and server,
-`RESTORE_REFUSED` for a restore refused before it changed anything, and `RESTORE_INCOMPLETE` for a
-restore that failed at a step. A `RESTORE_INCOMPLETE` error carries the restore's report as
-`report`, in the shape above.
+`RESTORE_REFUSED` for a restore refused before it changed anything, `RESTORE_INCOMPLETE` for a
+restore that failed at a step, and `RESTORE_OUTCOME_UNKNOWN` when the outcome could not be learned.
+A `RESTORE_INCOMPLETE` error carries the restore's report as `report`, in the shape above.
+A `RESTORE_OUTCOME_UNKNOWN` error carries the original `execution_reference` inside `error`.
 
 ## From The Web Console
 
@@ -912,7 +923,7 @@ arrives.
 | `domains/<domain>/state/inferencer/<processor>/<unit>/<branch>/state.bin` | Ordered little-endian F32 tensor bit patterns | With each inferencer descriptor |
 | `domains/<domain>/state/kafka_offset/<ingestor>/<unit>/offsets.rkyv` | Ingestor schema fingerprint and next offsets by topic and partition | Published Kafka domain offsets unless `WITHOUT STATE` |
 | `domains/<domain>/state/branch_lifecycle/<kind>/<processor>/<unit>/branches.rkyv` | Typed branch keys, incarnations and LRU order | Published branch lifecycle unless `WITHOUT STATE` |
-| `domains/<domain>/state/materialized_relay/<relay>/<unit>/descriptor.rkyv` | Domain/relay identity, raw schema fingerprint, revision, fence, branch generation, row and group counts | Every captured materialized relay unless `WITHOUT STATE` |
+| `domains/<domain>/state/materialized_relay/<relay>/<unit>/descriptor.rkyv` | Domain/relay identity, raw schema fingerprint, revision, branch generation, row and group counts | Every captured materialized relay unless `WITHOUT STATE` |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/identities.rkyv` | Typed branch keys and low/high watermarks for the group's rows | Every nonempty materialized group |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/columns.arrow` | Exact-schema Arrow IPC columns in identity order | With each identity group |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/descriptor.rkyv` | Deduplicator identity, schema fingerprint, typed branch key, revision, branch incarnation, key count and group count | Every captured deduplicator branch that published a key unless `WITHOUT STATE` |
@@ -988,8 +999,8 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | WASM guest state descriptor | 5 | 5 | The scheduled unit, saved branch key, schema fingerprint, guest state generation and the save's revision |
 | Kafka domain offsets | 6 | 5 | The scheduled unit, ingestor schema fingerprint, optional applied explicit-start generation, and ordered topic and partition positions, expressed as the next offset to consume |
 | Branch lifecycle | 7 | 5 | The scheduled unit, owner kind, schema fingerprint, branch keys, last ingestion times and incarnations in LRU order |
-| Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
-| Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
+| Materialized relay descriptor | 8 | 5 | Domain and relay names, scheduled unit, schema fingerprint, revision, branch generation, row count and group count |
+| Materialized record identities | 9 | 6 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
 | Deduplicator keyspace descriptor | 10 | 6 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, branch incarnation, absent for unparametrized work, key count and group count |
 | Window state descriptor | 11 | 6 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket, and the copy kind: final, holding every row the window confirmed, or running, with the domain time it was published at |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |

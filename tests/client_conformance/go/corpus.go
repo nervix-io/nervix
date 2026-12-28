@@ -215,6 +215,22 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		lines = append(lines, diagnosticLine(diagnostic))
 	}
 	switch outcome.DispositionType() {
+	case session.CommandDispositionUserNotFound:
+		refused := new(session.UserNotFound)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "USER_NOT_FOUND name="+string(refused.Name()))
+	case session.CommandDispositionPasswordProfileRefused:
+		refused := new(session.PasswordProfileRefused)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		reason := refused.Reason()
+		if reason == nil {
+			return nil, errors.New("a password profile refusal has no reason")
+		}
+		lines = append(lines, "PASSWORD_PROFILE_REFUSED reason="+session.EnumNamesPasswordProfileRefusal[*reason])
 	case session.CommandDispositionLeaderRedirect:
 		redirect := new(session.LeaderRedirect)
 		if err := union(outcome.Disposition, redirect); err != nil {
@@ -278,6 +294,13 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 			return nil, err
 		}
 		lines = append(lines, answered...)
+	}
+	if report := outcome.SyncReport(nil); report != nil {
+		synced, err := syncReportLines(report)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, synced...)
 	}
 	if state := outcome.State(nil); state != nil {
 		inspected, err := stateInspectionLines(state)
@@ -634,6 +657,222 @@ func stateChangeLines(report *session.StateChangeReport) ([]string, error) {
 	return append(lines, fmt.Sprintf("STATE_CHANGE_NOT_SHOWN branches=%d", report.FailedBranchesNotShown())), nil
 }
 
+// syncReplicasText renders how many replicas of each partition a SYNC asked for.
+func syncReplicasText(kind session.SyncReplicas, read func(*flatbuffers.Table) bool) (string, error) {
+	switch kind {
+	case session.SyncReplicasCountedReplicas:
+		counted := new(session.CountedReplicas)
+		if err := union(read, counted); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("replicas:%d", counted.Count()), nil
+	case session.SyncReplicasAllReplicas:
+		return "replicas:all", nil
+	default:
+		return "", fmt.Errorf("undeclared sync replicas %d", kind)
+	}
+}
+
+// syncLevelText renders where a SYNC asked the state of every partition to be, and on what.
+func syncLevelText(report *session.SyncReport) (string, error) {
+	switch report.LevelType() {
+	case session.SyncLevelSyncDurableToOwner:
+		return "durable:owner", nil
+	case session.SyncLevelSyncDurableToReplicas:
+		level := new(session.SyncDurableToReplicas)
+		if err := union(report.Level, level); err != nil {
+			return "", err
+		}
+		replicas, err := syncReplicasText(level.ReplicasType(), level.Replicas)
+		if err != nil {
+			return "", err
+		}
+		return "durable:" + replicas, nil
+	case session.SyncLevelSyncInMemoryToReplicas:
+		level := new(session.SyncInMemoryToReplicas)
+		if err := union(report.Level, level); err != nil {
+			return "", err
+		}
+		replicas, err := syncReplicasText(level.ReplicasType(), level.Replicas)
+		if err != nil {
+			return "", err
+		}
+		return "memory:" + replicas, nil
+	default:
+		return "", fmt.Errorf("undeclared sync level %d", report.LevelType())
+	}
+}
+
+// syncEndingText renders how a SYNC ended and what called it off.
+func syncEndingText(report *session.SyncReport) (string, error) {
+	switch report.EndingType() {
+	case session.SyncEndingSyncReached:
+		return "reached", nil
+	case session.SyncEndingSyncFailed:
+		return "failed", nil
+	case session.SyncEndingSyncCancelled:
+	default:
+		return "", fmt.Errorf("undeclared sync ending %d", report.EndingType())
+	}
+	cancelled := new(session.SyncCancelled)
+	if err := union(report.Ending, cancelled); err != nil {
+		return "", err
+	}
+	switch cancelled.ByType() {
+	case session.SyncCancellationSyncCancelRequested:
+		return "cancelled by=request", nil
+	case session.SyncCancellationSyncLimitPassed:
+		limit := new(session.SyncLimitPassed)
+		if err := union(cancelled.By, limit); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("cancelled by=limit:%d", limit.AfterNanos()), nil
+	case session.SyncCancellationSyncDomainStopped:
+		return "cancelled by=stop", nil
+	case session.SyncCancellationSyncLeadershipLost:
+		return "cancelled by=leadership", nil
+	default:
+		return "", fmt.Errorf("undeclared sync cancellation %d", cancelled.ByType())
+	}
+}
+
+// ownershipStatesText renders a non-empty set of states in the order the frame lists them.
+func ownershipStatesText(length int, state func(int) session.OwnershipStateComponent) (string, error) {
+	if length == 0 {
+		return "", errors.New("a sync report names no state")
+	}
+	names := make([]string, 0, length)
+	for index := 0; index < length; index++ {
+		name, declared := session.EnumNamesOwnershipStateComponent[state(index)]
+		if !declared {
+			return "", fmt.Errorf("undeclared state %d", state(index))
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ","), nil
+}
+
+// syncWaitText renders what an unfinished partition was still waiting for.
+func syncWaitText(cancelled *session.PartitionCancelled) (string, error) {
+	switch cancelled.WaitingForType() {
+	case session.SyncWaitSyncWaitNoOwner:
+		return "no-owner", nil
+	case session.SyncWaitSyncWaitOwner:
+		return "owner", nil
+	case session.SyncWaitSyncWaitSave:
+		save := new(session.SyncWaitSave)
+		if err := union(cancelled.WaitingFor, save); err != nil {
+			return "", err
+		}
+		states, err := ownershipStatesText(save.StatesLength(), save.States)
+		return "save:" + states, err
+	case session.SyncWaitSyncWaitCapacity:
+		capacity := new(session.SyncWaitCapacity)
+		if err := union(cancelled.WaitingFor, capacity); err != nil {
+			return "", err
+		}
+		states, err := ownershipStatesText(capacity.StatesLength(), capacity.States)
+		return "capacity:" + states, err
+	case session.SyncWaitSyncWaitServers:
+		servers := new(session.SyncWaitServers)
+		if err := union(cancelled.WaitingFor, servers); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("servers:%d", servers.Assigned()), nil
+	case session.SyncWaitSyncWaitReplicas:
+		replicas := new(session.SyncWaitReplicas)
+		if err := union(cancelled.WaitingFor, replicas); err != nil {
+			return "", err
+		}
+		if replicas.NodesLength() == 0 {
+			return "", errors.New("a sync report names no server it waited for")
+		}
+		names := make([]string, 0, replicas.NodesLength())
+		for index := 0; index < replicas.NodesLength(); index++ {
+			names = append(names, string(replicas.Nodes(index)))
+		}
+		return "replicas:" + strings.Join(names, ","), nil
+	default:
+		return "", fmt.Errorf("undeclared sync wait %d", cancelled.WaitingForType())
+	}
+}
+
+// partitionOutcomeText renders whether one partition reached the level, and why not.
+func partitionOutcomeText(partition *session.PartitionSync) (string, error) {
+	switch partition.OutcomeType() {
+	case session.PartitionSyncOutcomePartitionReached:
+		return "reached", nil
+	case session.PartitionSyncOutcomePartitionFailed:
+		failed := new(session.PartitionFailed)
+		if err := union(partition.Outcome, failed); err != nil {
+			return "", err
+		}
+		if failed.Reason() == nil {
+			return "", errors.New("a failed partition lacks its reason")
+		}
+		return "failed reason=" + session.EnumNamesSyncFailure[*failed.Reason()], nil
+	case session.PartitionSyncOutcomePartitionCancelled:
+		cancelled := new(session.PartitionCancelled)
+		if err := union(partition.Outcome, cancelled); err != nil {
+			return "", err
+		}
+		wait, err := syncWaitText(cancelled)
+		return "cancelled waiting_for=" + wait, err
+	default:
+		return "", fmt.Errorf("undeclared partition outcome %d", partition.OutcomeType())
+	}
+}
+
+// syncReportLines renders how a SYNC ended, how far each partition came and what no save covers.
+func syncReportLines(report *session.SyncReport) ([]string, error) {
+	level, err := syncLevelText(report)
+	if err != nil {
+		return nil, err
+	}
+	ending, err := syncEndingText(report)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("SYNC domain=%s level=%s ending=%s", report.Domain(), level, ending)}
+	for index := 0; index < report.PartitionsLength(); index++ {
+		partition := new(session.PartitionSync)
+		if !report.Partitions(partition, index) {
+			return nil, errors.New("a sync report lacks a partition")
+		}
+		entity, err := entityText(partition.Entity(nil))
+		if err != nil {
+			return nil, err
+		}
+		unit, err := statePlacement(partition.UnitType(), partition.Unit)
+		if err != nil {
+			return nil, err
+		}
+		outcome, err := partitionOutcomeText(partition)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf(
+			"SYNC_PARTITION entity=%s unit=%s owner=%s confirmed=%d asked=%d outcome=%s",
+			entity, unit, orNone(partition.Owner()), partition.Confirmed(), partition.Asked(), outcome))
+	}
+	for index := 0; index < report.UnsavedLength(); index++ {
+		unsaved := new(session.UnsavedStates)
+		if !report.Unsaved(unsaved, index) {
+			return nil, errors.New("a sync report lacks a graph node with unsaved states")
+		}
+		entity, err := entityText(unsaved.Entity(nil))
+		if err != nil {
+			return nil, err
+		}
+		states, err := ownershipStatesText(unsaved.StatesLength(), unsaved.States)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("UNSAVED entity=%s states=%s", entity, states))
+	}
+	return lines, nil
+}
+
 // uploadLines renders one frame of a resource upload stream.
 func uploadLines(frame []byte) ([]string, error) {
 	if err := frameRoot(frame, "NXUM"); err != nil {
@@ -974,7 +1213,23 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 		if nanos := value.CommandRetryValidityNanos(); nanos != nil {
 			validity = fmt.Sprintf("%d", *nanos)
 		}
-		return []string{fmt.Sprintf("EVENT SESSION_OPENED frame=%d transfer=%d depth=%d entries=%d string=%d snapshot_interval_nanos=%d command_retry_validity_nanos=%s web_console_request_timeout_nanos=%d web_console_connect_timeout_nanos=%d web_console_retry_backoff_nanos=%d web_console_retry_max_backoff_nanos=%d web_console_restoration_backoff_nanos=%d web_console_restore_frame_capacity=%d", *value.FrameBytes(), *value.TransferBytes(), *value.NestingDepth(), *value.CollectionEntries(), *value.StringBytes(), *value.SnapshotIntervalNanos(), validity, *value.WebConsoleRequestTimeoutNanos(), *value.WebConsoleConnectTimeoutNanos(), *value.WebConsoleRetryBackoffNanos(), *value.WebConsoleRetryMaxBackoffNanos(), *value.WebConsoleRestorationBackoffNanos(), *value.WebConsoleRestoreFrameCapacity())}, nil
+		revision := value.CredentialRevision()
+		if revision == nil {
+			return nil, errors.New("a session opening has no credential revision")
+		}
+		return []string{fmt.Sprintf("EVENT SESSION_OPENED frame=%d transfer=%d depth=%d entries=%d string=%d credential_revision=%d snapshot_interval_nanos=%d command_retry_validity_nanos=%s web_console_request_timeout_nanos=%d web_console_connect_timeout_nanos=%d web_console_retry_backoff_nanos=%d web_console_retry_max_backoff_nanos=%d web_console_restoration_backoff_nanos=%d web_console_restore_frame_capacity=%d", *value.FrameBytes(), *value.TransferBytes(), *value.NestingDepth(), *value.CollectionEntries(), *value.StringBytes(), *revision, *value.SnapshotIntervalNanos(), validity, *value.WebConsoleRequestTimeoutNanos(), *value.WebConsoleConnectTimeoutNanos(), *value.WebConsoleRetryBackoffNanos(), *value.WebConsoleRetryMaxBackoffNanos(), *value.WebConsoleRestorationBackoffNanos(), *value.WebConsoleRestoreFrameCapacity())}, nil
+	case session.ServerBodySessionEnding:
+		ending := new(session.SessionEnding)
+		if err := union(message.Body, ending); err != nil {
+			return nil, err
+		}
+		if ending.ReasonType() != session.SessionEndReasonAuthenticationRevoked {
+			return nil, errors.New("the corpus session must end with revoked authentication")
+		}
+		if err := union(ending.Reason, new(session.AuthenticationRevoked)); err != nil {
+			return nil, err
+		}
+		return []string{"EVENT SESSION_ENDING reason=AuthenticationRevoked"}, nil
 	case session.ServerBodyReply:
 		value := new(session.Reply)
 		if err := union(message.Body, value); err != nil {

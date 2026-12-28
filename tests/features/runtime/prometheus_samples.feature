@@ -25,8 +25,8 @@ Feature: Prometheus samples
         '{value_label: .metric.value, timestamp_label: .metric.timestamp, value, timestamp}';
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{prometheus_addr}}',
-        'timeout_ms' = 5000
+        addr = '{{prometheus_addr}}',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main
@@ -66,8 +66,8 @@ Feature: Prometheus samples
       CREATE RELAY text_samples SCHEMA text_sample UNPARAMETRIZED;
       CREATE RELAY number_samples SCHEMA number_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{prometheus_addr}}',
-        'timeout_ms' = 5000
+        addr = '{{prometheus_addr}}',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR as_text
         FROM prom_main QUERY '<query>' EVERY 1s
@@ -119,8 +119,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{prometheus_addr}}',
-        'timeout_ms' = 5000
+        addr = '{{prometheus_addr}}',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main
@@ -160,8 +160,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{mock_http_addr}}/prometheus-answer/{{test_id}}/undecodable-sample',
-        'timeout_ms' = 5000
+        addr = '{{mock_http_addr}}/prometheus-answer/{{test_id}}/undecodable-sample',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'samples' EVERY 1s
@@ -208,8 +208,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{prometheus_addr}}',
-        'timeout_ms' = 5000
+        addr = '{{prometheus_addr}}',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY '<query>' EVERY 1s
@@ -247,8 +247,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{mock_http_addr}}/prometheus-answer/{{test_id}}/native-histogram',
-        'timeout_ms' = 5000
+        addr = '{{mock_http_addr}}/prometheus-answer/{{test_id}}/native-histogram',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'histograms' EVERY 1s
@@ -287,8 +287,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{prometheus_addr}}',
-        'timeout_ms' = 5000
+        addr = '{{prometheus_addr}}',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'sum(' EVERY 1s
@@ -344,8 +344,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{prometheus_addr}}',
-        'timeout_ms' = 5000
+        addr = '{{prometheus_addr}}',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'label_replace(vector(1), "a", "b", "c", "(")' EVERY 1s
@@ -383,8 +383,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{mock_http_addr}}/prometheus-answer/{{test_id}}/proxy-page',
-        'timeout_ms' = 5000
+        addr = '{{mock_http_addr}}/prometheus-answer/{{test_id}}/proxy-page',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'up' EVERY 1s
@@ -417,8 +417,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'http://reader:not-a-real-secret@127.0.0.1:9/behind-a-proxy',
-        'timeout_ms' = 5000
+        addr = 'http://reader:not-a-real-secret@127.0.0.1:9/behind-a-proxy',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'up' EVERY 1s
@@ -465,8 +465,8 @@ Feature: Prometheus samples
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA evaluated_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{prometheus_addr}}',
-        'timeout_ms' = 5000
+        addr = '{{prometheus_addr}}',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'vector(7)' EVERY 1s
@@ -512,8 +512,8 @@ Feature: Prometheus samples
       CREATE RELAY samples SCHEMA evaluated_sample UNPARAMETRIZED;
       CREATE RELAY summaries SCHEMA summary UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{prometheus_addr}}',
-        'timeout_ms' = 5000
+        addr = '{{prometheus_addr}}',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'vector(7)' EVERY 1s

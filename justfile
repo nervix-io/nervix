@@ -2674,7 +2674,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/authentication,cluster/user_directory,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -6231,6 +6231,12 @@ test-chaos-missed-move:
 test-chaos-missed-inherited-move:
     exec bash scripts/chaos/tests/missed-inherited-move-self-test.sh
 
+# Run the missed-rows option checks, its record generator, where it places the lists and the rows, the
+# order of its cuts and statements, the runs it refuses, the answers it reads and its strict verdict
+# without the other external harness checks.
+test-chaos-missed-rows:
+    exec bash scripts/chaos/tests/missed-rows-self-test.sh
+
 # Run the controls of a run's own name server, its overlay, its answers, the questions read in its
 # log and the start in which the last node comes late, without the other external harness checks.
 test-chaos-name-server:
@@ -6281,6 +6287,26 @@ test-chaos-stopped-owner:
 # without the other external harness checks.
 test-chaos-replaced-state:
     exec bash scripts/chaos/tests/replaced-state-self-test.sh
+
+# Run the surviving-copy option checks, its record generator, its evidence predicates and its strict
+# verdict without the other external harness checks.
+test-chaos-surviving-copy:
+    exec bash scripts/chaos/tests/surviving-copy-self-test.sh
+
+# Run the missing-copy option checks, its evidence predicates and its strict verdict without the
+# other external harness checks.
+test-chaos-missing-copy:
+    exec bash scripts/chaos/tests/missing-copy-self-test.sh
+
+# Run the replaced-replica option checks, its record generator, its evidence predicates and its
+# strict verdict without the other external harness checks.
+test-chaos-replaced-replica:
+    exec bash scripts/chaos/tests/replaced-replica-self-test.sh
+
+# Run the equal-copies option checks, the order of its steps and its strict verdict without the other
+# external harness checks.
+test-chaos-equal-copies:
+    exec bash scripts/chaos/tests/equal-copies-self-test.sh
 
 # Run the held-rows option checks, its burst generator and its strict verdict over the output of both
 # sources without the other external harness checks.

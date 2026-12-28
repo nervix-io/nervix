@@ -730,8 +730,9 @@ with its digits. A receiver refuses a value that holds more digits than its decl
 
 The fingerprint also covers [state change runs](#state-change-runs): the change a run carries with
 its condition and the `SET` list of an update, the key-ordered range of branches it visits with
-branch-key positions, its end with its counts, failed branches and visited key positions, and the
-start of the holding unit that a claimed key's release names.
+branch-key positions, its end with its counts, failed branches and visited key positions, the branch
+tables that a run and its end say the statement had confirmed, with the name of the unit's task that
+this holds for, and the start of the holding unit that a claimed key's release names.
 
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
 retained in transactions, with their committed acceptance limits. It identifies the combined label,
@@ -876,16 +877,18 @@ the question whether a partition has got a key that was given to it, the
 [joint streams](#joint-streams) that two of those requests travel on, with their numbered requests,
 withdrawals and answers, the mark of a listed branch checkpoint that its owner waits for, the
 `branch_publication` request with the revision a change follows and its answer with the revision a
-follower holds, the question by which a follower has its branch table confirmed, with the revision it
-holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an entity
-gate's drain with the hold it asks about, each step of a paused domain's with the revision that
-paused it, the processors whose state its change ends and what a node also reads while the domain's
-units rest, each step of a domain stop's with the revision at which the stop began, each step of a
-backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
-their readings and answers. It also covers the states a forced recovery reports it reset, among them
-those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause,
-in the committed schedule's ownership transitions and in a destination's answer to the recovery's
-preparation. Peers must match it exactly.
+follower holds, the question by which a follower has its branch table confirmed, with the revision
+it holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
+entity gate's drain with the hold it asks about, each step of a paused domain's with the revision
+that paused it, the processors whose state its change ends and what a node also reads while the
+domain's units rest, each step of a domain stop's with the revision at which the stop began, a
+stop's report, each step of a backup cut's, a drop's report, the delivery of the records an
+ingestor's hold waits for, a unit's sync with how the node owns the unit and the level it names,
+and a unit's copy with its marks, with their readings and answers. It also covers the states a
+forced recovery reports it reset, among them those [no replica
+keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause, in the committed
+schedule's ownership transitions and in a destination's answer to the recovery's preparation. Peers
+must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1491,7 +1494,7 @@ carried, or two unanswered requests with one number, are protocol errors and bre
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries nine kinds of question, each with its own
+question outstanding there. The exchange carries twelve kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
 asked state, or stands, and the node acts on it and announces each new reading until the coordinator
 withdraws it:
@@ -1577,6 +1580,24 @@ withdraws it:
   withdraws its questions once an input of the publication changed or its leadership ended. [A
   Publication That Fails](./partitioned-branches.md#a-publication-that-fails) describes when it
   rehearses.
+- **Unit sync.** Stands, and settles only when the node could not save the unit. The leader that
+  runs a [`SYNC`](./domains-and-time.md#saving-a-domain-on-request) asks the node that runs an
+  execution unit to save what the unit holds at once and to bring it to the level of the statement:
+  whether what was saved has to be on disk, and how many replicas have to hold a copy. The question
+  names how the node owns the unit: as its only owner, under a history, or as one of the servers
+  that all run the unit and each keep a part of their own, which no history numbers. A node that
+  does not run the unit that way yet, or no longer does, waits, and so does a node on which a
+  planned move holds the unit frozen. The node announces what the unit waits for, with how many
+  replicas confirmed so far, or that the unit reached the level. The leader brings the units it runs
+  itself to the level without an exchange.
+- **Unit copy.** Stands, and nothing settles it. The coordinator is the unit's owner here: it asks
+  each replica the committed schedule assigns whether its copy has reached what the owner saved, and
+  asks none when the level asks for no copy. The question carries the revision the owner saved of
+  each state the unit keeps once, its branch list included, and one cursor into the owner's catalog
+  of branch checkpoints for the states of all its branches, so its size does not grow with their
+  number. The replica fetches what it lacks at once and announces whether its copy is behind or
+  held. It holds the copy once its own store does and, when the level asks for the disk, once it
+  synchronized that store. A replica that can store no copy any more refuses the question.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
@@ -1587,21 +1608,37 @@ until the last one drains. A record delivery question drives flushes of the grap
 alone, and a rehearsal's records step asks each of their units for one. The node takes a paused
 domain's, a backup cut's, a drop report's, a stop's, a partition transition's, a record delivery's or
 a publication rehearsal's question only from a coordinator it sees leading, and holds the question
-until it does.
-Answering never installs runtime state.
+until it does. A unit's sync and copy need no such check, because they decide nothing and what they
+ask for is bound to how the node holds the unit. Answering never installs runtime state: a replica
+asked for its copy has the tasks that keep the copy current fetch it.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
-coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or
-withdrawing a question removes it while the others continue. Each endpoint retains one record and
-at most one unsent progress update per question, and a newer update replaces an older unsent one.
-Connection loss moves outstanding questions to the replacement connection with the same identities,
-so a node that restarted is asked the same question in its new run; a run still starting refuses
-the exchange until it registered its handler, and the coordinator opens it again as [a refused
-request is sent again](#sending-a-request-again). The coordinator's operation ceiling, where its
-operation has one, ends every question it asked. A question that ended without an answer is asked
-again, under a new identity, once its node can answer: once it is live again when it left, and once
-the run the question reached ended and the node is live after any other failure. Nothing is asked
-again on a timer.
+coordinator's questions to that peer, leaving the liveness subquota to probes. A node that leads and
+also owns units asks a peer in both roles over the same exchange, so it holds at most one exchange
+to each peer however many units a `SYNC` waits for. Cancelling or withdrawing a question removes it
+while the others continue. Each endpoint retains one record and at most one unsent progress update
+per question, and a newer update replaces an older unsent one. Connection loss moves outstanding
+questions to the replacement connection with the same identities, so a node that restarted is asked
+the same question in its new run; a run still starting refuses the exchange until it registered its
+handler, and the coordinator opens it again as [a refused request is sent
+again](#sending-a-request-again). The coordinator's operation ceiling, where its operation has one,
+ends every question it asked. A `SYNC` has none: the leader withdraws a question once the schedule
+gave the unit to another node, and all of them when the statement ends, and an owner withdraws what
+it asked its replicas together with the question it answers. A question that ended without an answer
+is asked again, under a new identity, once its node can answer: once it is live again when it left,
+and once the run the question reached ended and the node is live after any other failure. Nothing is
+asked again on a timer. No reading of a `SYNC`'s question outlives the question: until the next one
+is answered, the leader waits for the unit again and an owner no longer counts the replica.
+
+The registered `unit-sync-wire` property sends both questions of a `SYNC`, with every reading and
+answer, through the exchange's production codec and requires each to arrive complete. It covers the
+only unit of an entity, a partition and an instance, owned by one node under a history or run by
+every server, copies on disk and in memory for any count of replicas, revisions of any of the nine
+replicated states with and without a cursor into the branch catalog, every wait at zero, generated
+and full-width counts of confirmed replicas, and the refusals a node can answer with.
+`unit-sync-wire-malformed` damages the same messages and requires a typed decode refusal or a
+complete stable re-encoding, with every memory reservation released. See [Property Testing And
+Fuzzing](./property-testing-and-fuzzing.md) for their domains.
 
 ## Liveness And Deadlines
 
@@ -2349,21 +2386,23 @@ data. It shapes this delivery alone, and the next one on the channel is asked fo
 A delivery can also need room that only the receiver's own batches in parts can give back. The
 receiver sends such batches too, and the way of their rows can lead back to it. For example, node-1
 sends a batch in parts to a relay on node-2, and an emitter on node-1 publishes what node-2 makes of
-it. node-1 keeps the records of the rows it sent until they are answered, which is once they are
-published. A delivery that brings them back and waited for the room of those records would wait for
-itself. A node therefore counts what the batches it sends in parts hold of its total: the records of
-their unanswered rows, and what a part on its way holds beside them. It compares each delivery that
-asks for a grant with the rest of Data. When a delivery of several rows needs more than that, its
-sender hears `row_descriptions` at once and goes on with half of the rows, as above. The count
-reserves nothing, and a node that sends no batch in parts counts nothing.
+it. node-1 keeps the records of the rows it sent, and holds the unsent rows of the batch in Data,
+until they are answered, which is once they are published. A delivery that brings them back and
+waited for that room would wait for itself. A node therefore tracks whether it currently has batches
+in parts (`RelayPartsMemory`, which counts the records of their unanswered rows and what a part on
+its way holds beside them). While that count is nonzero, it compares each incoming delivery of
+several rows against the free room actually left in Data beside what the node currently holds
+(taking the larger of Data's total and the parts count). When the delivery needs more than that
+free room, its sender hears `row_descriptions` at once and goes on with half of the rows, as above.
+When a node has no batch in parts, a full Data total is ordinary backpressure and the delivery waits
+whole unless it exceeds Data itself.
 
-The receiver asks for fewer rows in this way only while the rest of Data has room for one whole
-operation: `--execution-relay-encoded-bytes`, `--execution-relay-decoded-bytes` and
-`--execution-relay-scratch-bytes` together. One batch in parts leaves that much at the default
-settings, whatever its rows hold. Several at once can leave less. A smaller delivery would then
-carry only a few rows, and so would all that follow it from the same batch, since a sender never
-goes back to more rows within a batch. So the delivery waits for the answers to the parts instead,
-no longer than its `REMOTE_RELAY_TOTAL_TIMEOUT`.
+The receiver asks for fewer rows in this way only while free Data still exceeds the fixed minimum
+charge of a smaller part of that delivery: `--execution-relay-decoded-bytes` and
+`--execution-relay-scratch-bytes` together, the channel watermark, and one row's acknowledgement
+watch when every row registers an acknowledgement. When free Data is at or below that floor, not
+even a single-row part could fit, so the delivery waits whole instead of splitting, no longer than
+its `REMOTE_RELAY_TOTAL_TIMEOUT`.
 
 A receiver refuses a grant for capacity when Data cannot reserve the body, the largest
 decoded batch, decode scratch and the acknowledgement watches of the batch's rows, when its
@@ -2879,9 +2918,10 @@ unit](data-plane-concurrency.md#keys-whose-records-never-arrive). A node also as
 branch left its partition during a change of the partition count and [none of the node's tables shows
 where it went](data-plane-concurrency.md#partition-transitions-and-key-claims). While a unit needs
 the answer for branches that the node's table may lack, a page of a [state
-read](./state-inspection.md#when-the-schedule-changes-during-a-reply) or a [state
-change](./data-plane-concurrency.md#state-changes) that waits to list the partition's branches shares
-the same question.
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) that waits to list the
+partition's branches shares the same question. A [statement that changes
+state](./data-plane-concurrency.md#state-changes) asks this way too, once for each unit it goes over,
+whether or not anything on the node says that the table may be outdated.
 
 An owner tells its followers that a branch drains before it tells them that the branch left because
 a claimant took it over. The removal of a branch that did not drain before ends the branch. An owner
@@ -2909,9 +2949,8 @@ fails if the owner has moved past the revision it had announced. Each page uses 
 configured command payload limit; the other half covers the enclosing reply and its accounting. The
 owner serves these pages without taking its placement lock, so it can answer while waiting for the
 node to finish. A follower also reads them without any news. A page of a [state
-read](./state-inspection.md#when-the-schedule-changes-during-a-reply) and a [state
-change](./data-plane-concurrency.md#state-changes) ask for the table they wait for, because the
-owner of a quiet partition would send it only with its next scan or snapshot.
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) asks for the table it waits
+for, because the owner of a quiet partition would send it only with its next scan or snapshot.
 
 An entry point reports each accepted batch with its key, the incarnation of the branch it counted the
 batch in and the domain time of its acceptance. That is the only report that refreshes a branch. An
@@ -3367,7 +3406,7 @@ It retains the upload's disk-quota owner through that job. There is no full chec
 staged-reader reservation. Incomplete transfers expire under the node's staging quota.
 Materialized restoration first converts archive-owned identities and exact-schema Arrow sections
 to a staged native sealed file. That file uses these same begin/chunk/finish requests, preserving
-its revision and branch generation and establishing its ownership fence in the new cluster.
+its revision and branch generation.
 For a stopped domain, owner capture selects materialized checkpoint readers from the same database
 snapshot as the other captured state. Each reader retains its selected namespace and chunks until
 bounded identity conversion and raw Arrow staging finish. Running and paused domains use fresh generation
@@ -3531,7 +3570,9 @@ input: a replica that is unreachable, lagging, or failing to install only keeps 
 it takes the newest one. The owner announces the branch of an unparametrized processor to its
 replicas as soon as it appears, and, at most once every `--runtime-state-publication-interval`, the
 new branches of every other processor whose branches publish state and the branches a parametrizer
-partition creates, storing each lifecycle before it offers it ([Naming a new branch to its
+partition creates, storing each lifecycle before it offers it. A processor unit that restores its
+branches announces the lifecycle it restored the same way, at once unless it may have given keys
+away ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 
 Before a forced takeover reads its first copy, its coordinator closes the confirmation gate on the
@@ -3561,6 +3602,15 @@ Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
 [WASM State And Recovery](./wasm-state.md#copies) describes how a guest's saves reach the replicas.
+
+A replica takes Kafka offsets and a relay's materialized rows into memory, acknowledges them then,
+and stores them on its own snapshot schedule. A
+[`SYNC`](./domains-and-time.md#saving-a-domain-on-request) counts none of these acknowledgements,
+because a failover starts from what a replica stored. It asks each replica for its
+[copy](#drain-exchange) of a whole unit instead, and the replica has its own writers store at once
+what it holds only in memory before it confirms. A level that is `DURABLE` adds the synchronization
+of the replica's store. The ordinary acknowledgements, and the commits that wait for them, are the
+same with and without a `SYNC`.
 
 A replica catches the branch-keyed entities it replicates up in rounds, one replica task for each
 entity, through two replication-class request kinds and, when a checkpoint advanced, a bulk stream.
@@ -3865,11 +3915,12 @@ message shape or execution mode.
 Domain routing retains each materialized relay unit's installed-state publication from the shared
 state-replication routing owner. A branch dependency resolves only its own partition's owner, and
 each generator unit enumerates only its source unit's rows. They use that unit's immutable index,
-while the selected route validates its retained assignment identity. Retirement ends the exact
-state intake before removing its member; an ending predecessor cannot withdraw its replacement.
-Materialized installation refuses a lower revision, fence or branch generation before changing
-live rows. Transport decoding and the snapshot container remain owned by their existing engines;
-this publication introduces no wire or stored-container variant.
+while the selected route validates its retained assignment identity. Retirement ends the exact state
+intake before removing its member; an ending predecessor cannot withdraw its replacement.
+Materialized installation refuses an earlier owner history, and within the same history a lower
+revision or branch generation, before changing live rows. Transport decoding and the snapshot
+container remain owned by their existing engines; this publication introduces no wire or
+stored-container variant.
 
 A materialized dependency reader looks whether a hold keeps reads of its selected unit's state back
 before it reads local state or requests remote state; a hold of a sibling unit leaves its read
@@ -3886,7 +3937,7 @@ and unrecoverable transfer errors remain errors.
 
 Generator scans describe their selected source owner on every occurrence. They retain one
 verified decoded generation and fetch bytes only when the owner, placement or complete sealed
-envelope changes. The envelope's digest, length, revision, ownership fence and branch generation
+envelope changes. The envelope's digest, length, owner history, revision and branch generation
 all participate in reuse, so a restarted owner with changed contents at an equal or lower revision
 requires another transfer. A failed description never authorizes serving the retained view.
 After a precondition retry, the cache retains the envelope actually verified with its contents,
@@ -5307,6 +5358,13 @@ While a parametrizer moves between partition counts, a run visits one of two set
 - **The keys the current count places in the unit**, in one range of branch-key positions. The
   request carries the visits of that range that concern the unit, at most 1,024 keys within the
   visit byte bound, or the visits of a single key that more units held.
+
+A run over the keys of the unit's own partition [has the branch tables
+confirmed](./data-plane-concurrency.md#state-changes) that name them, and its end says so: whether
+the owner of the unit's partition confirmed its table or the owners of all partitions of the change
+did, and the name of the unit's task that asked them, a UUID that no other task has. The coordinator
+hands both on with the start of the next run in the same unit, whichever node runs it by then. That
+run goes by them if the same task still runs the unit, and has the tables confirmed anew otherwise.
 
 Cursors and visited-key positions carry branch-key positions between nodes as state-table reads do
 (sensitive key values remain sensitive and never appear in logs or errors), failed branches cross as

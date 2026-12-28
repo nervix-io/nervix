@@ -108,6 +108,8 @@ const RESTORE_REQUEST_ID: RequestId = RequestId::new(NonZeroU64::MIN);
 /// Why a restore's outcome was not learned.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum RestoreStreamError {
+    #[error("authentication has ended. Sign in again.")]
+    AuthenticationRevoked,
     #[error("the browser could not read the archive file")]
     ReadArchive,
     #[error("the archive file is empty")]
@@ -165,7 +167,8 @@ impl RestoreStreamError {
     fn is_retryable(&self) -> bool {
         match self {
             Self::Transport | Self::Stalled { .. } | Self::NoReply { .. } => true,
-            Self::ReadArchive
+            Self::AuthenticationRevoked
+            | Self::ReadArchive
             | Self::InvalidRequest
             | Self::EmptyArchive
             | Self::NoAddress
@@ -190,7 +193,8 @@ impl RestoreStreamError {
             | Self::UnexpectedReply
             | Self::ReferenceMismatch { .. }
             | Self::UnresolvedAdmission => true,
-            Self::ReadArchive
+            Self::AuthenticationRevoked
+            | Self::ReadArchive
             | Self::InvalidRequest
             | Self::EmptyArchive
             | Self::NoAddress
@@ -379,6 +383,8 @@ pub(crate) fn reply_step(
         CommandDisposition::ExecutionReferenceExpired => Ok(ReplyStep::ReferenceExpired(outcome)),
         CommandDisposition::Completed { .. }
         | CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::ExecutionReferenceConflict(_)
@@ -448,6 +454,7 @@ pub(crate) struct RestoreUpload<F> {
     /// What the console's session learns about the leader while the restore runs.
     pub(crate) leader: LeaderFollower,
     pub(crate) auth_token: String,
+    pub(crate) credential_revision: Option<nervix_models::CredentialRevision>,
     /// The pacing the restore follows: the session's when it starts, and then that of the node
     /// each attempt's opening reached.
     pub(crate) pacing: ConsolePacing,
@@ -612,6 +619,9 @@ impl<F: ArchiveFile> RestoreUpload<F> {
             Ok(opened) => opened,
             Err(report) => {
                 let context = match report.current_context() {
+                    super::browser::CallOpeningError::AuthenticationRevoked => {
+                        RestoreStreamError::AuthenticationRevoked
+                    }
                     super::browser::CallOpeningError::Transport => RestoreStreamError::Transport,
                     super::browser::CallOpeningError::TimedOut => RestoreStreamError::Stalled {
                         timeout: opening_timeout,
@@ -621,6 +631,10 @@ impl<F: ArchiveFile> RestoreUpload<F> {
                 return Err(report.change_context(context));
             }
         };
+        if !opened.credential_revision.matches(self.credential_revision) {
+            return Err(Report::new(RestoreStreamError::AuthenticationRevoked));
+        }
+        self.credential_revision = Some(opened.credential_revision);
         // This attempt and the pauses after it follow the node its opening reached.
         self.pacing.adopt(opened.pacing);
         let limits = opened.limits;
@@ -761,6 +775,9 @@ fn reply_of(
         Received::Text => WebSocketData::Text,
         // A connection that ends before its reply leaves the restore's outcome unknown.
         Received::Ended => return Err(Report::new(RestoreStreamError::Transport)),
+        Received::AuthenticationRevoked => {
+            return Err(Report::new(RestoreStreamError::AuthenticationRevoked));
+        }
     };
     let frame = match codec.decode(data) {
         Ok(frame) => frame,

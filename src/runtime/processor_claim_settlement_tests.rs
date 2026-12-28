@@ -3,11 +3,12 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the order an installed claim follows (the branch begins, a stored lifecycle
-//!   names its key, the key's input runs, its holder is asked to forget it), of what the unit's
-//!   stop, handoff and drop do with a claim that still waits, of the input it refuses once a node
-//!   that a claim needs is lost, of the forgets a restored unit still owes, and of the keys a
-//!   restored unit leaves out because it gave them away; and the partitioned window unit, driven or
-//!   running, that the tests of a holder's forgets and of outdated copies share.
+//!   names its key, the key's input runs, its holder is asked to forget it), of who waits for the
+//!   partition's owner from the claim on, of what the unit's stop, handoff and drop do with a claim
+//!   that still waits, of the input it refuses once a node that a claim needs is lost, of the
+//!   forgets a restored unit still owes, and of the keys a restored unit leaves out because it gave
+//!   them away; and the partitioned window unit, driven or running, that the tests of a holder's
+//!   forgets and of outdated copies share.
 //! - **Depends on.** The window fixture of the processor restore tests, the production partition
 //!   moves and supervisor loop, and the runtime's executor fixtures.
 //! - **Must not know.** How a holder releases or forgets a key, or how state travels between nodes.
@@ -1191,6 +1192,67 @@ async fn an_installed_claim_settles_only_once_a_stored_lifecycle_names_its_key()
     assert!(!claims.save.runs(), "no claim waits for another save");
 }
 
+/// The unit's partition took a branch over while this node was out of reach of its owner, so no
+/// table here tells of it. Once the holder gave the branch up, this unit alone has its state. So
+/// from before the unit asks for it, nobody on the node lists the unit's branches until the node
+/// has looked for the branch in every partition it can be in.
+#[nervix_primitives::test]
+async fn nobody_lists_branches_once_the_unit_claims_one_that_no_table_tells_of() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let partition = unit.follow_partition_of(named("node-2"));
+    partition.replace(1, []);
+    let others = unit.follow_other_partitions(&named("node-2"));
+    let lists = || {
+        unit.runtime
+            .settled_branch_table(&unit.domain, &unit.transition.parametrizer, CLAIMANT)
+            .is_ok()
+    };
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let beta = tenant("beta");
+    assert!(claims.admit(&beta, 20).is_none());
+    assert!(lists(), "the unit has yet to find out who has the branch");
+
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    timeout(WAIT, async {
+        while lists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the unit asks the holder for the branch");
+    let present = [(beta.clone(), 4)];
+    partition.receive_complete_table(2, present.clone()).await;
+    assert!(
+        !lists(),
+        "the branch could have left another partition since"
+    );
+
+    let listing = unit.runtime.until_branch_table_settles(
+        &unit.domain,
+        &unit.transition.parametrizer,
+        CLAIMANT,
+    );
+    let mut listing = std::pin::pin!(listing);
+    let table = timeout(WAIT, async {
+        loop {
+            if let Some(table) = listing.as_mut().now_or_never() {
+                break table;
+            }
+            // Each owner answers as often as the node asks it.
+            nervix_primitives::task::yield_now().await;
+            partition.receive_complete_table(2, present.clone()).await;
+            for other in others.values() {
+                other.receive_complete_table(1, []).await;
+            }
+        }
+    })
+    .await
+    .expect("the owners answer")
+    .expect("the node keeps its service of the partition");
+    assert!(table.entry(&beta).is_some());
+    assert!(lists());
+}
+
 /// The claims that installed before a save started share it. One that installs while it runs waits
 /// for the next, which starts once the first has ended.
 #[nervix_primitives::test]
@@ -1666,7 +1728,7 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
         .await;
     let freeze = unit.freeze();
     let captured = processor
-        .checkpoint()
+        .checkpoint_for(freeze.checkpoint())
         .await
         .expect("the frozen unit answers its move's checkpoint");
     let captured = branch_lifetimes(&captured)
@@ -2062,7 +2124,7 @@ async fn a_planned_move_waits_until_the_key_a_record_asked_for_has_settled() {
     .await
     .expect("nothing is left to wait for once the key has settled");
     let captured = processor
-        .checkpoint()
+        .checkpoint_for(planned_move.checkpoint())
         .await
         .expect("the frozen unit answers its move's checkpoint");
     assert_eq!(branch_lifetimes(&captured), [(Some(beta), 4)]);
@@ -2096,7 +2158,7 @@ async fn a_frozen_unit_takes_in_a_key_a_statement_asked_for_only_once_its_freeze
     unit.until_counts(ONE_CLAIM).await;
     let freeze = unit.freeze();
     let captured = processor
-        .checkpoint()
+        .checkpoint_for(freeze.checkpoint())
         .await
         .expect("the frozen unit answers its move's checkpoint");
     assert!(
@@ -2106,7 +2168,7 @@ async fn a_frozen_unit_takes_in_a_key_a_statement_asked_for_only_once_its_freeze
 
     report(&processor, installed_claim(&beta, 4)).await;
     let held = processor
-        .checkpoint()
+        .checkpoint_for(freeze.checkpoint())
         .await
         .expect("the frozen unit answers a second checkpoint");
     assert!(

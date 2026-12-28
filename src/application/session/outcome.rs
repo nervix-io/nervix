@@ -54,6 +54,7 @@ pub(in crate::application) fn command_outcome(
         stop_report,
         state_change,
         cluster_status,
+        sync_report,
         user_inspection,
     } = result;
     let origin = match origin {
@@ -80,6 +81,7 @@ pub(in crate::application) fn command_outcome(
         stop_report,
         state_change,
         cluster_status,
+        sync_report,
         user_inspection: user_inspection.map(|rendered| Box::new(rendered.inspection)),
     }
 }
@@ -90,6 +92,10 @@ fn command_disposition(disposition: CommandDisposition) -> WireCommandDispositio
             WireCommandDisposition::Completed { already_existed }
         }
         CommandDisposition::Failed => WireCommandDisposition::Failed,
+        CommandDisposition::UserNotFound(name) => WireCommandDisposition::UserNotFound(name),
+        CommandDisposition::PasswordProfileRefused(refusal) => {
+            WireCommandDisposition::PasswordProfileRefused(refusal)
+        }
         CommandDisposition::NotLeader(redirect) => {
             WireCommandDisposition::NotLeader(leader_redirect(redirect))
         }
@@ -126,6 +132,8 @@ fn statement_outcome(result: CommandResult) -> StatementOutcome {
             StatementDisposition::NotLeader(leader_redirect(redirect))
         }
         CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::OutcomeUnknown(_)

@@ -20,7 +20,7 @@ use nervix_primitives::{
     task::JoinHandle,
 };
 
-use super::*;
+use super::{super::ListenerReplacementCompatibility, *};
 
 /// A listener transfer is requested only for units that will start another copy on this node.
 /// The retiring copy installs the listener before it returns, so the next copy takes the only
@@ -72,16 +72,17 @@ impl BrokerListenerReplacement {
     }
 
     /// Before any replacement even opens a connector, retire a listener from an earlier
-    /// installation if that installation is no longer the one being started.
+    /// installation if that installation is incompatible with the one being started.
     pub(in crate::runtime) async fn close_if_changed(
         &self,
         source: Option<&IngestorConnectorPlan>,
     ) -> bool {
-        let old = self
-            .state
-            .lock()
-            .listener
-            .take_if(|listener| source != Some(&listener.source));
+        let old = self.state.lock().listener.take_if(|listener| {
+            source.is_none_or(|next| {
+                listener.source.listener_replacement_compatibility(next)
+                    == ListenerReplacementCompatibility::Incompatible
+            })
+        });
         if let Some(listener) = old {
             listener.close().await;
             return true;
@@ -132,6 +133,7 @@ pub(super) struct PausedBrokerListener {
 #[derive(PartialEq, Eq)]
 enum ListenerEnd {
     Reuse,
+    DrainAndClose,
     Close,
 }
 
@@ -143,6 +145,12 @@ impl PausedBrokerListener {
             .send(end)
             .discarded("a listener that already ended has no signal receiver");
         self.task.await.ok().flatten()
+    }
+
+    pub(super) async fn drain_and_close(self) {
+        self.end(ListenerEnd::DrainAndClose)
+            .await
+            .discarded("draining and closing the listener leaves no connection for the next copy");
     }
 
     pub(super) async fn close(self) {
@@ -431,11 +439,27 @@ async fn paused_broker<C: BrokerIngestorConnector>(
     if end == ListenerEnd::Reuse {
         return Some(Box::new(connection));
     }
+    if end == ListenerEnd::DrainAndClose && connection.ready {
+        match connection
+            .connector
+            .drain_before_suspend(nervix_connector::IngestorSuspendDrain::LeaveSubscription)
+            .await
+        {
+            Ok(drained) if !drained.is_empty() => {
+                let _ = intake
+                    .settle(&mut connection, Ok(IngestorBatch::Messages(drained)))
+                    .await;
+            }
+            Ok(_) => {}
+            Err(error) => connection.host.handle().report_error(format!("{error:#}")),
+        }
+    }
     connection.close().await;
     None
 }
 
-/// Runs a graph copy on its single existing subscription or, if there is none, a fresh one.
+/// Runs a graph copy on its single existing subscription, hands over an overlapping shared
+/// subscription once the fresh copy subscribes, or opens a fresh subscription.
 pub(super) async fn run_broker_with_replacement<C: BrokerIngestorConnector>(
     connector: C,
     mut host: RuntimeIngestorHost,
@@ -452,20 +476,30 @@ pub(super) async fn run_broker_with_replacement<C: BrokerIngestorConnector>(
         ready: false,
     };
     let mut inherited = false;
+    let mut overlap_listener = None;
     if let Some(listener) = replacement.take() {
-        if listener.source == source {
-            if let Some(transport) = listener.end(ListenerEnd::Reuse).await {
-                connection.close().await;
-                connection = *transport
-                    .downcast::<BrokerConnection<C>>()
-                    .ok()
-                    .verified("equal input plans compose the same connector type");
-                inherited = true;
+        match listener.source.listener_replacement_compatibility(&source) {
+            ListenerReplacementCompatibility::Reuse => {
+                if let Some(transport) = listener.end(ListenerEnd::Reuse).await {
+                    connection.close().await;
+                    connection = *transport
+                        .downcast::<BrokerConnection<C>>()
+                        .ok()
+                        .verified("compatible input plans compose the same connector type");
+                    inherited = true;
+                }
             }
-        } else {
-            // In particular, this waits for the previous connection to close before the new
-            // connector resumes and subscribes.
-            listener.close().await;
+            ListenerReplacementCompatibility::OverlapHandover => {
+                // Keep the old client subscribed and buffering until the new client completes
+                // SUBACK, then cleanly unsubscribe and drain it so no message sees zero
+                // subscribers on the shared subscription.
+                overlap_listener = Some(listener);
+            }
+            ListenerReplacementCompatibility::Incompatible => {
+                // In particular, this waits for the previous connection to close before the new
+                // connector resumes and subscribes.
+                listener.close().await;
+            }
         }
     }
 
@@ -476,6 +510,7 @@ pub(super) async fn run_broker_with_replacement<C: BrokerIngestorConnector>(
     let mut host = IngestorLoopHost::new(host);
     if connection.ready {
         host.mark_ready();
+        host.mark_subscription_active();
     }
     let client_stop = connection.host.handle().client_receive_stop();
     connection.ready = {
@@ -486,6 +521,7 @@ pub(super) async fn run_broker_with_replacement<C: BrokerIngestorConnector>(
             &mut shutdown,
             retry_settings,
             connection.ready,
+            overlap_listener,
         ));
         nervix_primitives::select! {
             biased;

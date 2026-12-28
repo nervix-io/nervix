@@ -39,6 +39,7 @@ SUITE_RELEASE(nx_cluster_status, nx_cluster_status_free)
 SUITE_RELEASE(nx_drop_report, nx_drop_report_free)
 SUITE_RELEASE(nx_stop_report, nx_stop_report_free)
 SUITE_RELEASE(nx_state_change_report, nx_state_change_report_free)
+SUITE_RELEASE(nx_sync_report, nx_sync_report_free)
 SUITE_RELEASE(nx_event, nx_event_release)
 SUITE_RELEASE(nx_clock_event, nx_clock_event_release)
 SUITE_RELEASE(nx_domain_clock, nx_domain_clock_release)
@@ -820,11 +821,14 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_error_kind, NX_ERROR_INVALID_ARGUMENT, NX_ERROR_CONNECT, NX_ERROR_TRANSPORT,
         NX_ERROR_UNCERTAIN, NX_ERROR_REJECTED, NX_ERROR_DEADLINE, NX_ERROR_CANCELLED,
         NX_ERROR_OVERFLOW, NX_ERROR_PROTOCOL, NX_ERROR_TYPE, NX_ERROR_CLOSED,
-        NX_ERROR_INTERRUPTED, NX_ERROR_REOPEN_REQUIRED, NX_ERROR_FATAL);
+        NX_ERROR_INTERRUPTED, NX_ERROR_REOPEN_REQUIRED, NX_ERROR_FATAL,
+        NX_ERROR_AUTHENTICATION_REVOKED);
     DOMAIN(nx_disposition, NX_DISPOSITION_COMPLETED, NX_DISPOSITION_FAILED, NX_DISPOSITION_NOT_LEADER,
         NX_DISPOSITION_TRANSACTION_DETACHED, NX_DISPOSITION_TRANSACTION_TAKEN_OVER,
         NX_DISPOSITION_OUTCOME_UNKNOWN, NX_DISPOSITION_EXECUTION_REFERENCE_CONFLICT,
-        NX_DISPOSITION_EXECUTION_REFERENCE_EXPIRED, NX_DISPOSITION_PREVIEW_STALE);
+        NX_DISPOSITION_EXECUTION_REFERENCE_EXPIRED, NX_DISPOSITION_PREVIEW_STALE,
+        NX_DISPOSITION_USER_NOT_FOUND, NX_DISPOSITION_PASSWORD_TOO_SHORT,
+        NX_DISPOSITION_PASSWORD_TOO_LONG);
     DOMAIN(nx_upload_failure, NX_UPLOAD_INVALID_STREAM, NX_UPLOAD_RESOURCE_NOT_DECLARED,
         NX_UPLOAD_SIZE_MISMATCH, NX_UPLOAD_QUOTA_EXCEEDED, NX_UPLOAD_INSTALLATION_FAILED,
         NX_UPLOAD_IDENTITY_CONFLICT);
@@ -896,6 +900,25 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_state_change_failure, NX_STATE_CHANGE_FAILURE_CONDITION_FAILED,
         NX_STATE_CHANGE_FAILURE_ROWS_TOO_LARGE, NX_STATE_CHANGE_FAILURE_INTERRUPTED,
         NX_STATE_CHANGE_FAILURE_REFUSED, NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED);
+    DOMAIN(nx_sync_level, NX_SYNC_LEVEL_DURABLE_TO_OWNER, NX_SYNC_LEVEL_DURABLE_TO_REPLICAS,
+        NX_SYNC_LEVEL_DURABLE_TO_ALL_REPLICAS, NX_SYNC_LEVEL_IN_MEMORY_TO_REPLICAS,
+        NX_SYNC_LEVEL_IN_MEMORY_TO_ALL_REPLICAS);
+    DOMAIN(nx_sync_ending, NX_SYNC_REACHED, NX_SYNC_CANCELLED_BY_REQUEST,
+        NX_SYNC_CANCELLED_BY_LIMIT, NX_SYNC_CANCELLED_BY_STOP, NX_SYNC_CANCELLED_BY_LEADERSHIP_LOSS,
+        NX_SYNC_FAILED);
+    DOMAIN(nx_partition_sync_outcome, NX_PARTITION_SYNC_REACHED, NX_PARTITION_SYNC_CANCELLED,
+        NX_PARTITION_SYNC_FAILED);
+    DOMAIN(nx_sync_wait_kind, NX_SYNC_WAIT_NO_OWNER, NX_SYNC_WAIT_OWNER, NX_SYNC_WAIT_SAVE,
+        NX_SYNC_WAIT_CAPACITY, NX_SYNC_WAIT_SERVERS, NX_SYNC_WAIT_REPLICAS);
+    DOMAIN(nx_sync_failure, NX_SYNC_FAILURE_OWNER_LOST, NX_SYNC_FAILURE_SAVE_FAILED);
+    DOMAIN(nx_ownership_state_component, NX_OWNERSHIP_STATE_BRANCH_AGGREGATED,
+        NX_OWNERSHIP_STATE_BRANCH_LIFECYCLE, NX_OWNERSHIP_STATE_DEDUPLICATOR,
+        NX_OWNERSHIP_STATE_KAFKA_OFFSETS, NX_OWNERSHIP_STATE_MATERIALIZED_RELAY,
+        NX_OWNERSHIP_STATE_WASM_PROCESSOR, NX_OWNERSHIP_STATE_WINDOW_PROCESSOR,
+        NX_OWNERSHIP_STATE_INFERENCER, NX_OWNERSHIP_STATE_REORDERER_ROWS,
+        NX_OWNERSHIP_STATE_CORRELATOR_RECORDS, NX_OWNERSHIP_STATE_REQUIRED_WAIT_MESSAGES,
+        NX_OWNERSHIP_STATE_EMITTER_UNCOMMITTED_RECORDS, NX_OWNERSHIP_STATE_ICEBERG_STAGED_ROWS,
+        NX_OWNERSHIP_STATE_RATE_LIMIT_ALLOWANCES);
     DOMAIN(nx_unit_kind, NX_UNIT_SINGLE, NX_UNIT_PARTITION, NX_UNIT_INSTANCE);
 }
 #undef DOMAIN
@@ -1813,7 +1836,9 @@ static void test_drop_report_says_what_the_dropped_entity_discarded(void) {
     suite_kind(nx_outcome_drop_report(other, &no_drop), NX_ERROR_INVALID_ARGUMENT);
     nx_stop_report *no_stop = NULL;
     suite_kind(nx_outcome_stop_report(other, &no_stop), NX_ERROR_INVALID_ARGUMENT);
-    REQUIRE(no_drop == NULL && no_stop == NULL);
+    nx_sync_report *no_sync = NULL;
+    suite_kind(nx_outcome_sync_report(other, &no_sync), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(no_drop == NULL && no_stop == NULL && no_sync == NULL);
 }
 
 static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
@@ -2148,6 +2173,143 @@ static void test_state_change_report_says_what_each_partition_changed(void) {
     REQUIRE(nx_state_change_report_operation(report) == NX_STATE_CHANGE_DELETE);
     REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_APPLIED) == 1);
     REQUIRE(suite_state_rows(infer, "SHOW INFERENCER running STATE state FORMAT JSON;") == 1);
+}
+
+/* Asks for more replicas than the cluster has servers, which only the statement's own limit ends.
+ * Returns whether every partition waited for more servers; one that was still saving when the limit
+ * passed waited for that, so the caller asks again. */
+static bool suite_sync_waits_for_more_servers(nx_session *owner) {
+    size_t mark = suite_mark();
+    // ANCHOR: sync_report_cancelled
+    nx_outcome *outcome =
+        suite_execute(owner, "SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;");
+    REQUIRE(nx_outcome_disposition(outcome) == NX_DISPOSITION_FAILED);
+    nx_sync_report *report = NULL;
+    suite_check(nx_outcome_sync_report(outcome, &report));
+    HOLD(nx_sync_report, report);
+    REQUIRE(nx_sync_report_ending(report) == NX_SYNC_CANCELLED_BY_LIMIT);
+    bool servers = true;
+    for (size_t index = 0; index < nx_sync_report_partition_count(report); ++index) {
+        const uint8_t *kind = NULL, *name = NULL;
+        size_t kind_len = 0, name_len = 0, states = 0, nodes = 0;
+        nx_partition_sync_outcome ended = NX_PARTITION_SYNC_REACHED;
+        uint32_t confirmed = 0, asked = 0, assigned = 0;
+        REQUIRE(nx_sync_report_partition(report, index, &kind, &kind_len, &name, &name_len, &ended,
+                                         &confirmed, &asked));
+        REQUIRE(ended == NX_PARTITION_SYNC_CANCELLED && confirmed < asked);
+        nx_sync_wait_kind wait = NX_SYNC_WAIT_NO_OWNER;
+        REQUIRE(nx_sync_report_partition_wait(report, index, &wait, &states, &nodes));
+        servers = servers && wait == NX_SYNC_WAIT_SERVERS;
+        if (wait == NX_SYNC_WAIT_SERVERS) {
+            /* A server beside the owner keeps each copy, and the cluster has at most three. */
+            REQUIRE(nx_sync_report_partition_wait_assigned(report, index, &assigned));
+            REQUIRE(assigned < 3);
+        }
+    }
+    // ANCHOR_END: sync_report_cancelled
+    for (size_t index = 0; index < nx_sync_report_partition_count(report); ++index) {
+        const uint8_t *name = NULL;
+        size_t name_len = 0, states = 0, nodes = 0;
+        nx_sync_wait_kind wait = NX_SYNC_WAIT_NO_OWNER;
+        REQUIRE(nx_sync_report_partition_wait(report, index, &wait, &states, &nodes));
+        nx_ownership_state_component state = NX_OWNERSHIP_STATE_BRANCH_AGGREGATED;
+        for (size_t each = 0; each < states; ++each)
+            REQUIRE(nx_sync_report_partition_wait_state(report, index, each, &state));
+        REQUIRE(!nx_sync_report_partition_wait_state(report, index, states, &state));
+        for (size_t each = 0; each < nodes; ++each)
+            REQUIRE(nx_sync_report_partition_wait_node(report, index, each, &name, &name_len));
+        REQUIRE(!nx_sync_report_partition_wait_node(report, index, nodes, &name, &name_len));
+        nx_sync_failure failure = NX_SYNC_FAILURE_OWNER_LOST;
+        REQUIRE(!nx_sync_report_partition_failure(report, index, &failure));
+    }
+    uint32_t replicas = 0;
+    uint64_t nanos = 0;
+    REQUIRE(nx_sync_report_level(report) == NX_SYNC_LEVEL_IN_MEMORY_TO_REPLICAS);
+    REQUIRE(nx_sync_report_level_replicas(report, &replicas) && replicas == 8);
+    REQUIRE(nx_sync_report_cancel_after(report, &nanos) && nanos == 1000000000u);
+    REQUIRE(nx_sync_report_partition_count(report) == 3);
+    suite_cleanup_to(mark);
+    return servers;
+}
+
+static void test_sync_report_says_how_far_each_partition_came(void) {
+    char domain[256];
+    int length = snprintf(domain, sizeof domain, "%s_c_sync", suite_env("NERVIX_PROBE_DOMAIN"));
+    REQUIRE(length > 0 && (size_t)length < sizeof domain);
+    char create[320];
+    length = snprintf(create, sizeof create, "CREATE UNPACED DOMAIN %s;", domain);
+    REQUIRE(length > 0 && (size_t)length < sizeof create);
+    nx_session *session = suite_connect(NULL, NULL);
+    suite_completed(session, create);
+    nx_session *owner = suite_connect(NULL, domain);
+    suite_completed(owner, "START;");
+    suite_completed(owner, "CREATE SCHEMA c_receipt ( id U32 );");
+    suite_completed(owner, "CREATE RELAY c_receipts SCHEMA c_receipt UNPARAMETRIZED;");
+    suite_completed(owner,
+        "CREATE CLIENT CONSUMER EMITTER c_receipts_out FROM c_receipts TO SCHEMA c_receipt "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;");
+    nx_producer *producer = suite_rows_held_by_a_reorderer(owner, domain);
+    // ANCHOR: sync_report
+    nx_outcome *outcome = suite_completed(owner, "SYNC DURABLE TO OWNER;");
+    nx_sync_report *report = NULL;
+    suite_check(nx_outcome_sync_report(outcome, &report));
+    HOLD(nx_sync_report, report);
+    suite_drop(outcome); /* The report is independent of its outcome. */
+    const uint8_t *text = NULL, *kind = NULL;
+    size_t text_len = 0, kind_len = 0;
+    nx_sync_report_domain(report, &text, &text_len);
+    REQUIRE(suite_equal(text, text_len, domain));
+    REQUIRE(nx_sync_report_level(report) == NX_SYNC_LEVEL_DURABLE_TO_OWNER);
+    REQUIRE(nx_sync_report_ending(report) == NX_SYNC_REACHED);
+    const char *entities[][2] = {
+        {"EMITTER", "c_receipts_out"}, {"INGESTOR", "c_readings_in"}, {"REORDERER", "c_held"}};
+    REQUIRE(nx_sync_report_partition_count(report) == 3);
+    for (size_t index = 0; index < 3; ++index) {
+        nx_partition_sync_outcome ended = NX_PARTITION_SYNC_FAILED;
+        uint32_t confirmed = 0, asked = 1;
+        REQUIRE(nx_sync_report_partition(report, index, &kind, &kind_len, &text, &text_len, &ended,
+                                         &confirmed, &asked));
+        REQUIRE(suite_equal(kind, kind_len, entities[index][0]));
+        REQUIRE(suite_equal(text, text_len, entities[index][1]));
+        REQUIRE(ended == NX_PARTITION_SYNC_REACHED && asked == 0);
+        REQUIRE(nx_sync_report_partition_owner(report, index, &text, &text_len) && text_len > 0);
+    }
+    /* What an emitter has not sent yet has no saved form, so no SYNC covers it. */
+    size_t states = 0;
+    REQUIRE(nx_sync_report_unsaved_count(report) == 1);
+    REQUIRE(nx_sync_report_unsaved(report, 0, &kind, &kind_len, &text, &text_len, &states));
+    REQUIRE(suite_equal(kind, kind_len, "EMITTER"));
+    REQUIRE(suite_equal(text, text_len, "c_receipts_out"));
+    nx_ownership_state_component state = NX_OWNERSHIP_STATE_BRANCH_AGGREGATED;
+    REQUIRE(states == 1 && nx_sync_report_unsaved_state(report, 0, 0, &state));
+    REQUIRE(state == NX_OWNERSHIP_STATE_EMITTER_UNCOMMITTED_RECORDS);
+    // ANCHOR_END: sync_report
+    uint32_t replicas = 0;
+    uint64_t number = 0;
+    REQUIRE(!nx_sync_report_level_replicas(report, &replicas));
+    REQUIRE(!nx_sync_report_cancel_after(report, &number));
+    nx_unit_kind unit = NX_UNIT_PARTITION;
+    REQUIRE(nx_sync_report_partition_unit(report, 0, &unit, &number) && unit == NX_UNIT_SINGLE);
+    nx_sync_wait_kind wait = NX_SYNC_WAIT_NO_OWNER;
+    size_t nodes = 0;
+    REQUIRE(!nx_sync_report_partition_wait(report, 0, &wait, &states, &nodes));
+    REQUIRE(!nx_sync_report_partition_wait_assigned(report, 0, &replicas));
+    REQUIRE(!nx_sync_report_partition_owner(report, 3, &text, &text_len));
+    REQUIRE(!nx_sync_report_unsaved_state(report, 0, 1, &state));
+    REQUIRE(!nx_sync_report_unsaved(report, 1, &kind, &kind_len, &text, &text_len, &states));
+    suite_drop(report);
+    suite_completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;");
+    bool servers = false;
+    for (int attempt = 0; attempt < 60 && !servers; ++attempt)
+        servers = suite_sync_waits_for_more_servers(owner);
+    suite_completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;");
+    suite_require(servers, "every partition waited for more servers within 60 statements");
+    nx_sync_report *no_sync = NULL;
+    suite_kind(nx_outcome_sync_report(suite_completed(owner, "STOP;"), &no_sync),
+               NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(no_sync == NULL);
+    suite_drop(producer);
 }
 
 static void test_inspection_retains_typed_state_after_its_outcome_is_released(void) {
@@ -2803,7 +2965,7 @@ static void test_b17_a_record_too_large_for_its_destination_is_a_destination_lim
     suite_completed(session, "CREATE SCHEMA c_audit_event (facility U8, severity U8, message STRING);");
     suite_completed(session, "CREATE SYSLOG CODEC c_audit_codec TO SCHEMA c_audit_event;");
     suite_completed(session, "CREATE SYSLOG CLIENT c_audit_collector "
-        "CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };");
+        "CONFIG { protocol = 'udp', addr = '127.0.0.1:1' };");
     /* A datagram carries at most 65,507 bytes, and the message alone is longer than that. */
     suite_completed(session,
         "CREATE SYSLOG COLLECTOR EMITTER c_audit_log FROM c_audit_rows TO c_audit_collector "
@@ -3342,6 +3504,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_decimal_columns_carry_their_digits_through_a_producer", test_decimal_columns_carry_their_digits_through_a_producer}, \
     {"cluster", "test_stop_report_says_how_the_stop_ended_and_what_it_cut", test_stop_report_says_how_the_stop_ended_and_what_it_cut}, \
     {"cluster", "test_state_change_report_says_what_each_partition_changed", test_state_change_report_says_what_each_partition_changed}, \
+    {"cluster", "test_sync_report_says_how_far_each_partition_came", test_sync_report_says_how_far_each_partition_came}, \
     {"cluster", "test_inspection_retains_typed_state_after_its_outcome_is_released", test_inspection_retains_typed_state_after_its_outcome_is_released}, \
     {"cluster", "test_b7_subscription_gap_end_and_variant_accessors", test_b7_subscription_gap_end_and_variant_accessors}, \
     {"cluster", "test_b7_refused_subscription_restoration_reports_its_cause_and_recovers", test_b7_refused_subscription_restoration_reports_its_cause_and_recovers}, \

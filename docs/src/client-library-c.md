@@ -230,6 +230,40 @@ reason the library never sends one again by itself, and an `UPDATE` whose sessio
 {{#include ../../tests/client_conformance/c/suite/contract.h:state_change}}
 ```
 
+### Read Sync Reports
+
+`nx_outcome_sync_report` retains an `nx_sync_report` after a `SYNC` that began, whether its outcome
+completed or failed; every other outcome fails with `NX_ERROR_INVALID_ARGUMENT`.
+`nx_sync_report_level` is an `nx_sync_level`, and `nx_sync_report_level_replicas` returns true with
+the number of replicas of a level that names one. `nx_sync_report_partition` reads a partition's
+entity, its kind as Plexus names it and its name, an `nx_partition_sync_outcome`, how many replicas
+confirmed it and how many the level asks for. `nx_sync_report_partition_unit` reads which
+`nx_unit_kind` of its entity it is, and `nx_sync_report_partition_owner` returns true with the
+server that ran it, unless none did. An ingestor that runs on every server has one partition for
+each of them. `nx_sync_report_unsaved` and `nx_sync_report_unsaved_state` read the graph nodes that
+keep a state with no saved form, which no `SYNC` covers. An index outside its list returns false.
+The names borrow the report, which outlives the outcome and is released with `nx_sync_report_free`.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:sync_report}}
+```
+
+A `SYNC` that was called off, or that a partition can no longer fulfil, is an
+`NX_DISPOSITION_FAILED` outcome whose report says how far each partition came.
+`nx_sync_report_ending` says what ended it, and `nx_sync_report_cancel_after` returns true with its
+own `CANCEL AFTER` in nanoseconds when that did. For a cancelled partition
+`nx_sync_report_partition_wait` reads the `nx_sync_wait_kind` it still waited for, with the number
+of states its server had yet to save and of servers that had not confirmed their
+copies, which `nx_sync_report_partition_wait_state` and `nx_sync_report_partition_wait_node` read.
+When it waited for more servers, `nx_sync_report_partition_wait_assigned` returns true with how many
+keep a copy. `nx_sync_report_partition_failure` returns true with the `nx_sync_failure` of a failed
+partition. [Sync Reports](client-session-protocol.md#sync-reports) describes every ending and every
+wait. C++ can own the handle with a typed deleter.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:sync_report_cancelled}}
+```
+
 ### Read Materialized State
 
 `SHOW RELAY <relay> MATERIALIZED STATE record [WHERE <condition>]` and the five stateful processor
@@ -636,6 +670,8 @@ its outcome is known; recovery streams the same archive again (B-10).
 ```
 
 ## Errors
+
+`NX_ERROR_AUTHENTICATION_REVOKED` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `NX_DISPOSITION_USER_NOT_FOUND`, `NX_DISPOSITION_PASSWORD_TOO_SHORT` and `NX_DISPOSITION_PASSWORD_TOO_LONG` describe definitive password-change refusals.
 
 A fallible call returns NULL on success or an owned `nx_error *`. Read `nx_error_kind_of` and
 `nx_error_message`, then release it with `nx_error_free`. Out-parameters are written only on

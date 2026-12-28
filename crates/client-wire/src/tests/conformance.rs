@@ -29,7 +29,7 @@ use nervix_models::{
     ReportedError, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode,
     RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
     RestoredUsers, SchemaField, StateChangeReport, StopEnding, StopReport, StopRequestId,
-    Timestamp,
+    SyncCancellation, SyncEnding, SyncLevel, SyncReplicas, SyncTarget, Timestamp,
 };
 
 use super::{
@@ -63,6 +63,8 @@ use crate::{
     UploadDisposition, UploadFailure, UploadFrame, UploadMessage, UploadReply, UploadReplyFrame,
     UploadStart, VerifiedFrame, producer::wire_refusal, restore::RestoreChunk, wire,
 };
+
+mod sync_report;
 
 /// The corpus opening's pacing: values distinct from every default and from each other, and a
 /// retry validity the node may not know yet.
@@ -115,6 +117,22 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             id,
             ReplyBody::Command(Box::new(command_outcome(disposition))),
         )
+    };
+    let two = NonZeroU32::new(2).assured("literal nonzero");
+    let sync = |id: u64, level: SyncLevel, ending: SyncEnding| {
+        let disposition = if ending.is_reached() {
+            CommandDisposition::Completed {
+                already_existed: false,
+            }
+        } else {
+            CommandDisposition::Failed
+        };
+        let mut outcome = command_outcome(disposition);
+        // Nothing of a SYNC is recorded, so no reply reads its outcome back from a record.
+        outcome.origin = OutcomeOrigin::Executed;
+        let report = crate::command_reports::sync_report::tests::sync_example(level, ending);
+        outcome.sync_report = Some(Box::new(report));
+        reply(id, ReplyBody::Command(Box::new(outcome)))
     };
     let client = |index: usize| {
         client_messages()[index]
@@ -588,6 +606,24 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             command(1, CommandDisposition::Failed),
         ),
         (
+            "server_command_password_too_short.nxsm",
+            command(
+                1,
+                CommandDisposition::PasswordProfileRefused(crate::PasswordProfileRefusal::TooShort),
+            ),
+        ),
+        (
+            "server_command_password_too_long.nxsm",
+            command(
+                1,
+                CommandDisposition::PasswordProfileRefused(crate::PasswordProfileRefusal::TooLong),
+            ),
+        ),
+        (
+            "server_command_user_not_found.nxsm",
+            command(1, CommandDisposition::UserNotFound(name("operator"))),
+        ),
+        (
             "server_command_inferencer_state.nxsm",
             reply(
                 23,
@@ -997,6 +1033,56 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_sync_cancelled_after_limit.nxsm",
+            sync(
+                36,
+                SyncLevel::InMemory(SyncReplicas::Count(NonZeroU32::MAX)),
+                SyncEnding::Cancelled(SyncCancellation::Limit {
+                    after: Duration::new(90, 1),
+                }),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_by_leadership_loss.nxsm",
+            sync(
+                37,
+                SyncLevel::Durable(SyncTarget::Owner),
+                SyncEnding::Cancelled(SyncCancellation::LeadershipLost),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_by_stop.nxsm",
+            sync(
+                38,
+                SyncLevel::InMemory(SyncReplicas::All),
+                SyncEnding::Cancelled(SyncCancellation::DomainStopped),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_on_request.nxsm",
+            sync(
+                39,
+                SyncLevel::Durable(SyncTarget::Replicas(SyncReplicas::Count(two))),
+                SyncEnding::Cancelled(SyncCancellation::Requested),
+            ),
+        ),
+        (
+            "server_command_sync_failed.nxsm",
+            sync(
+                40,
+                SyncLevel::Durable(SyncTarget::Replicas(SyncReplicas::All)),
+                SyncEnding::Failed,
+            ),
+        ),
+        (
+            "server_command_sync_reached.nxsm",
+            sync(
+                41,
+                SyncLevel::Durable(SyncTarget::Owner),
+                SyncEnding::Reached,
+            ),
+        ),
+        (
             "server_command_unknown.nxsm",
             command(
                 4,
@@ -1348,8 +1434,18 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         ),
         ("server_rows.nxsm", rows_frame(&limits()).into_bytes()),
         (
+            "server_session_authentication_revoked.nxsm",
+            crate::SessionEnding {
+                reason: crate::SessionEndReason::AuthenticationRevoked,
+            }
+            .encode(&limits())
+            .assured("an authentication ending fits the session limits")
+            .into_bytes(),
+        ),
+        (
             "server_session_opened.nxsm",
             crate::SessionOpened {
+                credential_revision: nervix_models::CredentialRevision::at_revision(1),
                 limits: limits(),
                 pacing: pacing(Some(Duration::from_secs(600))),
             }
@@ -1360,6 +1456,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         (
             "server_session_opened_before_parameters.nxsm",
             crate::SessionOpened {
+                credential_revision: nervix_models::CredentialRevision::at_revision(1),
                 limits: limits(),
                 pacing: pacing(None),
             }
@@ -2088,6 +2185,8 @@ fn disposition(disposition: &CommandDisposition) -> &'static str {
     match disposition {
         CommandDisposition::Completed { .. } => "completed",
         CommandDisposition::Failed => "failed",
+        CommandDisposition::UserNotFound(_) => "user_not_found",
+        CommandDisposition::PasswordProfileRefused(_) => "password_profile_refused",
         CommandDisposition::NotLeader(_) => "not_leader",
         CommandDisposition::TransactionDetached { .. } => "transaction_detached",
         CommandDisposition::TransactionTakenOver { .. } => "transaction_taken_over",
@@ -2498,15 +2597,17 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
             };
             lines.push(format!(
                 "EVENT SESSION_OPENED frame={} transfer={} depth={} entries={} string={} \
-                 snapshot_interval_nanos={} command_retry_validity_nanos={} \
-                 web_console_request_timeout_nanos={} web_console_connect_timeout_nanos={} \
-                 web_console_retry_backoff_nanos={} web_console_retry_max_backoff_nanos={} \
-                 web_console_restoration_backoff_nanos={} web_console_restore_frame_capacity={}",
+                 credential_revision={} snapshot_interval_nanos={} \
+                 command_retry_validity_nanos={} web_console_request_timeout_nanos={} \
+                 web_console_connect_timeout_nanos={} web_console_retry_backoff_nanos={} \
+                 web_console_retry_max_backoff_nanos={} web_console_restoration_backoff_nanos={} \
+                 web_console_restore_frame_capacity={}",
                 limits.frame_bytes(),
                 limits.transfer_bytes(),
                 limits.nesting_depth(),
                 limits.collection_entries(),
                 limits.string_bytes(),
+                opened.credential_revision.revision(),
                 pacing.snapshot_interval().as_nanos(),
                 command_retry_validity,
                 web_console.request_timeout().as_nanos(),
@@ -2516,6 +2617,13 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                 web_console.restoration_backoff().as_nanos(),
                 web_console.restore_frame_capacity(),
             ));
+        }
+        ServerMessage::Event(ServerEvent::SessionEnding(ending)) => {
+            assert_eq!(
+                ending.reason,
+                crate::SessionEndReason::AuthenticationRevoked
+            );
+            lines.push("EVENT SESSION_ENDING reason=AuthenticationRevoked".to_string());
         }
         ServerMessage::Event(ServerEvent::SubscriptionRows(rows)) => {
             let handle = rows.subscription();
@@ -2801,6 +2909,10 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
         lines.push(diagnostic_line(diagnostic));
     }
     match &outcome.disposition {
+        CommandDisposition::UserNotFound(name) => lines.push(format!("USER_NOT_FOUND name={name}")),
+        CommandDisposition::PasswordProfileRefused(reason) => {
+            lines.push(format!("PASSWORD_PROFILE_REFUSED reason={reason:?}"));
+        }
         CommandDisposition::NotLeader(LeaderRedirect {
             leader: Some(leader),
         }) => {
@@ -2861,6 +2973,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     }
     if let Some(status) = &outcome.cluster_status {
         render_cluster_status(status, lines);
+    }
+    if let Some(report) = &outcome.sync_report {
+        sync_report::render_sync_report(report, lines);
     }
     if let Some(state) = &outcome.state {
         render_state_inspection(state, lines);

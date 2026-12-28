@@ -42,6 +42,23 @@ use url::Url;
 
 use crate::{ConnectDns, ConnectOptions, connection::GrpcConnector};
 
+#[test]
+fn a_call_with_ended_authentication_keeps_its_local_cause() {
+    let connector =
+        GrpcConnector::new(ConnectOptions::default()).assured("default options validate");
+    connector.authentication.revoke();
+    let Err(status) = connector.authorize(&mut tonic::Request::new(())) else {
+        panic!("a call under revoked authentication cannot be authorized");
+    };
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    assert_eq!(status.message(), "authentication failed");
+    let cause = std::error::Error::source(&status).assured("the local refusal keeps its reason");
+    assert_eq!(
+        cause.to_string(),
+        crate::ClientError::AuthenticationRevoked.to_string()
+    );
+}
+
 /// Generous room for in-memory bytes in flight; no test sends more than a few frames.
 const DUPLEX_BYTES: usize = 1 << 20;
 

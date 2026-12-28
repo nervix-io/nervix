@@ -470,9 +470,13 @@ Build configuration in dependency order:
 3. Define internal schemas, branch-key schemas, branches, wire schemas, and codecs.
 4. Define clients with a `<CONNECTOR> CLIENT` head, such as `CREATE KAFKA CLIENT`. Define signaling
    protocols, virtual hosts/endpoints, lookup models, and trusted Roto UDFs as needed.
-   Read the generated client CONFIG key tables in Connector Capabilities. Keys are lowercase and
-   case-sensitive; declare required keys exactly once, follow their value types and pair TLS
-   certificate/key files. Pass other property names only in an explicitly delegated driver
+   Read the generated client CONFIG key tables in Connector Capabilities. Nervix-owned Plexus-word
+   keys are written without quotes in exact lower case (`endpoint = '...'`, `timeout_ms = 5000`);
+   driver-owned keys, delegated driver namespaces (all `KAFKA` keys; `s3.*`, `client.*`, `gcs.*`,
+   `adls.*`, `header.*`), `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`)
+   stay quoted. Unknown, wrong-case, misplaced-block, repeated unquoted, and disallowed quoted keys
+   are syntax errors at the key. Declare required keys exactly once, follow their value types and
+   pair TLS certificate/key files. Pass other property names only in an explicitly delegated driver
    namespace. CREATE also runs network-free Kafka/connection-URL checks before storing a client;
    credentials and connectivity still validate at initialization. Public SHOW CREATE and previews
    redact declared secrets and address credentials/query options; backups retain secret-bearing
@@ -516,7 +520,7 @@ belongs to one already-existing domain: `BEGIN` binds it to the selected domain 
 statement must select that same domain. Transactions and commit progress are replicated and
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
-`CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
+`CREATE DOMAIN`, `CREATE USER`, `ALTER USER … SET PASSWORD`, other read-only statements, subscriptions, `USE`,
 `ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, `UPDATE ... STATE`, resource uploads,
 backups, restores, and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
@@ -1154,8 +1158,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   headers deliver the record without waiting for the response body. `401`, `403`, `407`, `408`,
   `425`, `429`, and `5xx` retain it for retry; other `3xx`/`4xx` statuses and `101` reject that
   record through the emitter's error arms. An HTTP client follows a redirect, on both sides, only
-  with `'follow_redirects' = true` and only to its own origin, and uses only its declared
-  `'proxy'`, never one from the environment; see [HTTP client
+  with `follow_redirects = true` and only to its own origin, and uses only its declared
+  `proxy`, never one from the environment; see [HTTP client
   transport](../../../docs/src/emitters.md#http-client-transport). A retained request holds later
   records behind it, and an `ATTACHED` emitter keeps every unresolved record's upstream
   acknowledgement open. One valid `Retry-After`, in whole seconds or as an HTTP date, can lengthen
@@ -1263,11 +1267,19 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   when a stop must end by a time, or `CANCEL AFTER <duration>` to call the request off; never both.
   A `STOP` on a stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the
   contract.
-- End a wait by hand with its id: `CANCEL '<id>';` calls the request off and cuts nothing,
-  `ENFORCE '<id>';` forces it through and cuts unfinished work. Both work from any session and never
-  inside a transaction. The id is the statement's execution reference: it is printed when the
-  statement begins to wait, and `SHOW OPERATIONS;` lists every waiting one with what it waits for.
-  Closing a client or a protocol `CancelRequest` ends only that client's wait, never the operation.
+- `SYNC <level>` has everything a running domain keeps saved now and answers when it is that safe:
+  `DURABLE TO OWNER`, `DURABLE TO <n> REPLICAS`, `DURABLE TO ALL REPLICAS`, or `IN MEMORY TO` one of
+  the replica counts. Write both parts of the level; neither has a default. A level with replicas
+  needs `RUNTIME_STATE_REPLICA_COUNT` of at least that many, and the default is 0. It pauses
+  nothing, has no time limit unless you add `CANCEL AFTER <duration>`, and never runs inside a
+  transaction. It is no backup, and its answer names the states that have no saved form. `Domains
+  And Time` → `Saving A Domain On Request` has the contract.
+- End a wait by hand with its id: `CANCEL '<id>';` calls a `STOP` or a `SYNC` off and cuts nothing,
+  `ENFORCE '<id>';` forces a `STOP` through and cuts unfinished work; it refuses a `SYNC`. Both work
+  from any session and never inside a transaction. The id is the statement's execution reference: it
+  is printed when the statement begins to wait, and `SHOW OPERATIONS;` lists every waiting one with
+  what it waits for. Closing a client or a protocol `CancelRequest` ends only that client's wait for
+  a `STOP`, never the operation, but a `SYNC` ends with it.
 - Do not promise that an emitter's `NO ACK` survives a stop on every emitter. A `STOP`, a replacement
   or a node shutdown sends what a Kafka producer still queues, awaits the receipts of what a Pulsar
   producer accepted and waits for an MQTT QoS 0 client to send what it holds, all within its
@@ -1464,7 +1476,7 @@ instead of inventing syntax.
 For password creation policy, read [Node Settings → Password Creation Policy](../../../docs/src/node-settings.md#password-creation-policy)
 and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#password-credentials).
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
-Give `CREATE USER` and `--initial-user-password` a password of at least 15 characters and at most 128
+Give `CREATE USER`, `ALTER USER … SET PASSWORD` and `--initial-user-password` a password of at least 15 characters and at most 128
 bytes, the [password profile](../../../docs/src/cryptography.md#the-password-profile); Nervix refuses any other.
 Prefer interactive entry over TLS rather than shell arguments, source files, or `?auth=` browser URLs;
 `nervix-cli` and the web console omit password-bearing commands from REPL history and redact passwords in

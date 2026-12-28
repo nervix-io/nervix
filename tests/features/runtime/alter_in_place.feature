@@ -131,7 +131,7 @@ Feature: Altering an ingestor or an emitter in place
       CREATE WIRE JSON SCHEMA order_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC order_event_codec FROM WIRE SCHEMA order_event_wire TO SCHEMA order_event;
       CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 };
       CREATE NATS SUBJECT INGESTOR order_ingestor
         FROM nats_main SUBJECT 'orders.created' QUEUE GROUP 'workers' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING order_event_codec
@@ -179,18 +179,18 @@ Feature: Altering an ingestor or an emitter in place
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret',
-        'timeout_ms' = '5000'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret',
+        timeout_ms = '5000'
       };
       CREATE SQS CLIENT sqs_audit CONFIG {
-        'endpoint' = 'http://127.0.0.1:2',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret',
-        'timeout_ms' = '5000'
+        endpoint = 'http://127.0.0.1:2',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret',
+        timeout_ms = '5000'
       };
       CREATE SQS QUEUE EMITTER publishing FROM events
         TO sqs_main QUEUE 'orders' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
@@ -291,11 +291,11 @@ Feature: Altering an ingestor or an emitter in place
       CREATE WIRE JSON CODEC audit_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret',
-        'timeout_ms' = '5000'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret',
+        timeout_ms = '5000'
       };
       CREATE SQS QUEUE EMITTER publishing FROM events
         TO sqs_main QUEUE 'orders' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
@@ -348,9 +348,9 @@ Feature: Altering an ingestor or an emitter in place
       CREATE VHOST altered_edge http-{{test_id}}-alter-in-place.example.com;
       CREATE HTTP ENDPOINT altered_ingress ON altered_edge PATH '/alter-in-place';
       CREATE ZEROMQ CLIENT altered_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE HTTP ENDPOINT INGESTOR altered_ingestor
         FROM altered_ingress MODE NO ACK

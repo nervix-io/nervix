@@ -23,6 +23,7 @@ connects the native endpoint grammar to a complete graph and its execution contr
 The current top-level surface includes:
 
 - domain lifecycle statements
+- saving a running domain on request, with `SYNC`
 - user statements
 - create/alter/drop model statements
 - reingestor lifecycle statements
@@ -36,6 +37,10 @@ The current top-level surface includes:
 restart. It runs outside domain transactions and needs no selected domain. See
 [Node Settings](node-settings.md#committed-parameter-changes) for the parameter names, value types,
 transition checks and bootstrap seed rules.
+
+`SYNC` has the state of the active domain saved, and copied to its replicas, while the domain runs
+on, and answers once all of it is as safe as the statement asks, such as `SYNC DURABLE TO OWNER;`.
+See [Saving A Domain On Request](domains-and-time.md#saving-a-domain-on-request).
 
 Creation selects the kind in one composed head, such as `HTTP ENDPOINT`, `WIRE JSON CODEC` or
 `KAFKA TOPIC INGESTOR`, followed by its name and that kind's body. Supported kinded alterations
@@ -71,8 +76,12 @@ The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `lo
 or CBOR `array` is bare; the codec's `ENCODE <field> AS ...` rule on a list field governs its
 innermost elements.
 
-A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
-most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+A `CREATE USER` or `ALTER USER … SET PASSWORD` password needs at least 15 characters, each Unicode
+code point counted once, and at most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+Submit a password change on its own, outside a domain transaction. Any signed-in user can change
+their own password or reset one for another existing account. The account keeps its labels and work.
+Each server ends the account's earlier sessions when it applies the change, so a person or program
+using the account signs in again. Repeating the same password still ends earlier sessions.
 
 To inspect committed cluster accounts without exposing password material, Plexus provides four
 cluster-scoped read statements that work without `USE`, including beside an attached transaction:
@@ -112,6 +121,7 @@ unit rule.
 
 ```plexus,ignore
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
+ALTER USER <name> SET PASSWORD '<new password>';
 
 CREATE [IF NOT EXISTS] SCHEMA <name> (<field> <type> [OPTIONAL], ...);
 CREATE [IF NOT EXISTS] WIRE JSON SCHEMA <name> MODE STRICT|LOOSE (<field> <json_type> [OPTIONAL], ...);
@@ -446,19 +456,19 @@ active transaction is an error. `COMMIT` and `REVERT` also require an active
 transaction. Queueable content is limited to that domain's model mutations,
 including `REBIND RESOURCE`, domain configuration, and `CREATE RESOURCE`. A `SET LABELS` on a
 Model or a logical resource queues with them. `CREATE DOMAIN`,
-`CREATE USER`, a `SET LABELS` on a domain or a user, `START`, `STOP`, `CANCEL`, `ENFORCE`, most
-read-only statements,
+`CREATE USER`, a `SET LABELS` on a domain or a user, `START`, `STOP`, `SYNC`, `CANCEL`, `ENFORCE`,
+most read-only statements,
 subscriptions, resource uploads, and
 node administration are not valid inside a transaction and must be sent separately. `START` and
 `STOP` switch the domain's processing on and off rather than change its configuration; queuing one
 is refused at once and the transaction keeps what it holds, so run them after `COMMIT`.
-A statement that waits with no time limit, such as `STOP`, is ended by its id from any session:
-`CANCEL '<id>';` calls it off and `ENFORCE '<id>';` forces it through. `SHOW OPERATIONS;` lists every
-operation that waits, with its id and what it waits for. See [Ending A Waiting Operation By
-Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` or `UPDATE ...
-STATE` can wait too, but it has no id: it ends with Ctrl-C in the command line client, with the session
-that sent it, or after the `CANCEL AFTER <duration>` it was written with ([Ending A Change
-Early](state-inspection.md#ending-a-change-early)).
+A `STOP` or a `SYNC` waits with no time limit and is ended by its id from any session:
+`CANCEL '<id>';` calls it off, and `ENFORCE '<id>';` forces a `STOP` through. `SHOW OPERATIONS;`
+lists every operation that waits, with its id and what it waits for. See [Ending A Waiting
+Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` or
+`UPDATE ... STATE` can wait too, but it has no id: it ends with Ctrl-C in the command line client,
+with the session that sent it, or after the `CANCEL AFTER <duration>` it was written with ([Ending A
+Change Early](state-inspection.md#ending-a-change-early)).
 `SHOW TRANSACTIONS;`, `DESCRIBE TRANSACTION`, `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`,
 and `SHOW CREATE USER` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
@@ -932,11 +942,19 @@ read files, such as TLS material.
 ```plexus,ignore
 CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>
   [MOUNT <resource> VERSION <n>|LATEST]
-  CONFIG { '<key>' = '<value>' [, ...] }
-  [INGESTOR { '<key>' = '<value>' [, ...] }]
-  [EMITTER { '<key>' = '<value>' [, ...] }]
-  [QUERY { '<key>' = '<value>' [, ...] }];
+  CONFIG { <key> = '<value>' [, ...] }
+  [INGESTOR { <key> = '<value>' [, ...] }]
+  [EMITTER { <key> = '<value>' [, ...] }]
+  [QUERY { <key> = '<value>' [, ...] }];
 ```
+
+Nervix-owned setting names that are Plexus words are written without quotes in exact lower case
+(for example `endpoint = 'https://api.example.com'`, `timeout_ms = 5000`). Driver-owned
+properties, delegated driver namespaces (every `KAFKA` key; `s3.*`, `client.*`, `gcs.*`,
+`adls.*`, `header.*`), `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`)
+stay quoted. Writing an unknown name, another letter case, a key in the wrong block, a repeated
+unquoted name, or a disallowed quoted key (including a quoted Nervix key) is a syntax error at
+that key.
 
 A Kafka client can give an ingestor a fetch size and an emitter a queue limit while both use
 the same broker address and reply size limit.
@@ -1008,7 +1026,7 @@ CREATE [IF NOT EXISTS] SIGNALING PROTOCOL <name>
 CREATE [IF NOT EXISTS] WEBSOCKETS CLIENT <name>
   WITH SIGNALING PROTOCOL <name>
   CONFIG {
-    'endpoint' = 'wss://example.com/ws'
+    endpoint = 'wss://example.com/ws'
   };
 ```
 
@@ -1384,7 +1402,7 @@ General notes:
 
 - keywords are case-insensitive
 - autocomplete is derived from the parser surface
-- client CONFIG is a declared, lowercase, case-sensitive string key/value surface; [Connector Capabilities](connector-capabilities.md#clients) generates every current key, type, owner and confidentiality rule. Only explicitly delegated driver namespaces accept other property names. CREATE validates keys before storage, including network-free driver parsing; public inspection masks secrets while complete configuration remains available to backup serialization
+- client `CONFIG`, `INGESTOR`, `EMITTER`, and `QUERY` blocks write Nervix-owned Plexus-word keys without quotes in exact lower case, while driver-owned keys, delegated driver namespaces, `HTTP` `'secret.<name>'` keys, and non-word keys stay quoted; [Connector Capabilities](connector-capabilities.md#clients) generates every current key, written form, type, owner and confidentiality rule. Unknown, wrong-case, misplaced-block, repeated unquoted, and disallowed quoted keys are syntax errors at the key; CREATE and ALTER also validate values before storage, including network-free driver parsing; public inspection masks secrets while complete configuration remains available to backup serialization
 - native schema fields may use the `SENSITIVE` modifier; session subscription output masks those values as `<masked>`, while emitters may send sensitive values to their configured external emitter
 - `CREATE SUBSCRIPTION` and `DELETE SUBSCRIPTION` are not persisted in the registry
 - `ATTACH DOMAIN CLOCK` and `DETACH DOMAIN CLOCK` follow and stop following the active domain's

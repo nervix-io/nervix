@@ -234,6 +234,8 @@ function member<T>(value: T | null): T {
 const DISPOSITIONS = new Map<wire.CommandDisposition, string>([
   [wire.CommandDisposition.CommandCompleted, 'completed'],
   [wire.CommandDisposition.RequestFailed, 'failed'],
+  [wire.CommandDisposition.UserNotFound, 'user_not_found'],
+  [wire.CommandDisposition.PasswordProfileRefused, 'password_profile_refused'],
   [wire.CommandDisposition.LeaderRedirect, 'not_leader'],
   [wire.CommandDisposition.TransactionDetached, 'transaction_detached'],
   [wire.CommandDisposition.TransactionTakenOver, 'transaction_taken_over'],
@@ -821,6 +823,14 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
     const unknown = member(outcome.disposition(new wire.OutcomeUnknown()) as wire.OutcomeUnknown | null);
     lines.push(`UNKNOWN cause=${wire.UnknownOutcomeCause[member(unknown.cause())]}`);
   }
+  if (outcome.dispositionType() === wire.CommandDisposition.UserNotFound) {
+    const refused = member(outcome.disposition(new wire.UserNotFound()) as wire.UserNotFound | null);
+    lines.push(`USER_NOT_FOUND name=${member(refused.name())}`);
+  }
+  if (outcome.dispositionType() === wire.CommandDisposition.PasswordProfileRefused) {
+    const refused = member(outcome.disposition(new wire.PasswordProfileRefused()) as wire.PasswordProfileRefused | null);
+    lines.push(`PASSWORD_PROFILE_REFUSED reason=${wire.PasswordProfileRefusal[member(refused.reason())]}`);
+  }
   const archive = outcome.backup();
   if (archive !== null) {
     lines.push(...backupLines(archive));
@@ -837,6 +847,8 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (changed !== null) lines.push(...stateChangeLines(changed));
   const status = outcome.clusterStatus();
   if (status !== null) lines.push(...clusterStatusLines(status));
+  const synced = outcome.syncReport();
+  if (synced !== null) lines.push(...syncReportLines(synced));
   const state = outcome.state();
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
@@ -1019,6 +1031,147 @@ function stateChangeLines(report: wire.StateChangeReport): string[] {
     );
   }
   lines.push(`STATE_CHANGE_NOT_SHOWN branches=${report.failedBranchesNotShown()}`);
+  return lines;
+}
+
+/** Renders how many replicas of each partition a SYNC asked for. */
+function syncReplicasText(level: wire.SyncDurableToReplicas | wire.SyncInMemoryToReplicas): string {
+  switch (level.replicasType()) {
+    case wire.SyncReplicas.CountedReplicas: {
+      const counted = member(level.replicas(new wire.CountedReplicas()) as wire.CountedReplicas | null);
+      return `replicas:${counted.count()}`;
+    }
+    case wire.SyncReplicas.AllReplicas:
+      return 'replicas:all';
+    default:
+      throw new Error(`undeclared sync replicas ${level.replicasType()}`);
+  }
+}
+
+/** Renders where a SYNC asked the state of every partition to be, and on what. */
+function syncLevelText(report: wire.SyncReport): string {
+  switch (report.levelType()) {
+    case wire.SyncLevel.SyncDurableToOwner:
+      return 'durable:owner';
+    case wire.SyncLevel.SyncDurableToReplicas: {
+      const level = member(report.level(new wire.SyncDurableToReplicas()) as wire.SyncDurableToReplicas | null);
+      return `durable:${syncReplicasText(level)}`;
+    }
+    case wire.SyncLevel.SyncInMemoryToReplicas: {
+      const level = member(report.level(new wire.SyncInMemoryToReplicas()) as wire.SyncInMemoryToReplicas | null);
+      return `memory:${syncReplicasText(level)}`;
+    }
+    default:
+      throw new Error(`undeclared sync level ${report.levelType()}`);
+  }
+}
+
+/** Renders what called a SYNC off. */
+function syncCancellationText(cancelled: wire.SyncCancelled): string {
+  switch (cancelled.byType()) {
+    case wire.SyncCancellation.SyncCancelRequested:
+      return 'request';
+    case wire.SyncCancellation.SyncLimitPassed: {
+      const limit = member(cancelled.by(new wire.SyncLimitPassed()) as wire.SyncLimitPassed | null);
+      return `limit:${limit.afterNanos()}`;
+    }
+    case wire.SyncCancellation.SyncDomainStopped:
+      return 'stop';
+    case wire.SyncCancellation.SyncLeadershipLost:
+      return 'leadership';
+    default:
+      throw new Error(`undeclared sync cancellation ${cancelled.byType()}`);
+  }
+}
+
+/** Renders how a SYNC ended. */
+function syncEndingText(report: wire.SyncReport): string {
+  switch (report.endingType()) {
+    case wire.SyncEnding.SyncReached:
+      return 'reached';
+    case wire.SyncEnding.SyncFailed:
+      return 'failed';
+    case wire.SyncEnding.SyncCancelled: {
+      const cancelled = member(report.ending(new wire.SyncCancelled()) as wire.SyncCancelled | null);
+      return `cancelled by=${syncCancellationText(cancelled)}`;
+    }
+    default:
+      throw new Error(`undeclared sync ending ${report.endingType()}`);
+  }
+}
+
+/** Renders a non-empty set of states in the order the frame lists them. */
+function ownershipStatesText(holder: wire.SyncWaitSave | wire.SyncWaitCapacity | wire.UnsavedStates): string {
+  const names: string[] = [];
+  for (let index = 0; index < holder.statesLength(); index += 1) {
+    names.push(member(wire.OwnershipStateComponent[member(holder.states(index))] ?? null));
+  }
+  if (names.length === 0) throw new Error('a sync report names no state');
+  return names.join(',');
+}
+
+/** Renders what an unfinished partition was still waiting for. */
+function syncWaitText(cancelled: wire.PartitionCancelled): string {
+  switch (cancelled.waitingForType()) {
+    case wire.SyncWait.SyncWaitNoOwner:
+      return 'no-owner';
+    case wire.SyncWait.SyncWaitOwner:
+      return 'owner';
+    case wire.SyncWait.SyncWaitSave: {
+      const save = member(cancelled.waitingFor(new wire.SyncWaitSave()) as wire.SyncWaitSave | null);
+      return `save:${ownershipStatesText(save)}`;
+    }
+    case wire.SyncWait.SyncWaitCapacity: {
+      const capacity = member(cancelled.waitingFor(new wire.SyncWaitCapacity()) as wire.SyncWaitCapacity | null);
+      return `capacity:${ownershipStatesText(capacity)}`;
+    }
+    case wire.SyncWait.SyncWaitServers: {
+      const servers = member(cancelled.waitingFor(new wire.SyncWaitServers()) as wire.SyncWaitServers | null);
+      return `servers:${servers.assigned()}`;
+    }
+    case wire.SyncWait.SyncWaitReplicas: {
+      const replicas = member(cancelled.waitingFor(new wire.SyncWaitReplicas()) as wire.SyncWaitReplicas | null);
+      const nodes: string[] = [];
+      for (let index = 0; index < replicas.nodesLength(); index += 1) nodes.push(member(replicas.nodes(index)));
+      if (nodes.length === 0) throw new Error('a sync report names no server it waited for');
+      return `replicas:${nodes.join(',')}`;
+    }
+    default:
+      throw new Error(`undeclared sync wait ${cancelled.waitingForType()}`);
+  }
+}
+
+/** Renders whether one partition reached the level, and why not. */
+function partitionOutcomeText(partition: wire.PartitionSync): string {
+  switch (partition.outcomeType()) {
+    case wire.PartitionSyncOutcome.PartitionReached:
+      return 'reached';
+    case wire.PartitionSyncOutcome.PartitionFailed: {
+      const failed = member(partition.outcome(new wire.PartitionFailed()) as wire.PartitionFailed | null);
+      return `failed reason=${wire.SyncFailure[member(failed.reason())]}`;
+    }
+    case wire.PartitionSyncOutcome.PartitionCancelled: {
+      const cancelled = member(partition.outcome(new wire.PartitionCancelled()) as wire.PartitionCancelled | null);
+      return `cancelled waiting_for=${syncWaitText(cancelled)}`;
+    }
+    default:
+      throw new Error(`undeclared partition outcome ${partition.outcomeType()}`);
+  }
+}
+
+/** Renders how a SYNC ended, how far each partition came and what no save covers. */
+function syncReportLines(report: wire.SyncReport): string[] {
+  const lines = [`SYNC domain=${report.domain()} level=${syncLevelText(report)} ending=${syncEndingText(report)}`];
+  for (let index = 0; index < report.partitionsLength(); index += 1) {
+    const partition = member(report.partitions(index));
+    lines.push(
+      `SYNC_PARTITION entity=${entityText(member(partition.entity()))} unit=${statePlacement(partition)} owner=${partition.owner() ?? 'none'} confirmed=${partition.confirmed()} asked=${partition.asked()} outcome=${partitionOutcomeText(partition)}`,
+    );
+  }
+  for (let index = 0; index < report.unsavedLength(); index += 1) {
+    const unsaved = member(report.unsaved(index));
+    lines.push(`UNSAVED entity=${entityText(member(unsaved.entity()))} states=${ownershipStatesText(unsaved)}`);
+  }
   return lines;
 }
 
@@ -1307,8 +1460,16 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
       const opened = member(message.body(new wire.SessionOpened()) as wire.SessionOpened | null);
       const validity = opened.commandRetryValidityNanos() ?? 'absent';
       return [
-        `EVENT SESSION_OPENED frame=${opened.frameBytes()} transfer=${opened.transferBytes()} depth=${opened.nestingDepth()} entries=${opened.collectionEntries()} string=${opened.stringBytes()} snapshot_interval_nanos=${opened.snapshotIntervalNanos()} command_retry_validity_nanos=${validity} web_console_request_timeout_nanos=${opened.webConsoleRequestTimeoutNanos()} web_console_connect_timeout_nanos=${opened.webConsoleConnectTimeoutNanos()} web_console_retry_backoff_nanos=${opened.webConsoleRetryBackoffNanos()} web_console_retry_max_backoff_nanos=${opened.webConsoleRetryMaxBackoffNanos()} web_console_restoration_backoff_nanos=${opened.webConsoleRestorationBackoffNanos()} web_console_restore_frame_capacity=${opened.webConsoleRestoreFrameCapacity()}`,
+        `EVENT SESSION_OPENED frame=${opened.frameBytes()} transfer=${opened.transferBytes()} depth=${opened.nestingDepth()} entries=${opened.collectionEntries()} string=${opened.stringBytes()} credential_revision=${member(opened.credentialRevision())} snapshot_interval_nanos=${opened.snapshotIntervalNanos()} command_retry_validity_nanos=${validity} web_console_request_timeout_nanos=${opened.webConsoleRequestTimeoutNanos()} web_console_connect_timeout_nanos=${opened.webConsoleConnectTimeoutNanos()} web_console_retry_backoff_nanos=${opened.webConsoleRetryBackoffNanos()} web_console_retry_max_backoff_nanos=${opened.webConsoleRetryMaxBackoffNanos()} web_console_restoration_backoff_nanos=${opened.webConsoleRestorationBackoffNanos()} web_console_restore_frame_capacity=${opened.webConsoleRestoreFrameCapacity()}`,
       ];
+    }
+    case wire.ServerBody.SessionEnding: {
+      const ending = member(message.body(new wire.SessionEnding()) as wire.SessionEnding | null);
+      if (ending.reasonType() !== wire.SessionEndReason.AuthenticationRevoked) {
+        throw new Error('the corpus session must end with revoked authentication');
+      }
+      member(ending.reason(new wire.AuthenticationRevoked()));
+      return ['EVENT SESSION_ENDING reason=AuthenticationRevoked'];
     }
     case wire.ServerBody.Reply: {
       const reply = member(message.body(new wire.Reply()) as wire.Reply | null);
@@ -1795,7 +1956,11 @@ const run = corpusMode ? Promise.resolve().then(() => corpus(process.argv[3] ?? 
 run.then(
   () => {
     clearTimeout(deadline);
-    process.exit(0);
+    if (corpusMode) {
+      process.exitCode = 0;
+      return;
+    }
+    process.stdout.write('', () => process.exit(0));
   },
   (error: unknown) => {
     process.stderr.write(`probe failed: ${error instanceof Error ? error.stack : String(error)}\n`);
@@ -1821,6 +1986,7 @@ function statePlacement(
     | wire.DescribeParametrizerUnit
     | wire.PartitionStateChange
     | wire.FailedBranchChange
+    | wire.PartitionSync
     | wire.UnderReplicatedUnit,
 ): string {
   let placement = 'single';

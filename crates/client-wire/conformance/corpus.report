@@ -313,6 +313,18 @@ DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206
 DIAGNOSTIC span=none message=str:
 STATE scope=cluster_operations kind=OPERATIONS
 STATE_REFUSED NotReady
+FRAME server_command_password_too_long.nxsm
+REPLY 1 COMMAND password_profile_refused reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+PASSWORD_PROFILE_REFUSED reason=TooLong
+FRAME server_command_password_too_short.nxsm
+REPLY 1 COMMAND password_profile_refused reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+PASSWORD_PROFILE_REFUSED reason=TooShort
 FRAME server_command_redirect.nxsm
 REPLY 2 COMMAND not_leader reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -602,6 +614,128 @@ STOP_CUT entity=WindowProcessor/collection_window kind=NodeBatches items=1844674
 STOP_CUT entity=WindowProcessor/collection_window kind=IngestorPauseBuffer items=18446744073709551615
 STOP_NODE name=node-2 cuts=0
 STOP_NODE name=node-3 cuts=unreported
+FRAME server_command_sync_cancelled_after_limit.nxsm
+REPLY 36 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+SYNC domain=tenant level=memory:replicas:4294967295 ending=cancelled by=limit:90000000001
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:0 owner=node-1 confirmed=4294967295 asked=4294967295 outcome=reached
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:4294967295 owner=node-3 confirmed=4294967295 asked=4294967295 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-1 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-2 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-3 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/prices_in unit=instance:18446744069414584318 owner=node-2 confirmed=4294967295 asked=4294967295 outcome=reached
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:0 owner=none confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=no-owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:1 owner=node-1 confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=node-1 confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=save:BranchAggregated,BranchLifecycle,WindowProcessor
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=servers:1
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
+UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
+UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
+FRAME server_command_sync_cancelled_by_leadership_loss.nxsm
+REPLY 37 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+SYNC domain=tenant level=durable:owner ending=cancelled by=leadership
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:0 owner=node-1 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:4294967295 owner=node-3 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-1 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-2 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-3 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/prices_in unit=instance:18446744069414584318 owner=node-2 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:0 owner=none confirmed=0 asked=0 outcome=cancelled waiting_for=no-owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:1 owner=node-1 confirmed=0 asked=0 outcome=cancelled waiting_for=owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=node-1 confirmed=0 asked=0 outcome=cancelled waiting_for=save:BranchAggregated,BranchLifecycle,WindowProcessor
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=0 asked=0 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=0 asked=0 outcome=cancelled waiting_for=servers:1
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=0 asked=0 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
+UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
+UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
+FRAME server_command_sync_cancelled_by_stop.nxsm
+REPLY 38 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+SYNC domain=tenant level=memory:replicas:all ending=cancelled by=stop
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:0 owner=node-1 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:4294967295 owner=node-3 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-1 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-2 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-3 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/prices_in unit=instance:18446744069414584318 owner=node-2 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:0 owner=none confirmed=1 asked=2 outcome=cancelled waiting_for=no-owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:1 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=save:BranchAggregated,BranchLifecycle,WindowProcessor
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=servers:1
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
+UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
+UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
+FRAME server_command_sync_cancelled_on_request.nxsm
+REPLY 39 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+SYNC domain=tenant level=durable:replicas:2 ending=cancelled by=request
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:0 owner=node-1 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:4294967295 owner=node-3 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-1 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-2 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-3 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/prices_in unit=instance:18446744069414584318 owner=node-2 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:0 owner=none confirmed=1 asked=2 outcome=cancelled waiting_for=no-owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:1 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=save:BranchAggregated,BranchLifecycle,WindowProcessor
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=servers:1
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
+UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
+UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
+FRAME server_command_sync_failed.nxsm
+REPLY 40 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+SYNC domain=tenant level=durable:replicas:all ending=failed
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:0 owner=node-1 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:4294967295 owner=node-3 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=Inferencer/scores unit=partition:0 owner=node-3 confirmed=0 asked=2 outcome=failed reason=OwnerLost
+SYNC_PARTITION entity=Inferencer/scores unit=partition:1 owner=node-3 confirmed=0 asked=2 outcome=failed reason=SaveFailed
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-1 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-2 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-3 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/prices_in unit=instance:18446744069414584318 owner=node-2 confirmed=2 asked=2 outcome=reached
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:0 owner=none confirmed=1 asked=2 outcome=cancelled waiting_for=no-owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:1 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=owner
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=save:BranchAggregated,BranchLifecycle,WindowProcessor
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=servers:1
+SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
+UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
+UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
+FRAME server_command_sync_reached.nxsm
+REPLY 41 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+SYNC domain=tenant level=durable:owner ending=reached
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:0 owner=node-1 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Deduplicator/ledger unit=partition:4294967295 owner=node-3 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-1 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-2 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-3 confirmed=0 asked=0 outcome=reached
+SYNC_PARTITION entity=Ingestor/prices_in unit=instance:18446744069414584318 owner=node-2 confirmed=0 asked=0 outcome=reached
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
+UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
+UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
 FRAME server_command_unknown.nxsm
 REPLY 4 COMMAND outcome_unknown reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -650,6 +784,12 @@ LABEL_VIEW committed revision=41
 LABEL key=str:656d707479 value=str:
 LABEL key=str:6f776e6572 value=str:20ce9420
 LABEL key=str:7465616d2f70617468 value=str:4d697865642043617365202f2065617374
+FRAME server_command_user_not_found.nxsm
+REPLY 1 COMMAND user_not_found reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+USER_NOT_FOUND name=operator
 FRAME server_command_user_refused.nxsm
 REPLY 48 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -848,10 +988,12 @@ FRAME server_rows.nxsm
 EVENT ROWS name=live generation=18446744073709551615
 ROW [tenant=str:61636d65 region=null token=redacted] u8=u8:0 i8=i8:-128 u16=u16:0 i16=i16:-32768 u32=u32:0 i32=i32:-2147483648 u64=u64:0 i64=i64:-9223372036854775808 f32=f32:80000000 f64=f64:fff0000000000000 flag=bool:false text=str: seen_at=datetime:-9223372036854775808 note=null secret=redacted maybe_secret=redacted triple=list[i32:-2147483648,i32:0,i32:2147483647] pairs=list[] wait=duration:-9223372036854775808 price=decimal:011cf4abfdffffffffffffffffffffff amounts=list[decimal:010000000000000000f06a8e0e5a8a8886d69a17544b9bf84aea66ee5833e4e9,decimal:0000000000000000000000000000000000000000000000000000000000000000]
 ROW [tenant=str:61636d65 region=null token=redacted] u8=u8:255 i8=i8:127 u16=u16:65535 i16=i16:32767 u32=u32:4294967295 i32=i32:2147483647 u64=u64:18446744073709551615 i64=i64:9223372036854775807 f32=f32:7fc00001 f64=f64:0000000000000001 flag=bool:true text=str:c3bc6ec3af63c3b864c3a920f09fa6802000 seen_at=datetime:9223372036854775807 note=str:70726573656e74 secret=redacted maybe_secret=redacted triple=list[i32:1,i32:2,i32:3] pairs=list[list[u8:0,u8:255],list[u8:7,u8:8]] wait=duration:9223372036854775807 price=decimal:ffe30b54020000000000000000000000 amounts=list[decimal:ffffffffffffffffff0f9571f1a57577792965e8abb46407b5159911a7cc1b16]
+FRAME server_session_authentication_revoked.nxsm
+EVENT SESSION_ENDING reason=AuthenticationRevoked
 FRAME server_session_opened.nxsm
-EVENT SESSION_OPENED frame=4194304 transfer=67108864 depth=64 entries=262144 string=67108864 snapshot_interval_nanos=750000000 command_retry_validity_nanos=600000000000 web_console_request_timeout_nanos=45000000000 web_console_connect_timeout_nanos=4000000000 web_console_retry_backoff_nanos=300000000 web_console_retry_max_backoff_nanos=6000000000 web_console_restoration_backoff_nanos=2000000000 web_console_restore_frame_capacity=8
+EVENT SESSION_OPENED frame=4194304 transfer=67108864 depth=64 entries=262144 string=67108864 credential_revision=1 snapshot_interval_nanos=750000000 command_retry_validity_nanos=600000000000 web_console_request_timeout_nanos=45000000000 web_console_connect_timeout_nanos=4000000000 web_console_retry_backoff_nanos=300000000 web_console_retry_max_backoff_nanos=6000000000 web_console_restoration_backoff_nanos=2000000000 web_console_restore_frame_capacity=8
 FRAME server_session_opened_before_parameters.nxsm
-EVENT SESSION_OPENED frame=4194304 transfer=67108864 depth=64 entries=262144 string=67108864 snapshot_interval_nanos=750000000 command_retry_validity_nanos=absent web_console_request_timeout_nanos=45000000000 web_console_connect_timeout_nanos=4000000000 web_console_retry_backoff_nanos=300000000 web_console_retry_max_backoff_nanos=6000000000 web_console_restoration_backoff_nanos=2000000000 web_console_restore_frame_capacity=8
+EVENT SESSION_OPENED frame=4194304 transfer=67108864 depth=64 entries=262144 string=67108864 credential_revision=1 snapshot_interval_nanos=750000000 command_retry_validity_nanos=absent web_console_request_timeout_nanos=45000000000 web_console_connect_timeout_nanos=4000000000 web_console_retry_backoff_nanos=300000000 web_console_retry_max_backoff_nanos=6000000000 web_console_restoration_backoff_nanos=2000000000 web_console_restore_frame_capacity=8
 FRAME server_submission_completed.nxsm
 REPLY 20 SUBMISSION completed message=str:
 FRAME server_submission_not_admitted.nxsm

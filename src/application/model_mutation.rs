@@ -27,8 +27,8 @@ use nervix_consensus::{
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     CanonicalPlexusError, ChangeDependencies, ClusterStatus, DomainName, DomainSchedule,
-    DomainStatus, DropReport, ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind,
-    ModelName, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
+    DomainStatus, DropReport, EntityGateTargets, ExecutionStepImpactReport, ImpactDiagnosticKind,
+    ModelKind, ModelName, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
     QuiesceLevel, RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
     TransactionOperation, TransactionOperationNumber, TransactionStatus,
 };
@@ -43,9 +43,10 @@ use super::{
     describe_output::append_metrics_lines,
     domain_lifecycle::DomainAlterError,
     entity_drop::dropped_entity_text,
-    entity_gate::{ClusterEntityGateScope, EntityGateParticipants},
+    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
     ownership_handoff::{
-        PlannedMoveCommit, mark_complete_ownership_transitions, planned_ownership_moves,
+        PlannedMoveCommit, departing_ingestor_units, mark_complete_ownership_transitions,
+        planned_ownership_moves,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     scheduling::ScheduleTransition,
@@ -56,10 +57,13 @@ use super::{
     },
     transaction::{
         InspectingSession, TransactionCommitError, TransactionModelStepContext,
-        transaction_planning_error_message,
+        TransactionStepImpactRecorder, transaction_planning_error_message,
     },
 };
-use crate::registry::{EntityGatePlan, RegistryMutation, ScheduleDelta};
+use crate::registry::{
+    EntityGateEngagementOrder, EntityGatePlan, EntityHoldOrder, RecordCarriers, RegistryMutation,
+    ScheduleDelta,
+};
 
 struct TransactionModelDecision {
     planned: crate::registry::PlannedMutations,
@@ -1178,6 +1182,7 @@ impl SessionServiceImpl {
             let is_noop = planned.is_noop();
             let changes_vhosts = planned.changes_vhosts();
             let mut cluster_entity_gate = None;
+            let mut departing_ingestor_gate = None;
             let mut ownership_handoff = None;
             let mut domain_pause_attempt = adopted_pause_attempt;
             // Ordered plans and direct model commits share this schedule publication boundary.
@@ -1397,6 +1402,23 @@ impl SessionServiceImpl {
                     ));
                 }
             }
+            if !is_noop
+                && matches!(
+                    domain_state.status,
+                    DomainStatus::Running | DomainStatus::Paused
+                )
+            {
+                departing_ingestor_gate = match Box::pin(self.engage_and_drain_departing_ingestors(
+                    &domain,
+                    expected_schedule.as_ref(),
+                    prepared_schedule.as_ref(),
+                ))
+                .await
+                {
+                    Ok(gate) => gate,
+                    Err(error) => return command_error(error.to_string()),
+                };
+            }
             if !is_noop && requires_domain_pause && !adopted_domain_pause {
                 let pause = Box::pin(self.pause_and_drain_domain_for_alter(
                     &domain,
@@ -1454,6 +1476,23 @@ impl SessionServiceImpl {
                 }
                 return command_error(format!("{error:#}"));
             }
+            if !is_noop
+                && matches!(
+                    domain_state.status,
+                    DomainStatus::Running | DomainStatus::Paused
+                )
+            {
+                departing_ingestor_gate = match Box::pin(self.engage_and_drain_departing_ingestors(
+                    &domain,
+                    expected_schedule.as_ref(),
+                    prepared_schedule.as_ref(),
+                ))
+                .await
+                {
+                    Ok(gate) => gate,
+                    Err(error) => return command_error(error.to_string()),
+                };
+            }
             if !is_noop && requires_domain_pause && !adopted_domain_pause {
                 let change = change
                     .as_mut()
@@ -1503,7 +1542,11 @@ impl SessionServiceImpl {
                 .await
                 {
                     Ok(gate) => gate,
-                    Err(error) => return command_error(error.to_string()),
+                    Err(error) => {
+                        self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
+                            .await;
+                        return command_error(error.to_string());
+                    }
                 };
                 #[cfg(feature = "testing")]
                 self.inner.runtime.pause_entity_gate_if_armed(&domain).await;
@@ -1531,6 +1574,8 @@ impl SessionServiceImpl {
                         transaction_step.as_ref().map(|step| step.actual),
                     ))
                     .await;
+                    self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
+                        .await;
                     return command_error(error.to_string());
                 }
                 cluster_entity_gate = Some(gate);
@@ -1553,13 +1598,13 @@ impl SessionServiceImpl {
                     {
                         Ok(handoff) => handoff,
                         Err(error) => {
-                            if let Some(gate) = cluster_entity_gate.take() {
-                                Box::pin(self.release_cluster_entity_gates_recording(
-                                    gate,
-                                    transaction_step.as_ref().map(|step| step.actual),
-                                ))
+                            self.release_optional_entity_gate(
+                                cluster_entity_gate.take(),
+                                transaction_step.as_ref().map(|step| step.actual),
+                            )
+                            .await;
+                            self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
                                 .await;
-                            }
                             return command_error(format!("{error:#}"));
                         }
                     };
@@ -1697,13 +1742,13 @@ impl SessionServiceImpl {
                                 ))
                                 .await;
                             }
-                            if let Some(gate) = cluster_entity_gate.take() {
-                                Box::pin(self.release_cluster_entity_gates_recording(
-                                    gate,
-                                    Some(transaction_step.actual),
-                                ))
+                            self.release_optional_entity_gate(
+                                cluster_entity_gate.take(),
+                                Some(transaction_step.actual),
+                            )
+                            .await;
+                            self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
                                 .await;
-                            }
                             let resume_error = if requires_domain_pause {
                                 Box::pin(self.resume_domain_after_alter_with_impact(
                                     &domain,
@@ -1749,13 +1794,13 @@ impl SessionServiceImpl {
                             ))
                             .await;
                         }
-                        if let Some(gate) = cluster_entity_gate.take() {
-                            Box::pin(self.release_cluster_entity_gates_recording(
-                                gate,
-                                transaction_step.as_ref().map(|step| step.actual),
-                            ))
+                        self.release_optional_entity_gate(
+                            cluster_entity_gate.take(),
+                            transaction_step.as_ref().map(|step| step.actual),
+                        )
+                        .await;
+                        self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
                             .await;
-                        }
                         if let Some(rollback_plan) = rollback_plan.take()
                             && let Err(rollback_error) = Box::pin(self.rollback_model_alteration(
                                 &domain,
@@ -1803,13 +1848,13 @@ impl SessionServiceImpl {
                                 transaction_step.as_ref().map(|step| step.actual),
                             );
                         }
-                        if let Some(gate) = cluster_entity_gate.take() {
-                            Box::pin(self.release_cluster_entity_gates_recording(
-                                gate,
-                                transaction_step.as_ref().map(|step| step.actual),
-                            ))
+                        self.release_optional_entity_gate(
+                            cluster_entity_gate.take(),
+                            transaction_step.as_ref().map(|step| step.actual),
+                        )
+                        .await;
+                        self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
                             .await;
-                        }
                         let paused = if requires_domain_pause {
                             match Box::pin(self.resume_domain_after_alter_with_impact(
                                 &domain,
@@ -1840,13 +1885,13 @@ impl SessionServiceImpl {
                         ))
                         .await
                     {
-                        if let Some(gate) = cluster_entity_gate.take() {
-                            Box::pin(self.release_cluster_entity_gates_recording(
-                                gate,
-                                transaction_step.as_ref().map(|step| step.actual),
-                            ))
+                        self.release_optional_entity_gate(
+                            cluster_entity_gate.take(),
+                            transaction_step.as_ref().map(|step| step.actual),
+                        )
+                        .await;
+                        self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
                             .await;
-                        }
                         let paused = if requires_domain_pause {
                             match Box::pin(self.resume_domain_after_alter_with_impact(
                                 &domain,
@@ -1963,6 +2008,8 @@ impl SessionServiceImpl {
                 ))
                 .await
             {
+                self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
+                    .await;
                 if transaction_step.is_some() {
                     transaction_application_failure = Some(format!(
                         "committed transaction model step in domain '{}' failed to release its \
@@ -1977,6 +2024,8 @@ impl SessionServiceImpl {
                     ));
                 }
             }
+            self.release_optional_entity_gate(departing_ingestor_gate.take(), None)
+                .await;
 
             // Every live HTTPS listener must present the certificates of the committed VHOSTs. A
             // direct batch that did not pause is rolled back with its failure; a paused batch has
@@ -2258,6 +2307,9 @@ impl SessionServiceImpl {
         match statement {
             Statement::CreateDomain(create) => self.create_domain(create).await,
             Statement::CreateUser(create) => self.create_user(create).await,
+            Statement::SetUserPassword(_) => command_error(
+                "submit ALTER USER SET PASSWORD as a separate cluster command".to_owned(),
+            ),
             Statement::CreateResource(create) => {
                 self.create_resource(
                     domain.as_ref().verified(
@@ -2291,6 +2343,9 @@ impl SessionServiceImpl {
             )),
             Statement::StopDomain(_) => command_error(
                 "STOP runs only as an admitted command under its execution reference".to_string(),
+            ),
+            Statement::SyncDomain(_) => command_error(
+                "SYNC runs only as an admitted command under its execution reference".to_string(),
             ),
             Statement::MutateEntityLabels(_) => command_error(
                 "label edits run as admitted commands under their execution reference".to_string(),
@@ -2565,6 +2620,7 @@ impl SessionServiceImpl {
             }
             Statement::ShowClusterStatus(_) => {
                 let stops = self.cluster_status_stop_lines().await;
+                let syncs = self.cluster_status_sync_lines().await;
                 let node_rules = self.node_rule_annotations().await;
                 let schedule = self.inner.consensus.current_schedule().await;
                 let requested_replicas = self.requested_replicas();
@@ -2582,6 +2638,7 @@ impl SessionServiceImpl {
                     &schedule,
                     &status,
                     stops,
+                    syncs,
                     &node_rules,
                 )
                 .await;
@@ -2631,6 +2688,69 @@ impl SessionServiceImpl {
             Statement::DescribeTransaction(describe) => {
                 self.describe_transaction(describe, query, session).await
             }
+        }
+    }
+
+    /// Disables quiesce buffering on ingestor instances about to be removed or moved off their
+    /// node by an `ALTER` that changes `INSTANCES`, and waits for them to unsubscribe and drain
+    /// into the still-running graph before surviving instances pause.
+    async fn engage_and_drain_departing_ingestors(
+        &self,
+        domain: &DomainName,
+        expected_schedule: Option<&ScheduledDomain>,
+        prepared_schedule: Option<&ScheduledDomain>,
+    ) -> Result<Option<ClusterEntityGate>, Report<DomainAlterError>> {
+        let departing = departing_ingestor_units(expected_schedule, prepared_schedule);
+        if departing.is_empty() {
+            return Ok(None);
+        }
+        let targets = EntityGateTargets::Units(departing);
+        let deadline =
+            nervix_primitives::time::Instant::now() + self.inner.runtime.entity_gate_deadline();
+        let hold_order = EntityHoldOrder::default();
+        let carriers = RecordCarriers::default();
+        let engagement_order = EntityGateEngagementOrder::default();
+        let gate = self
+            .engage_cluster_entity_gates_in_order(
+                ClusterEntityGateScope {
+                    domain,
+                    relays: &[],
+                    targets: &targets,
+                    purpose: EntityGatePurpose::DepartingIngestorUnits,
+                    participants: EntityGateParticipants::EveryAvailableNode,
+                    carriers: &carriers,
+                    engagement_order: &engagement_order,
+                },
+                &hold_order,
+                deadline,
+                None,
+            )
+            .await?;
+        if let Err(error) = self
+            .wait_for_cluster_entity_drain(
+                &gate,
+                &[],
+                &targets,
+                EntityGatePurpose::DepartingIngestorUnits,
+                &[],
+                deadline,
+            )
+            .await
+        {
+            self.release_cluster_entity_gates_recording(gate, None)
+                .await;
+            return Err(error);
+        }
+        Ok(Some(gate))
+    }
+
+    async fn release_optional_entity_gate(
+        &self,
+        gate: Option<ClusterEntityGate>,
+        impact: Option<&TransactionStepImpactRecorder>,
+    ) {
+        if let Some(gate) = gate {
+            Box::pin(self.release_cluster_entity_gates_recording(gate, impact)).await;
         }
     }
 }
