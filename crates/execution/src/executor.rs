@@ -597,6 +597,23 @@ impl Executor {
         .await
     }
 
+    /// Run synchronous file work as [`Self::run_blocking`] does, but only while a shared thread is
+    /// free. With every thread taken the job never starts and the caller learns so at once, so work
+    /// that only observes the node waits behind no call that already holds a thread. The count of
+    /// jobs keeps no place: a job handed over at the same moment can take the last free thread, and
+    /// this one then waits for a thread as any other does.
+    pub async fn run_blocking_if_free<T: Send + 'static>(
+        &self,
+        reservation: Reservation,
+        job: impl FnOnce(Reservation, &Cancellation) -> T + Send + 'static,
+    ) -> Result<Option<T>, Report<ExecutionError>> {
+        if !self.inner.blocking_runtime.has_free_shared_thread() {
+            return Ok(None);
+        }
+        let outcome = self.run_blocking(reservation, job).await?;
+        Ok(Some(outcome))
+    }
+
     /// Register cleanup on the submitting runtime before creating a resource that needs blocking
     /// cleanup. The resource can be released from any thread, including an executor worker.
     pub fn defer_blocking_cleanup(&self) -> DeferredBlockingCleanup {

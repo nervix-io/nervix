@@ -114,7 +114,7 @@ rule is admitted; see [Node Rules](placement.md#node-rules).
 | `node.memory.limit` | `U64` | Memory limit in bytes, null if unknown |
 | `node.gpu.count` | `U64` | Number of detected GPUs |
 | `node.gpu.models` | `VEC<STRING>` | GPU models in device order, with null for a device whose model is undetected |
-| `node.gpu.memory` | `U64` | Smallest reported GPU memory in bytes, null if unavailable |
+| `node.gpu.memory` | `U64` | Memory of the smallest GPU that reports memory of its own, in bytes, null if unavailable |
 | `node.gpu.driver` | `STRING` | Driver version, null if unavailable |
 | `node.onnx.version` | `STRING` | Loaded ONNX Runtime version, null if undetected |
 | `node.onnx.providers` | `VEC<STRING>` | Providers in the order the runtime reports, null if undetected |

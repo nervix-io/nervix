@@ -1237,6 +1237,7 @@ pub(crate) fn uniform_capabilities() -> NodeCapabilities {
         },
         cpu_count: Some(std::num::NonZeroU64::MIN),
         memory_bytes: Some(std::num::NonZeroU64::MIN),
+        host_memory_bytes: None,
         database_volume_bytes: 1 << 40,
         receive: nervix_interconnect::PeerReceiveSettings::default().bounds(),
     }

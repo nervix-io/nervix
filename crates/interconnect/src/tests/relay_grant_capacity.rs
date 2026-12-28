@@ -127,6 +127,7 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
                 quiesce_extra: std::num::NonZeroU64::MIN,
             },
             memory_bytes: None,
+            host_memory_bytes: None,
             database_volume_bytes: 1 << 40,
             receive: receive.bounds(),
         },
