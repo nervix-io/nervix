@@ -1341,10 +1341,10 @@ A connector's declared intake capacity also applies when it is smaller than the 
 Kafka partition watching follows `--control-plane-kafka-partition-watch-interval`, among the
 [control-plane capabilities](#control-plane-and-session-capabilities).
 
-Materialized row-view metadata derives its ceiling from Data at both capture and restore. Capture metadata retains its Bulk admission; reopened metadata retains its
-State Read admission, preserving isolation between those owners. Provision both the metadata
-reservation and its streaming working set in the relevant pools. Streaming snapshot and transfer
-chunks use the executor's `bulk_chunk_bytes`.
+Materialized row-view metadata derives its ceiling from Data at both capture and restore. Capture
+metadata uses Quiesce admission, and reopened metadata uses State Read. Provision room for the
+metadata reservation and one streaming working set. Streaming snapshot and transfer chunks use
+the executor's `bulk_chunk_bytes`.
 Catalog pages derive their entry and variable-key byte allowance from the replication frame limit;
 they preserve ordered cursor progress without materializing the entire catalog. No task has a stop
 limit of its own: a graceful stop waits for each task it ends until the task has finished the work

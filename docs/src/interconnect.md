@@ -4015,7 +4015,7 @@ shared subquota. The opening request names the authenticated serving node, domai
 schema fields, granted window and the largest delivery chunk the serving node takes in one frame.
 The owner checks the peer identity and attaches to its local emitter endpoint before replying
 `Opened` with the endpoint description or `Refused` with a typed cause. Neither node reserves
-memory for the window. The owner charges each delivery to its `bulk` pool when its emitter prepares
+memory for the window. The owner charges each delivery as Emitting work when its emitter prepares
 it, until the application settles it. The serving node sets nothing aside: it sends `Fetch` to ask
 for one delivery, and asks for the next only once its client took the last one. It therefore holds
 at most one delivery its client has not read, outside every pool, at most the emitter's batch

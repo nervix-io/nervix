@@ -4378,11 +4378,9 @@ Sequential dispatch checks every earlier unresolved delivery of the same source 
 branch; parallel dispatch counts assigned attempts against that stream's shared window.
 The actor keeps only a bounded queue of completed references for duplicate ACK recognition.
 
-A retained payload holds a charge on the emitter node's `bulk` pool, taken by a waiting
-reservation when the emitter publishes it, until application settlement or cancellation, and its
-prepared Arrow bytes and source members remain owned by the emitter host until the result is
-applied. That charge stands in for the removed consumer node credit until
-[Node Memory 07](https://app.clickup.com/t/86bd821tg) removes the `bulk` pool. A consumer attached
+A retained payload counts as Emitting work on the emitter's node until application settlement or
+cancellation. Its prepared Arrow bytes and source members remain owned by the emitter host until
+the result is applied. A consumer attached
 through another node takes no charge on its serving node, and relaying a delivery there never waits
 for memory: the serving node's relay asks the executing node for one delivery at a time, the next
 only once the client took the last one, with that delivery's place in the client's queue of one

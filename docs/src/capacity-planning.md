@@ -276,10 +276,10 @@ cannot hold it:
 
 - **Memory.** The node's memory limit is `--node-memory-limit` (`NERVIX_NODE_MEMORY_LIMIT`) when given, and
   otherwise the smallest memory limit of its control group and the groups above it, or its
-  physical memory when no group limit is smaller. It must hold all nine derived executor pools
-  and both node client-credit capacities once each, plus the configured node and consensus database
-  caches (32 MiB each by default). A 1 GiB node can start with the default
-  derivations; explicit oversized totals refuse startup. Leave headroom for graph state, engine
+  physical memory when no group limit is smaller. Startup checks Data, its four extras, and the
+  configured node and consensus database caches (32 MiB each by default) against that limit. It
+  also checks that Transfer Extra can back one state copy while Data is full. A 1 GiB node can start
+  with the default derivations. Leave headroom for engine
   allocations and stacks. The databases' memtables are such engine memory, which the check does
   not count and Nervix does not limit: each of the 15 keyspaces, 11 in the node database and 4 in
   the consensus database, collects new writes in a memtable that grows to 64 MiB before it is

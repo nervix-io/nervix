@@ -196,9 +196,9 @@ memory. The five pools keep their own budgets until their removal and are not co
 | 16 GiB | 11,468.8 MiB | 64 MiB | 11,532.8 MiB | 14 GiB and 12 GiB |
 
 Client producers and consumers add nothing to this total. A producer's credit is reserved in Data,
-as new work from a source, for each batch it is about to send, and a consumer's deliveries are held
-in the `bulk` pool until the application settles them, so they wait for room there rather than
-being refused ([Client Session Protocol](client-session-protocol.md)). Both show in the node's held
+as new work from a source, for each batch it is about to send. A consumer's deliveries are held
+as Emitting work until the application settles them. The emitter waits for room against Data
+([Client Session Protocol](client-session-protocol.md)). Both show in the node's held
 memory. A credit counts in the `ingest` line of the node serving the producer, and of the node
 running its ingestor when that is another node, until its batch's outcome. A delivery counts once in
 the `emitters` line of the emitter's node until the application settles it. A consumer attached

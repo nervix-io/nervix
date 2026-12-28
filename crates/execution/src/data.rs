@@ -305,12 +305,7 @@ impl DataSnapshot {
         }) {
             return 0;
         }
-        let data = self
-            .limits
-            .data
-            .as_u64()
-            .checked_sub(self.total_bytes)
-            .unwrap_or_default();
+        let data = self.limits.data.as_u64().saturating_sub(self.total_bytes);
         let extra = kind.extra().map_or(0, |extra| {
             self.limits
                 .extra(extra)
