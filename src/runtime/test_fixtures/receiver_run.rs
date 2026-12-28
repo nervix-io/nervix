@@ -13,7 +13,7 @@
 )]
 
 use nervix_interconnect::{Envelope, IncomingEnvelopes, RelayAdmissionDecision, RelayPayload};
-use nervix_models::{NodeEndpoint, RemoteAckOutcome};
+use nervix_models::{NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration};
 use nervix_primitives::time::timeout;
 
 use super::{super::Runtime, *};
@@ -76,6 +76,38 @@ impl ReceiverRun {
             sending.node_id().clone(),
             NodeEndpoint::from(sending.local_addr()),
         );
+    }
+
+    /// Sends `outcome` for what `registration` names to the node that registered it, as the node's
+    /// application does.
+    pub(in crate::runtime) async fn answer(
+        &self,
+        registration: &RemoteAckRegistration,
+        outcome: RemoteAckOutcome,
+    ) {
+        self.transport
+            .send(
+                registration.registrar.node_id(),
+                Envelope::Ack(registration.resolution(outcome)),
+            )
+            .await
+            .expect("the outcome reaches the sender");
+    }
+
+    /// Takes what this run was sent, up to the first outcome that decides a row, which it returns.
+    pub(in crate::runtime) async fn next_answer(&mut self) -> RemoteAckOutcome {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let received = timeout(HANG_GUARD, self.received.recv())
+                .await
+                .expect("the run receives the answer")
+                .expect("the transport keeps its application queue");
+            if let Envelope::Ack(resolution) = received.envelope
+                && !resolution.outcome.is_progress()
+            {
+                return resolution.outcome;
+            }
+        }
     }
 
     pub(in crate::runtime) async fn stop(self) {

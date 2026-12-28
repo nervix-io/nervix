@@ -76,8 +76,8 @@ Paced time is also important for expiration:
 - materialized-state cleanup follows the same logical-time rule
 - deduplication expiry, reorder and correlation retention, window completion, and guest-requested
   WASM timeouts are logical deadlines on the same clock
-- branch activity is the domain time at which a branch's last input was accepted, so an idle relay
-  owner or processor never spends part of a branch's TTL waiting for that input
+- a branch's TTL counts from the domain time at which the last record it accepted was finished, so a
+  record that waits, for a destination, a match or a missing state, spends none of it
 
 The maintenance scan that releases expired branches and the snapshot wakeups that persist
 branch-local state run on the physical clock, and so does the WASM executor's own safety timeout.

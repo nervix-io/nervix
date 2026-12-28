@@ -177,6 +177,14 @@ impl ScheduledNodeTask {
         *self.course.borrow()
     }
 
+    /// Whether every branch the unit continues is back, so that the rows it held count on this node.
+    pub(super) fn has_its_branches_back(&self) -> bool {
+        match *self.restore.borrow() {
+            UnitRestore::Pending => false,
+            UnitRestore::Finished => true,
+        }
+    }
+
     pub(super) async fn abort_and_join(&mut self) {
         self.task.abort();
         (&mut self.task).join_after_shutdown("scheduled node").await;

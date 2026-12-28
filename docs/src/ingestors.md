@@ -2239,10 +2239,13 @@ which is persisted through the control-plane Raft/Fjall path. Executing ingestor
 committed partition assignment.
 
 A commit or start-point reset waits for its replica acknowledgements for as long as they take, and
-the ingestor reads on once they are there. A slow replica costs time, never a failed commit. When the
-ingestor's node and a replica lose each other before the replica could acknowledge a position, it
-acknowledges once they can reach each other again. Large native checkpoints use bounded
-disk staging and transfer chunks, so checkpoint length is independent of the Bulk memory ceiling.
+the ingestor reads on once they are there. A slow replica costs time, never a failed commit. When
+the ingestor's node and a replica lose each other before the replica could acknowledge a position,
+it acknowledges once they can reach each other again. When the cluster took the ingestor from its
+node meanwhile, that node reports the commit as failed once it is back and stops its copy of the
+ingestor, and the node that runs the ingestor next reads the record again if its positions do not
+cover it. Large native checkpoints use bounded disk staging and transfer chunks, so checkpoint
+length is independent of the Bulk memory ceiling.
 
 Offset recovery details:
 

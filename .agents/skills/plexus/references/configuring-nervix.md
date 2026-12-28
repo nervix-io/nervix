@@ -63,6 +63,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
+| Domain `PROMETHEUS ENDPOINT` scraping, `PROMETHEUS EXPOSITION EMITTER` (`COUNTER`, `GAUGE`, `HISTOGRAM BUCKETS`), `MAX SERIES`, unquoted `VALUES { value = ... }`, `LABELS`, failover counter resets and `DESCRIBE EMITTER` `exposition_series` | `Metrics And Observability` → `Domain Prometheus Endpoints`, `Emitters` → `Prometheus`, then `Connector Capabilities` → `PROMETHEUS EXPOSITION` |
 | Partition declarations, execution units, ingestor and emitter instances, hop classes and repartitioning | `Partitioned Branches` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
 | Hash maps and lookup expressions | `Lookups` |
@@ -906,7 +907,8 @@ Choose checks relevant to the configured graph:
   including batch-size resolution for tuning collection and flush boundaries. Read `Metrics And
   Observability` for the current histogram buckets. The endpoint also reports
   `nervix_branches` per domain, parametrizer, and physical node, plus
-  `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`.
+  `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`, and
+  `nervix_window_dropped_rows_total` for the rows that went with a removed branch's window.
 - A server error, negative acknowledgement or log names a branch as `branch <fingerprint>`
   or `unparametrized`, never by key values. Match the fingerprint to the one
   `SHOW WASM PROCESSOR <processor> STATE` and `DESCRIBE BACKUP` print, and read key values from a

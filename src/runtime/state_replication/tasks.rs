@@ -1563,14 +1563,22 @@ impl Runtime {
             entry.value().store(Some(StdArc::new(assignment)));
             changed = true;
         }
-        let retired = self
+        let unowned = self
             .inner
             .checkpoint_lineages
             .iter()
             .filter(|entry| !lineages.contains_key(entry.key()))
             .map(|entry| entry.key().clone())
             .collect::<Vec<_>>();
-        for unit in retired {
+        for unit in unowned {
+            // The run a schedule took the unit from can still go on here, whether or not the unit
+            // has a next owner yet, so it keeps its histories. Only a dropped unit is forgotten.
+            if revision_plan.leaves_unplaced(&unit) {
+                if let Some(mut histories) = self.inner.checkpoint_lineages.get_mut(&unit) {
+                    histories.follow_no_owner();
+                }
+                continue;
+            }
             self.inner.checkpoint_lineages.remove(&unit);
         }
         for (unit, lineage) in lineages {
@@ -1792,10 +1800,7 @@ impl Runtime {
             DomainNodeRef::node_in(domain.clone(), node.kind(), node.identifier.clone()),
             unit,
         );
-        let checkpoint_lineage = match self.inner.checkpoint_lineages.get(&key) {
-            Some(histories) => histories.of(UnitHistory::CommittedOwner).current(),
-            None => CheckpointLineage::new(0),
-        };
+        let checkpoint_lineage = self.owner_lineage_of_unit(&key);
         let named_anew = self.publish_unit_state_assignment(
             key.clone(),
             ScheduledStateAssignment {
@@ -1982,14 +1987,17 @@ impl Runtime {
         history: UnitHistory,
         fallback: CheckpointLineage,
     ) -> CheckpointLineageHandle {
-        match self.inner.checkpoint_lineages.get(node) {
-            Some(histories) => histories.of(history).clone(),
-            None => fallback.into(),
+        if let Some(histories) = self.inner.checkpoint_lineages.get(node)
+            && let Some(lineage) = histories.of(history)
+        {
+            return lineage.clone();
         }
+        fallback.into()
     }
 
-    /// The history this node's own run of `unit` is in, whoever owns the unit by now. A unit that
-    /// has no committed owner is in none, and is run by this process alone.
+    /// The history this node's own run of `unit` is in, whoever owns the unit by now, also when no
+    /// node does. A unit that no schedule named an owner of is in none, and is run by this process
+    /// alone.
     pub(in crate::runtime) fn run_lineage_of_unit(
         &self,
         unit: &DomainNodeUnitRef,
@@ -2014,7 +2022,9 @@ impl Runtime {
         lineage: CheckpointLineage,
     ) -> bool {
         match self.inner.checkpoint_lineages.get(unit) {
-            Some(histories) => histories.of(UnitHistory::LocalRun).current() == lineage,
+            Some(histories) => histories
+                .of(UnitHistory::LocalRun)
+                .is_some_and(|handle| handle.current() == lineage),
             None => true,
         }
     }
@@ -2028,6 +2038,16 @@ impl Runtime {
             CheckpointLineage::new(0),
         )
         .current()
+    }
+
+    /// Whether the schedule this node read last took `unit` from this node, whose own run of it goes
+    /// on until it stops. Another node owns the unit then, or none does. A unit the schedule dropped
+    /// is not one of them: this node keeps no histories of it.
+    pub(in crate::runtime) fn run_lost_unit(&self, unit: &DomainNodeUnitRef) -> bool {
+        match self.inner.checkpoint_lineages.get(unit) {
+            Some(histories) => histories.run_lost_unit(),
+            None => false,
+        }
     }
 
     /// The placement of runtime state of `state` for `branch_key` in `unit`, in the identity the

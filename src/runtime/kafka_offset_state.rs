@@ -39,7 +39,7 @@ use super::{
 };
 
 mod unit_originator;
-pub(super) use unit_originator::{CommittedUnitOffset, UnitOffsetOriginator};
+pub(super) use unit_originator::UnitOffsetOriginator;
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct KafkaOffsetEntrySnapshot {
@@ -643,6 +643,13 @@ impl KafkaOffsetStateRead {
     fn quorum_holds(&self, progress: &ReplicaProgress, lsm: u64) -> bool {
         let roles = self.state.assignment.roles();
         progress.holding(&roles.replica_nodes, lsm) >= roles.required_replica_acks
+    }
+
+    /// Whether enough assigned replicas have reported by now that they hold revision `lsm`.
+    fn has_replica_quorum(&self, lsm: u64) -> bool {
+        self.state
+            .replication
+            .with_progress(|progress| self.quorum_holds(progress, lsm))
     }
 
     /// Wait until enough assigned replicas report holding revision `lsm`.
@@ -2633,6 +2640,89 @@ mod tests {
                     "a snapshot carried the revision of a commit without its offset"
                 );
             });
+        }
+    }
+
+    /// What a schedule puts in the place of the one replica a commit waits for. Either already
+    /// meets the commit.
+    #[derive(Debug, Clone, Copy)]
+    enum Replacement {
+        /// No replica, so no commit needs a confirmation any more.
+        Nobody,
+        /// Another replica, which reported before that it holds the position.
+        ReplicaHoldingThePosition,
+    }
+
+    /// Whether the schedule keeps the unit that waits, or binds the offsets for another one.
+    #[derive(Debug, Clone, Copy)]
+    enum WaitingUnit {
+        Kept,
+        Replaced,
+    }
+
+    /// A commit waits for a replica that never confirms it while a new schedule replaces that
+    /// replica. No report of a replica follows, so the binding itself has to wake the commit.
+    #[nervix_primitives::test]
+    async fn a_waiting_commit_goes_on_once_a_new_binding_of_its_offsets_meets_it() {
+        let owner =
+            ClusterNodeName::parse("node-1").assured("the test node name satisfies the grammar");
+        let silent =
+            ClusterNodeName::parse("node-2").assured("the test node name satisfies the grammar");
+        let holding =
+            ClusterNodeName::parse("node-3").assured("the test node name satisfies the grammar");
+        for replacement in [Replacement::Nobody, Replacement::ReplicaHoldingThePosition] {
+            for waiting_unit in [WaitingUnit::Kept, WaitingUnit::Replaced] {
+                let case = format!("{replacement:?}, {waiting_unit:?}");
+                let owned = Arc::new(
+                    ReplicatedKafkaOffsetState::new(offset_placement(), None)
+                        .assured("a position nobody committed yet is valid"),
+                );
+                let originator = ReplicatedKafkaOffsetState::bind(
+                    &owned,
+                    StateReplicationRoles::new(Some(owner.clone()), vec![silent.clone()], 1),
+                    Some(&owner),
+                    2,
+                )
+                .originator
+                .assured("the owner commits positions");
+                let committed = originator
+                    .apply_committed_offset(&DomainOffsetPosition {
+                        topic: "events".to_string(),
+                        partition: 0,
+                        offset: 9,
+                    })
+                    .assured("the owner's assignment is current");
+                owned.replication().record(&holding, committed);
+                let read = originator.read().clone();
+                let unit = UnitOffsetOriginator::new(originator);
+                let mut waiting = std::pin::pin!(read.wait_for_replica_quorum(committed));
+                assert!(
+                    futures_util::poll!(waiting.as_mut()).is_pending(),
+                    "the replica the commit waits for confirmed nothing: {case}"
+                );
+
+                let roles = match replacement {
+                    Replacement::Nobody => StateReplicationRoles::owned_by(Some(owner.clone())),
+                    Replacement::ReplicaHoldingThePosition => {
+                        StateReplicationRoles::new(Some(owner.clone()), vec![holding.clone()], 1)
+                    }
+                };
+                let _bound = match waiting_unit {
+                    WaitingUnit::Kept => ReplicatedKafkaOffsetState::bind_running(
+                        &owned,
+                        roles,
+                        Some(&owner),
+                        2,
+                        &unit,
+                    ),
+                    WaitingUnit::Replaced => {
+                        ReplicatedKafkaOffsetState::bind(&owned, roles, Some(&owner), 2)
+                    }
+                };
+                nervix_primitives::time::timeout(std::time::Duration::from_secs(2), waiting)
+                    .await
+                    .assured(&format!("the binding wakes the commit it meets: {case}"));
+            }
         }
     }
 

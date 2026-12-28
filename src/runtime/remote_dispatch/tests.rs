@@ -980,7 +980,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
     let previous = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let gate = services.fanout.dispatch_gate();
     let mut lease = RelayDispatchGateLease::engage(
         gate,
@@ -1038,7 +1038,7 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let mut lease = RelayDispatchGateLease::engage_producers(
         services.fanout.dispatch_gate(),
         Instant::now() + Duration::from_secs(1),
@@ -1077,7 +1077,7 @@ async fn a_stopping_owner_hands_on_a_batch_a_swap_holds_back() {
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let mut lease = RelayDispatchGateLease::engage(
         services.fanout.dispatch_gate(),
         Instant::now() + Duration::from_secs(1),
@@ -1137,7 +1137,7 @@ async fn an_owner_batch_pauses_while_a_consumer_is_unplaced_and_delivers_once_pl
 
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_services = services.clone();
     let owner = nervix_primitives::task::spawn(async move {
@@ -1212,7 +1212,7 @@ async fn a_stopping_owner_refuses_a_batch_paused_for_an_unplaced_consumer() {
 
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let (stop, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_services = services.clone();
     let owner = nervix_primitives::task::spawn(async move {
@@ -1255,7 +1255,7 @@ async fn a_domain_stop_yields_a_paused_unplaced_batch_to_hold_without_acking() {
 
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let (domain_stop_tx, mut domain_stop_rx) =
         watch::channel(crate::runtime::domain_clock::DomainStopping::Nowhere);
@@ -1311,7 +1311,7 @@ async fn dropping_an_unplaced_consumer_or_relay_releases_the_paused_batch() {
 
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_services = services.clone();
     let orders_first = orders.clone();
@@ -1344,7 +1344,7 @@ async fn dropping_an_unplaced_consumer_or_relay_releases_the_paused_batch() {
     services.replace_unplaced_runtime_consumers(unplaced);
     let (acks2, completion2) = AckSet::root();
     let mut batch2 = quiesce_test_batch();
-    batch2.acks = vec![acks2];
+    batch2.acks = vec![acks2].into();
     let owner_services2 = services.clone();
     let owner2 = nervix_primitives::task::spawn(async move {
         owner_services2
@@ -1399,7 +1399,7 @@ async fn an_unplaced_partition_pauses_only_its_unit_and_counts_as_held_for_stop(
     // Partition 0 delivers immediately even while partition 1 is unplaced.
     let (ack0, completion0) = AckSet::root();
     let mut batch0 = quiesce_test_batch();
-    batch0.acks = vec![ack0];
+    batch0.acks = vec![ack0].into();
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     timeout(
         Duration::from_secs(1),
@@ -1427,7 +1427,7 @@ async fn an_unplaced_partition_pauses_only_its_unit_and_counts_as_held_for_stop(
     services.begin_owner_admission(p1).accept();
     let (ack1, completion1) = AckSet::root();
     let mut batch1 = quiesce_test_batch();
-    batch1.acks = vec![ack1];
+    batch1.acks = vec![ack1].into();
     let owner_services = services.clone();
     let owner1 = nervix_primitives::task::spawn(async move {
         let _completion = owner_services.begin_owner_batch_completion(p1);

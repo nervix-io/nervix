@@ -1331,6 +1331,14 @@ deals with the new owner from then on. [The holds of a schedule
 swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap) names the rows this covers and who
 refuses them. Rows the node confirmed before that are lost with its state, as after a crash.
 
+A Kafka ingestor with `OFFSET BY DOMAIN` can still wait for its state replicas at that point. While
+its node was cut off from the others, the ingestor read a record, delivered it and asked them to
+confirm the position after it. They follow the new owner by now and confirm nothing more to this
+node, so the stop ends the wait. The ingestor reports the position as not committed, unless its
+replicas already hold it, reads nothing again and ends, and the node applies the schedule. The new
+owner reads that record again when its own copy of the positions does not cover it. An ingestor for
+which the schedule has no node left ends in the same way, and waits for a node that may take it.
+
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the
 fingerprint of the unit's target ownership, and applying staged checkpoints accepts only that exact
@@ -1608,9 +1616,10 @@ while its commit is unanswered, as a forced exit ends it, can leave the commit's
 `OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas, with no deadline of its own;
 it commits no consumer-group offset on Kafka. A `STOP` waits for such a commit as well. When a
 replica loses the ingestor's node before it could acknowledge the position, it acknowledges once the
-two can reach each other again, and the commit and the `STOP` go on. Neither mode's commit
-confirmation waits for native client destruction, which runs
-separately under the executor's connector semaphore.
+two can reach each other again, and the commit and the `STOP` go on. Only an ingestor that the
+schedule took from its node meanwhile gives its commit up, [as that node stops
+it](#when-the-former-owner-is-gone). Neither mode's commit confirmation waits for native client
+destruction, which runs separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned
@@ -2407,6 +2416,8 @@ whether the restore waits for capacity, for what it reads, or for good:
 
 - Its relays keep their records and apply backpressure upstream. Each restored branch resumes
   the lifetime and retained state recorded in its checkpoint before it handles any input.
+- The parametrizer partition of a reorderer's unit removes no branch by its [`TTL`](relay.md#ttl),
+  because the rows the unit has yet to bring back keep their branches alive.
 - A lifecycle checkpoint or WASM guest-state reset request is refused promptly while the input
   stays queued. A state inspection answers `not_ready`.
 - A handover captures how many batches are already queued on each input. When there are waiting

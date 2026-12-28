@@ -2827,7 +2827,10 @@ async fn wait_for_retry(
 ) -> bool {
     // The rows already taken in do not wait for the transport, and a drain waits for them.
     flush_for_lifecycle(host).await;
+    // The stop goes first. The transport presents again what the loop could not settle, and a
+    // stopping loop would only read that to put it down again.
     nervix_primitives::select! {
+        biased;
         changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
         _ = host.wait_for_quiesce_change() => true,
         _ = sleep(delay) => true,

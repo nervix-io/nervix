@@ -75,7 +75,7 @@ struct HeldBranch {
 }
 
 fn held_branch() -> HeldBranch {
-    let (input, mut input_rx) = mpsc::channel::<Box<BranchTaskInput>>(4);
+    let (input, mut input_rx) = mpsc::channel::<Box<ProcessorBranchInput>>(4);
     let (commands, mut command_rx) = mpsc::channel(1);
     let (took_tx, took) = mpsc::channel(4);
     let (stopping, told_to_stop) = oneshot::channel();
@@ -105,10 +105,7 @@ fn held_branch() -> HeldBranch {
                     let Some(input) = input else {
                         return;
                     };
-                    let BranchTaskInput {
-                        input: ProcessorBranchInput { batch, work, .. },
-                        ..
-                    } = *input;
+                    let ProcessorBranchInput { batch, work, .. } = *input;
                     drop(work);
                     took_tx
                         .send(batch)
@@ -450,9 +447,7 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         matches!(held, HeldInput::Replacing(_)),
         "no step is changing the branch yet"
     );
-    let input = held
-        .park(&context, &template, &mut instances, &mut steps)
-        .input;
+    let input = held.park(&context, &template, &mut instances, &mut steps);
     assert!(
         steps.branch_step_runs(),
         "the unit stops the branch beside its other work"
@@ -477,9 +472,7 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         matches!(held, HeldInput::Changing(_)),
         "the step is changing the branch"
     );
-    let input = held
-        .park(&context, &template, &mut instances, &mut steps)
-        .input;
+    let input = held.park(&context, &template, &mut instances, &mut steps);
 
     may_end.send(()).assured("the branch waits to end");
     let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
@@ -1240,6 +1233,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
         ("resumed", 1, before),
         ("replaced", 1, before),
         ("unlocated", 1, before),
+        ("draining", 2, epoch),
     ] {
         drop(instances.insert_restored(
             Some(inherited_tenant_key(name, 1, origin)),
@@ -1270,7 +1264,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
         ],
     );
     let mut moves = holder.moves_of(&mut instances);
-    for name in ["renewed", "resumed", "replaced"] {
+    for name in ["renewed", "resumed", "replaced", "draining"] {
         let located = moves.progress(
             &holder.context,
             &holder.template,
@@ -1290,36 +1284,38 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
 
     // The list the node stored last can still name the branch that was taken over. So a forget that
     // leaves the key waits for the next one, like any other.
-    let renewed = Some(key("renewed"));
-    let assert_kept =
-        |moves: &mut ProcessorPartitionMoves, instances: &mut ProcessorBranches, why: &str| {
-            let (request, answer) = holder.forget(&renewed);
-            let Ok(stored) = holder.answer_at_once(
-                instances,
-                &mut UnitSteps::new(),
-                Some(moves),
-                request,
-                answer,
-            ) else {
-                panic!("a unit in the claimant's epoch takes the forget");
-            };
-            let slot = instances.get(&renewed).assured("the key stays in the unit");
-            assert!(slot.live().is_some(), "{why}");
-            let mut stored = std::pin::pin!(stored.reached());
-            assert_eq!(
-                stored.as_mut().now_or_never(),
-                None,
-                "a crash could still bring back the branch that was taken over"
-            );
-            let ProcessorRuntimeContext {
-                runtime_handle,
-                domain,
-                ..
-            } = &holder.context;
-            let revision = instances.version();
-            moves.observe_stored_lifecycle(runtime_handle, domain, revision, instances);
-            assert_eq!(stored.now_or_never(), Some(true));
+    let assert_kept = |moves: &mut ProcessorPartitionMoves,
+                       instances: &mut ProcessorBranches,
+                       name: &str,
+                       why: &str| {
+        let kept = Some(key(name));
+        let (request, answer) = holder.forget(&kept);
+        let Ok(stored) = holder.answer_at_once(
+            instances,
+            &mut UnitSteps::new(),
+            Some(moves),
+            request,
+            answer,
+        ) else {
+            panic!("a unit in the claimant's epoch takes the forget");
         };
+        let slot = instances.get(&kept).assured("the key stays in the unit");
+        assert!(slot.live().is_some(), "{why}");
+        let mut stored = std::pin::pin!(stored.reached());
+        assert_eq!(
+            stored.as_mut().now_or_never(),
+            None,
+            "a crash could still bring back the branch that was taken over"
+        );
+        let ProcessorRuntimeContext {
+            runtime_handle,
+            domain,
+            ..
+        } = &holder.context;
+        let revision = instances.version();
+        moves.observe_stored_lifecycle(runtime_handle, domain, revision, instances);
+        assert_eq!(stored.now_or_never(), Some(true));
+    };
 
     // The partition moved to another owner, and its table has yet to reach this node. Until then
     // nothing says whose branch runs here.
@@ -1327,6 +1323,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
     assert_kept(
         &mut moves,
         &mut instances,
+        "renewed",
         "a branch stays while the node does not know the table",
     );
 
@@ -1337,13 +1334,27 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             (key("resumed"), 1),
             (key("replaced"), begun_anew),
             (inherited_tenant_key("unlocated", 1, before), 1),
+            (key("draining"), 2),
         ],
     );
-    partition.publish(2, [(key("resumed"), 1, BranchDecisionKind::Drain)]);
+    partition.publish(
+        2,
+        [
+            (key("resumed"), 1, BranchDecisionKind::Release),
+            (key("draining"), 2, BranchDecisionKind::Drain),
+        ],
+    );
     assert_kept(
         &mut moves,
         &mut instances,
+        "renewed",
         "the partition names the branch that runs here, which began since the claim",
+    );
+    assert_kept(
+        &mut moves,
+        &mut instances,
+        "draining",
+        "the partition has the branch that runs here until everything in motion is through",
     );
     for (name, why) in [
         ("resumed", "its partition gave this very branch away"),
@@ -1466,7 +1477,7 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
             (inherited_tenant_key("unplaced", 1, before), 1),
         ],
     );
-    partition.publish(2, [(key("given_away"), 1, BranchDecisionKind::Drain)]);
+    partition.publish(2, [(key("given_away"), 1, BranchDecisionKind::Release)]);
 
     let mut moves = holder.moves_of(&mut instances);
     let kept = Some(key("kept"));

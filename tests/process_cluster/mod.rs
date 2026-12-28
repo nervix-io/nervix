@@ -178,12 +178,48 @@ async fn given_sized_server_process_cluster_is_started(
 ) {
     let interval =
         parse_duration_text(&interval).expect("the state snapshot interval is a valid duration");
-    world
-        .start_process_cluster(
-            node_count,
-            &[ServerProcessOption::StateSnapshotInterval(interval)],
-        )
-        .await;
+    start_sized_process_cluster(
+        world,
+        node_count,
+        &[ServerProcessOption::StateSnapshotInterval(interval)],
+    )
+    .await;
+}
+
+/// The same for processes that also look for branches whose `TTL` has passed at the given cadence,
+/// again after every restart.
+#[given(
+    expr = "a {int} node nervix-server process cluster is started with state snapshot interval \
+            {string} and branch expiration scan interval {string}"
+)]
+async fn given_sized_server_process_cluster_with_expiration_scan_is_started(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+    snapshot_interval: String,
+    scan_interval: String,
+) {
+    let snapshot_interval = parse_duration_text(&snapshot_interval)
+        .expect("the state snapshot interval is a valid duration");
+    start_sized_process_cluster(
+        world,
+        node_count,
+        &[
+            ServerProcessOption::StateSnapshotInterval(snapshot_interval),
+            ServerProcessOption::Written {
+                option: "--runtime-branch-expiration-scan".to_string(),
+                value: scan_interval,
+            },
+        ],
+    )
+    .await;
+}
+
+async fn start_sized_process_cluster(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+    options: &[ServerProcessOption],
+) {
+    world.start_process_cluster(node_count, options).await;
 }
 
 #[when(
