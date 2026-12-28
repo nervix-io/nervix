@@ -122,7 +122,6 @@ impl GrownRelay {
         let domain = domain("default");
         let runtime = Runtime::default();
         let owner = SilentOwner::beside(&runtime).await;
-        owner.take_activity();
         let scheduled = schedule(&domain, &first_epoch(inherited(4)), []);
         runtime.sync_domains(&BTreeMap::from([(
             domain.clone(),
@@ -171,9 +170,7 @@ impl GrownRelay {
             .inner
             .parametrizer_partitions
             .get(&DomainNodeUnitRef::new(parametrizer, TAKEN))
-            .assured("the fixture's schedule installs every partition of its parametrizer")
-            .value()
-            .clone();
+            .assured("the fixture's schedule installs every partition of its parametrizer");
         TestBranchPartition { service }.replace(1, [(Self::tenant(epoch), lifetime)]);
     }
 

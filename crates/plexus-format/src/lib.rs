@@ -461,4 +461,25 @@ mod tests {
             "the reparse failure stays beneath the defect: {error:?}"
         );
     }
+
+    #[test]
+    fn formats_cluster_user_inspection_statements_canonically() {
+        let input = "\
+show users;
+show users limit 5 after Sam format json;
+show current user;
+describe user Sam format json;
+show create user SAM;
+";
+        let expected = "\
+SHOW USERS FORMAT TEXT;
+SHOW USERS LIMIT 5 AFTER sam FORMAT JSON;
+SHOW CURRENT USER FORMAT TEXT;
+DESCRIBE USER sam FORMAT JSON;
+SHOW CREATE USER sam FORMAT TEXT;
+";
+        let formatted = format_source(input).expect("user inspection statements format cleanly");
+        assert_eq!(formatted, expected);
+        assert!(is_formatted(&formatted).expect("formatted output is idempotent"));
+    }
 }

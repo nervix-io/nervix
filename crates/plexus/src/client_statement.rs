@@ -150,7 +150,14 @@ impl ClientStatement {
         self.inspects_transaction()
             || matches!(
                 self,
-                Self::Server(Statement::ShowTransactions(_) | Statement::ShowLabels(_))
+                Self::Server(
+                    Statement::ShowTransactions(_)
+                        | Statement::ShowLabels(_)
+                        | Statement::ShowUsers(_)
+                        | Statement::ShowCurrentUser(_)
+                        | Statement::DescribeUser(_)
+                        | Statement::ShowCreateUser(_)
+                )
             )
     }
 
@@ -303,6 +310,7 @@ impl CompletionExpectation {
             "ref:session_subscription" => Self::Semantic(SemanticReference::SessionSubscription),
             "ref:runtime_node" => Self::Semantic(SemanticReference::RuntimeNode),
             "ref:domain" => Self::Semantic(SemanticReference::Domain),
+            "ref:user" => Self::Semantic(SemanticReference::User),
             "ref:schema_field" => {
                 return match schema {
                     Some(SchemaFieldContext::Schema(name)) => {

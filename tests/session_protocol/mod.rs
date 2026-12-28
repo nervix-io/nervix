@@ -1191,6 +1191,28 @@ async fn then_active_session_subscription_ends(
     assert_eq!(ended.reason, expected, "{ended:?}");
 }
 
+#[then(
+    expr = "within {string} the active session is told that subscription {string} dropped {int} \
+            row(s)"
+)]
+async fn then_active_session_is_told_of_dropped_rows(
+    world: &mut ScenarioWorld,
+    duration: String,
+    subscription: String,
+    rows: u64,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let subscription = expand_placeholders(world, &subscription);
+    let reported = active_session(world)
+        .read_dropped_rows(&subscription, rows, duration)
+        .await
+        .unwrap_or_else(|error| panic!("failed while waiting for a loss report: {error}"));
+    assert_eq!(
+        reported, rows,
+        "the active session was told of another number of dropped rows of '{subscription}'"
+    );
+}
+
 #[then(expr = "no row the active session received contains {string}")]
 async fn then_no_received_row_contains(world: &mut ScenarioWorld, fragment: String) {
     let fragment = expand_placeholders(world, &fragment);

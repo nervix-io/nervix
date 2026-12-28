@@ -346,6 +346,7 @@ mod store_encodings;
 mod stored_models;
 mod subscription_restoration;
 mod unit_stops;
+mod user_directory;
 mod waiting_operations;
 mod wasm_guest_memory;
 mod wasm_state_inspection;

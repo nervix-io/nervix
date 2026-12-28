@@ -1,8 +1,25 @@
+//! Cluster user account creation, password protection, and read-only inspection grammars.
+//!
+//! Layer: language.
+//! - **Owns.** `CREATE USER`, `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`, and
+//!   `SHOW CREATE USER` statement grammars, completion head detection, and user password redaction.
+//! - **Depends on.** Shared tokens, user-name parsers, inspection format parsers and vocabulary
+//!   models.
+//! - **Must not know.** Password hashing, consensus state, sessions or runtime execution.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(language, reason = "owns cluster user statement grammars")
+)]
+
 mod secret;
 
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
-use nervix_models::{CreateStatement, CreateUser, EntityLabels};
+use nervix_models::{
+    CreateStatement, CreateUser, DescribeUser, EntityLabels, InspectionFormat, ShowCreateUser,
+    ShowCurrentUser, ShowUsers, UserDirectoryPageRequest,
+};
 pub use secret::{
     CompletionRedaction, REDACTED_USER_PASSWORD_MARKER, RedactedSource, SecretSourceProtection,
     classify_user_password_source, contains_user_password, redact_user_passwords,
@@ -11,10 +28,11 @@ pub use secret::{
 
 use crate::{
     labels::finish_creation,
-    lexer::{Identifier, Token},
+    lexer::{Identifier, Token, Word},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, if_not_exists_clause, into_parse_error, kw,
-        lex_input, string_lit, user_name,
+        LexedInput, ParseError, ParseFromSourceError, if_not_exists_clause, inspection_format,
+        into_parse_error, kw, kw_phrase2, kw_phrase3, lex_input, nonzero_u64_value, string_lit,
+        tok, user_name, user_ref,
     },
 };
 
@@ -37,6 +55,111 @@ pub fn create_user_parser<'src>()
                 };
                 CreateStatement::new(user, if_not_exists)
             }),
+    )
+}
+
+fn optional_format<'src>()
+-> impl Parser<'src, &'src [Token], InspectionFormat, extra::Err<ParseError<'src>>> + Clone {
+    kw(Identifier::Format)
+        .ignore_then(inspection_format())
+        .or_not()
+        .map(Option::unwrap_or_default)
+}
+
+pub fn show_users_parser<'src>()
+-> impl Parser<'src, &'src [Token], ShowUsers, extra::Err<ParseError<'src>>> + Clone {
+    let page = kw(Identifier::Limit)
+        .ignore_then(nonzero_u64_value("user_limit", "LIMIT must be positive"))
+        .then(kw(Identifier::After).ignore_then(user_ref()).or_not())
+        .map(|(limit, after)| UserDirectoryPageRequest { limit, after });
+    kw_phrase2(Identifier::Show, Identifier::Users)
+        .ignore_then(page.or_not())
+        .then(optional_format())
+        .then_ignore(tok(Token::Semicolon).or_not())
+        .map(|(page, format)| ShowUsers { page, format })
+}
+
+pub fn show_current_user_parser<'src>()
+-> impl Parser<'src, &'src [Token], ShowCurrentUser, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase3(Identifier::Show, Identifier::Current, Identifier::User)
+        .ignore_then(optional_format())
+        .then_ignore(tok(Token::Semicolon).or_not())
+        .map(|format| ShowCurrentUser { format })
+}
+
+pub fn describe_user_parser<'src>()
+-> impl Parser<'src, &'src [Token], DescribeUser, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase2(Identifier::Describe, Identifier::User)
+        .ignore_then(user_ref())
+        .then(optional_format())
+        .then_ignore(tok(Token::Semicolon).or_not())
+        .map(|(name, format)| DescribeUser { name, format })
+}
+
+pub fn show_create_user_parser<'src>()
+-> impl Parser<'src, &'src [Token], ShowCreateUser, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase3(Identifier::Show, Identifier::Create, Identifier::User)
+        .ignore_then(user_ref())
+        .then(optional_format())
+        .then_ignore(tok(Token::Semicolon).or_not())
+        .map(|(name, format)| ShowCreateUser { name, format })
+}
+
+/// Whether `tokens` begin a cluster-user read statement that accepts optional trailing clauses
+/// (`LIMIT`/`AFTER`/`FORMAT`), so the completion probe exposes those clauses from the composed
+/// grammar.
+pub(crate) fn has_inspection_head(tokens: &[Token]) -> bool {
+    matches!(
+        tokens,
+        [
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Show,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Users,
+                ..
+            }),
+            ..
+        ] | [
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Show,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Current,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Identifier::User,
+                ..
+            }),
+            ..
+        ] | [
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Describe,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Identifier::User,
+                ..
+            }),
+            ..
+        ] | [
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Show,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Create,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Identifier::User,
+                ..
+            }),
+            ..
+        ]
     )
 }
 
@@ -67,10 +190,13 @@ pub fn parse_create_user(
 
 #[cfg(test)]
 mod tests {
-    use nervix_models::Statement;
+    use nervix_models::{InspectionFormat, SemanticReference, Statement};
 
     use super::{REDACTED_USER_PASSWORD_MARKER, parse_create_user};
-    use crate::statement::{parse_statement, suggest_statement};
+    use crate::{
+        client_statement::{CompletionExpectation, suggest_client_expectations},
+        statement::{parse_statement, suggest_statement},
+    };
 
     #[test]
     fn parses_create_user_with_password() {
@@ -115,6 +241,120 @@ mod tests {
         assert!(
             suggest_statement("CREATE USER app WITH ", "CREATE USER app WITH ".len())
                 .contains(&"PASSWORD".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_user_inspection_statements_with_default_and_explicit_formats() {
+        let show_users = parse_statement("SHOW USERS;").expect("SHOW USERS parses");
+        let Statement::ShowUsers(show) = show_users else {
+            panic!("expected ShowUsers");
+        };
+        assert_eq!(show.page, None);
+        assert_eq!(show.format, InspectionFormat::Text);
+
+        let paged = parse_statement("SHOW USERS LIMIT 25 AFTER Sam FORMAT JSON;")
+            .expect("paged SHOW USERS parses");
+        let Statement::ShowUsers(show) = paged else {
+            panic!("expected ShowUsers");
+        };
+        let page = show.page.expect("page clause");
+        assert_eq!(page.limit.get(), 25);
+        assert_eq!(page.after.expect("after name").as_str(), "sam");
+        assert_eq!(show.format, InspectionFormat::Json);
+
+        let current =
+            parse_statement("SHOW CURRENT USER FORMAT JSON;").expect("SHOW CURRENT USER parses");
+        let Statement::ShowCurrentUser(show) = current else {
+            panic!("expected ShowCurrentUser");
+        };
+        assert_eq!(show.format, InspectionFormat::Json);
+
+        let described = parse_statement("DESCRIBE USER Sam;").expect("DESCRIBE USER parses");
+        let Statement::DescribeUser(describe) = described else {
+            panic!("expected DescribeUser");
+        };
+        assert_eq!(describe.name.as_str(), "sam");
+        assert_eq!(describe.format, InspectionFormat::Text);
+
+        let show_create =
+            parse_statement("SHOW CREATE USER SAM FORMAT JSON;").expect("SHOW CREATE USER parses");
+        let Statement::ShowCreateUser(show) = show_create else {
+            panic!("expected ShowCreateUser");
+        };
+        assert_eq!(show.name.as_str(), "sam");
+        assert_eq!(show.format, InspectionFormat::Json);
+    }
+
+    #[test]
+    fn rejects_invalid_user_inspection_forms() {
+        for invalid in [
+            "SHOW USERS LIMIT 0;",
+            "SHOW USERS AFTER sam;",
+            "SHOW USERS LIMIT -1;",
+            "SHOW USERS FORMAT YAML;",
+            "SHOW CURRENT USER sam;",
+            "DESCRIBE USER;",
+            "DESCRIBE USER sam LIMIT 1;",
+            "SHOW CREATE USER;",
+            "SHOW CREATE USER sam WITH PASSWORD <redacted>;",
+            "CREATE USER sam WITH PASSWORD <redacted>;",
+        ] {
+            assert!(
+                parse_statement(invalid).is_err(),
+                "{invalid} must be rejected by the composed grammar"
+            );
+        }
+    }
+
+    #[test]
+    fn user_inspection_completion_derives_phrases_clauses_and_user_references() {
+        let after_show = suggest_statement("SHOW ", "SHOW ".len());
+        assert!(after_show.contains(&"USERS".to_string()), "{after_show:?}");
+        assert!(
+            after_show.contains(&"CURRENT".to_string()),
+            "{after_show:?}"
+        );
+
+        let after_show_users = suggest_statement("SHOW USERS ", "SHOW USERS ".len());
+        assert!(
+            after_show_users.contains(&"LIMIT".to_string()),
+            "{after_show_users:?}"
+        );
+        assert!(
+            after_show_users.contains(&"FORMAT".to_string()),
+            "{after_show_users:?}"
+        );
+
+        let after_limit = suggest_statement("SHOW USERS LIMIT 5 ", "SHOW USERS LIMIT 5 ".len());
+        assert!(
+            after_limit.contains(&"AFTER".to_string()),
+            "{after_limit:?}"
+        );
+        assert!(
+            after_limit.contains(&"FORMAT".to_string()),
+            "{after_limit:?}"
+        );
+
+        for input in [
+            "DESCRIBE USER ",
+            "SHOW CREATE USER ",
+            "SHOW USERS LIMIT 5 AFTER ",
+            "SHOW LABELS ON USER ",
+            "SET LABELS ON USER ",
+        ] {
+            let expectations = suggest_client_expectations(input, input.len());
+            assert!(
+                expectations.contains(&CompletionExpectation::Semantic(SemanticReference::User)),
+                "{input} should expect SemanticReference::User, got {expectations:?}"
+            );
+        }
+
+        let after_create_user = suggest_client_expectations("CREATE USER ", "CREATE USER ".len());
+        assert!(
+            !after_create_user.contains(&CompletionExpectation::Semantic(SemanticReference::User)),
+            "CREATE USER introduces a new name rather than an existing reference: \
+             {after_create_user:?}"
         );
     }
 

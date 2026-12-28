@@ -305,6 +305,7 @@ impl TwoNodes {
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
+            branch: None,
             key: key.clone(),
             batch_ipc: encoded.batch_ipc,
             metadata: RecordMetadataColumns::from_nanos(ingested.clone(), ingested.clone())

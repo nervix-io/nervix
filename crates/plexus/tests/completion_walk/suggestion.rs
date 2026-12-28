@@ -125,6 +125,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("request_header_name", "'x-nx-header'"),
     ("client_secret_key", "'secret.nx_key'"),
     ("upgrade_header_name", "'x-nx-header'"),
+    ("user_limit", "10"),
     ("word", "nx_word"),
 ];
 

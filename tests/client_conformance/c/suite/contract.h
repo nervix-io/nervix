@@ -34,6 +34,7 @@ SUITE_RELEASE(nx_suggestions, nx_suggestions_free)
 SUITE_RELEASE(nx_inspection, nx_inspection_free)
 SUITE_RELEASE(nx_entity_labels, nx_entity_labels_free)
 SUITE_RELEASE(nx_node_inspection, nx_node_inspection_free)
+SUITE_RELEASE(nx_user_inspection, nx_user_inspection_free)
 SUITE_RELEASE(nx_cluster_status, nx_cluster_status_free)
 SUITE_RELEASE(nx_drop_report, nx_drop_report_free)
 SUITE_RELEASE(nx_stop_report, nx_stop_report_free)
@@ -1417,6 +1418,130 @@ static void test_node_preview_retains_committed_facts(void) {
     nx_outcome *other = suite_completed(session, "DESCRIBE LICENSE;");
     suite_kind(nx_outcome_node_inspection(other, &nodes), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(nodes == NULL);
+}
+
+static void test_user_inspection_lists_and_describes_accounts_without_password(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    const char *user = "c_inspected_user";
+    char sql[256];
+    snprintf(sql, sizeof sql,
+             "CREATE IF NOT EXISTS USER %s WITH PASSWORD 'host-secret-password' LABELS { 'team' = 'Operations', 'empty' = '' };",
+             user);
+    suite_completed(session, sql);
+    // ANCHOR: user_inspection
+    nx_outcome *paged_outcome = suite_completed(session, "SHOW USERS LIMIT 1;");
+    nx_user_inspection *paged = NULL;
+    suite_check(nx_outcome_user_inspection(paged_outcome, &paged));
+    HOLD(nx_user_inspection, paged);
+    suite_drop(paged_outcome);
+    nx_user_inspection_kind kind = nx_user_inspection_kind_of(paged);
+    REQUIRE(kind == NX_USER_INSPECTION_DIRECTORY);
+    const uint8_t *next_after = NULL;
+    size_t next_after_len = 0;
+    REQUIRE(nx_user_inspection_next_after(paged, &next_after, &next_after_len));
+    REQUIRE(next_after_len > 0);
+    suite_drop(paged);
+
+    nx_outcome *dir_outcome = suite_completed(session, "SHOW USERS;");
+    nx_user_inspection *directory = NULL;
+    suite_check(nx_outcome_user_inspection(dir_outcome, &directory));
+    HOLD(nx_user_inspection, directory);
+    suite_drop(dir_outcome);
+    REQUIRE(nx_user_inspection_kind_of(directory) == NX_USER_INSPECTION_DIRECTORY);
+    uint64_t revision = 0;
+    REQUIRE(nx_user_inspection_revision(directory, &revision));
+    bool found = false;
+    size_t count = nx_user_inspection_user_count(directory);
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *entry_name = NULL;
+        size_t entry_len = 0;
+        nx_user_access_status entry_status = NX_USER_ACCESS_ENABLED;
+        suite_check(nx_user_inspection_user_at(directory, i, &entry_name, &entry_len, &entry_status));
+        if (suite_equal(entry_name, entry_len, user)) {
+            REQUIRE(entry_status == NX_USER_ACCESS_ENABLED);
+            found = true;
+        }
+    }
+    REQUIRE(found);
+    const uint8_t *json = NULL;
+    size_t json_len = 0;
+    nx_user_inspection_json(directory, &json, &json_len);
+    REQUIRE(!suite_contains(json, json_len, "host-secret-password"));
+    suite_drop(directory);
+
+    nx_outcome *cur_outcome = suite_completed(session, "SHOW CURRENT USER;");
+    nx_user_inspection *current = NULL;
+    suite_check(nx_outcome_user_inspection(cur_outcome, &current));
+    HOLD(nx_user_inspection, current);
+    suite_drop(cur_outcome);
+    REQUIRE(nx_user_inspection_kind_of(current) == NX_USER_INSPECTION_CURRENT_USER);
+    const uint8_t *login = NULL, *target = NULL;
+    size_t login_len = 0, target_len = 0;
+    REQUIRE(nx_user_inspection_current_user(current, &login, &login_len));
+    REQUIRE(suite_equal(login, login_len, "default"));
+    REQUIRE(!nx_user_inspection_name(current, &target, &target_len));
+    suite_drop(current);
+
+    snprintf(sql, sizeof sql, "DESCRIBE USER %s;", user);
+    nx_outcome *desc_outcome = suite_completed(session, sql);
+    nx_user_inspection *described = NULL;
+    suite_check(nx_outcome_user_inspection(desc_outcome, &described));
+    HOLD(nx_user_inspection, described);
+    suite_drop(desc_outcome);
+    REQUIRE(nx_user_inspection_kind_of(described) == NX_USER_INSPECTION_DESCRIPTION);
+    REQUIRE(nx_user_inspection_name(described, &target, &target_len));
+    REQUIRE(suite_equal(target, target_len, user));
+    REQUIRE(!nx_user_inspection_current_user(described, &login, &login_len));
+    nx_user_access_status desc_status = NX_USER_ACCESS_ENABLED;
+    REQUIRE(nx_user_inspection_status(described, &desc_status));
+    REQUIRE(desc_status == NX_USER_ACCESS_ENABLED);
+    uint64_t p_rev = 0, p_cnt = 0, p_key = 0, p_val = 0, p_bytes = 0;
+    REQUIRE(nx_user_inspection_policy(described, &p_rev, &p_cnt, &p_key, &p_val, &p_bytes));
+    REQUIRE(p_rev > 0 && p_cnt == 64);
+    REQUIRE(nx_user_inspection_label_count(described) == 2);
+    const uint8_t *lkey = NULL, *lval = NULL;
+    size_t lkey_len = 0, lval_len = 0;
+    suite_check(nx_user_inspection_label_at(described, 0, &lkey, &lkey_len, &lval, &lval_len));
+    REQUIRE(suite_equal(lkey, lkey_len, "empty") && lval_len == 0);
+    suite_drop(described);
+
+    snprintf(sql, sizeof sql, "SHOW CREATE USER %s;", user);
+    nx_outcome *create_outcome = suite_completed(session, sql);
+    nx_user_inspection *created = NULL;
+    suite_check(nx_outcome_user_inspection(create_outcome, &created));
+    HOLD(nx_user_inspection, created);
+    suite_drop(create_outcome);
+    REQUIRE(nx_user_inspection_kind_of(created) == NX_USER_INSPECTION_CREATE_DECLARATION);
+    const uint8_t *decl = NULL;
+    size_t decl_len = 0;
+    REQUIRE(nx_user_inspection_declaration(created, &decl, &decl_len));
+    REQUIRE(suite_contains(decl, decl_len, "WITH PASSWORD <redacted>"));
+    REQUIRE(!suite_contains(decl, decl_len, "host-secret-password"));
+    suite_drop(created);
+
+    snprintf(sql, sizeof sql, "DESCRIBE USER missing_%s;", user);
+    nx_outcome *miss_outcome = suite_execute(session, sql);
+    REQUIRE(nx_outcome_disposition(miss_outcome) == NX_DISPOSITION_FAILED);
+    nx_user_inspection *missing = NULL;
+    suite_check(nx_outcome_user_inspection(miss_outcome, &missing));
+    HOLD(nx_user_inspection, missing);
+    suite_drop(miss_outcome);
+    REQUIRE(nx_user_inspection_kind_of(missing) == NX_USER_INSPECTION_REFUSED);
+    nx_user_inspection_refusal refusal = NX_USER_INSPECTION_REFUSAL_INVALID_LIMIT;
+    REQUIRE(nx_user_inspection_refusal_of(missing, &refusal));
+    REQUIRE(refusal == NX_USER_INSPECTION_REFUSAL_USER_NOT_FOUND);
+    REQUIRE(refusal != NX_USER_INSPECTION_REFUSAL_REPLY_TOO_LARGE);
+    const uint8_t *detail = NULL;
+    size_t detail_len = 0;
+    REQUIRE(nx_user_inspection_refusal_detail(missing, &detail, &detail_len));
+    REQUIRE(detail_len > 0);
+    suite_drop(missing);
+    // ANCHOR_END: user_inspection
+
+    nx_user_inspection *absent = NULL;
+    nx_outcome *license = suite_completed(session, "DESCRIBE LICENSE;");
+    suite_kind(nx_outcome_user_inspection(license, &absent), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(absent == NULL);
 }
 
 static void test_cluster_status_names_the_node_and_the_graphs_it_loaded(void) {
@@ -3210,6 +3335,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_completion_pages_have_utf8_byte_ranges", test_completion_pages_have_utf8_byte_ranges}, \
     {"cluster", "test_entity_labels_retain_exact_values_and_revision_views", test_entity_labels_retain_exact_values_and_revision_views}, \
     {"cluster", "test_node_preview_retains_committed_facts", test_node_preview_retains_committed_facts}, \
+    {"cluster", "test_user_inspection_lists_and_describes_accounts_without_password", test_user_inspection_lists_and_describes_accounts_without_password}, \
     {"cluster", "test_cluster_status_names_the_node_and_the_graphs_it_loaded", test_cluster_status_names_the_node_and_the_graphs_it_loaded}, \
     {"cluster", "test_state_memory_is_the_state_line_of_the_node_that_holds_it", test_state_memory_is_the_state_line_of_the_node_that_holds_it}, \
     {"cluster", "test_drop_report_says_what_the_dropped_entity_discarded", test_drop_report_says_what_the_dropped_entity_discarded}, \

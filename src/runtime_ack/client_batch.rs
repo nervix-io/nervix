@@ -9,8 +9,7 @@ use nervix_primitives::sync::atomic::AtomicBool;
 
 use super::{
     ACK_SHARES_FIT_IN_MEMORY, AckHandle, AckHandoffRemoval, AckHandoffState, AckHandoffTracking,
-    AckOutcome, AckRootTracker, AckSet, AckSetStorage, AckShareResolution, Arc, AtomicUsize,
-    Ordering,
+    AckOutcome, AckRootTracker, AckSet, AckShareResolution, Arc, AtomicUsize, Ordering,
 };
 
 /// The state shared by the dispatched rows and the owner that answers the producer.
@@ -91,9 +90,7 @@ impl ClientBatchAcks {
     pub(crate) fn row_sets(&self) -> Vec<AckSet> {
         let batch = match &self.0 {
             BatchAcks::One(root) => {
-                return vec![AckSet {
-                    storage: AckSetStorage::Root(root.clone()),
-                }];
+                return vec![AckSet::of_handle(root.clone())];
             }
             BatchAcks::Many(batch) => batch,
         };
@@ -101,11 +98,11 @@ impl ClientBatchAcks {
             .rows
             .iter()
             .enumerate()
-            .map(|(row, _)| AckSet {
-                storage: AckSetStorage::ClientRow(ClientRowAck {
+            .map(|(row, _)| {
+                AckSet::of_client_row(ClientRowAck {
                     batch: batch.clone(),
                     row: u32::try_from(row).assured("the row index fits the admitted row count"),
-                }),
+                })
             })
             .collect()
     }
@@ -125,7 +122,7 @@ impl ClientBatchAcks {
     /// Reads the final result once the shared root reports every row has resolved.
     pub(crate) fn completed(&self) -> ClientSubmissionOutcome {
         match &self.0 {
-            BatchAcks::One(root) if root.0.pending.load(Ordering::Acquire) == 0 => {
+            BatchAcks::One(root) if root.root.pending.load(Ordering::Acquire) == 0 => {
                 ClientSubmissionOutcome::Completed
             }
             BatchAcks::Many(batch) if !batch.rejected.load(Ordering::Acquire) => {
@@ -140,7 +137,7 @@ impl ClientBatchAcks {
     pub(crate) fn snapshot(&self, unresolved: UnresolvedClientRow) -> ClientSubmissionOutcome {
         match &self.0 {
             BatchAcks::One(root) => ClientSubmissionOutcome::from_row_results(std::iter::once(
-                Self::row_result(root.0.pending.load(Ordering::Acquire), unresolved),
+                Self::row_result(root.root.pending.load(Ordering::Acquire), unresolved),
             )),
             BatchAcks::Many(batch) => {
                 ClientSubmissionOutcome::from_row_results(batch.rows.iter().map(|state| {
@@ -198,7 +195,7 @@ impl ClientRowAck {
     }
 
     pub(super) fn domain(&self) -> Option<&AckRootTracker> {
-        self.batch.root.0.counts.domain()
+        self.batch.root.root.counts.domain()
     }
 
     pub(super) fn attach(&self, shares: usize) -> Self {
