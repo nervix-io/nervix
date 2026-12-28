@@ -33,6 +33,7 @@
 use std::collections::VecDeque;
 
 use error_stack::{Report, ResultExt as _};
+use futures_util::StreamExt as _;
 use meticulous::ResultExt as _;
 use nervix_branches::ClaimOrigin;
 use nervix_execution::MemoryClass;
@@ -761,6 +762,55 @@ impl MaterializedPartitionMoves {
         });
     }
 
+    /// Resumes unrelated saved removals without letting one holder delay another. Only the
+    /// declared claim capacity is in flight, even when the catalog names many rows.
+    fn spawn_independent_forgets(
+        &self,
+        runtime: &Runtime,
+        pages: Vec<ForgetPage>,
+        taken: TakenOver,
+    ) {
+        let runtime = runtime.clone();
+        let claims = pages
+            .into_iter()
+            .map(|page| (self.subject(page.holder), page))
+            .collect::<Vec<_>>();
+        let commands = self.commands.clone();
+        let ended = self.releases.clone();
+        let capacity = self.claims_bound;
+        nervix_primitives::task::spawn(async move {
+            futures_util::stream::iter(claims)
+                .for_each_concurrent(capacity, |(subject, page)| {
+                    let runtime = runtime.clone();
+                    let commands = commands.clone();
+                    let ended = ended.clone();
+                    let taken = taken.clone();
+                    async move {
+                        nervix_primitives::task::consume_budget().await;
+                        let Some(result) = runtime
+                            .forget_claimed_keys(
+                                &subject,
+                                &page,
+                                &taken,
+                                ForgetAwaitedBy::Transition,
+                                &ended,
+                            )
+                            .await
+                        else {
+                            return;
+                        };
+                        commands
+                            .send(RelayStateCommand::PartitionClaim(
+                                RowClaimProgress::Forgotten { page, result },
+                            ))
+                            .await
+                            .means_shutdown("materialized relay unit awaiting a row forget");
+                    }
+                })
+                .await;
+        });
+    }
+
     /// Keeps `progress`, which brings a claimed row, until the unit that `freeze` watches is no
     /// longer frozen, and then reports it to the unit again.
     ///
@@ -1170,7 +1220,7 @@ impl MaterializedPartitionMoves {
                     let revision = state.current_lsm();
                     originator.request_offer(revision);
                     let taken = TakenOver::within(state.placement().clone(), revision);
-                    self.spawn_forgets(runtime, pages, taken, ForgetAwaitedBy::Transition, None);
+                    self.spawn_independent_forgets(runtime, pages, taken);
                 }
                 if self.claims_catalog {
                     self.queued.extend(catalog.into_keys());
