@@ -23,6 +23,7 @@ use std::{
 };
 
 use error_stack::{Report, ResultExt as _};
+use fingerprints::{HandoffFingerprints, ownership_fingerprints};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
@@ -61,6 +62,7 @@ use super::{
         ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, HoldSettlement,
     },
     owed_request::{self, CommittedMember, Owed},
+    prepared_takeovers::TakeoverRound,
     session_service::SessionServiceImpl,
     transaction::TransactionStepImpactRecorder,
 };
@@ -71,103 +73,6 @@ use crate::{
     },
     runtime::{OwnershipHandoffError, OwnershipHandoffResult, Runtime},
 };
-
-fn ownership_fingerprints(
-    scheduled: &ScheduledDomain,
-) -> OwnershipHandoffResult<OwnershipFingerprints<'_>> {
-    OwnershipFingerprints::of(scheduled)
-        .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))
-}
-
-/// What the preparation of one unit is fenced by: the unit's ownership before its move commits and
-/// after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UnitHandoffFingerprints {
-    base: [u8; 32],
-    target: [u8; 32],
-}
-
-/// What the preparation of every unit a handoff moves or reads is fenced by.
-#[derive(Debug, Clone)]
-struct HandoffFingerprints {
-    units: BTreeMap<NodeUnitRef, UnitHandoffFingerprints>,
-}
-
-/// Which predecessor fingerprint a handoff preparation validates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BaseFingerprintScope {
-    PlannedHandoff,
-    ForcedRecovery,
-}
-
-impl HandoffFingerprints {
-    fn of(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-    ) -> OwnershipHandoffResult<Self> {
-        Self::collect(
-            current,
-            planned,
-            moves,
-            BaseFingerprintScope::PlannedHandoff,
-        )
-    }
-
-    fn for_forced_recovery(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-    ) -> OwnershipHandoffResult<Self> {
-        Self::collect(
-            current,
-            planned,
-            moves,
-            BaseFingerprintScope::ForcedRecovery,
-        )
-    }
-
-    fn collect(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-        scope: BaseFingerprintScope,
-    ) -> OwnershipHandoffResult<Self> {
-        let current = ownership_fingerprints(current)?;
-        let planned = ownership_fingerprints(planned)?;
-        let mut units = BTreeMap::new();
-        for moved in moves {
-            let mut read = vec![NodeUnitRef::new(moved.entity.clone(), moved.unit)];
-            match &moved.input {
-                PlannedOwnershipInput::Unit => {}
-                PlannedOwnershipInput::IngestorUnits(layout) => {
-                    for (unit, _) in &layout.sources {
-                        read.push(NodeUnitRef::new(moved.entity.clone(), *unit));
-                    }
-                }
-            }
-            for unit in read {
-                let base = match scope {
-                    BaseFingerprintScope::PlannedHandoff => current.base(&unit),
-                    BaseFingerprintScope::ForcedRecovery => current.forced_recovery_base(&unit),
-                };
-                let fingerprints = UnitHandoffFingerprints {
-                    base,
-                    target: planned.target(&unit),
-                };
-                units.insert(unit, fingerprints);
-            }
-        }
-        Ok(Self { units })
-    }
-
-    fn of_unit(&self, entity: &NodeRef, unit: Unit) -> UnitHandoffFingerprints {
-        *self
-            .units
-            .get(&NodeUnitRef::new(entity.clone(), unit))
-            .verified("a handoff fingerprints every unit its moves name before it prepares any")
-    }
-}
 
 pub(in crate::application) struct PlannedOwnershipHandoff {
     operation_id: String,
@@ -652,6 +557,9 @@ pub(super) struct ForcedRecoveryPreparations<'a> {
     service: &'a SessionServiceImpl,
     tenure: LeaderTenure,
     round: ForcedOwnershipRecoveryRound,
+    /// Lists the units that move for whoever relies on their owners, until this decision is applied
+    /// or given up. A decision that moves none has no list.
+    listed: Option<TakeoverRound<'a>>,
     attempts: Vec<RemotePrepareForcedOwnershipRecoveryRequest>,
     source_attempts: Vec<(ClusterNodeName, RemotePrepareForcedOwnershipRecoveryRequest)>,
     publication_may_be_applied: bool,
@@ -668,11 +576,35 @@ impl<'a> ForcedRecoveryPreparations<'a> {
             service,
             tenure,
             round,
+            listed: None,
             attempts: Vec::new(),
             source_attempts: Vec::new(),
             publication_may_be_applied: false,
             publication_confirmed: false,
         }
+    }
+
+    /// Lists the units of `moves` as being taken over. A destination may choose the copy it goes on
+    /// from as soon as it is asked, so this precedes every request.
+    fn list_units(&mut self, domain: &DomainName, moves: &[PlannedOwnershipMove]) {
+        let mut units = BTreeSet::new();
+        for moved in moves {
+            units.insert(NodeUnitRef::new(moved.entity.clone(), moved.unit));
+            match &moved.input {
+                PlannedOwnershipInput::Unit => {}
+                PlannedOwnershipInput::IngestorUnits(layout) => {
+                    for (source, _) in &layout.sources {
+                        units.insert(NodeUnitRef::new(moved.entity.clone(), *source));
+                    }
+                }
+            }
+        }
+        if units.is_empty() {
+            return;
+        }
+        let takeovers = &self.service.inner.prepared_takeovers;
+        let round = self.round.coordination.clone();
+        self.listed = Some(takeovers.begin(round, domain.clone(), units));
     }
 
     pub(super) fn begin_publication(&mut self) {
@@ -729,6 +661,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         attempts: &mut ForcedRecoveryPreparations<'_>,
     ) -> ForcedRecoveryReadiness {
         let moves = planned_ownership_moves(Some(current), Some(target));
+        attempts.list_units(current.domain(), &moves);
         let fingerprints = match HandoffFingerprints::for_forced_recovery(current, target, &moves) {
             Ok(fingerprints) => fingerprints,
             Err(reason) => {
@@ -2982,6 +2915,7 @@ impl SessionServiceImpl {
 }
 
 mod activation;
+mod fingerprints;
 mod preparation;
 mod preparation_discard;
 

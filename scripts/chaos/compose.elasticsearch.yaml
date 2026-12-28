@@ -1,0 +1,42 @@
+# Opt in when a packaged-image run needs the local Elasticsearch fixture.
+x-elasticsearch-labels: &elasticsearch-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+  io.nervix.chaos.role: elasticsearch-fixture
+
+services:
+  elasticsearch:
+    image: ${CHAOS_ELASTICSEARCH_IMAGE:?load the Elasticsearch image pin first}
+    profiles: [elasticsearch]
+    mem_limit: 1073741824
+    environment:
+      discovery.type: single-node
+      xpack.license.self_generated.type: basic
+      xpack.security.enabled: "true"
+      xpack.security.autoconfiguration.enabled: "false"
+      xpack.security.http.ssl.enabled: "true"
+      xpack.security.http.ssl.certificate: /usr/share/elasticsearch/config/certs/node.pem
+      xpack.security.http.ssl.key: /usr/share/elasticsearch/config/certs/node-key.pem
+      xpack.security.http.ssl.certificate_authorities: /usr/share/elasticsearch/config/certs/ca.pem
+      xpack.security.transport.ssl.enabled: "false"
+      xpack.ml.enabled: "false"
+      ingest.geoip.downloader.enabled: "false"
+      ELASTIC_PASSWORD: ${CHAOS_ELASTICSEARCH_PASSWORD:?prepare the Elasticsearch fixture first}
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    labels: *elasticsearch-labels
+    ports:
+      - target: 9200
+        published: "0"
+        host_ip: 127.0.0.1
+    volumes:
+      - ${CHAOS_ELASTICSEARCH_TLS_DIR:?issue the Elasticsearch fixture certificate first}/ca.pem:/usr/share/elasticsearch/config/certs/ca.pem:ro
+      - ${CHAOS_ELASTICSEARCH_TLS_DIR:?issue the Elasticsearch fixture certificate first}/node.pem:/usr/share/elasticsearch/config/certs/node.pem:ro
+      - ${CHAOS_ELASTICSEARCH_TLS_DIR:?issue the Elasticsearch fixture certificate first}/node-key.pem:/usr/share/elasticsearch/config/certs/node-key.pem:ro
+    networks:
+      - elasticsearch-private
+      - chaos
+
+networks:
+  elasticsearch-private:
+    internal: true
+    labels: *elasticsearch-labels
+  chaos: {}

@@ -36,7 +36,9 @@ The planner and executor partition that ordered sequence the same way:
 and change none of its configuration, so queuing one is refused when it is queued, naming the
 statement, and the transaction keeps what it already holds. They run on their own, after
 `COMMIT`, and a transaction plans every step against the domain's committed lifecycle state:
-running, paused or stopped as the domain record says when the step is planned.
+running, paused or stopped as the domain record says when the step is planned. A
+[`SYNC`](./domains-and-time.md#saving-a-domain-on-request), which changes nothing, is refused the
+same way.
 
 A model run's configuration and schedule are published in one authoritative step. Its *base-to-final*
 diff determines the effective impact: an intermediate change can be cancelled, a drop followed by

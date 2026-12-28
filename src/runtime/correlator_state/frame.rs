@@ -149,7 +149,6 @@ impl SavedSide {
             records: rows.len(),
             rows: MaterializedGeneration::new(
                 revision,
-                0,
                 records.incarnation,
                 StdArc::clone(records.layout.rows(side)),
                 rows,
@@ -358,7 +357,7 @@ impl SavedCopy {
         staging: &SnapshotStaging,
     ) -> Result<StagedPieces, Report<CorrelatorSnapshotError>> {
         let unencoded = CorrelatorSnapshotError::Encode { part: side.part };
-        let mut container = SealedContainerPieces::new(staging, self.revision, 0, self.incarnation);
+        let mut container = SealedContainerPieces::new(staging, self.revision, self.incarnation);
         container
             .append_generation(executor, &side.rows)
             .await
