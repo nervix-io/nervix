@@ -1473,8 +1473,8 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             reply(
                 20,
                 ReplyBody::SubmissionRowsPart(Box::new(crate::SubmissionRowsPart {
-                    row_count: std::num::NonZeroU32::new(5).unwrap(),
-                    total_results: std::num::NonZeroU32::new(3).unwrap(),
+                    row_count: std::num::NonZeroU32::new(7).unwrap(),
+                    total_results: std::num::NonZeroU32::new(5).unwrap(),
                     offset: 0,
                     incomplete: vec![
                         ClientRowOutcome {
@@ -1488,6 +1488,18 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                         ClientRowOutcome {
                             row: 4,
                             result: ClientRowResult::Interrupted,
+                        },
+                        ClientRowOutcome {
+                            row: 5,
+                            result: ClientRowResult::Throttled {
+                                retry_after: nervix_models::DurationValue::from_nanoseconds(
+                                    250_000_000,
+                                ),
+                            },
+                        },
+                        ClientRowOutcome {
+                            row: 6,
+                            result: ClientRowResult::NotTaken,
                         },
                     ],
                 })),
@@ -2491,18 +2503,33 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                         part.row_count, part.total_results, part.offset
                     ));
                     for row in &part.incomplete {
-                        let (cause, message) = match &row.result {
+                        let (cause, message, retry_after) = match &row.result {
                             ClientRowResult::Failed {
                                 failure: ClientProcessingFailure::AckTimedOut,
                                 message,
-                            } => ("ack_timed_out", message.as_str()),
+                            } => ("ack_timed_out", message.as_str(), None),
                             ClientRowResult::Failed {
                                 failure: ClientProcessingFailure::Rejected,
                                 message,
-                            } => ("rejected", message.as_str()),
-                            ClientRowResult::Interrupted => ("interrupted", ""),
+                            } => ("rejected", message.as_str(), None),
+                            ClientRowResult::Interrupted => ("interrupted", "", None),
+                            ClientRowResult::Throttled { retry_after } => {
+                                ("throttled", "", Some(retry_after.nanoseconds()))
+                            }
+                            ClientRowResult::NotTaken => ("not_taken", "", None),
                         };
-                        lines.push(format!("ROW {} {cause} message={}", row.row, text(message)));
+                        match retry_after {
+                            Some(nanos) => lines.push(format!(
+                                "ROW {} {cause} retry_after_nanos={nanos} message={}",
+                                row.row,
+                                text(message)
+                            )),
+                            None => lines.push(format!(
+                                "ROW {} {cause} message={}",
+                                row.row,
+                                text(message)
+                            )),
+                        }
                     }
                 }
                 ReplyBody::CloseIngestor(outcome) => {

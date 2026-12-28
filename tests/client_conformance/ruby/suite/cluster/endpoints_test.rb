@@ -350,5 +350,81 @@ module RubySuite
       delivery&.ack(cancel: RubySuite.deadline) if worker&.alive?
       worker&.join(WAIT)
     end
+
+    def build_pair(schema, first, second)
+      builder = NX::BatchBuilder.new(schema, 2)
+      builder.fixed(0, 0, [first, second].pack('L2'))
+      builder.varlen(1, 0, [0, 4, 8], 'acmeacme')
+      builder.fixed(2, 0, [-9_223_372_036_854_775_808, 1].pack('q2'))
+      builder.fixed(3, 0, [0x8000000000000000, 1].pack('Q2'))
+      builder.fixed(4, 0, [1, 0].pack('C2'))
+      builder.states(5, [false, false])
+      builder.varlen(5, 0, [0, 0, 0], ''.b)
+      builder.states(6, [true, false])
+      builder.varlen(6, 0, [0, 2, 2], "\x00\xff".b)
+      builder.fixed(7, 0, [-1, 1].pack('q2'))
+      builder.offsets(8, 0, [0, 2, 2])
+      builder.varlen(8, 1, [0, 1, 3], 'aé')
+      builder.fixed(9, 1, [-32_768, 32_767, -1, 0].pack('s*'))
+      builder.varlen(10, 0, [0, 6, 12], 'secretsecret')
+      builder.finish
+    end
+
+    def test_rate_limit_skip_pause_and_not_taken
+      skip_name = unique('rl_skip')
+      completed("CREATE CLIENT PRODUCER INGESTOR #{skip_name} FROM SCHEMA suite_row " \
+                'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+                'RATE LIMIT 1 PER 1h BURST 1 SKIP ON QUIESCE SUSPEND TIMESTAMP NOW ' \
+                'TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant ' \
+                'FLUSH IMMEDIATE;')
+      skip_prod = producer(session, skip_name)
+      skip_sub = skip_prod.submit(build_pair(skip_prod.schema, 171, 172), cancel: RubySuite.deadline)
+      skip_out = skip_prod.rejoin(skip_sub, cancel: RubySuite.deadline)
+      assert_equal NX::SubmissionResult::ROW_OUTCOMES, skip_out.result
+      assert_equal 2, skip_out.row_count
+      assert_equal 1, skip_out.incomplete.length
+      throttled = skip_out.incomplete.fetch(0)
+      assert_instance_of NX::SubmissionRow, throttled
+      assert_equal 1, throttled.row
+      assert_equal NX::SubmissionRowResult::THROTTLED, throttled.result
+      assert_empty throttled.message
+      assert_operator throttled.retry_after_nanos, :>, 0
+
+      pause_name = unique('rl_pause')
+      completed("CREATE CLIENT PRODUCER INGESTOR #{pause_name} FROM SCHEMA suite_row " \
+                'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+                'RATE LIMIT 1 PER 200ms BURST 1 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW ' \
+                'TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant ' \
+                'FLUSH IMMEDIATE;')
+      pause_prod = producer(session, pause_name)
+      pause_sub = pause_prod.submit(build_pair(pause_prod.schema, 181, 182), cancel: RubySuite.deadline)
+      pause_out = pause_prod.rejoin(pause_sub, cancel: RubySuite.deadline)
+      assert_equal NX::SubmissionResult::COMPLETED, pause_out.result
+
+      held_name = unique('rl_held')
+      completed("CREATE CLIENT PRODUCER INGESTOR #{held_name} FROM SCHEMA suite_row " \
+                'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+                'RATE LIMIT 1 PER 1h BURST 1 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW ' \
+                'TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant ' \
+                'FLUSH IMMEDIATE;')
+      held_prod = producer(session, held_name)
+      held_sub = held_prod.submit(build_pair(held_prod.schema, 191, 192), cancel: RubySuite.deadline)
+      RubySuite.wait_until('the rate-limit pause never suspended admission') do
+        held_prod.admission == NX::Admission::SUSPENDED
+      end
+      completed("ALTER CLIENT PRODUCER INGESTOR #{held_name} SET FROM SCHEMA suite_row " \
+                'MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+                'RATE LIMIT 1 PER 1h BURST 1 PAUSE ON QUIESCE SUSPEND;')
+      held_out = held_prod.rejoin(held_sub, cancel: RubySuite.deadline)
+      assert_equal NX::SubmissionResult::ROW_OUTCOMES, held_out.result
+      assert_equal 2, held_out.row_count
+      assert_equal 1, held_out.incomplete.length
+      not_taken = held_out.incomplete.fetch(0)
+      assert_instance_of NX::SubmissionRow, not_taken
+      assert_equal 1, not_taken.row
+      assert_equal NX::SubmissionRowResult::NOT_TAKEN, not_taken.result
+      assert_empty not_taken.message
+      assert_nil not_taken.retry_after_nanos
+    end
   end
 end

@@ -619,9 +619,12 @@ A program that writes canonical Arrow IPC itself submits the bytes; the server c
 
 Every outcome has a `result`. `NOT_ADMITTED` gives its refusal and the defect of an invalid batch.
 `ROW_OUTCOMES` gives the `row_count` and `incomplete` rows, each with a zero-based index, typed
-result and message. Rows absent from the list completed. `OUTCOME_UNKNOWN` gives the uncertainty
-for the whole batch. Reading a batch-wide cause the class does not carry raises
-`TypeMismatchError` (N-4).
+result (`ACK_TIMED_OUT`, `REJECTED`, `INTERRUPTED`, `THROTTLED`, or `NOT_TAKEN`), message, and
+optional `retry_after_nanos` (populated for `THROTTLED`). Under `RATE LIMIT … PAUSE`, the producer
+keeps `NOT_TAKEN` rows and resends them ahead of later batches once admission opens, exposing
+`NOT_TAKEN` if the producer ends before they can be admitted. Rows absent from the list completed.
+`OUTCOME_UNKNOWN` gives the uncertainty for the whole batch. Reading a batch-wide cause the class
+does not carry raises `TypeMismatchError` (N-4).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:outcome_classes}}
