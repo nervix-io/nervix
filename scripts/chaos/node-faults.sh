@@ -197,14 +197,17 @@ node_fault_kill_restart() {
 # shutdown: a node that ended any other way is a finding, and the run goes on to show what that
 # cost. When REPLACEMENTS_LIVE says every other node was a live replacement, the stopped node must
 # also have moved every unit to another node through the leader; a unit it did not move stays saved
-# on it and stops until it restarts, a cluster disruption, so it is a finding too. The status the
-# process ended with is left in node_fault_stop_exit_code.
+# on it and stops until it restarts, a cluster disruption, so it is a finding too. A caller that
+# judges itself how the node's moves ended passes ended as EVIDENCE: the node must then have gone
+# through its whole shutdown, but may report that its moves were disrupted. The status the process
+# ended with is left in node_fault_stop_exit_code.
 node_fault_stop_inject() {
     local case_dir="$1"
     local host="$2"
     local seconds="$3"
     local before_hook="$4"
     local replacements_live="$5"
+    local evidence="${6:-stopped}"
     failure_category=injection
     local container_id container_name
     container_id="$(owned_service_container "${host}")" || return 1
@@ -230,7 +233,7 @@ node_fault_stop_inject() {
         >"${case_dir}/shutdown.log" 2>&1
     trim_file "${case_dir}/shutdown.log" 2097152
     local stop_status=0
-    "${script_dir}/verify-restart-evidence.sh" stopped "${run_id}" "${project_name}" \
+    "${script_dir}/verify-restart-evidence.sh" "${evidence}" "${run_id}" "${project_name}" \
         "${host}" "${image_id}" "${case_dir}/selected.json" "${case_dir}/stopped.json" \
         "${case_dir}/shutdown.log" 2>"${case_dir}/stop-verdict.txt" || stop_status=$?
     if ((stop_status != 0 && stop_status != 3)); then

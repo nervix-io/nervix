@@ -180,6 +180,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   node records
 - `nervix_placement_waiting_units{domain}`: units of the domain with no live owner their node rules
   admit and no cluster node that satisfies them, as the physical node observes them
+- `nervix_placement_under_replicated_units{domain}`: stateful units of the domain that keep
+  replicated state and currently have fewer assigned replicas than the committed
+  `RUNTIME_STATE_REPLICA_COUNT`, computed from the same source as `SHOW CLUSTER STATUS`
 - `nervix_parametrizer_partition_epoch`: the partition epoch a parametrizer executes in on the
   physical node
 - `nervix_parametrizer_partition_keys_pending`: concrete keys the physical node's units still have
@@ -602,7 +605,8 @@ lifetimes when a broker stops answering.
   reports that allocation independently. The server reports its physical bytes once in
   `nervix_held_memory_bytes`.
 - `nervix_data_limit_bytes`: Data, the limit on `nervix_held_memory_bytes` for every request
-  without an extra.
+  without an extra. What it leaves is one bound of the server's
+  [memory room](#memory-room-of-the-server).
 - `nervix_data_extra_bytes` and `nervix_data_extra_used_bytes`: how far each extra lets its kind of
   work take the total above Data, and how much of that its work holds now, by `extra`
   (`completion`, `transfer`, `emitting`, `quiesce`). A reservation gives back to its extra exactly
@@ -714,6 +718,40 @@ byte count at its capacity, or running jobs at its worker count with waiting job
 while the other classes stay free — that is the isolation the pools exist for. A control answer
 arriving late while bulk work runs shows up as reactor delay and as request seconds rising for the
 `shared` or `liveness` operation, not as a connection failure.
+
+## Memory Room Of The Server
+
+A node reads these figures for each scrape and keeps none of them, so they are as old as the scrape,
+and a bound, a coverage or a run that one scrape named is absent from the next one that does not have
+it. Each scrape shows its own server alone: `physical_node_id` is the scraped node. `memory_class` is
+`host` or `gpu`, and `memory` is the identity the
+[node record](node-settings.md#physical-memory) gives the memory, such as `host` or
+`GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77`.
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the figures and shows
+them in `DESCRIBE CLUSTER` and `SHOW NODES`.
+
+- `nervix_physical_memory_capacity_bytes`: all of one memory, as the node found it when it started.
+  A memory whose size was not reported has no sample.
+- `nervix_physical_memory_room_bytes`: how much more of the server's RAM the node can take, under
+  the tightest bound that is known. `bound` names that bound, `data`, `available_ram` or
+  `control_group`, and `coverage` is `complete`, or `partial` while another bound could not be read.
+  A scrape has one sample, whose labels change with the bound, so aggregate them away to follow a
+  server: `min by (physical_node_id) (nervix_physical_memory_room_bytes)`.
+- `nervix_physical_memory_bound_room_bytes`: what each known bound leaves, by `bound`. For
+  `control_group` it is what the tightest control-group limit leaves, with file cache counted as
+  room. The bound has no sample while no limit is set or while what is left under it is unknown.
+- `nervix_physical_memory_measurement_state`: 1 for the state of each bound, by `bound` and `state`:
+  `measured`, or `unknown` while a figure it needs could not be read. A `control_group` bound that is
+  `measured` and has no room sample means that no limit is set. A GPU's bound is `device`, and its
+  state is `unknown`: nothing on a node reads how much of a GPU's memory is free.
+- `nervix_physical_memory_file_cache_bytes`: the file cache that the group with the tightest limit
+  counts as used and its room counts as free. It has no sample without such a limit, or while the
+  size of the cache could not be read.
+- `nervix_physical_memory_reading_timestamp_seconds`: when the node began to read the figures of this
+  scrape, in Unix seconds, with `incarnation`, the run of the node that read them.
+
+No label carries a control group's path or the reason a figure is missing. `DESCRIBE CLUSTER` and
+`SHOW NODES` give both.
 
 ## Restore Staging Metrics
 
@@ -1290,7 +1328,9 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys owned by parametrizer partitions on that physical node. Entry points, processors and
-  generators do not add another count for the same key.
+  generators do not add another count for the same key. Neither does the partition a key leaves
+  under a new partition count: from the moment it gives the key away, the key counts in its new
+  partition alone.
 - `nervix_entrypoint_branches{domain,target_kind,target,physical_node_id,relay,partition,instance}`
   is a gauge of branches currently retained by each parametrized ingestor or reingestor route on
   that physical node (`partition` and `instance` are empty strings when the execution unit does not

@@ -161,7 +161,9 @@ describe the committed acceptance policy captured with that view. `domain` is `N
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `None` when the outcome has no node inspection. The report outlives the outcome
 and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
-each live node's held memory and committed records.
+committed records with the memories of each server, and how much memory each live node's graphs hold
+and how much room is left, as the node read it when it was asked. [Node
+Inspection](client-session-protocol.md#node-inspection) describes the projection.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
@@ -170,10 +172,14 @@ each live node's held memory and committed records.
 ### Read The Cluster Status
 
 `outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `None`
-otherwise. It describes the `node` that answered. `loaded_revision` is `None` while that node has
-loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
-newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
-`json` is one lossless document of the same facts. The status outlives the outcome.
+otherwise. It describes the `node` that answered and any scheduled stateful units that currently
+have fewer assigned replicas than the cluster asks for. `loaded_revision` is `None` while that node
+has loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs`
+while a newer revision does not build on the node, with its `revision`, the `domain` and the
+`reason`. `under_replicated_units` lists each `UnderReplicatedUnit` in domain, entity and unit
+order, with its `domain`, `entity_kind`, `entity`, `unit_kind`, `unit_index`, `replicas` and
+`requested_replicas`. `json` is one lossless document of the same facts. The status outlives the
+outcome.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:cluster_status}}

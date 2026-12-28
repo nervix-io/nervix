@@ -56,4 +56,75 @@ impl Runtime {
             hold.wait_until_let_go().await;
         }
     }
+
+    /// The `(relay, units)` pairs currently held closed by an active planned-move
+    /// (`OwnershipHandoff`) gate in `domain` whose targets intersect `reassignments`, together
+    /// with the release signals for the matching hold(s).
+    ///
+    /// Matching against `reassignments` guarantees an unrelated swap running while another
+    /// planned move is still draining or frozen never defers batches into the other move's held
+    /// relays.
+    pub(in crate::runtime) fn planned_move_held_relay_units(
+        &self,
+        domain: &DomainName,
+        reassignments: &[NodeUnitRef],
+    ) -> BTreeMap<
+        RelayName,
+        (
+            BTreeSet<Unit>,
+            Vec<crate::runtime::relay_boundary::PlannedHoldRelease>,
+        ),
+    > {
+        let mut held = BTreeMap::<
+            RelayName,
+            (
+                BTreeSet<Unit>,
+                Vec<crate::runtime::relay_boundary::PlannedHoldRelease>,
+            ),
+        >::new();
+        if reassignments.is_empty() {
+            return held;
+        }
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return held;
+        };
+        for entry in self.inner.entity_gate_holds.iter() {
+            let operation = entry.value();
+            let scope = operation.scope();
+            if scope.purpose != EntityGatePurpose::OwnershipHandoff
+                || &scope.domain != domain
+                || !operation.is_held()
+                || operation.has_ended()
+            {
+                continue;
+            }
+            if !reassignments
+                .iter()
+                .any(|member| scope.targets.contains(member))
+            {
+                continue;
+            }
+            let release = operation.release_signal();
+            for relay in scope.relays.iter() {
+                let Some(services) = execution.relay_services.get(relay) else {
+                    continue;
+                };
+                let units = match Self::relay_partition_targets(
+                    Some(&execution.revision),
+                    relay,
+                    &scope.targets,
+                ) {
+                    Some(units) => units,
+                    None => services.partitioning.units().into_iter().collect(),
+                };
+                if units.is_empty() {
+                    continue;
+                }
+                let entry = held.entry(relay.clone()).or_default();
+                entry.0.extend(units);
+                entry.1.push(release.clone());
+            }
+        }
+        held
+    }
 }

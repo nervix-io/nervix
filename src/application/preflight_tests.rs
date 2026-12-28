@@ -30,7 +30,10 @@ use crate::{
         NodeDetection, NodeSettings, ShutdownCoordinator,
         client_link_bounds::{ClientLinkBounds, ClientLinkBoundsError},
     },
-    capacity::{CapacitySettings, NodeMemory},
+    capacity::{
+        CapacitySettings, ControlGroupFiles, HostMemorySource, HostRam, NodeMemory,
+        SuppliedHostMemory,
+    },
     memory_pressure::MemoryPressureSettings,
     resource::{ResourceMaxArchiveBytes, ResourceSettings},
 };
@@ -70,7 +73,7 @@ async fn refusal(
         temp_dir,
         dns: &dns,
         cpu_detection: crate::capacity::CpuDetection::Pending,
-        memory_detection: crate::capacity::MemoryDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     };
@@ -186,7 +189,7 @@ async fn a_quota_beyond_the_database_volume_refuses_the_node_naming_the_setting(
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
-        memory_detection: crate::capacity::MemoryDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }
@@ -240,7 +243,7 @@ async fn the_committed_claim_carries_the_database_volume_the_preflight_measured(
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
-        memory_detection: crate::capacity::MemoryDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }
@@ -277,8 +280,10 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
     let db_path = scratch.path().join("db");
     let detection = supplied_properties();
     let dns = DnsConfiguration::system();
-    let unknown =
-        crate::capacity::MemoryDetection::Resolved(crate::capacity::DetectedMemory { limit: None });
+    let unknown = HostMemorySource::Supplied(SuppliedHostMemory {
+        ram: HostRam::not_reported(),
+        control_groups: ControlGroupFiles::below(scratch.path().join("nothing-served")),
+    });
     let defaults = NodeSettings::default();
     let refusing = Preflight {
         settings: &defaults,
@@ -286,7 +291,7 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
         temp_dir: scratch.path(),
         dns: &dns,
         cpu_detection: crate::capacity::CpuDetection::Pending,
-        memory_detection: unknown,
+        host_memory: &unknown,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     };
@@ -308,19 +313,23 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
             .assured("one GiB is a memory limit"),
         ..NodeSettings::default()
     };
-    Preflight {
+    let checked = Preflight {
         settings: &sized,
         db_path: &db_path,
         temp_dir: scratch.path(),
         dns: &dns,
         cpu_detection: crate::capacity::CpuDetection::Pending,
-        memory_detection: unknown,
+        host_memory: &unknown,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
     .assured("node-memory-limit names the memory the platform does not report");
+    assert_eq!(
+        checked.capabilities.host_memory_bytes, None,
+        "a configured limit says nothing about the RAM of the server"
+    );
     assert_eq!(
         super::known_memory(NodeMemory::Detected(ByteUnit::Gibibyte(2)))
             .assured("a detected memory sizes Data")
@@ -390,13 +399,56 @@ async fn the_startup_total_is_data_the_four_extras_and_the_database_caches() {
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
-        memory_detection: crate::capacity::MemoryDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
     .assured("1020 MiB of graph memory and 3 MiB of caches fit 1 GiB");
+}
+
+/// The claim keeps the RAM of the server beside the limit of the node: a node told to use less
+/// still runs on a server with all of it.
+#[nervix_primitives::test]
+async fn the_committed_claim_carries_the_ram_of_the_server_beside_the_memory_of_the_node() {
+    let scratch = scratch();
+    let settings = NodeSettings {
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(2)), None, None)
+            .assured("two GiB is a memory limit"),
+        ..NodeSettings::default()
+    };
+    let server = HostMemorySource::Supplied(SuppliedHostMemory {
+        ram: HostRam {
+            total_bytes: std::num::NonZeroU64::new(ByteUnit::Gibibyte(64).as_u64()),
+            available_bytes: nervix_models::Measured::Value(ByteUnit::Gibibyte(40).as_u64()),
+        },
+        control_groups: ControlGroupFiles::below(scratch.path().join("nothing-served")),
+    });
+    let detection = supplied_properties();
+    let checked = Preflight {
+        settings: &settings,
+        db_path: &scratch.path().join("db"),
+        temp_dir: scratch.path(),
+        dns: &DnsConfiguration::system(),
+        cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &server,
+        detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
+    }
+    .run(None)
+    .await
+    .assured("a node on a server with 64 GiB of RAM that may use 2 GiB of it starts");
+
+    let bytes = |amount: ByteUnit| std::num::NonZeroU64::new(amount.as_u64());
+    assert_eq!(
+        checked.capabilities.host_memory_bytes,
+        bytes(ByteUnit::Gibibyte(64))
+    );
+    assert_eq!(
+        checked.capabilities.memory_bytes,
+        bytes(ByteUnit::Gibibyte(2))
+    );
 }
 
 /// The refusal Sizing A Node quotes: with every default, a 200 MiB node lets its graphs hold
@@ -431,7 +483,7 @@ async fn the_selected_policy_must_leave_this_node_time_for_its_health_probes() {
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
-        memory_detection: crate::capacity::MemoryDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }
@@ -594,7 +646,7 @@ async fn a_node_whose_relay_bounds_are_the_smallest_that_carry_a_client_link_fra
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
-        memory_detection: crate::capacity::MemoryDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }

@@ -217,6 +217,7 @@ impl TakingOver {
                 key: correlator.branch,
                 last_ingestion: received_at,
                 incarnation: left.incarnation,
+                claimed_in: None,
             });
         }
         let list = encode_branch_lru_snapshot(&listed, None)

@@ -129,9 +129,11 @@ captured with the same read. C++ uses the same handle with its usual RAII owner.
 
 `nx_outcome_node_inspection` retains the typed result of `SHOW NODES` for either presentation
 format. The count and indexed name accessors read the ordered matches. The JSON accessor exposes
-the membership flags, the verdict about a lost node, each live node's held memory and the committed records. The accessors borrow UTF-8 bytes for the lifetime
-of the node inspection handle. Release it with `nx_node_inspection_free`. C++ can own the same
-handle with a typed deleter.
+the membership flags, the verdict about a lost node, the committed records with the memories of each
+server, and how much memory each live node's graphs hold and how much room is left, as the node read
+it when it was asked. [Node Inspection](client-session-protocol.md#node-inspection) describes the
+projection. The accessors borrow UTF-8 bytes for the lifetime of the node inspection handle. Release
+it with `nx_node_inspection_free`. C++ can own the same handle with a typed deleter.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:node_inspection}}
@@ -140,11 +142,16 @@ handle with a typed deleter.
 ### Read The Cluster Status
 
 `nx_outcome_cluster_status` retains an `nx_cluster_status` after `SHOW CLUSTER STATUS`; every other
-outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered.
+outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered and any
+scheduled stateful units that currently have fewer assigned replicas than the cluster asks for.
 `nx_cluster_status_loaded_revision` returns false while that node has loaded no committed graph
 since it started and runs none. `nx_cluster_status_refused_graphs` returns true while a newer
-revision does not build on it, and gives that revision, the domain and the reason. Names and JSON
-borrow the status, which outlives the outcome and is released with `nx_cluster_status_free`.
+revision does not build on it, and gives that revision, the domain and the reason.
+`nx_cluster_status_under_replicated_unit_count` and `nx_cluster_status_under_replicated_unit` read
+each under-replicated unit's domain, entity kind as Plexus names it, entity name, `nx_unit_kind`,
+optional unit index, assigned replica count and requested replica count in canonical order. Names
+and JSON borrow the status, which outlives the outcome and is released with
+`nx_cluster_status_free`.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:cluster_status}}

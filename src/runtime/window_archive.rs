@@ -248,11 +248,13 @@ impl LiveWindowState {
                 _identity: None,
                 branch: entry.key.clone(),
                 row: entry.record.clone(),
+                standing: Default::default(),
             });
             argument_records.push(MaterializedGenerationRecord {
                 _identity: None,
                 branch: None,
                 row: entry.arguments.clone(),
+                standing: Default::default(),
             });
         }
         let (input_schema, argument_schema) = match snapshot.entries.first() {
@@ -482,6 +484,7 @@ impl ArchivedWindow {
                 _identity: None,
                 branch: branch.cloned(),
                 row: record,
+                standing: Default::default(),
             });
         }
         Ok(records)

@@ -1711,8 +1711,9 @@ impl Runtime {
             executor,
         } = target;
         if self.owns_relay_unit(services, unit) {
-            let entered = services.enqueue_owner_batch_as(batch, unit, entry).await;
-            return OwnerDelivery::from(entered);
+            return services
+                .deliver_to_local_owner(domain, relay, batch, unit, entry)
+                .await;
         }
         match entry {
             OwnerEntry::Produced => {

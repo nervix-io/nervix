@@ -426,6 +426,7 @@ impl HeldPortion {
                 records.push(MaterializedGenerationRecord {
                     branch: None,
                     row,
+                    standing: Default::default(),
                     _identity: None,
                 });
             }

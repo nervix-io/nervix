@@ -93,8 +93,8 @@ pub(in crate::runtime) struct SilentOwner {
     pub(in crate::runtime) node: ClusterNodeName,
     /// The transport of the node beside the owner, which hears of the owner's departure.
     local: Transport,
-    /// Kept so that the owner's listener stays up for as long as the test runs.
-    _transport: Transport,
+    /// The owner's own transport, whose listener stays up for as long as the test runs.
+    transport: Transport,
     asked: watch::Receiver<OwnerQuestions>,
     late_answer: watch::Sender<Option<LateAnswer>>,
 }
@@ -122,7 +122,7 @@ impl SilentOwner {
         Self {
             node,
             local,
-            _transport: transport,
+            transport,
             asked,
             late_answer,
         }
@@ -170,9 +170,18 @@ impl SilentOwner {
     }
 
     /// From now on the owner answers nothing again. Whatever it answered so far stays answered.
-    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     pub(in crate::runtime) fn fall_silent(&self) {
         self.late_answer.send_replace(None);
+    }
+
+    /// The owner's node is a member again to the node beside it, as one that is back in reach.
+    pub(in crate::runtime) fn come_back(&self) {
+        self.local.replace_live_nodes(&BTreeSet::from([
+            self.local.node_id().clone(),
+            self.node.clone(),
+        ]));
+        self.local
+            .register_outbound_target(self.node.clone(), self.transport.local_addr().into());
     }
 
     /// Waits until this owner was asked whether the table of the node beside it is still its own.
@@ -191,7 +200,12 @@ impl SilentOwner {
         .expect("the owner keeps its handler");
     }
 
+    /// How many times it was asked that so far.
+    pub(in crate::runtime) fn times_asked_about_its_table(&self) -> u64 {
+        self.asked.borrow().about_table
+    }
+
     pub(in crate::runtime) fn was_asked_about_its_table(&self) -> bool {
-        self.asked.borrow().about_table > 0
+        self.times_asked_about_its_table() > 0
     }
 }

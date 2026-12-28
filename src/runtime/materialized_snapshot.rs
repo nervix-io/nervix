@@ -51,7 +51,7 @@ use nervix_execution::{
     AdmissionError, BudgetedBuffer, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass,
     Reservation,
 };
-use nervix_models::RemoteRuntimeRecordMetadata;
+use nervix_models::{InheritedCopyStanding, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::{Arc, StdArc};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
@@ -270,6 +270,7 @@ struct SealedRecordIdentities {
 struct SealedRecordIdentity {
     branch: nervix_models::RemoteBranchKey,
     watermarks: RemoteRuntimeRecordMetadata,
+    standing: InheritedCopyStanding,
 }
 
 /// One relay's materialized records exactly as they stood at one revision.
@@ -293,6 +294,7 @@ pub(crate) struct MaterializedGeneration {
 pub(crate) struct MaterializedGenerationRecord {
     pub(crate) branch: Option<BranchKey>,
     pub(crate) row: RuntimeRow,
+    pub(crate) standing: InheritedCopyStanding,
     pub(super) _identity: Option<Arc<nervix_execution::HeldBytes>>,
 }
 
@@ -680,6 +682,7 @@ impl MaterializedGeneration {
                         identities.push(SealedRecordIdentity {
                             branch: BranchKey::to_remote_key(&record.branch),
                             watermarks: record.row.metadata().to_remote(),
+                            standing: record.standing,
                         });
                     }
                     let section = archive_identities(
@@ -845,7 +848,11 @@ pub(in crate::runtime) fn materialized_identity_section(
 ) -> Result<Vec<u8>, Report<MaterializedSnapshotError>> {
     let identities = identities
         .into_iter()
-        .map(|(branch, watermarks)| SealedRecordIdentity { branch, watermarks })
+        .map(|(branch, watermarks)| SealedRecordIdentity {
+            branch,
+            watermarks,
+            standing: InheritedCopyStanding::Retained,
+        })
         .collect();
     let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&SealedRecordIdentities { identities })
         .map_err(MaterializedSnapshotError::encoding)?;
@@ -883,6 +890,7 @@ struct SealedSection {
 pub(in crate::runtime) struct RestoredMaterializedRecord {
     pub(crate) branch: Option<BranchKey>,
     pub(crate) row: RuntimeRow,
+    pub(crate) standing: InheritedCopyStanding,
 }
 
 /// Everything a sealed snapshot restores into: the records, and the revision, fence and branch
@@ -965,6 +973,7 @@ impl RestoredMaterializedSnapshot {
                 .map(|record| RestoredMaterializedRecord {
                     branch: record.branch.clone(),
                     row: record.row.clone(),
+                    standing: record.standing,
                 })
                 .collect(),
             _metadata_charge: Arc::new(charge),
@@ -1272,6 +1281,7 @@ impl RestoredMaterializedSnapshot {
             keys.push(DecodedIdentity {
                 branch,
                 metadata: RuntimeRecordMetadata::from_remote(identity.watermarks),
+                standing: identity.standing,
             });
         }
         if cfg!(debug_assertions) {
@@ -1325,6 +1335,7 @@ impl RestoredMaterializedSnapshot {
             records.push(RestoredMaterializedRecord {
                 branch: key.branch,
                 row,
+                standing: key.standing,
             });
         }
         Ok(())
@@ -1336,6 +1347,7 @@ impl RestoredMaterializedSnapshot {
 pub(super) struct DecodedIdentity {
     branch: Option<BranchKey>,
     metadata: RuntimeRecordMetadata,
+    standing: InheritedCopyStanding,
 }
 
 /// How one attempt to open a sealed snapshot ended.

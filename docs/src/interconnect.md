@@ -772,8 +772,9 @@ sessions and the node's control-plane cadences, the domain clock's authority ret
 The subscription-interest visibility request includes the advertisement version, and its current
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
-It also covers the held memory observation: the `describe_held_memory` request and the report
-that answers it, a node's total and its line for each kind of holder, and the
+It also covers the node memory observation: the `describe_node_memory` request and the reading
+that answers it, the run that took it, what the node's graphs hold and what bounds the room for more
+([Node Memory Observation](#node-memory-observation)), and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
 those executing ([Awaited Client Endpoints](#awaited-client-endpoints)). It covers the
 `materialized_units_awaited` request with the materialized relay units it names, what the asking
@@ -2869,20 +2870,29 @@ otherwise after the node took the complete table as above. The request makes the
 it was none. It travels on a shared command slot, because its answer can wait for what the owner
 tells its followers. For the same reason the answer shows that no round is still telling them about
 a branch the asking node's table names, so a unit asks as well before it [offers a key to another
-unit](data-plane-concurrency.md#keys-whose-records-never-arrive). While a unit that restored branches
-needs the answer, a page of a [state
+unit](data-plane-concurrency.md#keys-whose-records-never-arrive). A node also asks this way when a
+branch left its partition during a change of the partition count and [none of the node's tables shows
+where it went](data-plane-concurrency.md#partition-transitions-and-key-claims). While a unit needs
+the answer for branches that the node's table may lack, a page of a [state
 read](./state-inspection.md#when-the-schedule-changes-during-a-reply) or a [state
 change](./data-plane-concurrency.md#state-changes) that waits to list the partition's branches shares
 the same question.
 
+An owner tells its followers that a branch drains before it tells them that the branch left because
+a claimant took it over. The removal of a branch that did not drain before ends the branch. An owner
+that goes on from its stored registry during a change cannot tell which of its branches a claimant
+took over. When it ends a branch outside its place, it sends both decisions in one change.
+
 A live node may hold no part of the partition although the schedule names it, because it [could not
-build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the
-owner's news, and every question about a partition, with a typed refusal that says so, for as long
-as its own progress record does. A refusal of any other node says nothing about the time to come, so
-whoever got it asks again. The owner waits for no follower that runs no graph, as for none out of
-reach. It goes on telling such a follower of every change, and looks with each expiry scan or
-snapshot whether the follower runs graphs by now. A follower that does gets the complete table then,
-unless it has read that table by itself and lacks only the change.
+build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers
+the owner's news, and every question about a partition, with a typed refusal that says so, for as
+long as its own progress record does. A refusal of any other node says nothing about the time to
+come, so whoever got it asks again. No answer of the owner waits for a follower that runs no graph,
+as none waits for one out of reach. Only [the forget of a moved
+key](data-plane-concurrency.md#partition-transitions-and-key-claims) can wait for either of them, if
+it may keep state of the key. The owner goes on telling such a follower of every change, and looks with
+each expiry scan or snapshot whether the follower runs graphs by now. A follower that does gets the
+complete table then, unless it has read that table by itself and lacks only the change.
 
 The owner stores its registry before it sends a complete table, because a follower gives up the state
 of every branch the table no longer names. The follower then reads bounded pages from the owner's
@@ -3627,13 +3637,18 @@ offer describes whole without describing it first. Replica request diagnostics r
 the typed transport cause beneath the target and placement context, so a departed owner can be
 distinguished from capacity, connection and framing failures without inspecting checkpoint bytes.
 
-The owner of a placement offers its newest checkpoint once to each replica the committed schedule
-assigns that takes its offers and lacks the revision. The dispatcher sends the offer until it is
-delivered or the replica leaves; nothing offers it again on a timer. An offer that ends because
-membership dropped the replica is made again, with the newest checkpoint, once membership lists the
-replica as live again. An owner that installs a schedule offers its newest checkpoint once more to
-each replica the schedule names and the one before did not, because such a replica may have missed
-the schedule in between and asks for nothing.
+The owner of a placement offers its newest checkpoint independently to each replica the committed
+schedule assigns that takes its offers and lacks the revision, using one announcer task per
+replica so an unreachable replica never stalls offers to healthy replicas. At most one offer of a
+state is on its way to a given replica at a time. The dispatcher sends the offer until it is
+delivered or the replica leaves; nothing offers it again on a timer and no send carries a timeout.
+When an offer ends because membership dropped the replica (`TargetLeft`), the same per-replica
+task waits once for membership to list the replica as live again — coalescing any newer copies the
+replica missed while away — and ends immediately if the schedule stops naming the replica, a later
+owner history begins, or the state goes away. Once the replica is live again and still assigned,
+that task offers the newest checkpoint. An owner that installs a schedule offers its newest
+checkpoint once more to each replica the schedule names and the one before did not, because such a
+replica may have missed the schedule in between and asks for nothing.
 
 A replica that cannot take an offer answers `StateReplicaReadiness` saying it is not ready, and the
 owner offers it nothing more until a newer `StateReplicaReadiness` of that replica says it is ready,
@@ -3655,12 +3670,15 @@ list begins to name another run of that node. A replica keeps what it refused in
 next run would never take it back. [Whether a replica takes
 offers](./data-plane-concurrency.md#whether-a-replica-takes-offers) owns this protocol.
 
-An announcement ends once nobody is left to offer the revision to, the node stops being the
-placement's primary, the placement's state goes away, or the node stops. A newer checkpoint taken
-meanwhile raises the revision on offer instead of starting a second offer. Each announcer retains
-the installed route
+Each replica's announcer ends once that replica holds or has been offered the newest revision,
+refuses offers, leaves the schedule, the node stops being the placement's primary, a later owner
+history begins, the placement's state goes away, or the node stops. A newer checkpoint taken
+meanwhile raises the revision on offer instead of starting a second announcer for the same
+replica, and starts announcers only for ready lagging replicas that do not already have one
+running. Each announcer retains the installed route
 and reads its primary and replica set from the same assignment slot used by checkpoint execution.
-Removal, a replaced identity or loss of primary ownership ends its next step. Terminal runtime
+Removal, a replaced identity or loss of primary ownership ends its next step (and cancels an
+in-progress return wait immediately via the assignment watch). Terminal runtime
 teardown cancels a pending announcement dispatch after domain drain, then joins the announcers
 before withdrawing their routes; a replica whose offer a stopping owner cancelled synchronizes with
 the placement's next owner when its replica task starts. The owner records
@@ -3679,8 +3697,10 @@ start of its next round and fetches or acknowledges each announced revision then
 offers `BranchCheckpointsChanged`, the revision of the lifecycle it tells its replicas of and how
 far its catalog of the entity's branch checkpoints reached, to each replica that takes the entity's
 offers, at most once every `--runtime-state-publication-interval` while the entity's branches
-change or it begins to wait for its replicas to have one; a round it alone starts asks for the
-lifecycle or reads the catalog only when the replica
+change or it begins to wait for its replicas to have one, keeping at most one in-flight offer and
+at most one return-wait per `(entity, replica)` so repeated publications coalesce onto the newest
+offer and end when the replica leaves the schedule or the lifecycle ends; a round it alone starts
+asks for the lifecycle or reads the catalog only when the replica
 lacks what the offer names. The branch states of an entity share the readiness of its lifecycle
 placement.
 
@@ -4853,19 +4873,38 @@ revision at each stage is the highest observed branch-local revision, not a comm
 This request uses the ordinary bounded control-request transport and deadline. It neither requests
 publication nor changes replication progress or gossip.
 
-## Held Memory Observation
+## Node Memory Observation
 
-`DESCRIBE CLUSTER` and `SHOW NODES` show every live node's held memory, the bytes its graphs hold
-with every shared buffer counted once and a line for each kind of holder. The node that answers the
-command reads its own figures from its executor and sends every other live node a
-`describe_held_memory` request at once, in the Commands class. The answer is the node's report as it
-read it on arrival: a total and its lines. Gossip never carries these figures. Like every typed
-request, it has no timer of its own: it ends with the peer's answer, or when the transport's
-liveness gives up on the peer, and a node whose request fails shows why in place of figures. The
-`held-memory-wire` Bolero target checks the request and every answer through the production
-typed-request codec.
+`DESCRIBE CLUSTER` and `SHOW NODES` show what every live node's graphs hold, with every shared buffer
+counted once and a line for each kind of holder, and how much room the node's server has for more.
+The node that answers the command reads its own figures and sends every other live node a
+`describe_node_memory` request at once, in the Commands class. The answer is the reading the node
+takes when the request arrives:
 
-The request and its report are part of the [wire contract](#wire-contract-and-payloads). A node of
+- the incarnation of the run that takes it, and when it began;
+- the held total and its lines, and Data, the limit on that total;
+- the RAM the operating system reports as available;
+- each control group around the node's process that limits its memory: its hierarchy, its path, its
+  limit, what it uses and the file cache in that.
+
+A figure the server does not give carries a typed reason in its place. The operating system's
+figures come from files, which the node reads on a shared blocking thread that is free. When every
+one is taken it answers at once without them, so the request never waits behind calls that may be
+stuck. The receiver works out the room from the figures, as
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains.
+
+A request names a node and not one of its runs, and a node can restart while it is asked. The node
+that answers the command therefore reads the live runs again after the last answer has arrived and
+shows a reading only for the run that took it. For a run that did not take the reading it has, a
+node that joined after the question went out or a request that failed, it shows the reason in place
+of a reading.
+
+Gossip never carries these figures and no node publishes them on a timer. Like every typed request,
+this one has no timer of its own either: it ends with the peer's answer, or when the transport's
+liveness gives up on the peer. The `node-memory-wire` Bolero target checks the request and every
+answer through the production typed-request codec.
+
+The request and its answer are part of the [wire contract](#wire-contract-and-payloads). A node of
 another wire contract is refused at join, so a cluster moves to this observation through a
 coordinated stop and start with every node on the same version, never a rolling restart.
 

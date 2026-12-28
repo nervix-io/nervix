@@ -6,7 +6,7 @@
 set -euo pipefail
 
 if [[ "$#" -lt 7 || "$#" -gt 8 ]]; then
-    printf 'usage: %s before|stopped|started RUN_ID PROJECT SERVICE IMAGE_ID BEFORE_JSON CURRENT_JSON [SHUTDOWN_LOG]\n' "$0" >&2
+    printf 'usage: %s before|stopped|ended|started RUN_ID PROJECT SERVICE IMAGE_ID BEFORE_JSON CURRENT_JSON [SHUTDOWN_LOG]\n' "$0" >&2
     exit 2
 fi
 
@@ -72,16 +72,27 @@ case "${phase}" in
             exit 1
         fi
         ;;
-    stopped)
+    stopped | ended)
         if [[ -z "${shutdown_log}" ]]; then
-            printf 'shutdown log is required for stopped check\n' >&2
+            printf 'shutdown log is required for %s check\n' "${phase}" >&2
             exit 2
         fi
         if ! jq -e '.[0].State.Running == false' "${current_json}" >/dev/null; then
             printf '%s is still running after its stop\n' "${service}" >&2
             exit 1
         fi
-        if ! jq -e '.[0].State.ExitCode == 0 and .[0].State.OOMKilled == false' \
+        # A node whose moves were disrupted finishes its shutdown and exits with status 1. The ended
+        # check admits that, for a caller that judges the moves itself.
+        exit_code=0
+        disruption='outcome=Disrupted|'
+        if [[ "${phase}" == ended ]]; then
+            disruption=''
+            if grep -Fq 'shutdown move phase finished outcome=Disrupted' "${shutdown_log}"; then
+                exit_code=1
+            fi
+        fi
+        if ! jq -e --argjson exit_code "${exit_code}" \
+            '.[0].State.ExitCode == $exit_code and .[0].State.OOMKilled == false' \
             "${current_json}" >/dev/null; then
             printf '%s did not exit cleanly: exit status %s\n' "${service}" \
                 "$(jq -r '.[0].State | "\(.ExitCode)" + (if .OOMKilled then ", killed for its memory" else "" end)' "${current_json}")" >&2
@@ -93,7 +104,7 @@ case "${phase}" in
                 exit 3
             fi
         done
-        if grep -Eq 'outcome=Disrupted|repeated termination signal received; abandoning' \
+        if grep -Eq "${disruption}repeated termination signal received; abandoning" \
             "${shutdown_log}"; then
             printf '%s reported a disrupted or forced shutdown\n' "${service}" >&2
             exit 3

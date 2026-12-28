@@ -99,6 +99,7 @@ pub use nervix_models::{
     StopReport, StopRequestId, SubscriptionDeliveryBehavior, Timestamp, TransactionImpactReport,
     TransactionInspection, TransactionLifecycle, TransactionOperationAdmission,
     TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+    UnderReplicatedUnit,
 };
 pub use outcome::{CommandOutcome, ResourceUploadOutcome};
 pub use producer::{
@@ -127,6 +128,12 @@ pub fn split_query_statements(query: &str) -> error_stack::Result<Vec<&str>, Que
         .collect())
 }
 
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod password_privacy_tests;
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,

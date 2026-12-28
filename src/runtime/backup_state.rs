@@ -2065,6 +2065,7 @@ mod tests {
                 1_000 + i64::try_from(incarnation).assured("a small incarnation fits"),
             ),
             incarnation,
+            claimed_in: None,
         }
     }
 

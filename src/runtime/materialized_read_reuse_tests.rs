@@ -261,6 +261,7 @@ impl RemoteGenerationFixture {
             expected.push(MaterializedGenerationRecord {
                 branch,
                 row,
+                standing: nervix_models::InheritedCopyStanding::Begun,
                 _identity: None,
             });
         }
@@ -673,6 +674,7 @@ async fn a_replaced_described_generation_is_refetched_without_losing_its_rows() 
             _identity: None,
             branch: record.branch.clone(),
             row: record.row.clone(),
+            standing: record.standing,
         })
         .collect::<Vec<_>>();
     fixture.assert_records(&actual, &expected);
@@ -1191,6 +1193,7 @@ impl CabledRemoteReadFixture {
             expected.push(MaterializedGenerationRecord {
                 branch,
                 row,
+                standing: nervix_models::InheritedCopyStanding::Begun,
                 _identity: None,
             });
         }

@@ -28,6 +28,8 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
+| How much more memory a node can take now and which limit leaves the least, in `DESCRIBE CLUSTER`, `SHOW NODES` and the `nervix_physical_memory_*` metrics | `Sizing A Node` → `How Much Room A Server Has` |
+| Which memories a server has, how two equal GPUs are told apart, GPU partitions and GPUs that use the server's RAM | `Node Settings` → `Physical Memory` |
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
@@ -809,7 +811,11 @@ connection, retry and deadline limits.
   restart, move or backup loses no state. Losing the owner loses the changes since the last copy,
   and a process crash without a replica those since the last disk write, although their sources
   were answered and send nothing again; say so when a user picks the replica count or the interval
-  of a processor that must not lose state. A failed callback, a failed save included, negatively
+  of a processor that must not lose state. Newly bootstrapped clusters default
+  `RUNTIME_STATE_REPLICA_COUNT` to `1` (`0` remains valid to disable replicas, and existing
+  clusters keep their committed value); any stateful unit assigned fewer replicas than requested
+  shows `requested_replicas=<n>` in `SHOW CLUSTER STATUS` (and in `ClusterStatus.under_replicated_units`
+  and `nervix_placement_under_replicated_units{domain}`). A failed callback, a failed save included, negatively
   acknowledges its inputs, and the guest continues from its newest save. Output leaves before that
   save, so a redelivered input can emit again: the path stays at least once, and a guest that must
   not double-count redelivered input has to recognize it.
@@ -1027,9 +1033,9 @@ Choose checks relevant to the configured graph:
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)
   before using a backup's source UUID to interpret recovery or cloning.
 - `DESCRIBE CLUSTER;` lists the prerequisites every live node brings and the nodes whose Raft
-  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, each live node's
-  held memory as that node reports it when asked, then each node's committed record: its detected
-  properties and its tags. Read
+  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, what each live node's
+  graphs hold and how much room is left as that node reads it when asked, then each node's committed
+  record: the memories of its server, its detected properties and its tags. Read
   [The Node Record](../../../../docs/src/node-settings.md#the-node-record) for what each property
   means and how tags are given. A node refused as it
   joins, or by its startup checks, names the setting and both values; read

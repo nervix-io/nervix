@@ -38,6 +38,7 @@ fi
 "${script_dir}/startup-status-self-test.sh"
 "${script_dir}/observation-helpers-self-test.sh"
 "${script_dir}/backup-fixture-self-test.sh"
+bash "${script_dir}/bigquery-fixture-self-test.sh"
 "${script_dir}/verifier-self-check-self-test.sh"
 bash "${script_dir}/binding-image-self-test.sh"
 
@@ -141,6 +142,36 @@ grep -Fxq 'nervix-1 did not exit cleanly: exit status 137' "${tmp_dir}/restart-f
 grep -v 'shutdown save phase finished' "${shutdown_log}" >"${tmp_dir}/unsaved-shutdown.log"
 expect_restart_refusal 3 'missing save phase' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${tmp_dir}/unsaved-shutdown.log"
+# The ended check leaves the moves to its caller: it admits an exit with status 1 exactly when the
+# node reports that its moves were disrupted, and otherwise requires what the stopped check does.
+jq '.[0].State.ExitCode = 1' "${inspection_stopped}" >"${tmp_dir}/exited-with-1.json"
+disrupted_log="${tmp_dir}/disrupted-shutdown.log"
+sed 's/outcome=Moved/outcome=Disrupted/' "${shutdown_log}" >"${disrupted_log}"
+"${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${shutdown_log}"
+"${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${tmp_dir}/exited-with-1.json" "${disrupted_log}"
+# Expects the ended check to fail with STATUS for the CURRENT inspection and the shutdown LOG.
+expect_ended_refusal() {
+    local expected="$1"
+    local case_name="$2"
+    shift 2
+    expect_restart_refusal "${expected}" "${case_name}" ended "${test_run_id}" "${test_project}" nervix-1 \
+        "${test_image_id}" "${inspection_before}" "$1" "$2"
+}
+expect_ended_refusal 1 'an ineffective stop that a caller judges' "${inspection_before}" "${shutdown_log}"
+expect_ended_refusal 3 'a forced SIGKILL that a caller judges' "${tmp_dir}/forced.json" "${disrupted_log}"
+expect_ended_refusal 3 'status 1 after complete moves' "${tmp_dir}/exited-with-1.json" "${shutdown_log}"
+expect_ended_refusal 3 'status 0 after disrupted moves' "${inspection_stopped}" "${disrupted_log}"
+grep -v 'shutdown save phase' "${disrupted_log}" >"${tmp_dir}/unsaved-disrupted-shutdown.log"
+expect_ended_refusal 3 'a disrupted stop without its save phase' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/unsaved-disrupted-shutdown.log"
+{
+    cat "${disrupted_log}"
+    printf 'repeated termination signal received; abandoning graceful shutdown\n'
+} >"${tmp_dir}/abandoned-shutdown.log"
+expect_ended_refusal 3 'an abandoned stop that a caller judges' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/abandoned-shutdown.log"
 printf '%s\n' 'shutdown move phase finished outcome=Disrupted' \
     >>"${shutdown_log}"
 expect_restart_refusal 3 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
@@ -898,7 +929,8 @@ CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
 CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
 CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile events -f "${chaos_dir}/compose.node-settings.yaml" config --format json \
+    --profile events -f "${chaos_dir}/compose.node-settings.yaml" \
+    -f "${chaos_dir}/compose.capability-roll.yaml" config --format json \
     >"${node_settings_compose_json}"
 jq -e --arg image "${placeholder_image}" --arg scripts "${chaos_dir}" --arg launch "${tmp_dir}/node-launch" '
     [.services | to_entries[] | select(.key | test("^nervix-[123]$"))] as $nodes
@@ -913,9 +945,10 @@ jq -e --arg image "${placeholder_image}" --arg scripts "${chaos_dir}" --arg laun
               | {source, target, read_only}]
              == [{source: ($scripts + "/node-launch.sh"), target: "/opt/chaos/node-launch.sh", read_only: true},
                  {source: ($launch + "/" + $service), target: "/opt/chaos/node-launch", read_only: true}])
-        and ([.value.volumes[] | select(.target == "/var/lib/nervix")] | length) == 1)
+        and ([.value.volumes[] | select(.target == "/var/lib/nervix")] | length) == 1
+        and (.value.mem_limit | tonumber) == 4 * 1024 * 1024 * 1024)
 ' "${node_settings_compose_json}" >/dev/null \
-    || fail "the node-settings overlay does not start each node through the launcher with its own read-only directory"
+    || fail "the overlays of the capability roll do not start each node through the launcher with its own read-only directory and a container memory limit"
 
 # A controller killed while Pumba owns the pause cannot run its EXIT trap.
 # The external cleanup path must unpause that exact labeled node before removal.
@@ -1126,11 +1159,15 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/returning-branch-self-test.sh"
 "${script_dir}/moved-branch-self-test.sh"
 "${script_dir}/full-staging-self-test.sh"
+"${script_dir}/missed-move-self-test.sh"
+"${script_dir}/missed-inherited-move-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
 "${script_dir}/returned-replica-self-test.sh"
 "${script_dir}/restarted-replica-self-test.sh"
+"${script_dir}/blocked-replica-self-test.sh"
+"${script_dir}/stopped-owner-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
 "${script_dir}/resumed-owner-self-test.sh"
@@ -1151,6 +1188,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/new-keys-self-test.sh"
 "${script_dir}/late-switch-self-test.sh"
 "${script_dir}/grown-topic-self-test.sh"
+"${script_dir}/second-growth-self-test.sh"
 "${script_dir}/twice-grown-topic-self-test.sh"
 "${script_dir}/grown-timers-self-test.sh"
 "${script_dir}/restarted-partition-self-test.sh"
