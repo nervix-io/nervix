@@ -275,6 +275,8 @@ declare -A scenario_verdict_symptoms=(
         reordered-records duplicate-records missing-records changed-records unexpected-records'
     [kept-records]='alteration-refused reordered-records duplicate-records missing-records
         changed-records unexpected-records'
+    [altered-instances]='alteration-refused duplicate-records missing-records
+        changed-records unexpected-records'
     [crowded-relays]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
     [crowded-links]='lost-confirmations lost-submissions duplicate-records missing-records
@@ -434,7 +436,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == stopped-rate-limit || "${scenario}" == rate-limit-skip || "${scenario}" == stopped-poll || "${scenario}" == alteration-handover \
                 || "${scenario}" == key-failures || "${scenario}" == correlator-comparison \
                 || "${scenario}" == correlator-takeover || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry \
-                || "${scenario}" == kept-connections || "${scenario}" == kept-records ]]; then
+                || "${scenario}" == kept-connections || "${scenario}" == kept-records || "${scenario}" == altered-instances ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == window-result || "${scenario}" == inferencer-errors ]]; then
@@ -826,7 +828,7 @@ case "${scenario}" in
     crowded-links) ;;
     held-rows | resumed-owner | lost-relay-owner | moved-relay-order | backup-moving-keys | missed-move | missed-inherited-move) ;;
     interrupted-copy | stale-claim | interrupted-takeover | long-catalog) ;;
-    kept-connections | kept-records | node-file-failure) ;;
+    kept-connections | kept-records | altered-instances | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -938,7 +940,7 @@ case "${scenario}" in
     crowded-links) recovery_scenario=true ;;
     held-rows | resumed-owner | lost-relay-owner | moved-relay-order | missed-move | missed-inherited-move) recovery_scenario=true ;;
     interrupted-copy | stale-claim | interrupted-takeover | long-catalog) recovery_scenario=true ;;
-    kept-connections | kept-records) recovery_scenario=true ;;
+    kept-connections | kept-records | altered-instances) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -1376,7 +1378,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    kept-connections | kept-records)
+    kept-connections | kept-records | altered-instances)
         # One record a second keeps the bounded fixture flowing until the last statement.
         load_interval_ms=1000
         ;;
@@ -1912,7 +1914,7 @@ elif [[ "${scenario}" == paused-subscriber ]]; then
     compose_args+=(--profile paused-subscriber)
 elif [[ "${scenario}" == kept-connections ]]; then
     compose_args+=(--profile kept-connections)
-elif [[ "${scenario}" == kept-records ]]; then
+elif [[ "${scenario}" == kept-records || "${scenario}" == altered-instances ]]; then
     compose_args+=(--file "${script_dir}/compose.kept-records.yaml" --profile kept-records)
 elif [[ "${scenario}" == moved-relay-order ]]; then
     compose_args+=(--file "${script_dir}/compose.moved-relay-order.yaml" --profile moved-relay-order)
@@ -2651,7 +2653,7 @@ finish() {
             || "${scenario}" == grown-topic || "${scenario}" == second-growth || "${scenario}" == twice-grown-topic || "${scenario}" == restarted-partition || "${scenario}" == reset-moving-keys \
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == iceberg-commit-drop \
-            || "${scenario}" == kept-connections || "${scenario}" == kept-records \
+            || "${scenario}" == kept-connections || "${scenario}" == kept-records || "${scenario}" == altered-instances \
             || "${scenario}" == moved-timers || "${scenario}" == stopped-timers || "${scenario}" == unplaced-reader || "${scenario}" == prometheus-exposition \
             || "${scenario}" == inferencer-errors || "${scenario}" == backup-moving-keys ]]; then
             # These runs take no option beyond their records, which nodes moved-branch crashes and
@@ -2878,7 +2880,7 @@ finish() {
                 stopped-intake stopped-rate-limit rate-limit-skip stopped-poll alteration-handover key-failures correlator-comparison correlator-takeover window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic second-growth twice-grown-topic restarted-partition reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
                 restarted-replica blocked-replica stopped-owner stopped-owner/link stopped-owner/stop \
                 many-rows crowded-links interrupted-copy stale-claim interrupted-takeover long-catalog missed-move missed-move/away missed-inherited-move missed-inherited-move/away \
-                parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner moved-relay-order \
+                parameter-live prerequisite-refusal credential-renewal kept-connections kept-records altered-instances resumed-owner moved-relay-order \
                 resumed-owner/pause lost-relay-owner lost-relay-owner/kill \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers stopped-timers unplaced-reader prometheus-exposition prometheus-exposition/kill; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
@@ -3452,7 +3454,7 @@ fi
 if [[ "${scenario}" == iceberg-commit-drop || "${scenario}" == slow-replica ]]; then
     resolve_tool_image storage "${CHAOS_STORAGE_IMAGE}"
 fi
-if [[ "${scenario}" == kept-records ]]; then
+if [[ "${scenario}" == kept-records || "${scenario}" == altered-instances ]]; then
     resolve_tool_image mosquitto "${CHAOS_MOSQUITTO_IMAGE}"
 fi
 if [[ -n "${binding_image_ref}" ]]; then
@@ -3960,6 +3962,9 @@ elif [[ "${scenario}" == kept-connections ]]; then
 elif [[ "${scenario}" == kept-records ]]; then
     # Its input comes from its own MQTT broker.
     scenario_topics=(chaos_kept_records_output)
+elif [[ "${scenario}" == altered-instances ]]; then
+    # Its input comes from its own MQTT broker.
+    scenario_topics=(chaos_altered_instances_output)
 elif [[ "${scenario}" == crowded-relays ]]; then
     scenario_topics=(chaos_crowded_acked_input chaos_crowded_unacked_input chaos_crowded_output)
 elif [[ "${scenario}" == many-rows ]]; then
@@ -4650,6 +4655,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=kept-records-scenario.sh
         source "${script_dir}/kept-records-scenario.sh"
         run_kept_records
+    elif [[ "${scenario}" == altered-instances ]]; then
+        # shellcheck source=altered-instances-scenario.sh
+        source "${script_dir}/altered-instances-scenario.sh"
+        run_altered_instances
     elif [[ "${scenario}" == crowded-relays ]]; then
         # shellcheck source=crowded-relays-scenario.sh
         source "${script_dir}/crowded-relays-scenario.sh"
@@ -4824,7 +4833,7 @@ if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}"
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
         && "${scenario}" != stopped-confirmations && "${scenario}" != stopped-timers && "${scenario}" != stopped-retry && "${scenario}" != iceberg-commit-drop \
         && "${scenario}" != paused-subscriber \
-        && "${scenario}" != kept-connections && "${scenario}" != kept-records \
+        && "${scenario}" != kept-connections && "${scenario}" != kept-records && "${scenario}" != altered-instances \
         && "${scenario}" != crowded-relays \
         && "${scenario}" != many-rows && "${scenario}" != crowded-links \
         && "${scenario}" != reset-moving-keys \
