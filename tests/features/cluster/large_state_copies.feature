@@ -319,7 +319,6 @@ Feature: Large state copies move in bounded chunks
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
         FLUSH IMMEDIATE;
-      CREATE PLACEMENT accept_input FOR event_ingestor REQUIRE NODES WHERE node.name = 'node-1';
       CREATE PLACEMENT input_rows FOR events REQUIRE NODES WHERE node.name = 'node-2';
       CREATE PLACEMENT output_rows FOR accepted REQUIRE NODES WHERE node.name = 'node-2';
       START;

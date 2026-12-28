@@ -81,8 +81,8 @@ Feature: Materialized backup and archived lifecycle resumption
     When runtime installation on node "node-3" is released
     Then the remote snapshot fetch for relay "state_0" reaches its opening pause
     # The receiver uses Transfer for the pieces in flight. Decoding the staged column section
-    # needs more Completion room than the half mebibyte left free here.
-    When completion memory on node "node-3" keeps only "524288" bytes free
+    # needs more Quiesce room than the half mebibyte left free here.
+    When quiesce memory on node "node-3" keeps only "524288" bytes free
     And the remote snapshot fetch for relay "state_0" leaves its opening pause
     Then the background command request succeeds
     And within "60s" node "node-3" resumes its held materialized snapshot fetch after restore maintenance completed
@@ -90,8 +90,8 @@ Feature: Materialized backup and archived lifecycle resumption
       """
       class="bulk",direction="received"
       """
-    And within "60s" a charge waits for completion memory on node "node-3"
-    When completion memory on every node is released
+    And within "60s" a charge waits for quiesce memory on node "node-3"
+    When quiesce memory on node "node-3" is released
     Then within "180s" the materialized generators report round 1, 512 KiB, 1 relays and 2 tenants
     When round 2 of 512 KiB materialized rows is submitted for 2 tenants
     Then within "180s" the materialized generators report round 2, 512 KiB, 1 relays and 2 tenants

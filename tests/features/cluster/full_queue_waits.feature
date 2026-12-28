@@ -745,15 +745,12 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 1            |
       | 3            |
 
-  # A junction on node-3 reads the profile row of a materialized relay whose state node-2 owns, so it
-  # asks node-2 to describe and send the row, which node-2 seals for it in quiesce memory. With no
-  # room left there, the fetch waits for it instead of being refused, and only node-2's
-  # liveness ends that wait: the class stays full for 40 s, and the event is held back rather than
-  # dropped as an internal error. Once the class frees, the event is enriched and delivered once.
-  # The periodic snapshot is ten minutes away: node-2 would answer the fetch from a generation its
-  # checkpoint writer had already sealed, with no seal left to wait.
+  # The event enters through node-1. Its relays and junction run on node-3. Node-2 seals the profile
+  # snapshot in Quiesce memory when the junction asks for it. The periodic save is ten minutes
+  # away. The fetch waits through 40 seconds of pressure and delivers the enriched event once
+  # after the memory is released.
   @full_queue_remote_materialized_fetch
-  Scenario: A junction's remote materialized fetch waits for transfer memory on the state's owner for as long as the owner lives and delivers its event once
+  Scenario: A junction's remote materialized fetch waits for quiesce memory on the state's owner for as long as the owner lives and delivers its event once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -789,7 +786,7 @@ Feature: Work no caller waits on waits for the capacity it needs
         TO enriched_events INHERIT ALL SET tier = relay_state.profiles.tier
         FLUSH IMMEDIATE;
       CREATE PLACEMENT profiles_on_node_2 FOR profiles REQUIRE NODES WHERE node.name = 'node-2';
-      CREATE PLACEMENT enrich_on_node_3 FOR enrich REQUIRE NODES WHERE node.name = 'node-3';
+      CREATE PLACEMENT event_path_on_node_3 FOR events, enrich, enriched_events REQUIRE NODES WHERE node.name = 'node-3';
       CREATE SUBSCRIPTION enriched_subscription TO enriched_events;
       START;
       """
@@ -801,19 +798,21 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"bronze"}}
       """
-    When transfer memory on node "node-2" keeps only "1" bytes free
+    When data memory on node "node-2" keeps only "0" bytes free
+    And quiesce memory on node "node-2" keeps only "1" bytes free
     And http payload is posted to node "node-1" with host "remote-fetch-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
       """
-    Then within "20s" a charge waits for transfer memory on node "node-2"
+    Then within "20s" a charge waits for quiesce memory on node "node-2"
     When physical time passes for "40s"
-    And transfer memory on node "node-2" is released
+    And quiesce memory on node "node-2" is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "seq":1 | "tier":"bronze"
       """
     And the relay subscription does not receive a payload within "1s"
+    When data memory on node "node-2" is released
 
   # A committed change compiles each user-defined function it adds behind the control semaphore.
   # The change is already decided, and a held control permit holds the compilation back until it
