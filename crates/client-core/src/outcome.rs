@@ -236,6 +236,8 @@ impl CommandOutcome {
             CommandDisposition::OutcomeUnknown(_) => Routing::AwaitOutcome,
             CommandDisposition::Completed { .. }
             | CommandDisposition::Failed
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
             | CommandDisposition::TransactionTakenOver { .. }
             | CommandDisposition::ExecutionReferenceConflict(_)
             | CommandDisposition::ExecutionReferenceExpired

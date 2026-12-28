@@ -42,6 +42,11 @@ manage Nervix clusters in any namespace.
 
 ## Create The Initial User Secret
 
+After bootstrap, rotate an existing cluster account with `ALTER USER … SET PASSWORD`. Update the
+deployments that use the account and open fresh client sessions. Each server ends the account's
+earlier sessions when it applies the change. Keeping a bootstrap secret on the deployment does not
+change an existing user's password on restart.
+
 Create a namespace and a Secret containing the initial password for the `default` user. Use a
 password file that contains the exact password without a trailing newline, and do not commit that
 file. The password needs at least 15 characters and at most 128 bytes

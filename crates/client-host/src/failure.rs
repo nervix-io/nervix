@@ -47,6 +47,7 @@ pub enum FailureKind {
     /// to none: a defect in the client, never an outcome of the call. Every later call on the
     /// session fails with it. Stop the process.
     Fatal = 14,
+    AuthenticationRevoked = 15,
 }
 
 /// A failed call, as a host reads it.
@@ -194,6 +195,7 @@ impl Failure {
             | ClientError::ReplyKindMismatch { .. }
             | ClientError::UploadIdentityMismatch { .. } => FailureKind::Protocol,
             ClientError::SessionClosed => FailureKind::Closed,
+            ClientError::AuthenticationRevoked => FailureKind::AuthenticationRevoked,
             ClientError::Fatal { .. } => FailureKind::Fatal,
             ClientError::ConsumerSessionUnavailable => FailureKind::Connect,
             ClientError::BackupDownload { .. } => {

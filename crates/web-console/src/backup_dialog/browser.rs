@@ -45,6 +45,7 @@ pub(crate) enum Received {
     Text,
     /// The connection closed or failed.
     Ended,
+    AuthenticationRevoked,
 }
 
 /// The connection failed while a message was sent.
@@ -198,6 +199,12 @@ impl PageSocket {
         match message {
             Some(Ok(WebSocketMessage::Bytes(payload))) => Received::Binary(payload),
             Some(Ok(WebSocketMessage::Text(_))) => Received::Text,
+            Some(Err(WebSocketError::ConnectionClose(close)))
+                if close.code
+                    == nervix_client_wire::websocket::AUTHENTICATION_REVOKED_CLOSE_CODE =>
+            {
+                Received::AuthenticationRevoked
+            }
             Some(Err(_)) | None => Received::Ended,
         }
     }
@@ -355,6 +362,8 @@ pub(crate) mod in_memory;
 /// Why the required opening did not establish bounds and pacing for a companion socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub(crate) enum CallOpeningError {
+    #[error("authentication has ended. Sign in again.")]
+    AuthenticationRevoked,
     #[error("the console connection ended before its session opening")]
     Transport,
     #[error("the console session opening did not arrive within the request timeout")]
@@ -387,5 +396,8 @@ pub(crate) async fn read_opening<B: Browser>(
             .map_err(|report| report.change_context(CallOpeningError::Invalid)),
         Received::Text => Err(error_stack::Report::new(CallOpeningError::Invalid)),
         Received::Ended => Err(error_stack::Report::new(CallOpeningError::Transport)),
+        Received::AuthenticationRevoked => Err(error_stack::Report::new(
+            CallOpeningError::AuthenticationRevoked,
+        )),
     }
 }

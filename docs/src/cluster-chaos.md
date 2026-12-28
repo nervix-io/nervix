@@ -103,7 +103,7 @@ Bolero obligation, and none of those discharges a suite.
 | `endpoint-statements.sh` | What the [paused-endpoint](#paused-endpoint), [kept-connections](#kept-connections) and [kept-records](#kept-records) scenarios share: the client's ledger and its end, one statement at a time with its record, the restarts of an ingestor in the node logs and the output at rest |
 | `kept-connections-frames.jq` | What became of every connection, frame and post of the [kept-connections](#kept-connections) scenario's client |
 | `pause-limits.sh`, `pause-limits.jq` | How the alterations of the [kept-connections](#kept-connections) and [kept-records](#kept-records) scenarios outlast the limit of the pause they begin: the limit each one runs under, and when it paused an ingestor on each node, when its copy stopped and the next one started, and whether the limit ended the pause between the two, from the nodes' logs |
-| `mqtt-load.sh`, `kept-records-pauses.jq` | The [kept-records](#kept-records) scenario's load, which runs inside the pinned Mosquitto image and publishes one record after another at QoS 1, and the records each pause that ended without a copy of the ingestor had kept |
+| `mqtt-load.sh`, `kept-records-pauses.jq`, `altered-instances-scenario.sh`, `verify-altered-instances.jq` | The [kept-records](#kept-records) and [altered-instances](#altered-instances) scenarios' load, which runs inside the pinned Mosquitto image and publishes one record after another, the records each pause that ended without a copy of the ingestor had kept, and the strict delivery verdict across repeated `ALTER ... INSTANCES` changes |
 | `binding_client.py`, `binding_evidence.py`, `binding-scenario.sh`, `binding-image.sh`, `install_binding.py` | The binding endpoint scenario's Python-package producer/consumer, its exact effect and settlement verdict, fault coordination, source/wheel identity checks and offline image preparation |
 | `crowded_links_client.py`, `verify-crowded-links.jq` | The [crowded-links](#crowded-links) scenario's client, which confirms deliveries and submits batches from inside the prepared client image and writes its ledger to its log, and the verdict over that ledger |
 | `planned-graph.sh` | How the [many-rows](#many-rows) and [crowded-links](#crowded-links) scenarios place every part of their graph on the node their plan names, before its domain starts |
@@ -4227,6 +4227,15 @@ kind of counter, the observers' transcripts, `delivery.json` for the deduplicato
 an expected failure matches. `just test-chaos-key-failures` runs the scenario's option checks, its
 fixture generator and its verdict without Docker.
 
+### Password Rotation
+
+The `password-rotation` scenario follows a domain clock from a follower with its own
+account, then stops the leader while the Kafka workload continues. The new leader changes the
+account's password. The original clock client must end with revoked authentication, the previous
+password must be refused, and a new client must sign in with the replacement. After the stopped
+node returns, the shared ledger checks every accepted record and allows zero duplicates. Run the
+same scenario under the release and Deloxide diagnostic images.
+
 ### Credential Renewal
 
 ```bash
@@ -7792,6 +7801,39 @@ delay. The alterations are in `alterations.ndjson` with their limits, the pauses
 the answers and node logs in `alterations/`. `results/kept-records-progress.json` summarizes them.
 `just test-chaos-kept-records` checks the scenario without a cluster.
 
+### Altered Instances
+
+```bash
+just chaos run altered-instances --image nervix:al2023
+just chaos run altered-instances --image <image of the base revision> \
+    --expect-failure missing-records
+```
+
+This is the chaos reproduction of [Graceful Lifecycle: Deliver the messages that arrive while an
+ALTER changes an ingestor's INSTANCES](https://app.clickup.com/t/1k5v1m799f4). While a steady
+stream of QoS 0 messages arrives on a clean-session `MQTT TOPIC` ingestor configured with
+`ON QUIESCE BUFFER`, repeated `ALTER` statements lower and raise `INSTANCES` across `3 -> 2 -> 1 ->
+2 -> 3 -> 2 -> 1 -> 3` on a three-node cluster. Every published record must reach the output
+exactly once, with no missing records and no duplicates, while every `ALTER` succeeds.
+
+**The graph.** `fixtures/altered-instances.plexus` runs in its own domain,
+`chaos_altered_instances`, reusing `compose.kept-records.yaml` (the pinned Mosquitto broker,
+`mqtt-load.sh`, and observer):
+
+- `chaos_altered_instances_source` reads `chaos/kept-records` with `INSTANCES 3 SESSION CLEAN QOS 0
+  MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST`.
+- Records flow through an unparametrized relay to an emitter in `MODE ACK SEQUENTIAL`, writing
+  `chaos_altered_instances_output`.
+
+**On the base revision.** Because `ALTER ... INSTANCES` planned a suspending `ownership handoff`
+hold on all instances and closed listeners across layout swaps, all 7 `ALTER` statements succeeded
+while dropping records arriving during the alterations (83 missing records on a developer worker).
+
+**Evidence.** `altered-instances/` keeps the observer ledger (`arrivals.ndjson`), accepted and
+delivered ledgers, `alterations.ndjson`, per-alteration outputs, `delivery.json`, and
+`verdict.json`. `scripts/chaos/tests/altered-instances-self-test.sh` checks the verifier without a
+cluster.
+
 ### Crowded Relays
 
 ```bash
@@ -8610,7 +8652,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `missed-move/`, `missed-inherited-move/`, `restarted-replica/`, `blocked-replica/`, `stopped-owner/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic/`, `grown-timers/`, `restarted-partition/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `missed-move/`, `missed-inherited-move/`, `restarted-replica/`, `blocked-replica/`, `stopped-owner/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic/`, `grown-timers/`, `restarted-partition/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `altered-instances/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `drained-expiry/` | A [drained-expiry](#drained-expiry) run's placement, outage, plan of the steps, readings, counters, observer transcripts and verdicts |
@@ -8841,7 +8883,7 @@ shards:
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `grown-topic` 12; `second-growth` 12; `twice-grown-topic` 12; `grown-timers`, `restarted-partition` 12; `observed-handoff` 12; `kept-records` 12; `reset-moving-keys` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15; `wasm-reset-owner-loss` 15 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12; `moved-branch-holder-crash` (`--fault holder-crash`) 15; `lifetimes-fill-3-owner-crash` (`--fault owner-crash --fill-data`) 25 |
-| 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20; `moved-timers` 12 |
+| 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20; `moved-timers` 12; `altered-instances` 10 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-rate-limit` 10; `stopped-poll-1` 10 |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12; `stopped-confirmations` 12; `stale-claim` 15; `missed-inherited-move` 15 |
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12; `hostname-handover` 12; `moved-partition` 12; `long-catalog` 10 |
@@ -9154,6 +9196,10 @@ A few soak entries need explanation:
   lightest, with 12 minutes. On a developer worker, a run against the image of the base revision took
   under four minutes without the verifier self-check, which a suite runs once for every entry. The
   first runs on the CI worker against the image of the fix measure it again.
+- **`altered-instances`.** The chaos reproduction of [Graceful Lifecycle: Deliver the messages that
+  arrive while an ALTER changes an ingestor's INSTANCES](https://app.clickup.com/t/1k5v1m799f4), so
+  changing `INSTANCES` on a `BUFFER` ingestor cannot silently lose arriving messages again. It
+  joins soak shard 5 with 10 minutes.
 - **`crowded-relays`.** The chaos reproduction of [Branch Ownership
   15](https://app.clickup.com/t/1k5v1m794td), so a small server whose deliveries wait for each other
   for good cannot return unnoticed. It joins shard 9, one of the lightest, with 12 minutes. On a
