@@ -87,6 +87,9 @@ struct PartContents {
     /// The bound senders, the deliveries being handled and the stored batches that keep the part.
     uses: usize,
     lifetime: PartLifetime,
+    /// Monotonic decision sequence from the partition service that last set `lifetime`, so
+    /// decisions delivered after releasing the partition's lock never roll back a newer one.
+    standing_sequence: u64,
     ending: PartEnding,
     /// The part of the branch's lifetime before this one, whose last batches go first.
     earlier: Option<RelayPart>,
@@ -473,7 +476,7 @@ impl PartContents {
                     }
                 }
                 if !shares.is_empty() {
-                    self.remember_sessions(shares, places.usage().taken);
+                    self.remember_sessions(shares, places.taken());
                 }
             }
             SessionHandOver::Offered => {
@@ -580,40 +583,66 @@ impl Forwarding {
 impl RelayPart {
     /// The one part of an unparametrized relay, which lives as long as the relay does here.
     pub(super) fn of_relay(unit: Arc<RelayUnit>) -> Self {
-        Self::new(unit, None, BranchStanding::Held, None)
+        Self::new(unit, None, BranchStanding::Held, 0, None, 0)
     }
 
     /// The part of a parametrized relay's unit that takes the batches of branches this node knows
     /// nothing of any more, such as one an error route held while its branch ended. It belongs to
     /// no branch and goes with its last use.
     pub(super) fn after_branches(unit: Arc<RelayUnit>) -> Self {
-        Self::new(unit, None, BranchStanding::Ended, None)
+        Self::new(unit, None, BranchStanding::Ended, 0, None, 0)
+    }
+
+    /// Like [`Self::after_branches`], already holding its caller's initial [`PartUse`] so callers
+    /// do not lock the new part's contents under an outer lock.
+    pub(super) fn after_branches_used(unit: Arc<RelayUnit>) -> (Self, PartUse) {
+        let part = Self::new(unit, None, BranchStanding::Ended, 0, None, 1);
+        let used = PartUse(part.clone());
+        (part, used)
     }
 
     /// The part of one lifetime of a branch, which stands with its partition as `standing` says.
     /// `earlier` is the part of the lifetime before it while something still uses that one.
+    #[cfg(test)]
     pub(super) fn of_branch(
         unit: Arc<RelayUnit>,
         branch: PartBranch,
         standing: BranchStanding,
         earlier: Option<RelayPart>,
     ) -> Self {
-        Self::new(unit, Some(branch), standing, earlier)
+        Self::new(unit, Some(branch), standing, 0, earlier, 0)
+    }
+
+    /// Like [`Self::of_branch`], already holding its caller's initial [`PartUse`] so installing
+    /// the part in its branch never locks the new part's contents under the branch's lock.
+    pub(super) fn of_branch_used(
+        unit: Arc<RelayUnit>,
+        branch: PartBranch,
+        standing: BranchStanding,
+        standing_sequence: u64,
+        earlier: Option<RelayPart>,
+    ) -> (Self, PartUse) {
+        let part = Self::new(unit, Some(branch), standing, standing_sequence, earlier, 1);
+        let used = PartUse(part.clone());
+        (part, used)
     }
 
     fn new(
         unit: Arc<RelayUnit>,
         branch: Option<PartBranch>,
         standing: BranchStanding,
+        standing_sequence: u64,
         earlier: Option<RelayPart>,
+        uses: usize,
     ) -> Self {
         Self(Arc::new(PartInner {
             places: Places::new(unit.relay().capacity()),
             unit,
             branch,
             contents: blocking::Mutex::new(PartContents {
-                uses: 0,
+                uses,
                 lifetime: PartLifetime::Kept(standing),
+                standing_sequence,
                 ending: PartEnding::Running,
                 earlier,
                 branch_readers: BranchReaders::default(),
@@ -689,11 +718,11 @@ impl RelayPart {
     /// Gives the part as many places as the relay's `CAPACITY` says now. Whoever puts a new part
     /// where a capacity change finds it does this afterwards.
     ///
-    /// The one who made the part and a capacity change can do this at once. Each reads the capacity
-    /// and applies it in one step, so the one that read the former capacity never has the last word.
+    /// The one who made the part and a capacity change can do this at once. Reading the atomic
+    /// capacity under the line's own lock applies it in one step, so the one that read the former
+    /// capacity never has the last word and no outer lock is nested over the line.
     pub(super) fn adopt_capacity(&self) {
-        let _contents = self.0.contents.lock();
-        self.0.places.resize(self.0.unit.relay().capacity());
+        self.0.places.resize_with(|| self.0.unit.relay().capacity());
     }
 
     /// Stores `batch`, whose content counts in `hold`, for `audience` and gives every reader its
@@ -1330,6 +1359,7 @@ impl RelayPart {
     /// Follows what the partition decided about the branch. What the readers have not taken is still
     /// theirs. Once the branch no longer goes on, the sessions let go of it: a session keeps what
     /// it has room for beside the relay, and learns how many rows it did not get.
+    #[cfg(test)]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1339,6 +1369,20 @@ impl RelayPart {
         )
     )]
     pub(in crate::runtime) fn follow(&self, standing: BranchStanding) {
+        self.follow_at(standing, u64::MAX);
+    }
+
+    /// Follows what the partition decided at decision `sequence` about the branch, ignoring any
+    /// older decision that arrives out of order after the partition's lock was released.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the partition's published decision about a branch reaches its part of the \
+                      relay once"
+        )
+    )]
+    pub(in crate::runtime) fn follow_at(&self, standing: BranchStanding, sequence: u64) {
         // Keeps the part until everything below is done with it, and retires it when nothing else
         // uses it. Dropped last, after the lock and every share below.
         let _following;
@@ -1348,9 +1392,18 @@ impl RelayPart {
         let metrics;
         {
             let mut contents = self.0.contents.lock();
+            if sequence < contents.standing_sequence {
+                return;
+            }
             match contents.lifetime {
-                PartLifetime::Kept(before) if before != standing => {}
-                PartLifetime::Kept(_) | PartLifetime::Retired => return,
+                PartLifetime::Kept(before) if before != standing => {
+                    contents.standing_sequence = sequence;
+                }
+                PartLifetime::Kept(_) => {
+                    contents.standing_sequence = sequence;
+                    return;
+                }
+                PartLifetime::Retired => return,
             }
             contents.lifetime = PartLifetime::Kept(standing);
             _following = contents.begin_use(self);

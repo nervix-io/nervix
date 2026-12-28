@@ -459,15 +459,16 @@ impl ProcessorBranchesRead {
             .flat_map(|view| view.branches.values().map(|entry| entry.parts().clone()));
         single.into_iter().chain(branches).filter_map(|parts| {
             let parts = parts.holding(node)?;
-            parts.with_part(node, |part| {
+            let (slot, activity) = parts.with_part(node, |part| {
                 let part = part?.processor();
-                let LatestInput { key, at } = part.activity.latest();
-                Some(HeldBranch {
-                    key,
-                    incarnation: parts.incarnation(),
-                    last_activity: at,
-                    slot: part.slot.clone(),
-                })
+                Some((part.slot.clone(), part.activity.clone()))
+            })?;
+            let LatestInput { key, at } = activity.latest();
+            Some(HeldBranch {
+                key,
+                incarnation: parts.incarnation(),
+                last_activity: at,
+                slot,
             })
         })
     }

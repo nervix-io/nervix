@@ -88,6 +88,9 @@ struct HeldParts {
     earlier: Option<BranchParts>,
     /// What the relay parts of this incarnation were last told, and what a new one starts from.
     standing: BranchStanding,
+    /// Monotonic decision sequence that last set `standing`, so decisions delivered after
+    /// releasing the partition's lock never roll back a newer one.
+    standing_sequence: u64,
 }
 
 impl HeldParts {
@@ -149,6 +152,7 @@ impl BranchParts {
                 by_node: ahash::HashMap::default(),
                 earlier,
                 standing: BranchStanding::Undecided,
+                standing_sequence: 0,
             }),
         }))
     }
@@ -315,10 +319,11 @@ impl BranchParts {
         self.0.held.lock().by_node.get(relay)?.relay().cloned()
     }
 
-    /// Use the part `relay` holds in this incarnation, installing the one `create` makes when it
-    /// holds none or one that has already left its branch. The new part starts from what the
-    /// container knows about the branch. The container's lock is held meanwhile, so `create` must
-    /// not wait.
+    /// Install the part `create` makes when `relay` holds none in this incarnation, or when it
+    /// holds `replacing` (an existing part whose last use already retired it). Otherwise return the
+    /// existing part so the caller can begin using it outside the container's and partition's
+    /// locks. The container's lock is held while `create` runs, so `create` must not wait or lock
+    /// the new part.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -326,26 +331,24 @@ impl BranchParts {
                       bounded lock"
         )
     )]
-    pub(in crate::runtime) fn use_or_install_relay_part(
+    pub(in crate::runtime) fn install_or_existing_relay_part(
         &self,
         relay: &NodeRef,
-        create: impl FnOnce(BranchStanding) -> RelayPart,
-    ) -> PartUse {
+        replacing: Option<&RelayPart>,
+        create: impl FnOnce(BranchStanding, u64) -> (RelayPart, PartUse),
+    ) -> Result<PartUse, RelayPart> {
         let mut held = self.0.held.lock();
-        if let Some(part) = held.by_node.get(relay).and_then(NodePart::relay)
-            && let Some(used) = part.begin_use()
+        if let Some(existing) = held.by_node.get(relay).and_then(NodePart::relay)
+            && replacing.is_none_or(|retired| !existing.same(retired))
         {
-            return used;
+            return Err(existing.clone());
         }
-        let part = create(held.standing);
-        let used = part
-            .begin_use()
-            .assured("a part made here has not been in its branch yet, so it cannot have left it");
+        let (part, used) = create(held.standing, held.standing_sequence);
         let left = held.by_node.insert(relay.clone(), NodePart::Relay(part));
         drop(held);
         // The part that left its branch may have been the last handle to what it still held.
         drop(left);
-        used
+        Ok(used)
     }
 
     /// Take exactly `part`, which `relay` holds in this incarnation or an earlier one, out of its
@@ -373,13 +376,18 @@ impl BranchParts {
         }
     }
 
-    /// Take in what the owner's table says about this incarnation now, and tell its relay parts.
-    /// Each part is told outside the container's lock, because one that nothing uses any more
-    /// leaves its container at once.
-    pub(in crate::runtime) fn follow(&self, standing: BranchStanding) {
+    /// Take in what the owner's table says at decision `sequence` about this incarnation now, and
+    /// tell its relay parts. Each part is told outside the container's lock, because one that
+    /// nothing uses any more leaves its container at once.
+    pub(in crate::runtime) fn follow_at(&self, standing: BranchStanding, sequence: u64) {
         let relays = {
             let mut held = self.0.held.lock();
-            if held.standing == standing {
+            if sequence < held.standing_sequence {
+                return;
+            }
+            let changed = held.standing != standing;
+            held.standing_sequence = sequence;
+            if !changed {
                 return;
             }
             held.standing = standing;
@@ -390,14 +398,14 @@ impl BranchParts {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "a branch changes standing only on a partition table decision, not per batch",
-                    part.follow(standing)
+                    part.follow_at(standing, sequence)
                 );
             }
         }
     }
 
     /// End every relay part of this incarnation as `end` says. They stay here until the container
-    /// goes, and each is ended outside its lock, as in [`Self::follow`].
+    /// goes, and each is ended outside its lock, as in [`Self::follow_at`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -414,11 +422,11 @@ impl BranchParts {
         }
     }
 
-    /// Tell every incarnation before this one that it ended.
-    pub(in crate::runtime) fn end_earlier(&self) {
+    /// Tell every incarnation before this one that it ended at decision `sequence`.
+    pub(in crate::runtime) fn end_earlier_at(&self, sequence: u64) {
         let mut current = self.earlier();
         while let Some(parts) = current {
-            parts.follow(BranchStanding::Ended);
+            parts.follow_at(BranchStanding::Ended, sequence);
             current = parts.earlier();
         }
     }

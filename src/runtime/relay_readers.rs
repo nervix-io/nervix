@@ -317,6 +317,16 @@ impl Drop for UnreadBatch {
 pub(super) struct UnreadBatches(Inbox<UnreadBatch>);
 
 impl UnreadBatches {
+    /// Starts with `items` already unread, in order, without locking the new inbox.
+    pub(super) fn with_items(items: Vec<UnreadBatch>) -> Self {
+        Self(Inbox::with_items(items))
+    }
+
+    /// Starts ended with nothing unread, without locking the new inbox.
+    pub(super) fn ended() -> Self {
+        Self(Inbox::ended())
+    }
+
     /// Hands the reader `unread`, or gives it back once the hand-over has ended.
     pub(super) fn push(&self, unread: UnreadBatch) -> Result<(), UnreadBatch> {
         match self.0.push(unread) {
@@ -327,6 +337,10 @@ impl UnreadBatches {
 
     pub(super) fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// Finds the oldest unread batch that came after the one `seen` names, or the oldest of all, and

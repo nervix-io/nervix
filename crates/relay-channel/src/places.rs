@@ -29,12 +29,22 @@ use std::{
 };
 
 use meticulous::OptionExt as _;
-use nervix_primitives::sync::{Arc, blocking::Mutex};
+use nervix_primitives::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    blocking::Mutex,
+};
 
 /// A number of places and the line of senders that wait for one. A clone is another handle to the
 /// same line.
 #[derive(Clone)]
-pub struct Places(Arc<Mutex<Line>>);
+pub struct Places(Arc<PlacesInner>);
+
+struct PlacesInner {
+    line: Mutex<Line>,
+    /// Mirrors `line.taken` under the lock so callers can read it without nesting locks.
+    taken: AtomicUsize,
+}
 
 /// The line was closed, so no further sender gets a place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +159,19 @@ impl Line {
 
 impl Places {
     pub fn new(capacity: NonZeroUsize) -> Self {
-        Self(Arc::new(Mutex::new(Line::new(capacity))))
+        Self(Arc::new(PlacesInner {
+            line: Mutex::new(Line::new(capacity)),
+            taken: AtomicUsize::new(0),
+        }))
+    }
+
+    fn sync_taken(&self, line: &Line) {
+        self.0.taken.store(line.taken, Ordering::Release);
+    }
+
+    /// The places currently granted to senders or occupied by items, without locking the line.
+    pub fn taken(&self) -> usize {
+        self.0.taken.load(Ordering::Acquire)
     }
 
     /// Waits in line for a place. Senders get theirs in the order they asked.
@@ -166,25 +188,40 @@ impl Places {
 
     /// Takes a place only when one is free and no sender waits for it.
     pub fn try_take(&self) -> TryTake {
-        let mut line = self.0.lock();
+        let mut line = self.0.line.lock();
         if line.closed {
             return TryTake::Closed;
         }
         match line.take_free() {
-            Some(()) => TryTake::Reserved(self.reserved()),
+            Some(()) => {
+                self.sync_taken(&line);
+                TryTake::Reserved(self.reserved())
+            }
             None => TryTake::Taken,
         }
     }
 
     /// Changes the number of places. Items above a lower number keep theirs until they are gone.
     pub fn resize(&self, capacity: NonZeroUsize) {
+        self.resize_with(|| capacity);
+    }
+
+    /// Reads the next number of places under the line's lock and applies it in one step, so two
+    /// concurrent readers of a shared capacity never leave an earlier value standing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller reads the new capacity synchronously under the \
+                                   line's bounded lock")
+    )]
+    pub fn resize_with(&self, capacity: impl FnOnce() -> NonZeroUsize) {
         let mut granted = Vec::new();
         {
-            let mut line = self.0.lock();
-            line.capacity = capacity;
+            let mut line = self.0.line.lock();
+            line.capacity = capacity();
             while let Some(waker) = line.grant_next() {
                 granted.push(waker);
             }
+            self.sync_taken(&line);
         }
         for waker in granted {
             waker.wake();
@@ -195,7 +232,7 @@ impl Places {
     /// already granted stays the sender's.
     pub fn close(&self) {
         let ended = {
-            let mut line = self.0.lock();
+            let mut line = self.0.line.lock();
             line.closed = true;
             std::mem::take(&mut line.waiting)
         };
@@ -205,7 +242,7 @@ impl Places {
     }
 
     pub fn usage(&self) -> PlacesUsage {
-        let line = self.0.lock();
+        let line = self.0.line.lock();
         PlacesUsage {
             capacity: line.capacity,
             taken: line.taken,
@@ -221,7 +258,12 @@ impl Places {
     }
 
     fn give_back(&self) {
-        let granted = self.0.lock().give_back();
+        let granted = {
+            let mut line = self.0.line.lock();
+            let granted = line.give_back();
+            self.sync_taken(&line);
+            granted
+        };
         if let Some(waker) = granted {
             waker.wake();
         }
@@ -252,7 +294,7 @@ enum TurnStage {
 
 impl Turn<'_> {
     fn poll(&mut self, cx: &Context<'_>) -> Poll<Result<Reserved, PlacesClosed>> {
-        let mut line = self.places.0.lock();
+        let mut line = self.places.0.line.lock();
         let ticket = match self.stage {
             TurnStage::Asking => {
                 if line.closed {
@@ -260,6 +302,7 @@ impl Turn<'_> {
                     return Poll::Ready(Err(PlacesClosed));
                 }
                 if line.take_free().is_some() {
+                    self.places.sync_taken(&line);
                     self.stage = TurnStage::Over;
                     return Poll::Ready(Ok(self.places.reserved()));
                 }
@@ -294,9 +337,11 @@ impl Drop for Turn<'_> {
             return;
         };
         let (left, granted) = {
-            let mut line = self.places.0.lock();
+            let mut line = self.places.0.line.lock();
             if ticket < line.served_below {
-                (None, line.give_back())
+                let granted = line.give_back();
+                self.places.sync_taken(&line);
+                (None, granted)
             } else if let Some(position) = line.position_of(ticket) {
                 (line.waiting.remove(position), None)
             } else {
@@ -531,5 +576,25 @@ mod tests {
             places.close();
         }
         assert_eq!(places.usage(), usage(1, 1, 0));
+    }
+
+    #[test]
+    fn resize_with_and_taken_track_occupancy_without_locking() {
+        let places = Places::new(capacity(1));
+        assert_eq!(places.taken(), 0);
+        let first = reserved(&places);
+        assert_eq!(places.taken(), 1);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut second = pin!(places.take());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        places.resize_with(|| capacity(2));
+        assert_eq!(places.taken(), 2);
+        let Poll::Ready(Ok(second)) = second.as_mut().poll(&mut cx) else {
+            panic!("the waiting sender got the new place");
+        };
+        drop(first);
+        assert_eq!(places.taken(), 1);
+        drop(second);
+        assert_eq!(places.taken(), 0);
     }
 }

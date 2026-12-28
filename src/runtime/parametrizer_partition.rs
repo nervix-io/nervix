@@ -1211,11 +1211,11 @@ pub(super) struct ParametrizerPartitionService {
     /// An entry leaves the view because its container is empty, so nobody may put a part into that
     /// container meanwhile. It is held for one synchronous change of the view at a time.
     structure: blocking::Mutex<()>,
-    /// Held while the view takes in one decision of the owner and the relay parts are told about
-    /// it, so that the parts hear the decisions in the order the view took them in. It is taken
-    /// before `structure`, which a part takes again as it leaves its branch. It guards how many
-    /// decisions changed the view so far, by which a table that took a while to fetch finds out
-    /// whether later news arrived in the meantime.
+    /// Held while the view takes in one decision of the owner and assigns it a monotonic decision
+    /// sequence, so relay parts notified afterwards apply decisions in the order the view took
+    /// them in without nesting per-branch locks under this lock. It is taken before `structure`.
+    /// It also guards how many decisions changed the view so far, by which a table that took a
+    /// while to fetch finds out whether later news arrived in the meantime.
     deciding: blocking::Mutex<u64>,
     /// Announces every change of `view`, a created branch included. Whoever waits on it looks only
     /// at what changed: it compares the view with the one it followed last, or reads one key.

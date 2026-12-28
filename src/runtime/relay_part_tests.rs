@@ -541,6 +541,42 @@ fn a_new_branch_waits_only_for_batches_of_its_own_key() {
     assert_eq!(deliver_all(&globex, "node-2"), [3]);
 }
 
+/// Decisions delivered after releasing the partition lock carry monotonic sequences, so a stale
+/// earlier notification can never overwrite a newer standing on a branch's relay part.
+#[test]
+fn an_earlier_decision_sequence_never_overwrites_a_newer_branch_standing() {
+    let unit = undivided_unit(1);
+    let (part, _used) = RelayPart::of_branch_used(
+        unit.clone(),
+        PartBranch {
+            key: key("acme"),
+            fingerprint: key("acme").fingerprint(),
+            incarnation: 1,
+        },
+        BranchStanding::Held,
+        5,
+        None,
+    );
+    // An older decision from before this part was created cannot mark it Ended.
+    part.follow_at(BranchStanding::Ended, 4);
+    assert_eq!(
+        part.0.contents.lock().lifetime,
+        PartLifetime::Kept(BranchStanding::Held)
+    );
+    // A newer decision updates standing, and an older one arriving afterwards is ignored.
+    part.follow_at(BranchStanding::Draining, 7);
+    part.follow_at(BranchStanding::Held, 6);
+    assert_eq!(
+        part.0.contents.lock().lifetime,
+        PartLifetime::Kept(BranchStanding::Draining)
+    );
+    part.follow_at(BranchStanding::Ended, 8);
+    assert_eq!(
+        part.0.contents.lock().lifetime,
+        PartLifetime::Kept(BranchStanding::Ended)
+    );
+}
+
 /// Nodes subscribe to a relay and leave again for as long as a branch lives, so its part keeps a
 /// queue for those that read it now and for one to which a batch is still on its way.
 #[test]

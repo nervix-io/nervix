@@ -98,11 +98,23 @@ pub(super) struct BranchInbox {
 }
 
 impl BranchInbox {
-    fn new(reader: &NodeRef, registration: &Arc<ReaderRegistration>) -> Arc<Self> {
+    fn with_items(
+        reader: &NodeRef,
+        registration: &Arc<ReaderRegistration>,
+        items: Vec<UnreadBatch>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             reader: reader.clone(),
             registration: registration.clone(),
-            unread: UnreadBatches::default(),
+            unread: UnreadBatches::with_items(items),
+        })
+    }
+
+    fn ended(reader: &NodeRef, registration: &Arc<ReaderRegistration>) -> Arc<Self> {
+        Arc::new(Self {
+            reader: reader.clone(),
+            registration: registration.clone(),
+            unread: UnreadBatches::ended(),
         })
     }
 
@@ -175,25 +187,24 @@ impl BranchReaders {
         registration: &Arc<ReaderRegistration>,
         branch: Option<BranchKeyFingerprint>,
     ) -> AttachedReader {
-        let inbox = BranchInbox::new(reader, registration);
         // Whoever ends a registration records it before it goes over the parts. So either the end
         // is read here, or that one finds the inbox.
         if registration.has_ended() {
-            inbox.unread.end();
             return AttachedReader {
-                inbox,
+                inbox: BranchInbox::ended(reader, registration),
                 former: None,
             };
         }
-        let mut former = self.0.insert(reader.clone(), inbox.clone());
+        let mut former = self.0.remove(reader);
+        let mut initial = Vec::new();
         if let Some(before) = former.take_if(|before| before.is_of(registration)) {
-            for unread in before.give_back() {
-                inbox.hand_over(unread);
-            }
+            initial.extend(before.give_back());
         }
-        for unread in registration.take_of(branch) {
-            inbox.hand_over(unread);
-        }
+        initial.extend(registration.take_of(branch));
+        // Build the inbox with what already waited before publishing it, so attaching never nests a
+        // lock on the new inbox under the relay part's lock.
+        let inbox = BranchInbox::with_items(reader, registration, initial);
+        self.0.insert(reader.clone(), inbox.clone());
         AttachedReader { inbox, former }
     }
 
@@ -230,6 +241,11 @@ impl BranchReaders {
             Some(_) | None => return Vec::new(),
         }
         self.0.remove(&inbox.reader);
+        // Once removed under the part's lock, no sender can push to `inbox`, and the branch's sole
+        // reader is dropping it here, so an empty inbox has nothing to return to the registration.
+        if inbox.unread.is_empty() {
+            return Vec::new();
+        }
         inbox.registration.take_back(inbox.give_back(), branch)
     }
 
@@ -248,7 +264,11 @@ impl BranchReaders {
     /// Keeps `wait` from ending until every batch that is unread here now was taken or given up.
     pub(super) fn hold_up(&self, wait: &TaskTracker) {
         for inbox in self.0.values() {
-            inbox.unread.hold_up(wait);
+            // Senders hold the part's lock to push into `inbox`, so an inbox that is empty here
+            // stays empty for the rest of this step and needs no lock of its own.
+            if !inbox.unread.is_empty() {
+                inbox.unread.hold_up(wait);
+            }
         }
     }
 

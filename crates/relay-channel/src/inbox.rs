@@ -32,10 +32,17 @@ use std::{
 };
 
 use meticulous::OptionExt as _;
-use nervix_primitives::sync::blocking::Mutex;
+use nervix_primitives::sync::{
+    atomic::{AtomicUsize, Ordering},
+    blocking::Mutex,
+};
 
 /// The items one reader has not taken yet. One reader takes them at a time.
-pub struct Inbox<T>(Mutex<Unread<T>>);
+pub struct Inbox<T> {
+    unread: Mutex<Unread<T>>,
+    /// Mirrors `unread.items` under the lock so callers can check emptiness without nesting locks.
+    items: AtomicUsize,
+}
 
 /// Names one item that was handed over, so that it can be withdrawn while it is unread. An item
 /// handed over later has the greater ticket.
@@ -174,23 +181,56 @@ impl<T> Unread<T> {
 
 impl<T> Inbox<T> {
     pub fn new() -> Self {
-        Self(Mutex::new(Unread {
+        Self::with_items(std::iter::empty())
+    }
+
+    /// An inbox that starts with `items` already unread, in order, without locking.
+    pub fn with_items(items: impl IntoIterator<Item = T>) -> Self {
+        let mut unread = Unread {
             slots: VecDeque::new(),
             items: 0,
             next_number: 0,
             reader: None,
             ended: false,
-        }))
+        };
+        for item in items {
+            unread.push(item);
+        }
+        let count = unread.items;
+        Self {
+            unread: Mutex::new(unread),
+            items: AtomicUsize::new(count),
+        }
+    }
+
+    /// An inbox whose hand-over has already ended with nothing unread, without locking.
+    pub fn ended() -> Self {
+        Self {
+            unread: Mutex::new(Unread {
+                slots: VecDeque::new(),
+                items: 0,
+                next_number: 0,
+                reader: None,
+                ended: true,
+            }),
+            items: AtomicUsize::new(0),
+        }
+    }
+
+    fn sync_items(&self, unread: &Unread<T>) {
+        self.items.store(unread.items, Ordering::Release);
     }
 
     /// Hands `item` to the reader, or gives it back when the hand-over has ended.
     pub fn push(&self, item: T) -> Result<Ticket, T> {
         let (ticket, reader) = {
-            let mut unread = self.0.lock();
+            let mut unread = self.unread.lock();
             if unread.ended {
                 return Err(item);
             }
-            (unread.push(item), unread.reader.take())
+            let ticket = unread.push(item);
+            self.sync_items(&unread);
+            (ticket, unread.reader.take())
         };
         if let Some(reader) = reader {
             reader.wake();
@@ -200,8 +240,9 @@ impl<T> Inbox<T> {
 
     /// The next unread item, or the end once the hand-over has ended and every item was taken.
     pub fn poll_next(&self, cx: &Context<'_>) -> Poll<Option<T>> {
-        let mut unread = self.0.lock();
+        let mut unread = self.unread.lock();
         if let Some(item) = unread.pop() {
+            self.sync_items(&unread);
             return Poll::Ready(Some(item));
         }
         if unread.ended {
@@ -212,8 +253,9 @@ impl<T> Inbox<T> {
     }
 
     pub fn try_next(&self) -> Next<T> {
-        let mut unread = self.0.lock();
+        let mut unread = self.unread.lock();
         if let Some(item) = unread.pop() {
+            self.sync_items(&unread);
             return Next::Item(item);
         }
         if unread.ended {
@@ -225,7 +267,10 @@ impl<T> Inbox<T> {
 
     /// Takes back an item the reader has not taken yet.
     pub fn withdraw(&self, ticket: Ticket) -> Option<T> {
-        self.0.lock().withdraw(ticket)
+        let mut unread = self.unread.lock();
+        let item = unread.withdraw(ticket)?;
+        self.sync_items(&unread);
+        Some(item)
     }
 
     /// Lets `look` see the oldest unread item that was handed over after the one `seen` names, or
@@ -245,7 +290,7 @@ impl<T> Inbox<T> {
         cx: &Context<'_>,
         look: impl FnOnce(&T) -> R,
     ) -> Poll<Option<(Ticket, R)>> {
-        let mut unread = self.0.lock();
+        let mut unread = self.unread.lock();
         if let Some((ticket, item)) = unread.first_after(seen) {
             return Poll::Ready(Some((ticket, look(item))));
         }
@@ -258,7 +303,7 @@ impl<T> Inbox<T> {
 
     /// The item handed over last among those unread.
     pub fn newest(&self) -> Option<Ticket> {
-        let unread = self.0.lock();
+        let unread = self.unread.lock();
         for slot in unread.slots.iter().rev() {
             if slot.item.is_some() {
                 return Some(Ticket(slot.number));
@@ -269,7 +314,7 @@ impl<T> Inbox<T> {
 
     /// The oldest unread item that was handed over after the one `seen` names, or the oldest of all.
     pub fn next_after(&self, seen: Option<Ticket>) -> Option<Ticket> {
-        let unread = self.0.lock();
+        let unread = self.unread.lock();
         let (ticket, _) = unread.first_after(seen)?;
         Some(ticket)
     }
@@ -283,7 +328,7 @@ impl<T> Inbox<T> {
         )
     )]
     pub fn contains(&self, mut matches: impl FnMut(&T) -> bool) -> bool {
-        let unread = self.0.lock();
+        let unread = self.unread.lock();
         unread.slots.iter().any(|slot| match &slot.item {
             Some(item) => matches(item),
             None => false,
@@ -299,7 +344,10 @@ impl<T> Inbox<T> {
         )
     )]
     pub fn take_matching(&self, matches: impl FnMut(&T) -> bool) -> Vec<T> {
-        self.0.lock().take_matching(matches)
+        let mut unread = self.unread.lock();
+        let taken = unread.take_matching(matches);
+        self.sync_items(&unread);
+        taken
     }
 
     /// Hands the reader `items`, which came before every unread item that `follows` them. Those move
@@ -314,7 +362,7 @@ impl<T> Inbox<T> {
     )]
     pub fn push_ahead(&self, items: Vec<T>, follows: impl FnMut(&T) -> bool) -> Result<(), Vec<T>> {
         let reader = {
-            let mut unread = self.0.lock();
+            let mut unread = self.unread.lock();
             if unread.ended {
                 return Err(items);
             }
@@ -322,6 +370,7 @@ impl<T> Inbox<T> {
             for item in items.into_iter().chain(following) {
                 unread.push(item);
             }
+            self.sync_items(&unread);
             unread.reader.take()
         };
         if let Some(reader) = reader {
@@ -332,7 +381,7 @@ impl<T> Inbox<T> {
 
     /// How many items the reader has not taken yet.
     pub fn len(&self) -> usize {
-        self.0.lock().items
+        self.items.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -346,7 +395,7 @@ impl<T> Inbox<T> {
                                    item; local callback bodies remain checked")
     )]
     pub fn visit_unread(&self, mut visit: impl FnMut(&mut T)) {
-        let mut unread = self.0.lock();
+        let mut unread = self.unread.lock();
         for slot in &mut unread.slots {
             if let Some(item) = &mut slot.item {
                 visit(item);
@@ -357,7 +406,7 @@ impl<T> Inbox<T> {
     /// Ends the hand-over. The reader still takes what is unread, and sees the end after it.
     pub fn end(&self) {
         let reader = {
-            let mut unread = self.0.lock();
+            let mut unread = self.unread.lock();
             unread.ended = true;
             unread.reader.take()
         };
@@ -369,9 +418,10 @@ impl<T> Inbox<T> {
     /// Ends the hand-over and gives back everything unread, in order, for a reader that is gone.
     pub fn end_and_take_unread(&self) -> Vec<T> {
         let (slots, reader) = {
-            let mut unread = self.0.lock();
+            let mut unread = self.unread.lock();
             unread.ended = true;
             unread.items = 0;
+            self.sync_items(&unread);
             (std::mem::take(&mut unread.slots), unread.reader.take())
         };
         if let Some(reader) = reader {
@@ -389,7 +439,7 @@ impl<T> Default for Inbox<T> {
 
 impl<T> fmt::Debug for Inbox<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let unread = self.0.lock();
+        let unread = self.unread.lock();
         formatter
             .debug_struct("Inbox")
             .field("unread", &unread.items)
@@ -653,16 +703,33 @@ mod tests {
                 panic!("the open inbox takes every item");
             };
             assert_eq!(inbox.withdraw(ticket), Some(item));
-            assert!(inbox.0.lock().slots.len() <= 2);
+            assert!(inbox.unread.lock().slots.len() <= 2);
         }
         for item in 1..100 {
             assert!(inbox.push(item).is_ok());
             assert!(inbox.push(item).is_ok());
             assert_eq!(inbox.take_matching(|unread| *unread == item), [item, item]);
-            assert!(inbox.0.lock().slots.len() <= 2);
+            assert!(inbox.unread.lock().slots.len() <= 2);
         }
         assert_eq!(inbox.try_next(), Next::Item(0));
         assert_eq!(inbox.try_next(), Next::Empty);
+    }
+
+    #[test]
+    fn with_items_and_ended_start_with_exact_counts() {
+        let inbox = Inbox::with_items([10, 20, 30]);
+        assert_eq!(inbox.len(), 3);
+        assert!(!inbox.is_empty());
+        assert_eq!(inbox.try_next(), Next::Item(10));
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox.end_and_take_unread(), [20, 30]);
+        assert_eq!(inbox.len(), 0);
+        assert!(inbox.is_empty());
+
+        let ended = Inbox::<i32>::ended();
+        assert!(ended.is_empty());
+        assert_eq!(ended.push(1), Err(1));
+        assert_eq!(ended.try_next(), Next::Ended);
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub(super) struct UnitBranches {
     /// The part for the batches of branches this node knows nothing of any more, while something
     /// uses it.
     after_branches: blocking::Mutex<Option<RelayPart>>,
+    /// Lock-free mirror of `after_branches` for bindings that run under a branch's lock.
+    after_branches_view: ArcSwapOption<RelayPart>,
 }
 
 /// Which parametrizer decides the branches of a relay, and the graph node that names the relay's
@@ -85,6 +87,7 @@ impl BranchesOwner {
             unit,
             followed: ArcSwapOption::empty(),
             after_branches: blocking::Mutex::new(None),
+            after_branches_view: ArcSwapOption::empty(),
         }
     }
 }
@@ -157,21 +160,32 @@ impl UnitBranches {
                 },
             };
             let made = std::cell::Cell::new(false);
-            let bound = partition.bind_relay_part(relay, key, incarnation, |earlier, standing| {
-                made.set(true);
-                // A part another relay of this name left behind has nothing to send before this
-                // one. A batch of the key that came after its last lifetime does.
-                let earlier = match earlier {
-                    Some(earlier) if Arc::ptr_eq(earlier.unit(), unit) => Some(earlier),
-                    Some(_) | None => self.after_branches_part(),
-                };
-                let branch = PartBranch {
-                    key: key.clone(),
-                    fingerprint: key.fingerprint(),
-                    incarnation,
-                };
-                RelayPart::of_branch(unit.clone(), branch, standing, earlier)
-            });
+            let bound = partition.bind_relay_part(
+                relay,
+                key,
+                incarnation,
+                |earlier, standing, standing_sequence| {
+                    made.set(true);
+                    // A part another relay of this name left behind has nothing to send before this
+                    // one. A batch of the key that came after its last lifetime does.
+                    let earlier = match earlier {
+                        Some(earlier) if Arc::ptr_eq(earlier.unit(), unit) => Some(earlier),
+                        Some(_) | None => self.after_branches_part(),
+                    };
+                    let branch = PartBranch {
+                        key: key.clone(),
+                        fingerprint: key.fingerprint(),
+                        incarnation,
+                    };
+                    RelayPart::of_branch_used(
+                        unit.clone(),
+                        branch,
+                        standing,
+                        standing_sequence,
+                        earlier,
+                    )
+                },
+            );
             let used = match bound {
                 Ok(used) => used,
                 // The service was replaced after it was read here. The one that replaced it is
@@ -201,19 +215,10 @@ impl UnitBranches {
         }
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the after-branches fallback part is checked synchronously under one short \
-                      lock",
-            key = "one relay unit on this node",
-            bound = "one synchronous clone of the optional fallback part; no guard crosses an \
-                     await"
-        )
-    )]
     fn after_branches_part(&self) -> Option<RelayPart> {
-        self.after_branches.lock().clone()
+        self.after_branches_view
+            .load_full()
+            .map(|part| (*part).clone())
     }
 
     /// Uses the part of `unit` for batches whose branch this node knows nothing of any more, and
@@ -233,21 +238,31 @@ impl UnitBranches {
         )
     )]
     fn bind_after_branches(&self, unit: &Arc<RelayUnit>) -> PartUse {
-        let mut current = self.after_branches.lock();
-        if let Some(part) = &*current
-            && let Some(used) = part.begin_use()
-        {
-            return used;
+        let mut retired: Option<RelayPart> = None;
+        loop {
+            let existing = {
+                let mut current = self.after_branches.lock();
+                if let Some(part) = &*current
+                    && retired.as_ref().is_none_or(|retired| !part.same(retired))
+                {
+                    part.clone()
+                } else {
+                    if unit.relay().is_dropped() {
+                        drop(current);
+                        return Self::use_ended_part(RelayPart::after_branches(unit.clone()));
+                    }
+                    let (part, used) = RelayPart::after_branches_used(unit.clone());
+                    self.after_branches_view
+                        .store(Some(StdArc::new(part.clone())));
+                    *current = Some(part);
+                    return used;
+                }
+            };
+            if let Some(used) = existing.begin_use() {
+                return used;
+            }
+            retired = Some(existing);
         }
-        let part = RelayPart::after_branches(unit.clone());
-        if unit.relay().is_dropped() {
-            return Self::use_ended_part(part);
-        }
-        let used = part
-            .begin_use()
-            .assured("a part leaves its place with its last use, and this one had none yet");
-        *current = Some(part);
-        used
     }
 
     /// Forgets `part`, which took batches of branches that were over, with its last use.
@@ -268,6 +283,7 @@ impl UnitBranches {
             && kept.same(part)
         {
             *current = None;
+            self.after_branches_view.store(None);
         }
     }
 
@@ -343,7 +359,11 @@ impl UnitBranches {
         nervix::context(lifecycle, reason = "a relay that ends settles its parts once")
     )]
     pub(super) fn end_parts(&self, unit: &Arc<RelayUnit>, end: RelayEnd) {
-        let after_branches = self.after_branches.lock().take();
+        let after_branches = {
+            let mut current = self.after_branches.lock();
+            self.after_branches_view.store(None);
+            current.take()
+        };
         if let Some(part) = after_branches {
             part.end(end);
         }

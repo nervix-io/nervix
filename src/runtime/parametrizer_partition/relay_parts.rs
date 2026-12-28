@@ -12,6 +12,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use meticulous::OptionExt as _;
 use nervix_models::NodeRef;
 
 use super::{
@@ -26,8 +27,10 @@ pub(in crate::runtime) struct Superseded;
 
 impl ParametrizerPartitionService {
     /// Use `relay`'s part of `key`'s branch in the lifetime `incarnation`, making the part when it
-    /// does not exist on this node yet. `create` gets the part of the lifetime before it, and what
-    /// is known about the branch.
+    /// does not exist on this node yet. `create` gets the part of the lifetime before it, what is
+    /// known about the branch, and the decision sequence of that standing, and returns the new
+    /// part with its initial use so binding never locks the new part's contents under the
+    /// partition's or branch's locks.
     ///
     /// A lifetime that nothing here holds and the table does not name has ended as far as this node
     /// knows, so its part goes with its last use. A decision that names it later keeps the part.
@@ -50,7 +53,7 @@ impl ParametrizerPartitionService {
         relay: &NodeRef,
         key: &BranchKey,
         incarnation: u64,
-        create: impl FnOnce(Option<RelayPart>, BranchStanding) -> RelayPart,
+        create: impl FnOnce(Option<RelayPart>, BranchStanding, u64) -> (RelayPart, PartUse),
     ) -> Result<PartUse, Superseded> {
         // A part that is there and in use stays there, whichever service holds its container.
         if let Some(parts) = self.view.load().parts(key)
@@ -60,28 +63,50 @@ impl ParametrizerPartitionService {
         {
             return Ok(used);
         }
-        let _structure = self.structure.lock();
-        if self.is_superseded() {
-            return Err(Superseded);
-        }
-        let known = self
-            .view
-            .load()
-            .parts(key)
-            .and_then(|parts| parts.lifetime(incarnation));
-        let parts = match known {
-            Some(parts) => parts,
-            None => {
-                let parts = self.hold_while_locked(key, incarnation);
-                // The container is new, so it has no relay part to tell.
-                parts.follow(BranchStanding::Ended);
-                parts
+        let mut create = Some(create);
+        let mut retired: Option<RelayPart> = None;
+        loop {
+            let existing = {
+                let _structure = self.structure.lock();
+                if self.is_superseded() {
+                    return Err(Superseded);
+                }
+                let known = self
+                    .view
+                    .load()
+                    .parts(key)
+                    .and_then(|parts| parts.lifetime(incarnation));
+                let parts = match known {
+                    Some(parts) => parts,
+                    None => {
+                        let parts = self.hold_while_locked(key, incarnation);
+                        // The container is new, so it has no relay part to tell.
+                        parts.follow_at(BranchStanding::Ended, 0);
+                        parts
+                    }
+                };
+                let earlier = parts
+                    .earlier_holding(relay)
+                    .and_then(|earlier| earlier.relay_part(relay));
+                match parts.install_or_existing_relay_part(
+                    relay,
+                    retired.as_ref(),
+                    |standing, standing_sequence| {
+                        let create = create
+                            .take()
+                            .assured("a newly installed relay part is created at most once");
+                        create(earlier, standing, standing_sequence)
+                    },
+                ) {
+                    Ok(used) => return Ok(used),
+                    Err(existing) => existing,
+                }
+            };
+            if let Some(used) = existing.begin_use() {
+                return Ok(used);
             }
-        };
-        let earlier = parts
-            .earlier_holding(relay)
-            .and_then(|earlier| earlier.relay_part(relay));
-        Ok(parts.use_or_install_relay_part(relay, |standing| create(earlier, standing)))
+            retired = Some(existing);
+        }
     }
 
     /// The lifetime of `key`'s branch this node knows of: the one the owner decided on, or without
