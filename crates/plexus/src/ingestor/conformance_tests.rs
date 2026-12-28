@@ -818,9 +818,15 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
                     &format!("{prefix}RATE LIMIT 10 PER 1s BURST 10 "),
                     &expected_counting,
                 );
+                let expected_measured: &[&str] =
+                    if declared.rate_limit.supports_return(delivery.kind) {
+                        &["PAUSE", "SKIP"]
+                    } else {
+                        &["SKIP"]
+                    };
                 assert_offers_exactly(
                     &format!("{prefix}RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 "),
-                    &["SKIP"],
+                    expected_measured,
                 );
             }
         }
@@ -833,9 +839,15 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
                 .collect();
             let alter_head = format!("ALTER {} INGESTOR generated SET RATE LIMIT ", kind.phrase());
             assert_offers_exactly(&format!("{alter_head}10 PER 1s BURST 10 "), &expected_alter);
+            let expected_alter_measured: &[&str] =
+                if declared.rate_limit.supports_return_in_some_mode() {
+                    &["PAUSE", "SKIP"]
+                } else {
+                    &["SKIP"]
+                };
             assert_offers_exactly(
                 &format!("{alter_head}10 OF payload.bytes PER 1s BURST 10 "),
-                &["SKIP"],
+                expected_alter_measured,
             );
         }
     }

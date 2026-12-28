@@ -2041,9 +2041,11 @@ struct BranchStopFinalization {
 
 /// The unit course a stopping branch finalizes under.
 ///
-/// A frozen holder that releases a key (or a resting misplaced branch handed off before its wake)
-/// leaves due results in its state for the claimant: the frozen holder must neither emit on the
-/// old partition nor overwrite an unfetched handoff capture.
+/// A frozen holder that releases a key while still running (`UnitCourse::RunsOn`) — or a resting
+/// misplaced branch handed off before its wake — leaves due results in its state for the claimant
+/// so the frozen holder neither emits on the old partition nor overwrites an unfetched handoff
+/// capture. When the same commit alters or ends the processor (`UnitCourse::Ends`), a non-resting
+/// branch still finalizes under `Ends` and sends what fell due after its copy.
 fn finalization_course(
     stop_mode: Option<&ProcessorBranchStopMode>,
     frozen: bool,
@@ -2051,7 +2053,8 @@ fn finalization_course(
     course: UnitCourse,
 ) -> UnitCourse {
     if matches!(stop_mode, Some(ProcessorBranchStopMode::Handoff(_)))
-        && (frozen || resting_for_claim)
+        && frozen
+        && course == UnitCourse::RunsOn
     {
         UnitCourse::HandedOver
     } else {

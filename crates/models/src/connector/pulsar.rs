@@ -614,7 +614,9 @@ impl IngestorDeclaration for PulsarTopicIngestor {
         quiesce: &[DeclaredQuiesce::SUSPEND],
         // The broker sends only what the consumer's permits ask for, so a receive the host does not
         // make holds the topic back.
-        rate_limit: crate::RateLimitDeclaration::PauseAndSkip,
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
+            returns: crate::RateLimitReturn::BudgetedRead,
+        },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(PulsarTopicName::DECLARATION),

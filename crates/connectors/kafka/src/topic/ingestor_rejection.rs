@@ -200,6 +200,9 @@ struct KafkaGroupState {
     rebalance: Option<KafkaRebalance>,
     /// `None` while no hold is in effect.
     held: Option<HeldPartitions>,
+    /// Partitions whose fetching was paused immediately by `return_positions` on `RATE LIMIT …
+    /// PAUSE`, forgotten if the group revokes the partition and resumed on the next read.
+    return_paused: BTreeSet<i32>,
     retiring: bool,
 }
 
@@ -316,6 +319,64 @@ impl KafkaConsumerContext {
         self.group.lock().held = None;
     }
 
+    /// Records `partitions` as paused immediately by `return_positions`.
+    pub(super) fn record_return_paused(&self, partitions: &TopicPartitionList) {
+        let mut group = self.group.lock();
+        group.return_paused.extend(
+            partitions
+                .elements()
+                .iter()
+                .map(|element| element.partition()),
+        );
+    }
+
+    /// Whether any partition is paused by `return_positions`.
+    pub(super) fn has_return_paused(&self) -> bool {
+        !self.group.lock().return_paused.is_empty()
+    }
+
+    /// The partitions paused by `return_positions`.
+    pub(super) fn return_paused(&self) -> BTreeSet<i32> {
+        self.group.lock().return_paused.clone()
+    }
+
+    /// Forgets every return-paused partition once the next read resumed them or the assignment
+    /// changed.
+    pub(super) fn clear_return_paused(&self) {
+        self.group.lock().return_paused.clear();
+    }
+
+    /// Forgets the return pauses of partitions the group revoked. When no allowance hold is in
+    /// effect, returns those partitions so the caller can clear librdkafka's native pause before
+    /// unassigning them.
+    fn take_revoked_return_paused(
+        &self,
+        tpl: &TopicPartitionList,
+        protocol: &RebalanceProtocol,
+    ) -> Option<TopicPartitionList> {
+        let mut group = self.group.lock();
+        if group.return_paused.is_empty() {
+            return None;
+        }
+        let mut to_resume = TopicPartitionList::new();
+        let mut any = false;
+        for element in tpl.elements() {
+            let partition = element.partition();
+            if group.return_paused.remove(&partition) {
+                to_resume.add_partition(element.topic(), partition);
+                any = true;
+            }
+        }
+        if matches!(protocol, RebalanceProtocol::Eager | RebalanceProtocol::None) {
+            group.return_paused.clear();
+        }
+        if any && group.held.is_none() {
+            Some(to_resume)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn has_pending_rebalance(&self) -> bool {
         self.group.lock().rebalance.is_some()
     }
@@ -372,6 +433,14 @@ impl KafkaConsumerContext {
                 }
             }
             RDKafkaRespErr::RD_KAFKA_RESP_ERR__REVOKE_PARTITIONS => {
+                if let Some(to_resume) = self.take_revoked_return_paused(tpl, &protocol)
+                    && let Err(error) = consumer.resume(&to_resume)
+                {
+                    warn!(
+                        error = %error,
+                        "failed to clear return pause on revoked {connector} partitions"
+                    );
+                }
                 let revoked = match protocol {
                     RebalanceProtocol::Cooperative => consumer.incremental_unassign(tpl),
                     RebalanceProtocol::Eager | RebalanceProtocol::None => consumer.unassign(),
