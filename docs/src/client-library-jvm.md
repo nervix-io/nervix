@@ -136,6 +136,19 @@ when finished.
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
 ```
 
+### Inspect Cluster Users
+
+`outcome.userInspection()` returns an independently retained `UserInspection` for `SHOW USERS`,
+`SHOW CURRENT USER`, `DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals
+(`UserInspectionRefusal`), or `null` for unrelated commands. Close the handle when finished. It
+exposes `kind()`, lossless `json()`, ordered directory `users()` and `nextAfter()`, distinct
+`currentUser()` vs inspected `name()`, `status()`, exact `labels()`, `policyRevision()`,
+password-redacted `declaration()`, and `refusal()` / `refusalDetail()`.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:user_inspection}}
+```
+
 ### Read The Cluster Status
 
 `outcome.clusterStatus()` returns a `ClusterStatus` record after `SHOW CLUSTER STATUS`, and `null`
@@ -543,6 +556,8 @@ well as the report.
 ```
 
 ## Errors
+
+`AuthenticationRevokedException` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
 
 Every classified failure derives from `ClientException`. Its `kind()`, optional execution reference
 and optional open refusal let the application branch on typed information. Its message preserves

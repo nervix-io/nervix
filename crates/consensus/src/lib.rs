@@ -103,6 +103,9 @@ mod command_execution;
 mod committed_unit;
 pub use committed_unit::{AppliedUnit, CommittedUnit};
 mod continuation_secret;
+mod credential_sessions;
+pub use credential_sessions::{CredentialRevocation, UserAuthentication};
+use nervix_models::CommandExecutionReference;
 mod licensing;
 pub use licensing::{
     ActivationBinding, ActivationState, AwaitingLicenseRelease, ClusterLicensingState,
@@ -158,6 +161,8 @@ mod raft_record;
 mod records;
 mod replication;
 mod restore;
+mod user_directory;
+pub use user_directory::UserDirectoryReadError;
 mod retention;
 mod runtime_admission_read;
 pub use runtime_admission_read::RuntimeAdmissionReadError;
@@ -905,6 +910,10 @@ pub enum ConsensusConflict {
     MqttSessionRetirementPayer { payer: ClusterNodeName },
     #[error("partition topology for domain '{domain}' is waiting for an admitted transaction step")]
     PartitionTopologyCommitPending { domain: DomainName },
+    #[error("user '{name}' does not exist")]
+    UserPasswordTargetMissing { name: UserName },
+    #[error("authentication has ended; sign in again to change a password")]
+    UserPasswordAuthenticationSuperseded,
 }
 
 impl From<String> for ConsensusConflict {
@@ -922,18 +931,47 @@ pub struct UserRecord {
     pub labels: nervix_models::EntityLabels,
 }
 
+/// The user record and the write that installed its credential are one stored value.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+struct CommittedUser {
+    record: UserRecord,
+    credential_revision: nervix_models::CredentialRevision,
+    credential_change: Option<SelfCredentialChange>,
+}
+
+/// The credential and command that can receive the one reply allowed after a self-change.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+struct SelfCredentialChange {
+    replaced: nervix_models::CredentialRevision,
+    reference: CommandExecutionReference,
+}
+
 /// The credential and uniform work admitted by one state publication.
 #[derive(Debug, Clone)]
 pub struct AuthenticationInput {
-    credential: Option<nervix_models::PasswordCredential>,
+    candidate: Option<AuthenticationCandidate>,
     work: nervix_models::PasswordCost,
 }
+
+#[derive(Debug, Clone)]
+struct AuthenticationCandidate {
+    credential: nervix_models::PasswordCredential,
+    revision: nervix_models::CredentialRevision,
+}
+
 impl AuthenticationInput {
     pub fn work(&self) -> nervix_models::PasswordCost {
         self.work
     }
     pub fn into_credential(self) -> Option<nervix_models::PasswordCredential> {
-        self.credential
+        self.candidate.map(|candidate| candidate.credential)
+    }
+    pub fn revision(&self) -> Option<nervix_models::CredentialRevision> {
+        self.candidate.as_ref().map(|candidate| candidate.revision)
     }
 }
 
@@ -2048,7 +2086,7 @@ struct StateMachineData {
     schedule: ScheduleRecords,
     domains: Records<DomainName, DomainState>,
     domain_clock_authorities: Records<DomainName, DomainClockAuthority>,
-    users: Records<UserName, UserRecord>,
+    users: Records<UserName, CommittedUser>,
     resources: ResourceRecords,
     cordoned_node_ids: Records<ClusterNodeName, ()>,
     node_admission_fences: Records<ClusterNodeName, ClusterNodeIncarnation>,
@@ -2107,6 +2145,95 @@ impl StateMachineData {
         {
             self.password_work = Some(cost);
         }
+    }
+
+    fn credential_revision(&self) -> nervix_models::CredentialRevision {
+        let revision = match &self.last_applied_log_id {
+            Some(applied) => applied.index,
+            None => 0,
+        };
+        nervix_models::CredentialRevision::at_revision(revision)
+    }
+
+    fn install_user(&mut self, record: UserRecord) {
+        self.raise_password_work(record.password_credential.cost());
+        let committed = CommittedUser {
+            credential_revision: self.credential_revision(),
+            record,
+            credential_change: None,
+        };
+        self.users.insert(committed.record.name.clone(), committed);
+    }
+
+    fn user_records(&self) -> BTreeMap<UserName, UserRecord> {
+        self.users
+            .iter()
+            .map(|(name, committed)| (name.clone(), committed.record.clone()))
+            .collect()
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::error_boundary(
+            outcome,
+            reason = "decides the typed consensus response for a proposed password change without \
+                      I/O"
+        )
+    )]
+    fn finish_password_change(
+        &mut self,
+        execution: &CommandExecution,
+        name: &UserName,
+        password_credential: &nervix_models::PasswordCredential,
+        authenticated_at: nervix_models::CredentialRevision,
+    ) -> Result<CommandExecution, ConsensusConflict> {
+        let owner = execution
+            .owner()
+            .verified("a proposed password change retains its owner");
+        if self
+            .users
+            .get(owner)
+            .is_none_or(|user| user.credential_revision != authenticated_at)
+        {
+            return Err(ConsensusConflict::UserPasswordAuthenticationSuperseded);
+        }
+        let revision = self.credential_revision();
+        let Some(user) = self.users.get_mut(name) else {
+            return Err(ConsensusConflict::UserPasswordTargetMissing { name: name.clone() });
+        };
+        user.record.password_credential = password_credential.clone();
+        user.credential_revision = revision;
+        user.credential_change = if name == owner {
+            Some(SelfCredentialChange {
+                replaced: authenticated_at,
+                reference: execution.reference.clone(),
+            })
+        } else {
+            None
+        };
+        self.raise_password_work(password_credential.cost());
+
+        let at = execution
+            .admitted_at()
+            .verified("a proposed password change carries its admission time");
+        let result = CommandExecutionResult {
+            disposition: CommandExecutionDisposition::Completed {
+                already_existed: false,
+            },
+            message: format!("changed the password for user '{name}'"),
+            diagnostics: Vec::new(),
+            statements: Vec::new(),
+            transaction: None,
+            transaction_admission: None,
+            backup: None,
+            restore: None,
+            drop_report: None,
+            stop_report: None,
+        };
+        Ok(execution
+            .clone()
+            .into_finished(revision.revision(), at, Box::new(result))
+            .verified("a password change is only proposed as an applying command"))
     }
 
     fn domain_resource_planning_inputs(&self, domain: &DomainName) -> DomainResourcePlanningInputs {
@@ -4527,7 +4654,7 @@ impl Observer {
             parameters: state.parameters,
             domains: (&state.domains).into(),
             schedule: (&state.schedule).into(),
-            users: (&state.users).into(),
+            users: state.user_records(),
             resources: (&state.resources).into(),
             resource_labels: state
                 .resources
@@ -4539,23 +4666,40 @@ impl Observer {
     }
 
     pub async fn current_users(&self) -> BTreeMap<UserName, UserRecord> {
-        (&self.inner.store.inner.state().users).into()
+        self.inner.store.inner.state().user_records()
     }
     /// Capture the user and common work count from the same immutable publication.
     pub fn authentication_input(&self, user: Option<&UserName>) -> Option<AuthenticationInput> {
-        let state = self.inner.store.inner.state();
+        let state = self.inner.store.inner.state_machine.read();
         let work = state.password_work?;
-        let credential = match user {
-            Some(name) => state
-                .users
-                .get(name)
-                .map(|record| record.password_credential.clone()),
+        let candidate = match user {
+            Some(name) => state.users.get(name).map(|user| AuthenticationCandidate {
+                credential: user.record.password_credential.clone(),
+                revision: user.credential_revision,
+            }),
             None => None,
         };
-        Some(AuthenticationInput { credential, work })
+        Some(AuthenticationInput { candidate, work })
     }
+
+    /// A verified password may open a call only while the credential it proved is current.
+    pub fn authenticate_current_credential(
+        &self,
+        name: UserName,
+        revision: nervix_models::CredentialRevision,
+    ) -> Option<UserAuthentication> {
+        self.inner
+            .store
+            .inner
+            .authenticate_current_credential(name, revision)
+    }
+
     pub async fn current_user(&self, user: &UserName) -> Option<UserRecord> {
-        self.inner.store.inner.state().users.get(user).cloned()
+        let state = self.inner.store.inner.state_machine.read();
+        state
+            .users
+            .get(user)
+            .map(|committed| committed.record.clone())
     }
     pub async fn current_resources(&self) -> ResourceVersionStatus {
         (&self.inner.store.inner.state().resources).into()
@@ -7365,6 +7509,24 @@ fn apply_consensus_command_at(
                         },
                     );
                 }
+                if let Some(CommandExecutionEffect::SetUserPassword {
+                    name,
+                    password_credential,
+                    authenticated_at,
+                }) = execution.effect()
+                {
+                    let finished = match state.finish_password_change(
+                        execution,
+                        name,
+                        password_credential,
+                        *authenticated_at,
+                    ) {
+                        Ok(finished) => finished,
+                        Err(conflict) => return AppliedConsensusCommand::conflict(conflict),
+                    };
+                    state.command_executions.insert_admitted(finished, policy);
+                    return AppliedConsensusCommand::applied(changes);
+                }
                 let owner = DomainMutationOwner::command(execution.reference.clone());
                 let admitted = match admit_domain_mutations(state, mutation_domains, &owner) {
                     Ok(admitted) => admitted,
@@ -7689,8 +7851,7 @@ fn apply_consensus_command_at(
                         issue: Box::new(issue.current_context().clone()),
                     });
                 }
-                state.raise_password_work(user.password_credential.cost());
-                state.users.insert(user.name.clone(), user.as_ref().clone());
+                state.install_user(user.as_ref().clone());
             }
         }
         ConsensusCommand::EditAdministrativeLabels { reference } => {
@@ -14365,7 +14526,7 @@ mod tests {
             state
                 .users
                 .get(&name)
-                .map(|user| user.password_credential.clone()),
+                .map(|user| user.record.password_credential.clone()),
             Some(
                 nervix_models::PasswordCredential::from_parts(210000, [13; 16], [13; 64])
                     .assured("the fixture cost is bounded")

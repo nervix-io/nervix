@@ -281,7 +281,7 @@ impl Runtime {
         domain: &DomainName,
         expected: &[DomainNodeUnitRef],
     ) {
-        let stale = self
+        let mut stale = self
             .inner
             .parametrizer_partitions
             .all()
@@ -289,6 +289,7 @@ impl Runtime {
             .filter(|key| &key.entity.domain == domain && !expected.contains(key))
             .cloned()
             .collect::<Vec<_>>();
+        stale.sort_unstable();
         for key in stale {
             self.set_partition_service_aside(&key);
         }

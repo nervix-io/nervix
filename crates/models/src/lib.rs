@@ -91,7 +91,7 @@ pub use node_state::{
     OwnershipStateComponent, StateChangeOperation, StateOrigin, StateReplication, StateTable,
 };
 pub use password_credential::{
-    PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
+    CredentialRevision, PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
 };
 mod mqtt_session_retirement;
 mod processor;
@@ -125,6 +125,7 @@ mod statement;
 mod timestamp;
 mod udf;
 mod unit_placement;
+mod user_inspection;
 mod vhost_hostnames;
 mod wasm_state_generation;
 mod wasm_state_inspection;
@@ -178,21 +179,21 @@ pub use connector::{
     ClickHouseTableEmitterChange, ClickHouseTableEmitterMode, ClickHouseTableName,
     ClickHouseTablePublishingMode, ClickHouseValueMapping, ClientConfig, ClientConfigAlias,
     ClientConfigBlock, ClientConfigChoice, ClientConfigEntity, ClientConfigEntry, ClientConfigFile,
-    ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigReader, ClientConfigReaders, ClientConfigSchema, ClientConfigSchemaError,
-    ClientConfigStatementKey, ClientConfigStrippedPrefix, ClientConfigValue, ClientConsumerEmitter,
-    ClientConsumerEmitterChange, ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError,
-    ClientDeclaration, ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode,
-    ClientIngestMode, ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds,
-    ClientPoolBoundsError, ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange,
-    ClientResourceMount, ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration,
-    ConnectorDeclarations, ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
-    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
+    ClientConfigKey, ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigOwner,
+    ClientConfigPresence, ClientConfigReader, ClientConfigReaders, ClientConfigSchema,
+    ClientConfigSchemaError, ClientConfigStatementKey, ClientConfigStrippedPrefix,
+    ClientConfigValue, ClientConsumerEmitter, ClientConsumerEmitterChange,
+    ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError, ClientDeclaration,
+    ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode, ClientIngestMode,
+    ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds, ClientPoolBoundsError,
+    ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange, ClientResourceMount,
+    ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration, ConnectorDeclarations,
+    ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome, CreateClientAzureBlob,
+    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
+    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
+    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_REDIS_COMMAND_TIMEOUT, DeclaredBounds, DeclaredBuffer, DeclaredDelivery,
     DeclaredEvents, DeclaredIntakeBatch, DeclaredPolls, DeclaredPublishing, DeclaredQuiesce,
     DeclaredValueMapping, DeclaredWait, DriverUrl, EmitterBodyForm, EmitterChange,
@@ -601,19 +602,25 @@ pub use statement::{
     Model, ModelKind, NodeParametrization, PartitionSeed, ProtobufConfigKey, RelayParametrization,
     Relocation, RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
     RelocationSelection, RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization,
-    RetryPolicy, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
-    ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
-    SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, StartDomain, StateInspectedProcessor, StateInspectionPageRequest,
-    Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,
-    UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup,
-    default_relay_buffer,
+    RetryPolicy, SetUserPassword, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors,
+    ShowNodes, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions,
+    ShowUdfs, SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep,
+    SignalingWaitStep, SignalingWireFormat, StartDomain, StateInspectedProcessor,
+    StateInspectionPageRequest, Statement, StopDomain, SubscriptionBinding,
+    SubscriptionDeliveryBehavior, SubscriptionLiteral, UncordonNode, UniquelyKindedModel,
+    UploadResource, VhostTlsResource, WireSchemaLookup, default_relay_buffer,
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
 pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
+};
+pub use user_inspection::{
+    CurrentUserInspection, DescribeUser, REDACTED_USER_PASSWORD_MARKER, ShowCreateUser,
+    ShowCurrentUser, ShowUsers, UserAccessStatus, UserCreateDeclaration, UserDescription,
+    UserDirectoryEntry, UserDirectoryPage, UserDirectoryPageRequest, UserInspection,
+    UserInspectionError, UserInspectionRefusal, UserInspectionRefused, redacted_create_user_plexus,
 };
 pub use vhost_hostnames::{
     HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,

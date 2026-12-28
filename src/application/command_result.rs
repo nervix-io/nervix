@@ -22,7 +22,7 @@
 use std::{num::NonZeroUsize, ops::Range};
 
 use arch_into::ArchInto as _;
-use nervix_client_wire::DescribeRecord;
+use nervix_client_wire::{DescribeRecord, PasswordProfileRefusal};
 use nervix_consensus::{
     CommandExecutionDiagnostic, CommandExecutionRequestConflict, DiagnosticSpan,
     TransactionDiagnostic,
@@ -31,7 +31,7 @@ use nervix_models::{
     BackupArchiveSummary, ClusterNodeName, DomainNodeRef, DropReport, NodeServiceUrl,
     ResourceDescription, RestoreReport, StateChangeReport, StateInspectionRejection, StopReport,
     TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
-    TransactionStatus,
+    TransactionStatus, UserName,
 };
 
 use super::maintenance::ApplyingRefusal;
@@ -45,6 +45,10 @@ pub(in crate::application) enum CommandDisposition {
     },
     /// The command failed definitively; the message and diagnostics say why.
     Failed,
+    /// A password change named an account that did not exist.
+    UserNotFound(UserName),
+    /// A password change was refused before it could prepare a credential.
+    PasswordProfileRefused(PasswordProfileRefusal),
     /// The command needs the writable cluster leader, and this node cannot act as it: another
     /// node leads, no leader is known, or this node could not confirm its lease. Nothing was
     /// admitted.
@@ -285,6 +289,14 @@ impl<'output, 'command> DescribeRecordWriter<'output, 'command> {
     }
 }
 
+/// A typed cluster user inspection together with the presentation format requested for its
+/// command message, so session encoding can replace an oversized reply in the same format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::application) struct RenderedUserInspection {
+    pub(in crate::application) inspection: nervix_models::UserInspection,
+    pub(in crate::application) format: nervix_models::InspectionFormat,
+}
+
 /// The outcome of one session command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) struct CommandResult {
@@ -321,6 +333,9 @@ pub(in crate::application) struct CommandResult {
     pub(in crate::application) state_change: Option<Box<StateChangeReport>>,
     /// What a cluster status says of this node.
     pub(in crate::application) cluster_status: Option<Box<nervix_models::ClusterStatus>>,
+    /// Typed cluster user directory, current login, single-user description, redacted creation
+    /// declaration or refusal.
+    pub(in crate::application) user_inspection: Option<Box<RenderedUserInspection>>,
 }
 
 impl CommandResult {
@@ -344,6 +359,7 @@ impl CommandResult {
             stop_report: None,
             state_change: None,
             cluster_status: None,
+            user_inspection: None,
         }
     }
 

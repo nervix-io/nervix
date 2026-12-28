@@ -19,7 +19,7 @@ Feature: Web console visual emitter creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
-        'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000,
+        endpoint = '{{http_receiver.visual_api}}', timeout_ms = 5000,
         'secret.visual_token' = 'Bearer visual-token'
       };
       """
@@ -228,7 +228,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE POSTGRES CLIENT visual_client POOL SIZE MIN 1 MAX 2 CONFIG {'addr' = '{{postgres_addr}}'};
+      CREATE POSTGRES CLIENT visual_client POOL SIZE MIN 1 MAX 2 CONFIG {addr = '{{postgres_addr}}'};
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -300,10 +300,10 @@ Feature: Web console visual emitter creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE S3 CLIENT visual_client CONFIG {
-        'endpoint' = '{{rustfs_addr}}', 'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin', 'secret_access_key' = 'rustfsadmin', 'path_style_access' = true
+        endpoint = '{{rustfs_addr}}', region = 'us-east-1',
+        access_key_id = 'rustfsadmin', secret_access_key = 'rustfsadmin', path_style_access = true
       };
-      CREATE ICEBERG_REST CLIENT visual_catalog CONFIG {'uri' = '{{iceberg_rest_addr}}', 'warehouse' = 's3://nervix-iceberg/warehouse'};
+      CREATE ICEBERG_REST CLIENT visual_catalog CONFIG {uri = '{{iceberg_rest_addr}}', warehouse = 's3://nervix-iceberg/warehouse'};
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -376,7 +376,7 @@ Feature: Web console visual emitter creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_input_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
-        'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.visual_api}}', timeout_ms = 5000
       };
       """
     And the web console is opened on the leader node
@@ -455,7 +455,7 @@ Feature: Web console visual emitter creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
-        'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.visual_api}}', timeout_ms = 5000
       };
       """
     And the web console is opened on the leader node
@@ -545,7 +545,7 @@ Feature: Web console visual emitter creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
-        'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.visual_api}}', timeout_ms = 5000
       };
       """
     And the web console is opened on the leader node
@@ -553,7 +553,7 @@ Feature: Web console visual emitter creation
     When selector ".prompt-row input" is filled with "BEGIN;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".prompt-row" contains "{{domain}} tx"
-    When selector ".prompt-row input" is filled with "CREATE HTTP CLIENT staged_api CONFIG {'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000};"
+    When selector ".prompt-row input" is filled with "CREATE HTTP CLIENT staged_api CONFIG {endpoint = '{{http_receiver.visual_api}}', timeout_ms = 5000};"
     And selector ".prompt-row input" is pressed with "Enter"
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='emitter']" is clicked
@@ -607,7 +607,7 @@ Feature: Web console visual emitter creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
-        'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.visual_api}}', timeout_ms = 5000
       };
       """
     Then the current leader node is saved as placeholder "old_leader"
@@ -685,7 +685,7 @@ Feature: Web console visual emitter creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
-        'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.visual_api}}', timeout_ms = 5000
       };
       """
     And the web console is opened on the leader node

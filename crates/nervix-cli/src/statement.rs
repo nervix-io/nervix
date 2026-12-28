@@ -626,7 +626,7 @@ impl<'a> PrintedOutcome<'a> {
             disposition: outcome.disposition.clone(),
             message: &outcome.message,
             diagnostics: &outcome.diagnostics,
-            tells_each_part: outcome.state_change.is_some(),
+            tells_each_part: outcome.state_change.is_some() || outcome.user_inspection.is_some(),
         }
     }
 
@@ -672,6 +672,8 @@ impl<'a> PrintedOutcome<'a> {
                 vec![self.message.to_string()]
             }
             CommandDisposition::Failed
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
             | CommandDisposition::TransactionDetached { .. }
             | CommandDisposition::TransactionTakenOver { .. }
             | CommandDisposition::ExecutionReferenceConflict(_)
@@ -707,6 +709,8 @@ fn print_outcome(outcome: &PrintedOutcome<'_>, query_source: &str) {
             }
         }
         CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
         | CommandDisposition::NotLeader(_)
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
@@ -1241,6 +1245,7 @@ mod tests {
             stop_report: None,
             state_change: None,
             cluster_status: None,
+            user_inspection: None,
         }
     }
 

@@ -8,6 +8,7 @@ mod licensing_tests;
 mod local_database_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
+mod password_credentials_tests;
 mod placement_tests;
 mod schedule_record_tests;
 mod wasm_state_generation_tests;
@@ -23,8 +24,8 @@ use nervix_models::{
     AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
     DomainStatus, DomainWrites, Model, NodeParametrization, NodeSchedule, PasswordCredential,
-    PasswordIterations, ProcessorInputs, ProcessorOutputs, RelayName, ResourceName,
-    ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
+    ProcessorInputs, ProcessorOutputs, RelayName, ResourceName, ResourceNodeState,
+    ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
     WasmProcessorLimits, WasmProcessorName, WasmStateGeneration,
 };
 use openraft::{
@@ -41,66 +42,6 @@ use crate::{
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-#[nervix_primitives::test]
-async fn password_work_and_complete_credentials_survive_recovery() -> TestResult {
-    let mut harness = Harness::new().await?;
-    let parameters = nervix_models::ClusterParameterValues::resolve(
-        nervix_models::ClusterParameterSeedValues {
-            password_iterations: Some(PasswordIterations::MINIMUM),
-            ..Default::default()
-        },
-    )?;
-    harness
-        .apply(
-            1,
-            ConsensusCommand::SeedClusterParameters {
-                values: Box::new(parameters),
-            },
-        )
-        .await?;
-    let mut expected = BTreeMap::new();
-    for (index, name, iterations, seed) in [(2, "first", 1000, 1), (3, "second", 2000, 2)] {
-        let user = crate::UserRecord {
-            labels: nervix_models::EntityLabels::default(),
-            name: nervix_models::UserName::parse(name)?,
-            password_credential: PasswordCredential::from_parts(
-                iterations, [seed; 16], [seed; 64],
-            )?,
-        };
-        expected.insert(user.name.clone(), user.clone());
-        harness
-            .apply(
-                index,
-                ConsensusCommand::CreateUser {
-                    user: Box::new(user),
-                },
-            )
-            .await?;
-    }
-    let unchanged = crate::UserRecord {
-        labels: nervix_models::EntityLabels::default(),
-        name: nervix_models::UserName::parse("first")?,
-        password_credential: PasswordCredential::from_parts(3000, [3; 16], [3; 64])?,
-    };
-    harness
-        .apply(
-            4,
-            ConsensusCommand::CreateUser {
-                user: Box::new(unchanged),
-            },
-        )
-        .await?;
-    let harness = harness.reopen().await?;
-    let state = harness.store.inner.state();
-    assert_eq!(state.password_work.map(|cost| cost.get().get()), Some(2000));
-    assert_eq!(BTreeMap::from(&state.users), expected);
-    assert_eq!(
-        state.parameters.map(|record| record.values),
-        Some(parameters)
-    );
-    Ok(())
-}
 
 #[nervix_primitives::test]
 async fn restore_installation_authority_and_start_gate_survive_restart() -> TestResult {

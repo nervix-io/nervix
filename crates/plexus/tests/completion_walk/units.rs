@@ -246,28 +246,67 @@ fn quoted_suggestions_materialize_as_one_complete_string_literal() {
 }
 
 #[test]
-fn offered_client_key_literals_complete_the_config_grammar() {
+fn offered_client_key_suggestions_complete_the_config_grammar() {
     let grammar = Grammar::Client;
-    let prefix = "CREATE MQTT CLIENT nx_client CONFIG {";
     let materializer = Materializer::new();
-    let mut literals = 0;
-    for label in grammar.suggest(prefix) {
-        if SuggestionClass::classify(&label) == Some(SuggestionClass::StringLiteral) {
+
+    // Strict client offers declared Nervix keys as unquoted lower-case keywords.
+    let mqtt_prefix = "CREATE MQTT CLIENT nx_client CONFIG {";
+    let mut mqtt_keywords = 0;
+    for label in grammar.suggest(mqtt_prefix) {
+        if SuggestionClass::classify(&label) == Some(SuggestionClass::Keyword) {
             let key = materializer
                 .materialize(&label, 0)
-                .expect("key materializes");
-            let statement = format!("{prefix} {} = 'nx_value' }};", key.text);
+                .expect("keyword materializes");
+            assert_eq!(key.text, label);
+            let statement = format!("{mqtt_prefix} {} = 'nx_value' }};", key.text);
             assert_eq!(
                 grammar.parse(&statement),
                 ParseOutcome::Accepted,
                 "{statement}"
             );
-            literals += 1;
+            mqtt_keywords += 1;
         }
     }
     assert!(
-        literals > 0,
-        "client completion must offer declared literal keys"
+        mqtt_keywords > 0,
+        "strict client completion must offer declared unquoted keywords"
+    );
+
+    // Driver-delegated client offers declared driver keys as quoted literals.
+    let kafka_prefix = "CREATE KAFKA CLIENT nx_client CONFIG {";
+    let mut kafka_literals = 0;
+    for label in grammar.suggest(kafka_prefix) {
+        if SuggestionClass::classify(&label) == Some(SuggestionClass::StringLiteral) {
+            let key = materializer
+                .materialize(&label, 0)
+                .expect("literal materializes");
+            let statement = format!("{kafka_prefix} {} = 'nx_value' }};", key.text);
+            assert_eq!(
+                grammar.parse(&statement),
+                ParseOutcome::Accepted,
+                "{statement}"
+            );
+            kafka_literals += 1;
+        }
+    }
+    assert!(
+        kafka_literals > 0,
+        "driver client completion must offer declared literal keys"
+    );
+
+    // Namespace-only ALTER blocks offer delegated namespace placeholders that parse cleanly.
+    let adls_prefix = "ALTER AZURE_BLOB CLIENT nx_client SET INGESTOR {";
+    let adls_suggestions = grammar.suggest(adls_prefix);
+    assert_eq!(adls_suggestions, ["adls_config_key"]);
+    let adls_key = materializer
+        .materialize("adls_config_key", 0)
+        .expect("adls_config_key materializes");
+    let adls_stmt = format!("{adls_prefix} {} = 'nx_value' }};", adls_key.text);
+    assert_eq!(
+        grammar.parse(&adls_stmt),
+        ParseOutcome::Accepted,
+        "{adls_stmt}"
     );
 }
 

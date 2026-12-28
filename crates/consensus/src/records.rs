@@ -52,6 +52,20 @@ impl<K: Ord + Clone, V: Clone> Records<K, V> {
         self.entries.ptr_eq(&other.entries)
     }
 
+    pub(crate) fn changed_keys<'a>(&'a self, preceding: &'a Self) -> impl Iterator<Item = &'a K>
+    where
+        V: PartialEq,
+    {
+        preceding
+            .entries
+            .diff(&self.entries)
+            .map(|change| match change {
+                DiffItem::Add(key, _)
+                | DiffItem::Update { new: (key, _), .. }
+                | DiffItem::Remove(key, _) => key,
+            })
+    }
+
     pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -104,6 +118,18 @@ impl<K: Ord + Clone, V: Clone> Records<K, V> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.entries
             .iter()
+            .map(|(key, value)| (key, value.as_ref()))
+    }
+
+    pub(crate) fn range_after<Q: Ord + ?Sized>(&self, after: &Q) -> impl Iterator<Item = (&K, &V)>
+    where
+        K: Borrow<Q>,
+    {
+        self.entries
+            .range::<(std::ops::Bound<&Q>, std::ops::Bound<&Q>), Q>((
+                std::ops::Bound::Excluded(after),
+                std::ops::Bound::Unbounded,
+            ))
             .map(|(key, value)| (key, value.as_ref()))
     }
 
@@ -184,9 +210,9 @@ impl StoredUnder<DomainName> for nervix_models::DomainState {
     }
 }
 
-impl StoredUnder<nervix_models::UserName> for crate::UserRecord {
+impl StoredUnder<nervix_models::UserName> for crate::CommittedUser {
     fn is_stored_under(&self, name: &nervix_models::UserName) -> bool {
-        self.name == *name
+        self.record.name == *name
     }
 }
 

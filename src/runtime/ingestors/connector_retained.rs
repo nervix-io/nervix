@@ -33,7 +33,7 @@ impl RuntimeIngestorHost {
         loop {
             nervix_primitives::task::consume_budget().await;
             let decided = self.quiesce.observation();
-            if decided.is_quiesced() || !self.quiesce.retains_payloads() {
+            if !decided.allows_replay() || !self.quiesce.retains_payloads() {
                 return Ok(decided);
             }
             if *self.shutdown.borrow() {

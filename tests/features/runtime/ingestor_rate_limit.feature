@@ -26,7 +26,7 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RELAY throttled SCHEMA throttled_event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 };
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_throttled_{{test_id}}' QUEUE GROUP 'rate_throttled_{{test_id}}'
         INSTANCES 1 MODE NO ACK
@@ -89,7 +89,7 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RELAY exposed SCHEMA exposed UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 };
       """
     When these Plexus commands fail with "ingestor 'limited' in domain '{{domain}}' has an invalid SEND TO 'exposed' in error arm 1"
       """
@@ -123,7 +123,7 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 };
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_flood_{{test_id}}' QUEUE GROUP 'rate_flood_{{test_id}}'
         INSTANCES 1 MODE NO ACK
@@ -177,7 +177,7 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RELAY exceeded SCHEMA exceeded_event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 };
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_overburst_{{test_id}}' QUEUE GROUP 'rate_overburst_{{test_id}}'
         INSTANCES 1 MODE NO ACK
@@ -231,7 +231,7 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire_next MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 };
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_buffered_{{test_id}}' QUEUE GROUP 'rate_buffered_{{test_id}}'
         INSTANCES 1 MODE NO ACK RATE LIMIT 1 PER 1h BURST 1 SKIP
@@ -243,7 +243,7 @@ Feature: Ingestor rate limits
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}', 'bind' = 'false', 'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}', bind = 'false', max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER output FROM events
         TO sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec
@@ -305,8 +305,8 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR ack_paused
         FROM rabbit_main QUEUE 'rate_ack_pause_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -361,8 +361,8 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA order_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_row;
       CREATE RELAY orders SCHEMA order_row UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE RABBITMQ QUEUE INGESTOR limited
         FROM rabbit_main QUEUE 'rate_refused_{{test_id}}' MODE NO ACK
@@ -443,7 +443,7 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'rate-throttle-{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'rate-throttle-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR limited
         FROM mqtt_main TOPIC 'rate_mqtt_throttle_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -937,8 +937,8 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR byte_limited
         FROM rabbit_main QUEUE 'rate_bytes_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 3s RETRY POLICY BACKOFF 200ms MAX 1s
@@ -1014,10 +1014,10 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE INGESTOR budgeted
         FROM sqs_main QUEUE 'rate_budget_{{test_id}}'
@@ -1436,13 +1436,13 @@ Feature: Ingestor rate limits
       CREATE VHOST edge http-{{test_id}}-rate-refusal.example.com;
       CREATE HTTP ENDPOINT http_ingress ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT ws_ingress ON edge PATH '/stream';
-      CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 5000 };
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
-      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'max_message_size' = '1048576', 'idle_timeout_ms' = '30000' };
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
-      CREATE PROMETHEUS CLIENT prom_main CONFIG { 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = 5000 };
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
+      CREATE HTTP CLIENT http_main CONFIG { endpoint = 'http://127.0.0.1:9', timeout_ms = 5000 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = 'amqp://127.0.0.1:5672' };
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { addr = 'redis://127.0.0.1:6379', max_message_size = '1048576', idle_timeout_ms = '30000' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1883' };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 };
+      CREATE PROMETHEUS CLIENT prom_main CONFIG { addr = 'http://127.0.0.1:9090', timeout_ms = 5000 };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = 'ws://127.0.0.1:9/stream' };
       """
     When these Plexus commands fail with "<refusal>"
       """
@@ -1468,8 +1468,8 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = 'amqp://127.0.0.1:5672' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR held_queue FROM rabbit_main QUEUE 'orders'
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 10 PER 1s BURST 10 PAUSE
@@ -1602,10 +1602,10 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE INGESTOR skipped_sqs
         FROM sqs_main QUEUE 'rate_sqs_skip_{{test_id}}'
@@ -1670,8 +1670,8 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }
-        INGESTOR { 'max_pull_bytes' = 65536 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 65536 };
       CREATE NATS STREAM INGESTOR skipped_stream
         FROM nats_main STREAM 'rate_stream_skip_{{test_id}}' CONSUMER 'reader_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -1709,11 +1709,11 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR limited_zmq
         FROM zeromq_main MODE NO ACK
@@ -1764,9 +1764,9 @@ Feature: Ingestor rate limits
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA log_entry;
       CREATE RELAY logs SCHEMA log_entry UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_ingest_addr}}'
-      } INGESTOR { 'max_connections' = '16' };
+        protocol = 'tcp',
+        addr = '{{syslog_ingest_addr}}'
+      } INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR limited_syslog
         FROM syslog_main MODE NO ACK
         RATE LIMIT 1 PER 1h BURST 1 SKIP
@@ -1813,8 +1813,8 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events_rmq SCHEMA event UNPARAMETRIZED;
       CREATE RELAY events_mqtt SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rmq_skip
         FROM rabbit_main QUEUE 'rate_rmq_no_ack_skip_{{test_id}}' MODE NO ACK
         RATE LIMIT 1 PER 1h BURST 1 SKIP
@@ -1822,7 +1822,7 @@ Feature: Ingestor rate limits
         ON THROTTLED ERROR DROP
         TO events_rmq INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_main CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'rate-mqtt-ack-skip-{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'rate-mqtt-ack-skip-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_skip
         FROM mqtt_main TOPIC 'rate_mqtt_ack_skip_{{test_id}}' SESSION PERSISTENT QOS 1
@@ -1930,21 +1930,21 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
-        INGESTOR { 'max_message_size' = 1048576 };
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = 'amqp://127.0.0.1:5672' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1883' };
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = 'tcp://127.0.0.1:15555', 'bind' = 'true',
-        'handshake_timeout_ms' = '30000', 'max_connections' = '16', 'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:15555', bind = 'true',
+        handshake_timeout_ms = '30000', max_connections = '16', max_message_size = '16777216'
       };
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'protocol' = 'tcp', 'addr' = '127.0.0.1:15514'
-      } INGESTOR { 'max_connections' = '16' };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
+        protocol = 'tcp', addr = '127.0.0.1:15514'
+      } INGESTOR { max_connections = '16' };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 };
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = 'redis://127.0.0.1:6379', 'max_message_size' = '1048576', 'idle_timeout_ms' = '30000'
+        addr = 'redis://127.0.0.1:6379', max_message_size = '1048576', idle_timeout_ms = '30000'
       };
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = 'ws://127.0.0.1:9/stream' };
       """
     When these Plexus commands fail with "<refusal>"
       """
@@ -1973,15 +1973,15 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE PULSAR CLIENT pulsar_main CONFIG {
-        'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576
+        addr = 'pulsar://127.0.0.1:6650', max_message_size = 1048576
       };
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
-        INGESTOR { 'max_message_size' = 1048576 };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 }
-        INGESTOR { 'max_pull_bytes' = 65536 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = 'amqp://127.0.0.1:5672' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 65536 };
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:4566', 'region' = 'us-east-1',
-        'access_key_id' = 'k', 'secret_access_key' = 's'
+        endpoint = 'http://127.0.0.1:4566', region = 'us-east-1',
+        access_key_id = 'k', secret_access_key = 's'
       };
       """
     When these Plexus commands fail with "cannot return a read message yet"

@@ -30,7 +30,7 @@ Feature: MQTT publish metadata
         no_properties BOOL
       );
       CREATE RELAY readings SCHEMA delivered_reading UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_main TOPIC 'readings_{{test_id}}/+' <subscription>
         ON QUIESCE DROP DECODE USING reading_codec
@@ -99,7 +99,7 @@ Feature: MQTT publish metadata
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE RELAY kitchen_readings SCHEMA reading UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_main TOPIC 'routed_{{test_id}}/+' SESSION CLEAN QOS 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING reading_codec
@@ -152,7 +152,7 @@ Feature: MQTT publish metadata
         routes I64
       );
       CREATE RELAY readings SCHEMA tagged_reading UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_main TOPIC 'tagged_{{test_id}}' SESSION CLEAN QOS 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING reading_codec
@@ -216,8 +216,8 @@ Feature: MQTT publish metadata
       CREATE SCHEMA delivered_reading ( user_id I64, duplicate BOOL OPTIONAL );
       CREATE RELAY readings SCHEMA delivered_reading UNPARAMETRIZED;
       CREATE RELAY forwarded SCHEMA reading UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_ingress CONFIG { 'addr' = '{{mqtt_stallable_addr}}' };
-      CREATE MQTT CLIENT mqtt_out CONFIG { 'addr' = '{{mqtt_addr}}' };
+      CREATE MQTT CLIENT mqtt_ingress CONFIG { addr = '{{mqtt_stallable_addr}}' };
+      CREATE MQTT CLIENT mqtt_out CONFIG { addr = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_ingress TOPIC 'redelivered_{{test_id}}' SESSION PERSISTENT QOS 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -281,7 +281,7 @@ Feature: MQTT publish metadata
         tenant STRING OPTIONAL
       );
       CREATE RELAY readings SCHEMA delivered_reading UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_main TOPIC 'held_{{test_id}}/+' SESSION CLEAN QOS 1 MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING reading_codec

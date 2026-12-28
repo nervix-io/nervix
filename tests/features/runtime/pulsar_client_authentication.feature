@@ -29,7 +29,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT authenticated
         MOUNT dev_tls VERSION 1
-        CONFIG { <client_config>, 'max_message_size' = 5242880 };
+        CONFIG { <client_config>, max_message_size = 5242880 };
       CREATE PULSAR TOPIC INGESTOR authenticated_in
         FROM authenticated TOPIC 'authenticated_in_{{test_id}}'
           SUBSCRIPTION 'authenticated_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
@@ -57,13 +57,13 @@ Feature: Pulsar clients authenticate to their broker
       """
 
     Examples:
-      | cluster_size | credential                       | client_config                                                                                                                                                                                            |
-      | 1            | a token                          | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_token}}'                                                                                                                                  |
-      | 3            | a token                          | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_token}}'                                                                                                                                  |
-      | 1            | a client certificate             | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem'                                         |
-      | 3            | a client certificate             | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem'                                         |
-      | 1            | a client certificate and a token | 'addr' = '{{pulsar_auth_tls_addr}}', 'auth_token' = '{{pulsar_auth_token}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem' |
-      | 3            | a client certificate and a token | 'addr' = '{{pulsar_auth_tls_addr}}', 'auth_token' = '{{pulsar_auth_token}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem' |
+      | cluster_size | credential                       | client_config                                                                                                                                                                                  |
+      | 1            | a token                          | addr = '{{pulsar_auth_addr}}', auth_token = '{{pulsar_auth_token}}'                                                                                                                            |
+      | 3            | a token                          | addr = '{{pulsar_auth_addr}}', auth_token = '{{pulsar_auth_token}}'                                                                                                                            |
+      | 1            | a client certificate             | addr = '{{pulsar_auth_tls_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem', tls_cert_file = '{{dev_tls}}/node.pem', tls_key_file = '{{dev_tls}}/node-key.pem'                                       |
+      | 3            | a client certificate             | addr = '{{pulsar_auth_tls_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem', tls_cert_file = '{{dev_tls}}/node.pem', tls_key_file = '{{dev_tls}}/node-key.pem'                                       |
+      | 1            | a client certificate and a token | addr = '{{pulsar_auth_tls_addr}}', auth_token = '{{pulsar_auth_token}}', tls_ca_file = '{{dev_tls}}/ca.pem', tls_cert_file = '{{dev_tls}}/node.pem', tls_key_file = '{{dev_tls}}/node-key.pem' |
+      | 3            | a client certificate and a token | addr = '{{pulsar_auth_tls_addr}}', auth_token = '{{pulsar_auth_token}}', tls_ca_file = '{{dev_tls}}/ca.pem', tls_cert_file = '{{dev_tls}}/node.pem', tls_key_file = '{{dev_tls}}/node-key.pem' |
 
   # An emitter that cannot connect reports why on whichever node runs it, so the refusal shows the
   # same way on any topology. A credential the broker refuses is the emitter's setup, which an
@@ -93,7 +93,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT refused
         MOUNT dev_tls VERSION 1
-        CONFIG { <client_config>, 'max_message_size' = 5242880 };
+        CONFIG { <client_config>, max_message_size = 5242880 };
       CREATE PULSAR TOPIC EMITTER refused_out FROM notifications
         TO refused TOPIC 'refused_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -108,13 +108,13 @@ Feature: Pulsar clients authenticate to their broker
       """
 
     Examples:
-      | cluster_size | credential            | status           | state           | client_config                                                                                                     | reported                                                                          |
-      | 1            | a missing token       | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 3            | a missing token       | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 1            | a forged token        | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 3            | a forged token        | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 1            | a missing certificate | transient status | transient error | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
-      | 3            | a missing certificate | transient status | transient error | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
+      | cluster_size | credential            | status           | state           | client_config                                                                                               | reported                                                                          |
+      | 1            | a missing token       | misconfiguration | misconfigured   | addr = '{{pulsar_auth_addr}}'                                                                               | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 3            | a missing token       | misconfiguration | misconfigured   | addr = '{{pulsar_auth_addr}}'                                                                               | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 1            | a forged token        | misconfiguration | misconfigured   | addr = '{{pulsar_auth_addr}}', auth_token = '{{pulsar_auth_forged_token}}'                                  | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 3            | a forged token        | misconfiguration | misconfigured   | addr = '{{pulsar_auth_addr}}', auth_token = '{{pulsar_auth_forged_token}}'                                  | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 1            | a missing certificate | transient status | transient error | addr = '{{pulsar_auth_tls_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem', auth_token = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
+      | 3            | a missing certificate | transient status | transient error | addr = '{{pulsar_auth_tls_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem', auth_token = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
 
   # The broker refuses a token it did not sign when the ingestor's client connects, which no retry
   # repairs, so the ingestor reports its setup until an operator gives it a credential the broker
@@ -132,7 +132,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT forged CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}', 'max_message_size' = 5242880 };
+      CREATE PULSAR CLIENT forged CONFIG { addr = '{{pulsar_auth_addr}}', auth_token = '{{pulsar_auth_forged_token}}', max_message_size = 5242880 };
       CREATE PULSAR TOPIC INGESTOR forged_in
         FROM forged TOPIC 'forged_in_{{test_id}}'
           SUBSCRIPTION 'forged_in_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
@@ -170,7 +170,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT outsider CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_unauthorized_token}}', 'max_message_size' = 5242880 };
+      CREATE PULSAR CLIENT outsider CONFIG { addr = '{{pulsar_auth_addr}}', auth_token = '{{pulsar_auth_unauthorized_token}}', max_message_size = 5242880 };
       CREATE PULSAR TOPIC EMITTER denied_out FROM notifications
         TO outsider TOPIC 'denied_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -226,7 +226,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT checked
         MOUNT dev_tls VERSION 1
-        CONFIG { <client_config>, 'max_message_size' = 5242880 };
+        CONFIG { <client_config>, max_message_size = 5242880 };
       CREATE PULSAR TOPIC EMITTER checked_out FROM notifications
         TO checked TOPIC 'checked_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -241,11 +241,11 @@ Feature: Pulsar clients authenticate to their broker
       """
 
     Examples:
-      | cluster_size | reason                              | client_config                                                                | reported                                   |
-      | 1            | that names another address          | 'addr' = '{{pulsar_tls_unnamed_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem' | certificate not valid for name "127.0.0.2" |
-      | 3            | that names another address          | 'addr' = '{{pulsar_tls_unnamed_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem' | certificate not valid for name "127.0.0.2" |
-      | 1            | from an authority it does not trust | 'addr' = '{{pulsar_tls_addr}}'                                               | UnknownIssuer                              |
-      | 3            | from an authority it does not trust | 'addr' = '{{pulsar_tls_addr}}'                                               | UnknownIssuer                              |
+      | cluster_size | reason                              | client_config                                                            | reported                                   |
+      | 1            | that names another address          | addr = '{{pulsar_tls_unnamed_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem' | certificate not valid for name "127.0.0.2" |
+      | 3            | that names another address          | addr = '{{pulsar_tls_unnamed_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem' | certificate not valid for name "127.0.0.2" |
+      | 1            | from an authority it does not trust | addr = '{{pulsar_tls_addr}}'                                             | UnknownIssuer                              |
+      | 3            | from an authority it does not trust | addr = '{{pulsar_tls_addr}}'                                             | UnknownIssuer                              |
 
   Scenario Outline: A Pulsar client accepts a broker certificate its keys tell it not to confirm
     Given Pulsar is running
@@ -272,7 +272,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT relaxed
         MOUNT dev_tls VERSION 1
-        CONFIG { <client_config>, 'max_message_size' = 5242880 };
+        CONFIG { <client_config>, max_message_size = 5242880 };
       CREATE PULSAR TOPIC INGESTOR relaxed_in
         FROM relaxed TOPIC 'relaxed_{{test_id}}'
           SUBSCRIPTION 'relaxed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
@@ -295,11 +295,11 @@ Feature: Pulsar clients authenticate to their broker
       """
 
     Examples:
-      | cluster_size | client_config                                                                                                               |
-      | 1            | 'addr' = '{{pulsar_tls_unnamed_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_hostname_verification_enabled' = 'false' |
-      | 3            | 'addr' = '{{pulsar_tls_unnamed_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_hostname_verification_enabled' = 'false' |
-      | 1            | 'addr' = '{{pulsar_tls_addr}}', 'tls_allow_insecure_connection' = 'true'                                                    |
-      | 3            | 'addr' = '{{pulsar_tls_addr}}', 'tls_allow_insecure_connection' = 'true'                                                    |
+      | cluster_size | client_config                                                                                                         |
+      | 1            | addr = '{{pulsar_tls_unnamed_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem', tls_hostname_verification_enabled = 'false' |
+      | 3            | addr = '{{pulsar_tls_unnamed_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem', tls_hostname_verification_enabled = 'false' |
+      | 1            | addr = '{{pulsar_tls_addr}}', tls_allow_insecure_connection = 'true'                                                  |
+      | 3            | addr = '{{pulsar_tls_addr}}', tls_allow_insecure_connection = 'true'                                                  |
 
   # The ingestor reads through a scenario-owned stallable endpoint. Resetting its connections while
   # it is paused leaves every new connection unanswered, so each attempt to reconnect ends at the
@@ -322,7 +322,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 5242880 };
+      CREATE PULSAR CLIENT pulsar_ingress CONFIG { addr = '{{pulsar_stallable_addr}}', max_message_size = 5242880 };
       CREATE PULSAR TOPIC INGESTOR reconnecting
         FROM pulsar_ingress TOPIC 'reconnecting_{{test_id}}'
           SUBSCRIPTION 'reconnecting_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
@@ -381,7 +381,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 5242880 };
+      CREATE PULSAR CLIENT pulsar_ingress CONFIG { addr = '{{pulsar_stallable_addr}}', max_message_size = 5242880 };
       CREATE PULSAR TOPIC INGESTOR returning
         FROM pulsar_ingress TOPIC 'returning_{{test_id}}'
           SUBSCRIPTION 'returning_{{test_id}}' OWNED BY INGESTOR START AT LATEST TYPE SHARED

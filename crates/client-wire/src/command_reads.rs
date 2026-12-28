@@ -15,7 +15,7 @@ use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
     ClusterStatus, EntityLabelsInspection, NodeInspection, ResourceDescription,
-    TransactionInspection,
+    TransactionInspection, UserInspection,
 };
 
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
     node_inspection,
     resource::{decode_resource_description, encode_resource_description},
     transaction::{decode_inspection, encode_inspection},
+    user_inspection::{decode_user_inspection, encode_user_inspection},
     wire,
 };
 
@@ -36,6 +37,7 @@ pub(crate) struct EncodedCommandReads<'fbb> {
     pub(crate) state: Option<WIPOffset<wire::StateInspection<'fbb>>>,
     pub(crate) resource: Option<WIPOffset<wire::ResourceDescription<'fbb>>>,
     pub(crate) cluster_status: Option<WIPOffset<wire::ClusterStatus<'fbb>>>,
+    pub(crate) user_inspection: Option<WIPOffset<wire::UserInspection<'fbb>>>,
 }
 
 /// Encodes the reads `outcome` carries.
@@ -67,6 +69,10 @@ pub(crate) fn encode_command_reads<'fbb>(
         Some(status) => Some(cluster_status::encode(status, encoder)?),
         None => None,
     };
+    let user_inspection = match &outcome.user_inspection {
+        Some(inspection) => Some(encode_user_inspection(inspection, encoder)?),
+        None => None,
+    };
     Ok(EncodedCommandReads {
         inspection,
         entity_labels,
@@ -74,6 +80,7 @@ pub(crate) fn encode_command_reads<'fbb>(
         state,
         resource,
         cluster_status,
+        user_inspection,
     })
 }
 
@@ -85,6 +92,7 @@ pub(crate) struct DecodedCommandReads {
     pub(crate) state: Option<Box<StateInspection>>,
     pub(crate) resource: Option<Box<ResourceDescription>>,
     pub(crate) cluster_status: Option<Box<ClusterStatus>>,
+    pub(crate) user_inspection: Option<Box<UserInspection>>,
 }
 
 /// Decodes the reads `outcome` carries. The rows of a state read keep borrowing `backing`.
@@ -120,6 +128,10 @@ pub(crate) fn decode_command_reads(
         Some(status) => Some(Box::new(cluster_status::decode(decoder, status)?)),
         None => None,
     };
+    let user_inspection = match outcome.user_inspection() {
+        Some(inspection) => Some(Box::new(decode_user_inspection(decoder, inspection)?)),
+        None => None,
+    };
     Ok(DecodedCommandReads {
         inspection,
         entity_labels,
@@ -127,5 +139,6 @@ pub(crate) fn decode_command_reads(
         state,
         resource,
         cluster_status,
+        user_inspection,
     })
 }

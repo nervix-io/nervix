@@ -74,7 +74,15 @@ mod subscription;
 mod transaction;
 mod transfer;
 mod upload;
+mod user_inspection;
+pub use user_inspection::user_inspection_json;
 pub mod websocket;
+
+/// The revision of the credential used on an authenticated call.
+pub const CREDENTIAL_REVISION_HEADER: &str = "nervix-credential-revision";
+/// An authenticated call that ends during revocation may have admitted work.
+pub const AUTHENTICATION_STATUS_HEADER: &str = "nervix-authentication-status";
+pub const AUTHENTICATION_REVOKED: &str = "revoked";
 
 pub use backup::{
     BackupArchiveChunk, BackupArchiveStart, BackupDownloadFailed, BackupDownloadFailure,
@@ -87,7 +95,8 @@ pub use choice::{
 pub use codec::{WireDecodeError, WireEncodeError};
 pub use command::{
     AttachDisposition, AttachOutcome, CommandDisposition, CommandOutcome,
-    ExecutionReferenceConflict, StatementDisposition, StatementOutcome, UnknownOutcomeCause,
+    ExecutionReferenceConflict, PasswordProfileRefusal, StatementDisposition, StatementOutcome,
+    UnknownOutcomeCause,
 };
 pub use common::{
     Diagnostic, LeaderRedirect, NodeEndpoints, OutcomeOrigin, RequestId, SourceSpan, WireValueError,

@@ -19,12 +19,12 @@ Feature: Syslog name resolution
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'udp',
-        'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp',
+        addr = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
-        'protocol' = 'udp',
-        'addr' = '{{syslog_dns_addr}}'
+        protocol = 'udp',
+        addr = '{{syslog_dns_addr}}'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
@@ -73,14 +73,14 @@ Feature: Syslog name resolution
       CREATE RELAY input_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE RELAY delivered_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_input CONFIG {
-        'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp', addr = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_emit_addr}}'
-      } INGESTOR { 'max_connections' = '64' };
+        protocol = 'tcp',
+        addr = '{{syslog_emit_addr}}'
+      } INGESTOR { max_connections = '64' };
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_forwarded_addr}}'
+        protocol = 'tcp', addr = '{{syslog_forwarded_addr}}'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
@@ -134,14 +134,14 @@ Feature: Syslog name resolution
       CREATE RELAY input_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE RELAY delivered_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_input CONFIG {
-        'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp', addr = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_emit_addr}}'
-      } INGESTOR { 'max_connections' = '64' };
+        protocol = 'tcp',
+        addr = '{{syslog_emit_addr}}'
+      } INGESTOR { max_connections = '64' };
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_dns_addr}}', 'framing' = 'octet-counting'
+        protocol = 'tcp', addr = '{{syslog_dns_addr}}', framing = 'octet-counting'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
@@ -198,20 +198,20 @@ Feature: Syslog name resolution
       CREATE RELAY input_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE RELAY delivered_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_input CONFIG {
-        'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp', addr = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output MOUNT syslog_tls VERSION 1 CONFIG {
-        'protocol' = 'tls',
-        'addr' = '{{syslog_emit_addr}}',
-        'tls_cert_file' = '{{syslog_tls}}/tls.crt',
-        'tls_key_file' = '{{syslog_tls}}/tls.key'
-      } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{syslog_tls}}/ca.crt' };
+        protocol = 'tls',
+        addr = '{{syslog_emit_addr}}',
+        tls_cert_file = '{{syslog_tls}}/tls.crt',
+        tls_key_file = '{{syslog_tls}}/tls.key'
+      } INGESTOR { max_connections = '64', tls_client_ca_file = '{{syslog_tls}}/ca.crt' };
       CREATE SYSLOG CLIENT syslog_forwarder MOUNT syslog_tls VERSION 1 CONFIG {
-        'protocol' = 'tls',
-        'addr' = '{{syslog_dns_addr}}',
-        'tls_cert_file' = '{{syslog_tls}}/tls.crt',
-        'tls_key_file' = '{{syslog_tls}}/tls.key'
-      } EMITTER { 'tls_ca_file' = '{{syslog_tls}}/ca.crt' };
+        protocol = 'tls',
+        addr = '{{syslog_dns_addr}}',
+        tls_cert_file = '{{syslog_tls}}/tls.crt',
+        tls_key_file = '{{syslog_tls}}/tls.key'
+      } EMITTER { tls_ca_file = '{{syslog_tls}}/ca.crt' };
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
