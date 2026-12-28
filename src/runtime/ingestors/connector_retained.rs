@@ -218,6 +218,6 @@ impl RuntimeIngestorHost {
             .await;
         self.collector.count_until_flushed(in_hand);
         delivered?;
-        Ok(true);
+        Ok(true)
     }
 }
