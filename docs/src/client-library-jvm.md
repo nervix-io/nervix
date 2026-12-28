@@ -511,9 +511,12 @@ produced by other Arrow tooling.
 `rejoin` waits for the retained result and returns credit. `SubmissionInfo.result()` gives
 `COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `ROW_OUTCOMES` with typed row
 results, or `OUTCOME_UNKNOWN` with its uncertainty. For `ROW_OUTCOMES`, `rowCount()` gives the
-submitted count and `incomplete()` gives the indexed rows that failed or were interrupted. Indices
-start at zero. Rows absent from that list completed. A failure or unknown outcome can already have
-effects. Java represents causes absent from an outcome class as `null`.
+submitted count and `incomplete()` gives the indexed rows whose result is `ACK_TIMED_OUT`,
+`REJECTED`, `INTERRUPTED`, `THROTTLED` (carrying `retryAfterNanos()`), or `NOT_TAKEN` (when the
+producer ended while holding rows paused by `RATE LIMIT … PAUSE`; otherwise the producer keeps and
+resends paused rows ahead of later batches once admission opens). Indices start at zero. Rows
+absent from that list completed. A failure or unknown outcome can already have effects. Java
+represents causes absent from an outcome class as `null`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:rejoin}}

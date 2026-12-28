@@ -400,10 +400,13 @@ verify the planned instance placement.
 To cap how fast an ingestor takes from its source, read [Ingestors → Rate
 Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT <count> [OF <measure>]
 PER <duration> BURST <count> PAUSE | SKIP` clauses between `MODE` and `ON QUIESCE` with the word the
-entity and delivery mode allow (`PAUSE` leaves excess at the source; `SKIP` consumes excess as
-`THROTTLED` errors), remember that
-each instance keeps its own allowance, and give an `OF` measure an exact, required `U64` over
-payload facts, metadata and headers (measured clauses currently require `SKIP`).
+entity and delivery mode allow (`PAUSE` leaves excess at the source, or keeps excess rows with a
+`CLIENT PRODUCER` application while suspending admission; `SKIP` consumes excess as `THROTTLED`
+errors and reports throttled rows with their wait on `CLIENT PRODUCER`), remember that each instance
+keeps its own allowance, and give an `OF` measure an exact, required `U64` over payload facts,
+metadata and headers (measured clauses on broker entities currently require `SKIP`; on `CLIENT
+PRODUCER`, clauses judge each row individually and refuse `OF payload.rows` and `OF payload.bytes`
+because those describe the whole batch).
 For payload sizes, client batch row counts or peer-address keys, read [Ingestors → Payload
 Facts](../../../docs/src/ingestors.md#payload-facts) and the entity's declaration in `Connector
 Capabilities`. Every ingestor exposes required `payload.bytes: U64`; only `CLIENT PRODUCER` exposes

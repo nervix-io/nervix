@@ -1788,13 +1788,24 @@ pub(in crate::registry) fn validate_ingestor_rate_limit_measures(
             },
         };
         let mut reads_another_scope = false;
+        let mut batch_payload_refusal = None;
         measure.visit_fields(&mut |field| {
             if !matches!(field.scope, FieldScope::Payload | FieldScope::Metadata) {
                 reads_another_scope = true;
+            } else if field.scope == FieldScope::Payload && batch_payload_refusal.is_none() {
+                batch_payload_refusal = nervix_models::rate_limit_batch_measure_refusal(
+                    input.entity_kind(),
+                    field.field.as_str(),
+                );
             }
         });
         if reads_another_scope {
             return Err(Report::new(refused(RateLimitMeasureIssue::Scope)));
+        }
+        if let Some(reason) = batch_payload_refusal {
+            return Err(Report::new(refused(
+                RateLimitMeasureIssue::BatchPayloadField { reason },
+            )));
         }
         if expression_contains_nondeterministic_or_side_effect_call(measure, models) {
             return Err(Report::new(refused(

@@ -556,14 +556,20 @@ typedef enum nx_batch_defect {
     NX_DEFECT_INVALID_DATA = 8
 } nx_batch_defect;
 
-/* What happened to an admitted row that did not complete. */
+/* What happened to a submitted row that did not complete. */
 typedef enum nx_submission_row_result {
     /* No progress within the ingestor's ACK TIMEOUT; the admitted work may still complete. */
     NX_SUBMISSION_ROW_ACK_TIMED_OUT = 1,
     /* A route, a policy, a downstream node or a consumer's rejection failed the row. */
     NX_SUBMISSION_ROW_REJECTED = 2,
     /* The execution or producer ended before this row's acknowledgement was established. */
-    NX_SUBMISSION_ROW_INTERRUPTED = 3
+    NX_SUBMISSION_ROW_INTERRUPTED = 3,
+    /* A RATE LIMIT SKIP clause refused the row; read the wait with
+       nx_submission_outcome_row_retry_after. */
+    NX_SUBMISSION_ROW_THROTTLED = 4,
+    /* A RATE LIMIT PAUSE clause stopped the batch at or before this row; it never entered the
+       graph and stays with the producer to send again once admission opens. */
+    NX_SUBMISSION_ROW_NOT_TAKEN = 5
 } nx_submission_row_result;
 
 /* Why no outcome could be established for a batch. */
@@ -1671,6 +1677,11 @@ size_t nx_submission_outcome_incomplete_count(const nx_submission_outcome *outco
 nx_error *nx_submission_outcome_row(const nx_submission_outcome *outcome, size_t position,
                                     uint32_t *row, nx_submission_row_result *result,
                                     const uint8_t **message, size_t *message_len);
+/* The wait duration in signed nanoseconds (a Nervix DURATION) for a NX_SUBMISSION_ROW_THROTTLED
+   entry at `position`. Fails with NX_ERROR_TYPE for any other row result or an out-of-range
+   position. */
+nx_error *nx_submission_outcome_row_retry_after(const nx_submission_outcome *outcome,
+                                                size_t position, int64_t *retry_after_nanos);
 nx_error *nx_submission_outcome_uncertainty(const nx_submission_outcome *outcome,
                                             nx_submission_uncertainty *uncertainty);
 void nx_submission_outcome_free(nx_submission_outcome *outcome);

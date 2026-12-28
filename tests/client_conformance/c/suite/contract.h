@@ -872,7 +872,7 @@ static void test_boundary_public_enumeration_domains(void) {
         NX_DEFECT_COMPRESSED, NX_DEFECT_SCHEMA_MISMATCH, NX_DEFECT_NOT_ONE_BATCH,
         NX_DEFECT_TOO_MANY_ROWS, NX_DEFECT_TOO_LARGE, NX_DEFECT_INVALID_DATA);
     DOMAIN(nx_submission_row_result, NX_SUBMISSION_ROW_ACK_TIMED_OUT, NX_SUBMISSION_ROW_REJECTED,
-        NX_SUBMISSION_ROW_INTERRUPTED);
+        NX_SUBMISSION_ROW_INTERRUPTED, NX_SUBMISSION_ROW_THROTTLED, NX_SUBMISSION_ROW_NOT_TAKEN);
     DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_OWNER_LOST, NX_UNCERTAINTY_SESSION_LOST);
     DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
         NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY,
@@ -3480,6 +3480,79 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     // ANCHOR_END: upload
 }
 
+static void test_b14_rate_limit_skip_pause_and_not_taken(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    /* 1. SKIP: row 0 completes, row 1 is reported THROTTLED with a positive retry-after. */
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_rl_skip FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "RATE LIMIT 1 PER 1h BURST 1 SKIP ON QUIESCE SUSPEND TIMESTAMP NOW "
+        "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH IMMEDIATE;");
+    nx_producer *skip_prod = suite_producer(session, "c_rl_skip");
+    uint64_t skip_sub = suite_submit(skip_prod, suite_build(skip_prod, 1901));
+    nx_submission_outcome *skip_out = suite_rejoin(skip_prod, skip_sub);
+    REQUIRE(nx_submission_outcome_result(skip_out) == NX_SUBMISSION_ROW_OUTCOMES);
+    REQUIRE(nx_submission_outcome_row_count(skip_out) == 2);
+    REQUIRE(nx_submission_outcome_incomplete_count(skip_out) == 1);
+    uint32_t row_index = 0;
+    nx_submission_row_result row_result = NX_SUBMISSION_ROW_INTERRUPTED;
+    const uint8_t *msg = NULL;
+    size_t msg_len = 0;
+    suite_check(nx_submission_outcome_row(skip_out, 0, &row_index, &row_result, &msg, &msg_len));
+    REQUIRE(row_index == 1 && row_result == NX_SUBMISSION_ROW_THROTTLED && msg_len == 0);
+    int64_t retry_after = 0;
+    suite_check(nx_submission_outcome_row_retry_after(skip_out, 0, &retry_after));
+    REQUIRE(retry_after > 0);
+    suite_check(nx_producer_close(skip_prod, suite_deadline(120000)));
+
+    /* 2. PAUSE: row 0 enters, row 1 waits for admission to reopen and both rows complete. */
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_rl_pause FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "RATE LIMIT 1 PER 200ms BURST 1 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW "
+        "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH IMMEDIATE;");
+    nx_producer *pause_prod = suite_producer(session, "c_rl_pause");
+    uint64_t pause_sub = suite_submit(pause_prod, suite_build(pause_prod, 1911));
+    nx_submission_outcome *pause_out = suite_rejoin(pause_prod, pause_sub);
+    REQUIRE(nx_submission_outcome_result(pause_out) == NX_SUBMISSION_COMPLETED);
+    suite_check(nx_producer_close(pause_prod, suite_deadline(120000)));
+
+    /* 3. NOT_TAKEN: ending the producer during a pause returns the unaccepted row as NOT_TAKEN. */
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_rl_not_taken FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "RATE LIMIT 1 PER 1h BURST 1 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW "
+        "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH IMMEDIATE;");
+    nx_producer *held_prod = suite_producer(session, "c_rl_not_taken");
+    uint64_t held_sub = suite_submit(held_prod, suite_build(held_prod, 1921));
+    struct timespec began, now;
+    REQUIRE(clock_gettime(CLOCK_MONOTONIC, &began) == 0);
+    bool suspended = false;
+    do {
+        suspended = nx_producer_admission(held_prod) == NX_ADMISSION_SUSPENDED;
+        if (suspended) break;
+        REQUIRE(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+        if (now.tv_sec - began.tv_sec >= 120) break;
+        struct timespec poll_wait = {0, 10000000};
+        nanosleep(&poll_wait, NULL);
+    } while (!suspended);
+    REQUIRE(suspended);
+    suite_completed(session,
+        "ALTER CLIENT PRODUCER INGESTOR c_rl_not_taken SET FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "RATE LIMIT 1 PER 1h BURST 1 PAUSE ON QUIESCE SUSPEND;");
+    nx_submission_outcome *held_out = suite_rejoin(held_prod, held_sub);
+    REQUIRE(nx_submission_outcome_result(held_out) == NX_SUBMISSION_ROW_OUTCOMES);
+    REQUIRE(nx_submission_outcome_row_count(held_out) == 2);
+    REQUIRE(nx_submission_outcome_incomplete_count(held_out) == 1);
+    suite_check(nx_submission_outcome_row(held_out, 0, &row_index, &row_result, &msg, &msg_len));
+    REQUIRE(row_index == 1 && row_result == NX_SUBMISSION_ROW_NOT_TAKEN && msg_len == 0);
+    suite_kind(nx_submission_outcome_row_retry_after(held_out, 0, &retry_after), NX_ERROR_TYPE);
+}
+
 #define SUITE_CONTRACT_TESTS \
     {"boundary", "test_boundary_fields_and_arguments", test_boundary_fields_and_arguments}, \
     {"boundary", "test_boundary_decimal_fields_text_and_words", test_boundary_decimal_fields_text_and_words}, \
@@ -3519,6 +3592,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_b12_exact_fields_and_typed_open_refusals", test_b12_exact_fields_and_typed_open_refusals}, \
     {"cluster", "test_b13_builders_copy_every_level_and_batches_keep_their_owners", test_b13_builders_copy_every_level_and_batches_keep_their_owners}, \
     {"cluster", "test_b14_take_or_release_each_submission_and_read_its_outcome_class", test_b14_take_or_release_each_submission_and_read_its_outcome_class}, \
+    {"cluster", "test_b14_rate_limit_skip_pause_and_not_taken", test_b14_rate_limit_skip_pause_and_not_taken}, \
     {"cluster", "test_b15_delivery_identity_settlements_and_retained_buffers", test_b15_delivery_identity_settlements_and_retained_buffers}, \
     {"cluster", "test_b16_consumer_gaps_and_contract_changes_require_checked_reopens", test_b16_consumer_gaps_and_contract_changes_require_checked_reopens}, \
     {"cluster", "test_a_complete_application_keeps_endpoints_alive_after_session_release", test_a_complete_application_keeps_endpoints_alive_after_session_release},

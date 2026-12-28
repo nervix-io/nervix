@@ -354,15 +354,26 @@ public final class VocabularyTests {
         assertEquals(8, Nervix.BatchDefect.INVALID_DATA.code());
 
         assertArrayEquals(new Nervix.SubmissionRowResult[] {
-            Nervix.SubmissionRowResult.ACK_TIMED_OUT, Nervix.SubmissionRowResult.REJECTED, Nervix.SubmissionRowResult.INTERRUPTED
+            Nervix.SubmissionRowResult.ACK_TIMED_OUT, Nervix.SubmissionRowResult.REJECTED,
+            Nervix.SubmissionRowResult.INTERRUPTED, Nervix.SubmissionRowResult.THROTTLED,
+            Nervix.SubmissionRowResult.NOT_TAKEN
         }, Nervix.SubmissionRowResult.values());
         assertEquals(1, Nervix.SubmissionRowResult.ACK_TIMED_OUT.code());
         assertEquals(2, Nervix.SubmissionRowResult.REJECTED.code());
         assertEquals(3, Nervix.SubmissionRowResult.INTERRUPTED.code());
-        var row = new Nervix.SubmissionRow(7, Nervix.SubmissionRowResult.REJECTED, "row rejected");
+        assertEquals(4, Nervix.SubmissionRowResult.THROTTLED.code());
+        assertEquals(5, Nervix.SubmissionRowResult.NOT_TAKEN.code());
+        var row = new Nervix.SubmissionRow(7, Nervix.SubmissionRowResult.REJECTED, "row rejected", null);
         assertEquals(7, row.row());
         assertEquals(Nervix.SubmissionRowResult.REJECTED, row.result());
         assertEquals("row rejected", row.message());
+        assertNull(row.retryAfterNanos());
+        var throttled = new Nervix.SubmissionRow(8, Nervix.SubmissionRowResult.THROTTLED, "", 250_000_000L);
+        assertEquals(Nervix.SubmissionRowResult.THROTTLED, throttled.result());
+        assertEquals(Long.valueOf(250_000_000L), throttled.retryAfterNanos());
+        var notTaken = new Nervix.SubmissionRow(9, Nervix.SubmissionRowResult.NOT_TAKEN, "", null);
+        assertEquals(Nervix.SubmissionRowResult.NOT_TAKEN, notTaken.result());
+        assertNull(notTaken.retryAfterNanos());
 
         assertArrayEquals(new Nervix.Uncertainty[] {
             Nervix.Uncertainty.OWNER_LOST, Nervix.Uncertainty.SESSION_LOST

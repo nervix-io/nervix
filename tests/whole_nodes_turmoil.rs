@@ -1190,6 +1190,7 @@ enum Check {
     ResourceJoin,
     ForwardedConsumers,
     ForwardedProducerRows(producer_rows::ResultLink),
+    ForwardedProducerPausePartition,
     Placement,
     OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
@@ -1563,6 +1564,7 @@ impl Fixture {
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
             | Check::ForwardedProducerRows(_)
+            | Check::ForwardedProducerPausePartition
             | Check::Placement
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
@@ -1886,6 +1888,15 @@ async fn exercise(
                 &faults,
                 &leader,
                 link,
+            )
+            .await;
+        }
+        Check::ForwardedProducerPausePartition => {
+            return producer_rows::exercise_pause_partition(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
             )
             .await;
         }

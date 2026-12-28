@@ -341,6 +341,8 @@ pub(crate) enum RateLimitMeasureIssue {
     Nondeterministic,
     #[error("must compute an exact, non-null, non-sensitive U64")]
     Program,
+    #[error("{reason}")]
+    BatchPayloadField { reason: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]

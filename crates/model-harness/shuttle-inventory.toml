@@ -399,6 +399,7 @@ checks = [
   "runtime::client_ingestor::shuttle_tests::shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it",
   "runtime::client_ingestor::shuttle_tests::shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_last",
   "runtime::client_ingestor::shuttle_tests::shuttle_an_enforced_stop_answers_every_batch_a_worker_has_once_and_leaves_none_in_hand",
+  "runtime::client_ingestor::shuttle_tests::shuttle_per_row_judgement_answers_every_row_once_and_reopens_admission_no_earlier_than_the_limiter",
   "runtime::domain_clock::shuttle_lifecycle_tests::a_clock_bound_to_a_replaced_generation_is_refused_by_revalidation",
   "runtime::domain_clock::shuttle_lifecycle_tests::a_logical_waiter_wakes_when_a_replacement_mapping_reaches_its_deadline",
   "runtime::domain_clock::shuttle_lifecycle_tests::a_logical_waiter_wakes_when_its_domain_is_removed",

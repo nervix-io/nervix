@@ -513,7 +513,7 @@ while [[ "$#" -gt 0 ]]; do
                 # image that loses readings uses up. The final boundary ends the load early.
                 record_count=1000
                 overall_timeout=1200
-            elif [[ "${scenario}" == crowded-links ]]; then
+            elif [[ "${scenario}" == crowded-links || "${scenario}" == binding-rate-limit-pause ]]; then
                 # The load, one record a second, outlasts the client, which gives an answer that
                 # never comes two minutes. The final boundary ends the load early.
                 record_count=1000
@@ -844,7 +844,7 @@ case "${scenario}" in
     prometheus-exposition) ;;
     many-rows) ;;
     reset-moving-keys) ;;
-    crowded-links) ;;
+    crowded-links | binding-rate-limit-pause) ;;
     held-rows | resumed-owner | lost-relay-owner | moved-relay-order | backup-moving-keys | missed-move | missed-inherited-move | missed-rows) ;;
     interrupted-copy | stale-claim | interrupted-takeover | long-catalog) ;;
     kept-connections | kept-records | altered-instances | node-file-failure) ;;
@@ -956,7 +956,7 @@ case "${scenario}" in
     prometheus-exposition) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
     reset-moving-keys) recovery_scenario=true ;;
-    crowded-links) recovery_scenario=true ;;
+    crowded-links | binding-rate-limit-pause) recovery_scenario=true ;;
     held-rows | resumed-owner | lost-relay-owner | moved-relay-order | missed-move | missed-inherited-move | missed-rows) recovery_scenario=true ;;
     interrupted-copy | stale-claim | interrupted-takeover | long-catalog) recovery_scenario=true ;;
     kept-connections | kept-records | altered-instances) recovery_scenario=true ;;
@@ -1462,7 +1462,7 @@ case "${scenario}" in
         # One record a second keeps the baseline fixture flowing through both relay moves.
         load_interval_ms=1000
         ;;
-    crowded-links)
+    crowded-links | binding-rate-limit-pause)
         # One record a second keeps the bounded fixture flowing until the client has ended.
         load_interval_ms=1000
         ;;
@@ -1983,6 +1983,8 @@ elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
 elif [[ "${scenario}" == crowded-links ]]; then
     compose_args+=(--file "${script_dir}/compose.crowded-links.yaml" --profile crowded-links)
+elif [[ "${scenario}" == binding-rate-limit-pause ]]; then
+    compose_args+=(--file "${script_dir}/compose.binding-rate-limit-pause.yaml" --profile binding-rate-limit-pause)
 elif [[ "${scenario}" == hostname-handover ]]; then
     compose_args+=(--profile hostname-handover)
 elif [[ "${scenario}" == lifetimes ]]; then
@@ -2781,7 +2783,7 @@ finish() {
             || "${scenario}" == missed-inherited-move || "${scenario}" == missed-rows || "${scenario}" == paused-subscriber \
             || "${scenario}" == state-defaults || "${scenario}" == slow-replica \
             || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays \
-            || "${scenario}" == many-rows || "${scenario}" == crowded-links \
+            || "${scenario}" == many-rows || "${scenario}" == crowded-links || "${scenario}" == binding-rate-limit-pause \
             || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim \
             || "${scenario}" == interrupted-takeover || "${scenario}" == long-catalog \
             || "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss \
@@ -2795,7 +2797,7 @@ finish() {
             # failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
-            if [[ "${scenario}" == crowded-links ]]; then
+            if [[ "${scenario}" == crowded-links || "${scenario}" == binding-rate-limit-pause ]]; then
                 reproducer+="$(printf ' --binding-image %q' "${tool_image_ids[binding]:-${binding_image_ref}}")"
             fi
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -4500,6 +4502,12 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=binding-scenario.sh
         source "${script_dir}/binding-scenario.sh"
         run_binding_endpoints
+    elif [[ "${scenario}" == binding-rate-limit-pause ]]; then
+        # shellcheck source=endpoints-scenario.sh
+        source "${script_dir}/endpoints-scenario.sh"
+        # shellcheck source=binding-rate-limit-pause-scenario.sh
+        source "${script_dir}/binding-rate-limit-pause-scenario.sh"
+        run_binding_rate_limit_pause
     elif [[ "${scenario}" == endpoints ]]; then
         # shellcheck source=endpoints-scenario.sh
         source "${script_dir}/endpoints-scenario.sh"

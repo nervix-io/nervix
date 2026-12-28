@@ -127,6 +127,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "CLIENT PRODUCER INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A client producer with PAUSE keeps rows over the limit with the client library and delivers all 20 once in order on <cluster_size> nodes" },
+]
+
+[[capability]]
 capability = "metadata.user"
 entity = "CLIENT PRODUCER INGESTOR"
 scenarios = [
