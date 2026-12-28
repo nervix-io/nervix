@@ -487,7 +487,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     } else {
         None
     };
-    let change_turn = ChangeTurn::default();
+    let change_turn = ChangeTurn::of_new_task();
     let running = change_turn.held_by_task();
     let task = nervix_primitives::task::spawn(async move {
         let _running = running;

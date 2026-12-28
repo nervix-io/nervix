@@ -32,7 +32,7 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.sink}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.sink}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         TO sink_api
@@ -116,7 +116,7 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM events UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.sink}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.sink}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO sink_api
@@ -191,7 +191,7 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.sink}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.sink}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         TO sink_api
@@ -269,7 +269,7 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.sink}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.sink}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         TO sink_api
@@ -352,10 +352,10 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT healthy_api CONFIG {
-        'endpoint' = '{{http_receiver.healthy_sink}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.healthy_sink}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT unplaced_api CONFIG {
-        'endpoint' = '{{http_receiver.unplaced_sink}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.unplaced_sink}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER healthy_emitter FROM events
         TO healthy_api
@@ -460,7 +460,7 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
       CREATE JUNCTION forward FROM events PARAMETRIZED BY by_tenant
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.sink}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.sink}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO sink_api
@@ -540,7 +540,7 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM incoming
         ATTACHED
@@ -650,7 +650,7 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.sink}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.sink}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         TO sink_api

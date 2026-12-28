@@ -250,10 +250,10 @@ keep that pair in its ALTER head. A client head names its connector. Follow the 
 declared reference kind and body; inspection and addressing use the Model kind and name. Read
 `Plexus Overview` → `Statement catalog` for the forms.
 
-Client CONFIG keys follow the generated schema: lowercase, case-sensitive, present once, required keys supplied and TLS identity files paired. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
+Client CONFIG keys follow the generated schema: Nervix-owned Plexus-word keys are written without quotes in exact lower case, while driver-owned keys, delegated driver namespaces, `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`) stay quoted. Unknown, wrong-case, misplaced-block, repeated unquoted, and disallowed quoted keys are syntax errors at the key. Declare each key at most once, supply required keys and pair TLS identity files. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
 
-For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'` on a
-socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
+For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `bind = 'true'` on a
+socket that listens for peers and `bind = 'false'` on a socket that connects; omission also
 selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
 set `max_connections`, without a default: its socket holds at most that many peer connections and
 closes one more at once, before its handshake. It must also set `handshake_timeout_ms`, without a
@@ -513,7 +513,7 @@ connection, retry and deadline limits.
   emitter retries it without end; a table whose properties declare `encryption.key-id` does the
   same, because the emitter writes no encrypted files. The emitter only appends Parquet data files with the Parquet library's
   default writer properties: it writes no deletes or upserts, never changes the table's schema and
-  commits only through an `ICEBERG_REST` catalog client. Set `'path_style_access' = true` on an
+  commits only through an `ICEBERG_REST` catalog client. Set `path_style_access = true` on an
   `S3` client whose S3-compatible store serves buckets as paths, or whose bucket name contains a
   dot; requests otherwise address the bucket as a virtual host. Read `Emitters` → `Iceberg data
   files` and `Iceberg object storage`.

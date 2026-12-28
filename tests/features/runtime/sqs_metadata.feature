@@ -18,9 +18,9 @@ Feature: SQS message metadata
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA observed UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret',
-        'timeout_ms' = 10000
+        endpoint = '{{sqs_endpoint}}', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret',
+        timeout_ms = 10000
       };
       CREATE SQS QUEUE INGESTOR sqs_in FROM sqs_main QUEUE 'metadata_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
@@ -88,9 +88,9 @@ Feature: SQS message metadata
       CREATE RELAY events SCHEMA timed_event PARAMETRIZED BY tenants;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY tenants;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret',
-        'timeout_ms' = 10000
+        endpoint = '{{sqs_endpoint}}', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret',
+        timeout_ms = 10000
       };
       CREATE SQS QUEUE INGESTOR sqs_in FROM sqs_main QUEUE 'windows_{{test_id}}.fifo'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
@@ -142,9 +142,9 @@ Feature: SQS message metadata
       CREATE RELAY ordinary SCHEMA event UNPARAMETRIZED;
       CREATE RELAY retries SCHEMA retried UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret',
-        'timeout_ms' = 10000
+        endpoint = '{{sqs_endpoint}}', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret',
+        timeout_ms = 10000
       };
       CREATE SQS QUEUE INGESTOR sqs_in FROM sqs_main QUEUE 'redelivered_{{test_id}}.fifo'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s

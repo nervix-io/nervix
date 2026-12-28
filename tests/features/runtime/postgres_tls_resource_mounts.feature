@@ -36,8 +36,8 @@ Feature: Postgres TLS resource mounts
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-postgres-tls-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-postgres-tls-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'postgres_tls_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -51,8 +51,8 @@ Feature: Postgres TLS resource mounts
         POOL SIZE MIN 2 MAX 8
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = '{{postgres_tls_addr}}',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem'
+          addr = '{{postgres_tls_addr}}',
+          tls_ca_file = '{{dev_tls}}/ca.pem'
         };
         CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'tls_notifications_pg_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;

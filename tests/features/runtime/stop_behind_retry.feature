@@ -34,7 +34,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -116,7 +116,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM incoming UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -242,7 +242,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         TIMESTAMP NOW
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -355,10 +355,10 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT up_api CONFIG {
-        'endpoint' = '{{http_receiver.up}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.up}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER stuck FROM outgoing
         ATTACHED
@@ -521,10 +521,10 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING ingest_codec
         TO side INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -647,10 +647,10 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING ingest_codec
         TO side INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -792,7 +792,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -871,7 +871,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -966,7 +966,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM incoming UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1088,7 +1088,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM incoming UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1194,7 +1194,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1306,15 +1306,15 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
         TIMESTAMP NOW
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_catalog_gate}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_catalog_gate}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_refused FROM notifications
         ATTACHED

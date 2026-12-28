@@ -332,9 +332,9 @@ Feature: Checked numeric execution
               error_message = error.message;
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER operand_emitter
         FROM operands

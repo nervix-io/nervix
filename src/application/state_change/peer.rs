@@ -107,6 +107,7 @@ impl PeerRun<'_> {
                     return AskedRun::Ended(StateChangeRunEnd {
                         counts: StateChangeCounts::default(),
                         failed: FailedBranchChanges::default(),
+                        confirmed: None,
                         ending: StateChangeRunEnding::NodeTurnsOff {
                             after: scope.after().cloned(),
                         },

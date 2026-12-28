@@ -722,14 +722,41 @@ impl Arbitrary<'_> {
                 let operation = if declaration.supports_request_limit() && self.entropy.flag() {
                     AlterClientOperation::SetMaxRequests(self.client_request_count())
                 } else {
-                    let mut config = self.config_entries();
+                    let blocks: Vec<_> = nervix_models::ClientConfigBlock::ALL
+                        .into_iter()
+                        .filter(|block| {
+                            declaration.config.supports_block(*block)
+                                || *block == nervix_models::ClientConfigBlock::Query
+                        })
+                        .collect();
+                    let block = blocks[self.entropy.index(
+                        NonZeroUsize::new(blocks.len())
+                            .assured("every client supports at least CONFIG"),
+                    )];
+                    let mut config = self.client_config_entries(declaration.config, block);
                     if config.is_empty() {
+                        let key = if let Some(declared) = declaration
+                            .config
+                            .keys()
+                            .iter()
+                            .find(|key| key.block == block)
+                        {
+                            declared.name.to_string()
+                        } else if block == nervix_models::ClientConfigBlock::Query {
+                            self.string()
+                        } else {
+                            match declaration.config.namespaces().first() {
+                                Some(nervix_models::ClientConfigNamespace::Prefix(prefix)) => {
+                                    format!("{prefix}opt")
+                                }
+                                _ => "driver.opt".to_string(),
+                            }
+                        };
                         config.push(nervix_models::ClientConfigEntry {
-                            key: self.string(),
+                            key,
                             value: self.string(),
                         });
                     }
-                    let block = self.entropy.pick(nervix_models::ClientConfigBlock::ALL);
                     let mut patch = nervix_models::ClientConfig::default();
                     *patch.block_mut(block) = config;
                     AlterClientOperation::SetConfig(patch)

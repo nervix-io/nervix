@@ -86,7 +86,7 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE MQTT CLIENT broker
         CONFIG {
-          'addr' = '{{mqtt_addr}}'
+          addr = '{{mqtt_addr}}'
         };
       CREATE MQTT TOPIC INGESTOR spread_ingestor
         FROM broker TOPIC 'instance_input_{{test_id}}' INSTANCES 3 SESSION CLEAN QOS 0
@@ -151,8 +151,8 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RABBITMQ CLIENT broker
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR spread_ingestor
         FROM broker QUEUE 'instance_input_{{test_id}}' INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
@@ -217,10 +217,10 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE SQS CLIENT broker
         CONFIG {
-          'endpoint' = '{{sqs_endpoint}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'scenario-key',
-          'secret_access_key' = 'scenario-secret'
+          endpoint = '{{sqs_endpoint}}',
+          region = 'us-east-1',
+          access_key_id = 'scenario-key',
+          secret_access_key = 'scenario-secret'
         };
       CREATE SQS QUEUE INGESTOR spread_ingestor
         FROM broker QUEUE 'instance_input_{{test_id}}' INSTANCES 3
@@ -284,7 +284,7 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE NATS CLIENT broker
         CONFIG {
-          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_addr}}', max_message_size = 1048576
         };
       CREATE NATS SUBJECT INGESTOR spread_ingestor
         FROM broker SUBJECT 'instance_input_{{test_id}}' QUEUE GROUP 'instance_group_{{test_id}}' INSTANCES 3
@@ -345,8 +345,8 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker
         CONFIG {
-          'addr' = '{{pulsar_addr}}',
-          'max_message_size' = 1048576
+          addr = '{{pulsar_addr}}',
+          max_message_size = 1048576
         };
       CREATE PULSAR TOPIC INGESTOR spread_ingestor
         FROM broker TOPIC 'instance_input_{{test_id}}' SUBSCRIPTION 'instance_group_{{test_id}}' PROVISIONED TYPE SHARED INSTANCES 3
@@ -635,7 +635,7 @@ Feature: Ingestor instances are independent placement units
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE PULSAR CLIENT broker CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT broker CONFIG { addr = 'pulsar://127.0.0.1:6650', max_message_size = 1048576 };
       CREATE PULSAR TOPIC INGESTOR spread_ingestor
         FROM broker TOPIC 'events' SUBSCRIPTION 'readers' PROVISIONED
         TYPE SHARED INSTANCES 3 MODE NO ACK ON QUIESCE SUSPEND
@@ -780,15 +780,15 @@ Feature: Ingestor instances are independent placement units
       """
 
     Examples:
-      | nodes | entity         | connector | config                                                                                                                               | source                                 | after               | mode                                                                                     |
-      | 1     | NATS SUBJECT   | NATS      | 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576                                                                       | SUBJECT 'events' QUEUE GROUP 'readers' |                     | MODE NO ACK ON QUIESCE DROP                                                              |
-      | 3     | NATS SUBJECT   | NATS      | 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576                                                                       | SUBJECT 'events' QUEUE GROUP 'readers' |                     | MODE NO ACK ON QUIESCE DROP                                                              |
-      | 1     | RABBITMQ QUEUE | RABBITMQ  | 'addr' = 'amqp://127.0.0.1:5672'                                                                                                     | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
-      | 3     | RABBITMQ QUEUE | RABBITMQ  | 'addr' = 'amqp://127.0.0.1:5672'                                                                                                     | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
-      | 1     | SQS QUEUE      | SQS       | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
-      | 3     | SQS QUEUE      | SQS       | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
-      | 1     | MQTT TOPIC     | MQTT      | 'addr' = 'mqtt://127.0.0.1:1883'                                                                                                     | TOPIC 'events'                         | SESSION CLEAN QOS 0 | MODE NO ACK ON QUIESCE DROP                                                              |
-      | 3     | MQTT TOPIC     | MQTT      | 'addr' = 'mqtt://127.0.0.1:1883'                                                                                                     | TOPIC 'events'                         | SESSION CLEAN QOS 0 | MODE NO ACK ON QUIESCE DROP                                                              |
+      | nodes | entity         | connector | config                                                                                                                       | source                                 | after               | mode                                                                                     |
+      | 1     | NATS SUBJECT   | NATS      | addr = 'nats://127.0.0.1:4222', max_message_size = 1048576                                                                   | SUBJECT 'events' QUEUE GROUP 'readers' |                     | MODE NO ACK ON QUIESCE DROP                                                              |
+      | 3     | NATS SUBJECT   | NATS      | addr = 'nats://127.0.0.1:4222', max_message_size = 1048576                                                                   | SUBJECT 'events' QUEUE GROUP 'readers' |                     | MODE NO ACK ON QUIESCE DROP                                                              |
+      | 1     | RABBITMQ QUEUE | RABBITMQ  | addr = 'amqp://127.0.0.1:5672'                                                                                               | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
+      | 3     | RABBITMQ QUEUE | RABBITMQ  | addr = 'amqp://127.0.0.1:5672'                                                                                               | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
+      | 1     | SQS QUEUE      | SQS       | endpoint = 'http://127.0.0.1:1', region = 'us-east-1', access_key_id = 'scenario-key', secret_access_key = 'scenario-secret' | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
+      | 3     | SQS QUEUE      | SQS       | endpoint = 'http://127.0.0.1:1', region = 'us-east-1', access_key_id = 'scenario-key', secret_access_key = 'scenario-secret' | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
+      | 1     | MQTT TOPIC     | MQTT      | addr = 'mqtt://127.0.0.1:1883'                                                                                               | TOPIC 'events'                         | SESSION CLEAN QOS 0 | MODE NO ACK ON QUIESCE DROP                                                              |
+      | 3     | MQTT TOPIC     | MQTT      | addr = 'mqtt://127.0.0.1:1883'                                                                                               | TOPIC 'events'                         | SESSION CLEAN QOS 0 | MODE NO ACK ON QUIESCE DROP                                                              |
 
   @ingestor_instance_lifecycle
   Scenario Outline: Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes
@@ -811,8 +811,8 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker
         CONFIG {
-          'addr' = '{{pulsar_addr}}',
-          'max_message_size' = 1048576
+          addr = '{{pulsar_addr}}',
+          max_message_size = 1048576
         };
       CREATE PULSAR TOPIC INGESTOR spread_ingestor
         FROM broker TOPIC 'dealt_input_{{test_id}}' SUBSCRIPTION 'dealt_group_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
