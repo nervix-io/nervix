@@ -64,8 +64,7 @@ async fn a_failed_change_puts_every_partition_service_back_without_a_gap() {
         let installed = runtime
             .inner
             .parametrizer_partitions
-            .get(&partition_key(&service.subject))
-            .map(|installed| installed.value().clone());
+            .get(&partition_key(&service.subject));
         assert!(
             installed.is_some_and(|installed| Arc::ptr_eq(&installed, service)),
             "the service of {:?} is the one from before the change",
@@ -101,7 +100,7 @@ async fn a_failed_change_brings_a_staged_partition_back_without_a_gap() {
     let snapshot = runtime.snapshot_parametrizer_partition_services(&domain);
     runtime.move_stale_partition_services(&domain, &[]);
     assert!(is_found(), "a staged service is found by its epoch");
-    assert!(runtime.inner.parametrizer_partitions.is_empty());
+    assert!(runtime.inner.parametrizer_partitions.all().is_empty());
 
     let busy = service.owner.lock().await;
     let mut restoring = pin!(runtime.restore_parametrizer_partition_services(&domain, snapshot));
@@ -115,7 +114,11 @@ async fn a_failed_change_brings_a_staged_partition_back_without_a_gap() {
 
     assert!(is_found(), "the service is back in its place");
     assert!(
-        runtime.inner.previous_parametrizer_partitions.is_empty(),
+        runtime
+            .inner
+            .previous_parametrizer_partitions
+            .all()
+            .is_empty(),
         "nothing is staged any more"
     );
     runtime.clear_parametrizer_partitions(&domain).await;

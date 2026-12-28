@@ -1276,6 +1276,28 @@ async fn only_a_read_the_host_did_not_cancel_waits_out_a_retry_delay() {
     );
 }
 
+/// Whatever else ends the wait at the same moment, the loop makes no further attempt once it is
+/// told to stop.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_loop_told_to_stop_makes_no_attempt_after_a_failed_one() {
+    let Fixture { host, .. } = Fixture::new();
+    let mut host = IngestorLoopHost::new(host);
+    let (shutdown, unobserved) = watch::channel(false);
+    shutdown.send_replace(true);
+
+    for end in [ReadEnd::Returned, ReadEnd::Stopping, ReadEnd::Restarting] {
+        // Repeated, because a wait that picked among what ended it would pick the stop at times.
+        for _ in 0..64 {
+            let mut shutdown = unobserved.clone();
+            assert!(
+                !end.wait_for_retry(&mut host, &mut shutdown, Duration::ZERO)
+                    .await,
+                "after a read that ended as {end:?}"
+            );
+        }
+    }
+}
+
 #[nervix_primitives::test]
 async fn payloads_an_ingestor_dropped_for_their_size_are_counted_and_nothing_is_taken_in() {
     let Fixture {

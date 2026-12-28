@@ -81,6 +81,7 @@ mod node_inspection;
 mod notices;
 mod sessions;
 mod state_change;
+mod user_inspection;
 
 use jni::sys::jlong;
 

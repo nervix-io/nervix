@@ -14,7 +14,8 @@
 use meticulous::ResultExt as _;
 
 use super::{
-    tests::{at, ordered, subject, tenant},
+    expiry::tests::{drain_idle, remove_drained},
+    tests::{at, clock_at, ordered, subject, tenant},
     *,
 };
 
@@ -32,12 +33,12 @@ fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
         subject(),
         Some(owner),
         ClusterNodeName::parse("node-1").expect("valid owner"),
-        RelayPartitioning::Whole,
         tenant_order(),
         1,
-        Default::default(),
-        Arc::default(),
+        clock_at(at(0)),
+        ServiceOrigin::default(),
     );
+    let former = FormerViews::default();
     let mut changes = service.changes();
     let mut guard = service
         .owner
@@ -49,12 +50,8 @@ fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
         .place(ordered(&tenant("A")), at(1))
         .publication
         .expect("a new key is a decision");
-    assert!(service.publish_own(owner, &created));
+    assert!(service.publish(&created, &former));
     let view = service.view.load_full();
-    assert!(
-        view.branches.is_version_of(&owner.table.branches),
-        "the owner's node keeps each branch of its table once"
-    );
     assert_eq!(view.version, created.version);
     assert!(
         !changes
@@ -64,13 +61,14 @@ fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
     );
 
     // The registry that no longer names the expired branch could not be stored.
-    owner.expire(at(60_002)).expect("the idle branch expires");
+    let _drained = drain_idle(owner, at(60_002)).expect("the idle branch drains");
+    remove_drained(owner).expect("the drained branch is removed");
     let next = owner
         .place(ordered(&tenant("B")), at(60_003))
         .publication
         .expect("a new key is a decision");
     assert!(
-        !service.publish_own(owner, &next),
+        !service.publish(&next, &former),
         "a view that missed a decision does not take the next one"
     );
     let view = service.view.load_full();
@@ -80,8 +78,12 @@ fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
         "a follower sees no removal before it is durable"
     );
 
-    service.replace_from_owner(owner);
+    service.replace_from_owner(owner, &former);
     let view = service.view.load_full();
+    assert!(
+        view.branches.shares_order_with(&owner.table.branches),
+        "replacing from the owner shares the table's sorted key index"
+    );
     assert!(view.entry(&tenant("A")).is_none());
     assert!(view.entry(&tenant("B")).is_some());
     assert!(
@@ -91,8 +93,10 @@ fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
     );
     changes.mark_unchanged();
 
-    let expired = owner.expire(at(120_004)).expect("the idle branch expires");
-    assert!(service.publish_own(owner, &expired));
+    let drained = drain_idle(owner, at(120_004)).expect("the idle branch drains");
+    assert!(service.publish(&drained, &former));
+    let expired = remove_drained(owner).expect("the drained branch is removed");
+    assert!(service.publish(&expired, &former));
     assert!(service.view.load().entry(&tenant("B")).is_none());
     assert!(
         changes

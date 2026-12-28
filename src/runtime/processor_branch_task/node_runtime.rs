@@ -80,9 +80,6 @@ enum UnitEvent {
     Progressed,
     /// The parametrizer partition published a new branch lifetime table.
     BranchTable,
-    /// The waiting input asks its partition's owner again: the move that kept the owner from
-    /// recording it may have ended, or the unit was told to end or to stop.
-    AskAgain,
     /// The save of the unit's lifecycle that its installed claims wait for ended, or the runtime
     /// ended its task as it shut down.
     LifecycleSaved(Option<LifecycleSaveEnd>),
@@ -95,7 +92,9 @@ enum UnitEvent {
     DueInput,
 }
 
-async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
+pub(in crate::runtime) async fn until_branch_table_change(
+    receiver: &mut Option<watch::Receiver<u64>>,
+) {
     match receiver {
         Some(receiver) => {
             if receiver.changed().await.is_err() {
@@ -312,15 +311,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // The heavy lifecycle steps that run on tasks of their own beside this loop.
     let mut steps = UnitSteps::new();
     // The one event that waits for what came before it: an event that follows a new key's build, a
-    // batch whose branch a step changes or that a step holds back, a batch whose key's partition
-    // moves to another node, or a command that needs what a running step holds. While one waits the
-    // loop takes nothing further from its relays or its commands, so nothing overtakes it. It is
-    // tried again once the unit has made progress since.
+    // batch whose branch a step changes or that a step holds back, or a command that needs what a
+    // running step holds. While one waits the loop takes nothing further from its relays or its
+    // commands, so nothing overtakes it. It is tried again once the unit has made progress since.
     let mut waiting = None::<ParkedEvent>;
-    // The move that keeps a partition from recording the waiting input.
-    let mut resting = None::<PartitionMoveWait>;
-    // How many steps, builds and waits for a move have ended, so a waiting event is tried again
-    // only after one did.
+    // How many steps and builds have ended, so a waiting event is tried again only after one did.
     let mut progress = 0_u64;
     // The end a stop, a handoff or a drop asked for, taken once every running step has ended and no
     // event waits.
@@ -861,10 +856,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             drain
         };
         let event = match waiting.take() {
-            Some(parked) if parked.at != progress => {
-                resting = None;
-                UnitEvent::Resumed(parked.event)
-            }
+            Some(parked) if parked.at != progress => UnitEvent::Resumed(parked.event),
             parked => {
                 waiting = parked;
                 nervix_primitives::select! {
@@ -891,8 +883,6 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
-                    () = until_input_asks_again(&mut resting, &restore_context.tenure, &stop),
-                        if resting.is_some() => UnitEvent::AskAgain,
                     () = restore_context.until_it_has_to_empty(),
                         if reset_backlog.watches_gate(reset_cover) => UnitEvent::ResetGate,
                     () = reset_backlog.until_gate_opens(),
@@ -1005,12 +995,6 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             UnitEvent::Progressed => continue,
             UnitEvent::BranchTable => {
                 owner_removal_due = true;
-                continue;
-            }
-            UnitEvent::AskAgain => {
-                progress = progress
-                    .checked_add(1)
-                    .assured("a unit waits for fewer than 2^64 moves over its lifetime");
                 continue;
             }
             UnitEvent::ResetGate => {
@@ -1231,13 +1215,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     DispatchedInput::Done => {}
                     DispatchedInput::Building(pending) => pending_build = Some(pending),
                     DispatchedInput::Held(held) => {
-                        let parked =
+                        let input =
                             held.park(&restore_context, &template, &mut instances, &mut steps);
                         waiting = Some(ParkedEvent {
                             at: progress,
-                            event: WaitingEvent::Input(parked.input),
+                            event: WaitingEvent::Input(input),
                         });
-                        resting = parked.partition_move;
                     }
                 }
                 continue;
@@ -1720,13 +1703,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 eviction_due = true;
             }
             if let Some(held) = held {
-                let parked = held.park(&restore_context, &template, &mut instances, &mut steps);
-                released.push_front(parked.input);
+                let input = held.park(&restore_context, &template, &mut instances, &mut steps);
+                released.push_front(input);
                 waiting = Some(ParkedEvent {
                     at: progress,
                     event: WaitingEvent::Inputs(released),
                 });
-                resting = parked.partition_move;
                 break;
             }
         }
