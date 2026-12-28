@@ -28,6 +28,20 @@ use crate::{
 /// The path of the console's session WebSocket.
 pub const CONSOLE_SESSION_PATH: &str = "/console/ws";
 
+/// The credential revision an already signed-in browser expects on another call.
+pub const CREDENTIAL_REVISION_QUERY: &str = "credential_revision";
+
+/// The console close code for a call under a superseded credential.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the console protocol assigns this application-specific close code to revoked \
+                  authentication"
+    )
+)]
+pub const AUTHENTICATION_REVOKED_CLOSE_CODE: u16 = 4401;
+
 /// The path of the console WebSocket that carries one backup download: the download request the
 /// console sends, then the frames that answer it.
 pub const CONSOLE_BACKUP_DOWNLOAD_PATH: &str = "/console/backups/download";
