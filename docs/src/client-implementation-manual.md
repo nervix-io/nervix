@@ -807,18 +807,26 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   `ProtocolViolated`.
 - **P-5.** A client MUST expect exactly one terminal outcome per batch. It MUST assemble all
   bounded row-result parts for that submission before delivering the outcome. In a complete row
-  table, a row whose zero-based index is absent completed. A client MUST NOT infer completion from
-  a transport receipt, part of a row table, or an interrupted exchange. It MAY send a batch
+  table, a row whose zero-based index is absent completed. `Throttled` carries a non-negative
+  `retry_after_nanos` wait and an empty message; `NotTaken` carries an empty message and no
+  `retry_after_nanos`, meaning the row never entered the graph. A client MUST NOT infer completion
+  from a transport receipt, part of a row table, or an interrupted exchange. It MAY send a batch
   again only when its outcome is `NotAdmitted` with `Suspended`, `Busy`, `Draining` or
-  `ProducerEnded`, which refuse the batch for the attachment's sake and not for its own. After
+  `ProducerEnded`, or send the unaccepted suffix of a batch again when the server answers those
+  rows `NotTaken` under `RATE LIMIT … PAUSE`. After `NotTaken`, the client MUST keep the unaccepted
+  rows, wait until admission opens, ask for fresh credit for the remaining rows, and send them as
+  the continuation of the same submission ahead of any later batch of that producer, reporting the
+  merged outcome against the original zero-based row indices once every row settles (or returning
+  the remaining rows as `NotTaken` if the producer ends before they can be admitted). After
   `Suspended`, `Busy` or `Draining` it sends the batch again on the same attachment only while
-  admission is open, and only after the ingestor's declared backoff, which starts at `retry_backoff`
-  and doubles up to `retry_max_backoff`. After `ProducerEnded`, and whenever the attachment ends
-  first, it sends the batch only on the producer's next attachment (P-8). The refusal released the
-  batch's credit, so a client MUST ask for credit again before it sends the batch again. It MUST NOT
-  send again, by itself, a batch carrying failed or interrupted row results or `OutcomeUnknown`, or one
-  refused as `InvalidBatch` or `CreditExceeded`. A batch sent again follows every batch sent since,
-  so a client that needs submission order MUST NOT have more than one batch outstanding.
+  admission is open, after any earlier continuation has finished, and after the ingestor's declared
+  backoff when admission remained open, which starts at `retry_backoff` and doubles up to
+  `retry_max_backoff`. After `ProducerEnded`, and whenever the attachment ends first, it sends the
+  batch or its remaining `NotTaken` rows only on the producer's next attachment (P-8). Both a
+  temporary refusal and a `NotTaken` answer release credit, so a client MUST ask for credit again
+  before sending the batch or continuation. It MUST NOT send again, by itself, a batch carrying
+  failed, throttled, or interrupted row results or `OutcomeUnknown`, or one refused as
+  `InvalidBatch` or `CreditExceeded`.
 - **P-6.** A client MUST stop sending new batches while the newest `ProducerAdmissionChanged` says
   `Suspended`. Admission changes are coalesced, so it MUST NOT expect every intermediate state. It
   MUST treat `ProducerEnded` as the last frame about the producer, every batch of which has already

@@ -426,6 +426,8 @@ host_enum! { SubmissionRowResult from SubmissionRowResult {
 AckTimedOut = 1 as "ACK_TIMED_OUT",
         Rejected = 2 as "REJECTED",
         Interrupted = 3 as "INTERRUPTED",
+        Throttled = 4 as "THROTTLED",
+        NotTaken = 5 as "NOT_TAKEN",
 } }
 
 host_enum! { Uncertainty from Uncertainty {

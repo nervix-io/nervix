@@ -578,7 +578,9 @@ builds; no package registry or asynchronous adapter is involved.
 
 All four binding crates reuse one Rust session state machine and one host failure classifier.
 Native host objects and borrowed views keep their storage alive under the ownership rules above.
-They preserve the Rust client's correlation, recovery, typed values and explicit uncertainty.
+They preserve the Rust client's correlation, recovery, per-row `RATE LIMIT … PAUSE` continuation
+and `Throttled`/`NotTaken` row results (with `retry_after_nanos` for `Throttled`), typed values,
+and explicit uncertainty.
 
 The surface is blocking. Asyncio, Ruby fiber-scheduler and Java virtual-thread adapters are not
 provided. GC timing is not a close deadline. Cancellation is not rollback, restoration is not

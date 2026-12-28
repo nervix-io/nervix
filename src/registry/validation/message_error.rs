@@ -1446,7 +1446,7 @@ mod tests {
         .expect("without a RATE LIMIT every limit error of an ingestor names its row");
 
         let error = applied(ingestor_with(
-            "RATE LIMIT 2 OF payload.rows PER 1s BURST 4 SKIP",
+            "RATE LIMIT 2 OF CAST::<U64>(1) PER 1s BURST 4 SKIP",
             "ON LIMIT ERROR SEND TO raw SET id = input.id, class = error.class",
             false,
         ))
@@ -1478,7 +1478,7 @@ mod tests {
             "{throttled_without_limit:?}"
         );
         applied(ingestor_with(
-            "RATE LIMIT 2 OF payload.rows PER 1s BURST 4 SKIP",
+            "RATE LIMIT 2 PER 1s BURST 4 SKIP",
             "ON THROTTLED ERROR DROP",
             false,
         ))

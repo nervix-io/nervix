@@ -651,7 +651,12 @@ A submission owns credit until its outcome is taken with `nx_producer_rejoin` or
 identity to wait again. Read the class with `nx_submission_outcome_result`. For
 `NX_SUBMISSION_ROW_OUTCOMES`, `nx_submission_outcome_row_count` gives the submitted count and
 `nx_submission_outcome_incomplete_count` gives the number of recorded entries. Read each entry with
-`nx_submission_outcome_row` to get its original zero-based index, cause and borrowed message. An
+`nx_submission_outcome_row` to get its original zero-based index, cause (`NX_SUBMISSION_ROW_ACK_TIMED_OUT`,
+`NX_SUBMISSION_ROW_REJECTED`, `NX_SUBMISSION_ROW_INTERRUPTED`, `NX_SUBMISSION_ROW_THROTTLED`, or
+`NX_SUBMISSION_ROW_NOT_TAKEN`) and borrowed message, and call `nx_submission_outcome_row_retry_after`
+for the non-negative nanosecond wait carried by `NX_SUBMISSION_ROW_THROTTLED`. Under `RATE LIMIT … PAUSE`,
+the shared client keeps `NX_SUBMISSION_ROW_NOT_TAKEN` rows and resends them ahead of later batches once
+admission reopens, returning them as `NX_SUBMISSION_ROW_NOT_TAKEN` only if the producer ends first. An
 index absent from the entries completed. The same functions and ownership rules apply in C++.
 See B-14 for the typed batch-wide refusal and uncertainty. A submission that was not sent when its session
 ended stays with its producer, which reopens the session for it without another call and sends it

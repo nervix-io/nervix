@@ -866,7 +866,7 @@ pub enum TransportPositionEnvelope {
 pub struct IngestorRateLimitDescribeEnvelope {
     /// How many times the unit paused its source.
     pub paused_total: u64,
-    /// Payloads a `PAUSE` clause returned unconsumed to the transport.
+    /// Messages returned unconsumed to their transport or answered not taken by a `PAUSE` clause.
     pub returned_total: u64,
     /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub throttled_total: u64,

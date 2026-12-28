@@ -144,7 +144,8 @@ pub use submission::{
     nx_submission_outcome_defect, nx_submission_outcome_free,
     nx_submission_outcome_incomplete_count, nx_submission_outcome_message,
     nx_submission_outcome_refusal, nx_submission_outcome_result, nx_submission_outcome_row,
-    nx_submission_outcome_row_count, nx_submission_outcome_uncertainty,
+    nx_submission_outcome_row_count, nx_submission_outcome_row_retry_after,
+    nx_submission_outcome_uncertainty,
 };
 pub use suggestions::{
     nx_session_suggest, nx_suggestions_at, nx_suggestions_continuation, nx_suggestions_count,

@@ -156,12 +156,13 @@ pub use client_consumer::{
     ClientConsumerLimits, MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_CONSUMERS_PER_SESSION,
 };
 pub use client_producer::{
-    ClientAttachmentId, ClientBatchDefect, ClientEndpointContract, ClientOutcomeUncertainty,
-    ClientProcessingFailure, ClientProducerAdmission, ClientProducerDescription,
-    ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
-    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
-    ClientSubmissionRefusal, ClientSubmissionRows, MAX_CLIENT_PRODUCER_BATCHES,
-    MAX_CLIENT_PRODUCERS_PER_SESSION, MAX_CLIENT_ROW_DETAIL_BYTES,
+    ClientAttachmentId, ClientBatchDefect, ClientBatchRowVerdict, ClientBatchSplit,
+    ClientEndpointContract, ClientOutcomeUncertainty, ClientProcessingFailure,
+    ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
+    ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal,
+    ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome, ClientSubmissionRefusal,
+    ClientSubmissionRows, MAX_CLIENT_PRODUCER_BATCHES, MAX_CLIENT_PRODUCERS_PER_SESSION,
+    MAX_CLIENT_ROW_DETAIL_BYTES, split_client_batch,
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
@@ -342,8 +343,8 @@ pub use connector::{
     ZeroMqEmitterChange, ZeroMqEmitterEntity, ZeroMqIngestMode, ZeroMqIngestor,
     ZeroMqIngestorEntity, ZeroMqPullIngestor, ZeroMqPullIngestorAlteration,
     ZeroMqPullIngestorChange, ZeroMqPushEmitter, ZeroMqPushEmitterChange, ZeroMqPushEmitterMode,
-    ZeroMqPushPublishingMode, defined_names, validate_clickhouse_client_config,
-    validate_syslog_client_config, value_rule_admits_literal,
+    ZeroMqPushPublishingMode, defined_names, rate_limit_batch_measure_refusal,
+    validate_clickhouse_client_config, validate_syslog_client_config, value_rule_admits_literal,
 };
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use decimal_type::{

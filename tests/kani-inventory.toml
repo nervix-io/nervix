@@ -19,11 +19,23 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
-assumptions = "the admitted batch has one terminal decision for each original row"
-bound = "every three-row sequence of completed, rejected, timed out or interrupted results, over the decision before diagnostic storage and wire encoding"
+assumptions = "the submitted batch has one terminal decision for each original row"
+bound = "every three-row sequence of completed, ack timed out, rejected, interrupted, throttled or not-taken results, over the decision before diagnostic storage and wire encoding"
 harness = "client_producer::kani_proofs::the_submission_outcome_keeps_each_noncompleted_row_once"
 id = "producer-submission-row-outcomes"
 invariant = "every noncompleted row appears once at its original index with the recorded cause, and a wholly completed batch has the compact outcome"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/client_producer.rs"
+timeout_seconds = 90
+witnesses = 6
+
+[[proof]]
+assumptions = "the batch has between zero and four rows, each yielding admitted, throttled, rejected or paused when judged in order"
+bound = "every batch length from 0 to 4 rows and every combination of four per-row verdicts"
+harness = "client_producer::kani_proofs::the_per_row_split_partitions_every_row_and_stops_at_the_first_pause"
+id = "client-producer-per-row-split"
+invariant = "rows are judged strictly in order until the end of the batch or the first PAUSE refusal; every row appears in exactly one of admitted, consumed, or the not-taken suffix; no row at or after the first PAUSE is judged, admitted, or consumed"
 package = "nervix-models"
 solver = "cadical"
 source = "crates/models/src/client_producer.rs"

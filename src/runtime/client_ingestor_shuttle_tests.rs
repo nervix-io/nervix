@@ -277,7 +277,7 @@ const LOOKS: usize = 1024;
 fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
     shuttle::future::block_on(async {
         let runtime = Runtime::default();
-        let (worker, mut graph) = tests::worker_feeding_a_graph(&runtime);
+        let (mut worker, mut graph) = tests::worker_feeding_a_graph(&runtime);
         let domain = worker.request.context.domain.clone();
         let unit = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(
@@ -318,7 +318,8 @@ fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
         }
         let in_the_graph = graph.try_recv().is_ok();
 
-        let outcome = admission.await.assured(CHECK_TASK_JOINS);
+        let (outcome, pause) = admission.await.assured(CHECK_TASK_JOINS);
+        assert!(pause.is_none());
         let let_in = match outcome {
             AdmissionResult::Admitted { .. } => true,
             AdmissionResult::Refused { refusal, .. } => {
@@ -507,6 +508,10 @@ struct StartedEndpoint {
     jobs: mpsc::Receiver<AdmissionJob>,
 }
 
+/// Label on the spawned endpoint task whose rate-limit pause timer Shuttle triggers explicitly.
+#[derive(Clone, Debug)]
+struct EndpointRateLimitPauseDeadline;
+
 fn start_endpoint(window: usize) -> StartedEndpoint {
     let (commands, receiver) = mpsc::unbounded_channel();
     let domain = DomainName::parse("tenant").assured("a literal domain name");
@@ -519,7 +524,8 @@ fn start_endpoint(window: usize) -> StartedEndpoint {
         commands: receiver,
         acknowledgements: FuturesUnordered::new(),
         execution: None,
-        intake: ClientIntakeState::Suspended,
+        quiesce_intake: ClientIntakeState::Suspended,
+        rate_limit_pause: None,
         attachments: IndexMap::with_hasher(RandomState::default()),
         cursor: 0,
         window_used: 0,
@@ -527,7 +533,13 @@ fn start_endpoint(window: usize) -> StartedEndpoint {
         gauges: Arc::new(PublishedClientGauges::default()),
         published: ClientIngestorGauges::default(),
     };
-    let endpoint = nervix_primitives::task::spawn(endpoint.run());
+    let endpoint = nervix_primitives::task::spawn(async move {
+        shuttle::current::set_label_for_task(
+            shuttle::current::me(),
+            EndpointRateLimitPauseDeadline,
+        );
+        endpoint.run().await;
+    });
     let (jobs, received) = mpsc::channel(1);
     let window_size = NonZeroUsize::new(window).assured("a model admits at least one batch");
     let window_max: u64 = window.arch_into();
@@ -646,9 +658,10 @@ fn admitted_rows(
         result: AdmissionResult::Admitted {
             completion,
             ack_timeout: Duration::from_secs(3_600),
-            rows: Some(rows),
+            rows: Some(ClientBatchOutcome::all_admitted(count, rows)),
             cut,
         },
+        pause: None,
     });
     commands
         .send(report)
@@ -1069,5 +1082,259 @@ fn shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_th
  {
     check_interleavings(
         an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it,
+    );
+}
+
+fn per_row_judgement_answers_every_row_once_and_reopens_admission_no_earlier_than_the_limiter() {
+    for ending in [
+        None,
+        Some(ProducerEnding::Close),
+        Some(ProducerEnding::EndpointEnd),
+    ] {
+        nervix_primitives::time::clear_triggers();
+        shuttle::future::block_on(async move {
+            let StartedEndpoint {
+                commands,
+                endpoint,
+                mut jobs,
+            } = start_endpoint(2);
+            let (producer, mut events) = attach_producer(&commands, ProducerServing::Local).await;
+            let mut producer = Some(producer);
+            let mut admission_watch = events.admission.clone();
+            producer
+                .as_ref()
+                .assured("producer is open")
+                .submit(submission(1), Bytes::from_static(b"four-row-batch"));
+
+            let job = jobs
+                .recv()
+                .await
+                .assured("the endpoint hands the worker the submitted batch");
+
+            // Pure per-row split: row 0 admitted, row 1 throttled (SKIP), row 2 triggers PAUSE
+            // so rows 2 and 3 are answered NotTaken and never enter the graph.
+            let graph_entered = StdArc::new(AtomicUsize::new(0));
+            let pause_until = Instant::now() + Duration::from_secs(60);
+            let split = split_client_batch(4, |row| match row {
+                0 => {
+                    graph_entered.fetch_or(1 << row, RecordOrdering::SeqCst);
+                    ClientBatchRowVerdict::Admitted
+                }
+                1 => ClientBatchRowVerdict::Consumed(
+                    nervix_models::DurationValue::from_nanoseconds(5_000_000),
+                ),
+                _ => ClientBatchRowVerdict::Paused(pause_until),
+            });
+            assert_eq!(split.admitted, vec![0]);
+            assert_eq!(split.consumed.len(), 1);
+            assert_eq!(split.paused, Some((2, pause_until)));
+
+            let (root, completion) = AckSet::tracked_root(Arc::new(AckRootTracker::default()));
+            let admitted_acks = root.attach_client_batch(NonZeroU32::MIN);
+            let row0_ack = admitted_acks
+                .row_sets()
+                .pop()
+                .assured("one row entered the graph");
+            root.ack_success();
+
+            let mut fixed = vec![ClientRowOutcome {
+                row: 1,
+                result: ClientRowResult::Throttled {
+                    retry_after: nervix_models::DurationValue::from_nanoseconds(5_000_000),
+                },
+            }];
+            for row in 2..4 {
+                fixed.push(ClientRowOutcome {
+                    row,
+                    result: ClientRowResult::NotTaken,
+                });
+            }
+            let outcome_tracker = ClientBatchOutcome {
+                row_count: NonZeroU32::new(4).assured("four rows"),
+                admitted: admitted_acks,
+                admitted_rows: Some(split.admitted.into_boxed_slice()),
+                fixed: fixed.into_boxed_slice(),
+            };
+            let metrics = RuntimeMetrics::default();
+            let counters = metrics.ingestor_rate_limit_counters(
+                &DomainName::parse("tenant").assured("valid domain"),
+                &IngestorName::parse("orders_in").assured("valid ingestor"),
+                nervix_models::Unit::SINGLE,
+                None,
+                IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer),
+            );
+            commands
+                .send(EndpointCommand::Admission(AdmissionReport {
+                    attachment: job.attachment,
+                    submission: job.submission,
+                    result: AdmissionResult::Admitted {
+                        completion,
+                        ack_timeout: Duration::from_secs(3_600),
+                        rows: Some(outcome_tracker),
+                        cut: CancellationToken::new(),
+                    },
+                    pause: Some(RateLimitPauseTrigger {
+                        until: pause_until,
+                        counters,
+                    }),
+                }))
+                .assured("the endpoint is running");
+
+            // Queue a quiesce suspension/reopen and a probe attach immediately behind the
+            // AdmissionReport: because Endpoint::run drains ready commands ahead of the rate-limit
+            // timer, Attach snapshots `self.effective_intake().admission()` synchronously right
+            // after Intake(Open) and strictly before RateLimitPauseElapsed can fire.
+            commands
+                .send(EndpointCommand::Intake(ClientIntakeState::Suspended))
+                .discarded("the endpoint may already be ending");
+            commands
+                .send(EndpointCommand::Intake(ClientIntakeState::Open))
+                .discarded("the endpoint may already be ending");
+            let (probe_reply, probe_barrier) = oneshot::channel();
+            commands
+                .send(EndpointCommand::Attach(AttachCommand {
+                    user: UserName::parse("probe").assured("valid user"),
+                    expected_fields: fields(),
+                    limits: ClientProducerLimits {
+                        batches: NonZeroU32::MIN,
+                        bytes: NonZeroU64::new(1024).assured("nonzero"),
+                    },
+                    max_batch_rows: NonZeroU32::MIN,
+                    max_batch_bytes: NonZeroU64::new(1024).assured("nonzero"),
+                    serving: ProducerServing::Local,
+                    reply: probe_reply,
+                }))
+                .discarded("the endpoint may already be ending");
+            let quiesce_racer = nervix_primitives::task::spawn(async move {
+                if let Ok(Ok(attached)) = probe_barrier.await {
+                    assert_eq!(
+                        attached.description.admission,
+                        ClientProducerAdmission::Suspended,
+                        "quiesce reopen must not open admission before the rate-limit pause ends"
+                    );
+                }
+                if ending.is_none() {
+                    nervix_primitives::time::trigger_timeouts(|labels| {
+                        labels.get::<EndpointRateLimitPauseDeadline>().is_some()
+                    });
+                    while *admission_watch.borrow_and_update() != ClientProducerAdmission::Open {
+                        if admission_watch.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        *admission_watch.borrow(),
+                        ClientProducerAdmission::Open,
+                        "admission reopens once the rate-limit pause elapses"
+                    );
+                }
+            });
+
+            let acker = nervix_primitives::task::spawn(async move {
+                nervix_primitives::task::yield_now().await;
+                row0_ack.ack_success();
+            });
+
+            let ender = if let Some(ending) = ending {
+                let commands = commands.clone();
+                let producer = producer.take().assured("producer is open");
+                Some(nervix_primitives::task::spawn(async move {
+                    end_producer(ending, producer, commands).await;
+                }))
+            } else {
+                None
+            };
+
+            let mut answers = Vec::new();
+            while let Some(event) = events.outcomes.recv().await {
+                match event {
+                    ClientProducerEvent::Outcome {
+                        submission: id,
+                        outcome,
+                        ..
+                    } => {
+                        assert_eq!(id, submission(1));
+                        answers.push(outcome);
+                        if ending.is_none() {
+                            break;
+                        }
+                    }
+                    ClientProducerEvent::Ended(_) => break,
+                }
+            }
+
+            quiesce_racer.await.assured(CHECK_TASK_JOINS);
+            acker.await.assured(CHECK_TASK_JOINS);
+            if let Some(ender) = ender {
+                ender.await.assured(CHECK_TASK_JOINS);
+            }
+            drop(producer);
+            drop(commands);
+            endpoint.await.assured(CHECK_TASK_JOINS);
+
+            let entered = graph_entered.load(RecordOrdering::SeqCst);
+            assert_ne!(entered & (1 << 0), 0, "row 0 entered the graph");
+            for row in [1u32, 2u32, 3u32] {
+                assert_eq!(
+                    entered & (1 << row),
+                    0,
+                    "unadmitted row {row} must never enter the graph"
+                );
+            }
+            if matches!(ending, Some(ProducerEnding::Close)) && answers.is_empty() {
+                // An explicit client detach can close the producer before the batch's answer
+                // is delivered; the graph-entry invariants above still hold.
+                return;
+            }
+            assert_eq!(
+                answers.len(),
+                1,
+                "the batch must be answered exactly once: {answers:?}"
+            );
+            let ClientSubmissionOutcome::Rows(rows) = &answers[0] else {
+                panic!("expected per-row outcomes, got {:?}", answers[0]);
+            };
+            assert_eq!(rows.row_count.get(), 4);
+            assert!(rows.is_canonical(), "row outcomes must be canonical");
+            let mut by_row = BTreeMap::new();
+            for entry in &rows.incomplete {
+                assert!(
+                    by_row.insert(entry.row, entry.result.clone()).is_none(),
+                    "row {} was answered more than once",
+                    entry.row
+                );
+            }
+            // Row 0 entered the graph and either completed (absent) or was interrupted by ending.
+            assert!(
+                matches!(by_row.get(&0), None | Some(ClientRowResult::Interrupted)),
+                "unexpected row 0 result: {:?}",
+                by_row.get(&0)
+            );
+            // Row 1 was throttled by SKIP and never entered the graph.
+            assert!(
+                matches!(by_row.get(&1), Some(ClientRowResult::Throttled { .. })),
+                "row 1 must be throttled: {:?}",
+                by_row.get(&1)
+            );
+            // Rows 2 and 3 were NotTaken and NEVER entered the graph.
+            for row in [2u32, 3u32] {
+                assert_eq!(
+                    by_row.get(&row),
+                    Some(&ClientRowResult::NotTaken),
+                    "row {row} must be answered NotTaken"
+                );
+            }
+        });
+    }
+}
+
+/// Per-row rate-limit judgement and the `NotTaken` answer racing admission changes, producer
+/// close and endpoint stop: every row is answered exactly once, no `NotTaken` row ever enters the
+/// graph, and admission opens no earlier than the limiter's refill instant.
+#[test]
+fn shuttle_per_row_judgement_answers_every_row_once_and_reopens_admission_no_earlier_than_the_limiter()
+ {
+    check_random_and_pct(
+        per_row_judgement_answers_every_row_once_and_reopens_admission_no_earlier_than_the_limiter,
     );
 }
