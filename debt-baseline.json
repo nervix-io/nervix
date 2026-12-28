@@ -94,7 +94,7 @@
     "nervix_server::runtime::partition_claims::{impl#3}::catalog_read::waiting",
     "nervix_server::runtime::partition_holdings::HoldingsTracker::misplaced",
     "nervix_server::runtime::partition_holdings::UnitHoldings::misplaced",
-    "nervix_server::runtime::partition_holdings::{impl#7}::retain::gone",
+    "nervix_server::runtime::partition_holdings::{impl#7}::take_missing::gone",
     "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances",
     "nervix_server::runtime::processor_output::pending_output_batches_by_key::groups",
     "nervix_server::runtime::processor_output::pending_output_batches_by_key::positions",

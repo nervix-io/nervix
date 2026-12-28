@@ -1386,16 +1386,17 @@ impl Runtime {
                 let Some(holdings) = self.holdings_for_claimant(&subject).await? else {
                     return Ok(PartitionTransitionAnswer::Located(None));
                 };
-                Ok(PartitionTransitionAnswer::Located(
-                    holdings
-                        .misplaced
-                        .get(&fingerprint)
-                        .filter(|held| held.is_claimable())
-                        .map(|held| nervix_interconnect::PartitionKeyLocation {
-                            origin: held.key.inherited_origin(),
-                            standing: held.standing,
-                        }),
-                ))
+                let Some(held) = holdings.misplaced.get(&fingerprint) else {
+                    return Ok(PartitionTransitionAnswer::Located(None));
+                };
+                if !held.is_claimable() {
+                    return Ok(PartitionTransitionAnswer::Located(None));
+                }
+                let location = nervix_interconnect::PartitionKeyLocation {
+                    origin: held.key.inherited_origin(),
+                    standing: held.standing,
+                };
+                Ok(PartitionTransitionAnswer::Located(Some(location)))
             }
             PartitionTransitionRequest::CatalogShard { subject, after } => {
                 // A partition that has read the whole catalog takes over none of its keys later. It
