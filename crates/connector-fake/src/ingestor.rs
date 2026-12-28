@@ -44,7 +44,9 @@ pub struct IngestorObservations {
     pub intake: Vec<(RecordedIntake, usize)>,
     pub acknowledged: Vec<Vec<u64>>,
     pub rejected: Vec<Vec<u64>>,
+    pub returned: Vec<Vec<u64>>,
     pub rejection_notice: Option<Arc<Notify>>,
+    pub return_notice: Option<Arc<Notify>>,
     pub unconfirmed_stops: Vec<usize>,
     pub poll_errors: Vec<String>,
     /// The back-off hint each failed poll in `poll_errors` carried, in the same order.
@@ -223,6 +225,8 @@ pub struct FakeIngestor {
     transport_lost: bool,
     pub reject_failures_left: usize,
     pub replay_rejected: bool,
+    pub return_failures_left: usize,
+    pub replay_returned: bool,
     /// Replays each resume leaves pending, as a quiesce released during it would.
     pub replays_pending_after_resume: usize,
     pub resume_gate: Option<Arc<Notify>>,
@@ -519,6 +523,44 @@ impl BrokerIngestorConnector for FakeIngestor {
         }
         Ok(())
     }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "The test harness records returned positions before its scripted replay",
+            key = "one scripted ingestor observation log",
+            bound = "one synchronous copy of the caller-owned position slice; guards end before \
+                     any await"
+        )
+    )]
+    async fn return_positions(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        let notice = {
+            let mut record = self.observations.lock();
+            record.returned.push(positions.to_vec());
+            record.sequence.push("return_positions");
+            record.return_notice.clone()
+        };
+        if let Some(notice) = notice {
+            notice.notify_one();
+        }
+        if self.return_failures_left > 0 {
+            self.return_failures_left -= 1;
+            return Err(Report::new(IngestorError::Return { connector: "fake" }));
+        }
+        if self.replay_returned {
+            for position in positions.iter().rev() {
+                let IngestorInput::Queued(messages) = &mut self.input else {
+                    panic!("replay is scripted only for a queued ingestor");
+                };
+                messages.push_front(FakeMessage::new(
+                    *position,
+                    vec![u8::try_from(*position).verified("the test positions are all below 256")],
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A closed queue ends immediately; a channel remains open until its sender drops or the host cancels.
@@ -558,6 +600,8 @@ impl FakeIngestor {
             transport_lost: false,
             reject_failures_left: 0,
             replay_rejected: false,
+            return_failures_left: 0,
+            replay_returned: false,
             replays_pending_after_resume: 0,
             resume_gate: None,
             decoding: None,

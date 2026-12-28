@@ -2715,7 +2715,7 @@ for its ingestor to present again because every data-path permit is held. Only a
 body its sender still holds with a retryable refusal. A waiting payload holds the ingestor's loop,
 so the ingestor takes nothing further from its transport, and the host keeps driving the
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
-waits; see [Read budgets and holds](#read-budgets-and-rate-limit-holds). The waiting payload counts
+waits; see [Read budgets, returning excess reads, and rate-limit holds](#read-budgets-returning-excess-reads-and-rate-limit-holds). The waiting payload counts
 as work its execution unit admitted, so a drain, an ownership handoff and a graceful stop wait for
 it. Once dispatched, an acknowledged batch stays outstanding through its ACK roots, while the rows
 of input nothing acknowledges stay counted until a flush of their ingest group handed them to their
@@ -2892,46 +2892,77 @@ hold comes close to the bound. In an acknowledged mode the sending node reports 
 for as long as their delivery waits, so a hold does not use up the ingestor's `ACK TIMEOUT`. Only a
 hold that outlasts the five-minute bound fails the rows, and the ingestor delivers them again.
 
-### Read budgets and rate-limit holds
+### Read budgets, returning excess reads, and rate-limit holds
 
-An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. The entity declares
-whether each delivery mode can budget reads before taking payloads. The host owns the allowance
-of each execution unit and consumes each excess payload as a `THROTTLED` error once read. A
-connector learns of an allowance through the size of the reads it is asked for and the optional
-`IngestorReadHold` session-control hook, which the host also drives while a payload it took waits for a data-path
-permit.
+An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. Each entity declares
+whether its delivery modes accept `PAUSE` and, when they do, whether the connector returns excess
+read messages (`RateLimitReturn::Return`) or still relies on a pre-read counting budget
+(`RateLimitReturn::BudgetedRead`). The host owns the allowance of each execution unit, splits read
+batches through the proved `nervix_rate_limit::split_read` decision, and consumes `SKIP` or
+never-admissible payloads as `THROTTLED` / `LIMIT` / `EVALUATION` errors without holding them. A
+connector learns of `PAUSE` through `BrokerIngestorConnector::return_positions` (when it declares
+return support), through `IngestorBatchRequest::max_messages` (while it still uses pre-read
+budgets), and through the optional `IngestorReadHold` session-control hook, which the host also
+drives while a payload it took waits for a data-path permit.
 
-Before every broker read the host asks its services for the read's budget,
-`IngestorLoopServices::read_budget`, given the window its delivery mode leaves: one message under
-`NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`. A host whose ingestor writes no
-`RATE LIMIT` returns the window. Otherwise the budget lowers `IngestorBatchRequest::max_messages`
-to how many one-unit payloads the clauses without `OF` admit now, or is `WaitUntil` an instant
-while any clause has no room for a single unit. A read takes no more than `max_messages`: an SQS
-receive and a NATS STREAM pull ask for no more, the gathering reads of Kafka, Pulsar, RabbitMQ and
-MQTT stop once they hold that many, and a ZeroMQ or Syslog read takes one message, so everything
-else stays with the transport in a source-holding mode. A source that cannot be held back reads
-within its delivery window; its excess payloads become `THROTTLED` errors without a hold. On
-`WaitUntil` in a source-holding mode, the loop holds before reading, on a deadline of the boundary's timer, servicing its ingest group's flush
-cadence; a quiesce change or a stop ends the hold, and every turn asks for the budget again.
-`IngestorLoopServices::record_rate_limit_hold_started` counts each hold as it starts and
-`record_rate_limit_hold_ended` adds its length once it ended.
+**Stop-and-return path (`KAFKA TOPIC`).** For a broker entity that declares `RateLimitReturn::Return`,
+the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
+window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
+the host costs the batch once, walks the messages in read order through `split_read`, accepts or
+skips the leading messages, and stops at the first message refused by a `PAUSE` clause. Nothing at
+or after the stop is judged, charged, decoded, accepted, or skipped. The host drops the returned
+messages and releases their held bytes immediately before waiting, settles only the accepted and
+skipped prefix (never acknowledging or rejecting returned positions), and hands the returned
+positions to `BrokerIngestorConnector::return_positions`. Returning is not `reject`: it reports no
+failure, does not advance `RETRY POLICY`, raises no error arm, and increments no
+transport-redelivery counter; instead it increments `nervix_ingestor_rate_limit_returned_total` and
+answers only once the transport has taken the positions back. If settling the prefix fails or the
+graph rejects the prefix, the host runs `return_positions` before `reject` on the prefix so any
+partition appearing in both ends rewound to the earlier prefix offset rather than overwritten
+forward. Once the return succeeds, the host waits on the refusing clause's declared pacing timer
+(`hold_for_allowance`), flushing its open ingest group on cadence and servicing `IngestorReadHold`
+maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait immediately with no read
+underway. A failed `return_positions` call suspends the transport and retries the return on the
+declared retry cadence before reading again, still without rejecting or charging redeliveries.
 
-The host drives that hook during a pre-read allowance wait and while admitted work waits for
-a data-path permit. A pre-read wait passes its allowance deadline. A wait for a data-path permit
-has no deadline, and the host stops polling the hook once the payload has its permit. The hook
-services transport control. A transport that must read to keep its session, such as a WebSocket
-client that answers pings, parks what it reads in a declared read-ahead that its next read hands
-over first. It reads nothing further once that read-ahead is full. A transport error before a
-read follows the broker loop's [retry cadence](#retry-cadence). During intake the host reports and
-retries transport maintenance on the same cadence while admitted work continues to settlement.
+**Pre-read budget path (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, `RABBITMQ QUEUE`).** Entities
+that have not yet implemented `return_positions` continue to use `IngestorLoopServices::read_budget`
+before each broker read, lowering `IngestorBatchRequest::max_messages` to how many one-unit
+payloads counting `PAUSE` clauses admit now or returning `WaitUntil` while any counting `PAUSE`
+clause has no room. On `WaitUntil`, the loop holds before reading on the same timer, flushing its
+open ingest group and servicing maintenance; a quiesce change or a stop ends the hold, and every
+turn asks for the budget again. A source that cannot hold back reads within its delivery window and
+consumes excess `SKIP` payloads as `THROTTLED` errors. In both paths,
+`IngestorLoopServices::record_rate_limit_hold_started` counts each pause as it starts and
+`record_rate_limit_hold_ended` adds its length once it ends.
 
-Every Kafka consumer group and every WebSocket client offers the hook. A Kafka consumer's
-maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the last poll that
-handed a read its record, the cadence on which rust-rdkafka's stream wakes a reader waiting for
-records. The other half of the interval is left, as the driver leaves it to a woken reader, for the
-executor admission of the job that starts the maintenance. A read that waits out its batch deadline
-or ends at a failure records no poll, so it does not postpone maintenance. A hold that ends before
-maintenance is due takes no control job, so a short hold never pauses fetching.
+The host drives `IngestorReadHold` during any rate-limit wait (pre-read or post-return) and while
+admitted work waits for a data-path permit. A rate-limit wait passes its allowance deadline. A wait
+for a data-path permit has no deadline, and the host stops polling the hook once the payload has its
+permit. The hook services transport control. A transport that must read to keep its session, such
+as a WebSocket client that answers pings, parks what it reads in a declared read-ahead that its next
+read hands over first. It reads nothing further once that read-ahead is full. A transport error
+before a read follows the broker loop's [retry cadence](#retry-cadence). During intake the host
+reports and retries transport maintenance on the same cadence while admitted work continues to
+settlement.
+
+Every Kafka consumer group and every WebSocket client offers `IngestorReadHold`. On Kafka,
+`return_positions` first finishes any pending consumer-group rebalance, computes the earliest
+returned offset per partition, records consumer-group return floors in `RejectionFloors`, pauses
+fetching on the assigned returned partitions immediately (discarding librdkafka's prefetched copies
+past the stop), and seeks each assigned returned partition back to its earliest returned offset.
+The next read resumes those paused partitions (alongside any hold-paused partitions) while leaving
+inherited topology pauses untouched; revocation, reassignment, suspend, and close clear the
+return-pause state cleanly. For `OFFSET BY CONSUMER GROUP`, Kafka sets
+`enable.auto.offset.store = false` unconditionally and stores offsets only inside `acknowledge`, so
+`MODE NO ACK` and consumer-group rebalances never store or commit offsets at or past the stop.
+During a long hold, a Kafka consumer's maintenance is due half of librdkafka's configured
+`max.poll.interval.ms` after the last poll that handed a read its record, the cadence on which
+rust-rdkafka's stream wakes a reader waiting for records. The other half of the interval is left, as
+the driver leaves it to a woken reader, for the executor admission of the job that starts the
+maintenance. A read that waits out its batch deadline or ends at a failure records no poll, so it
+does not postpone maintenance. A hold that ends before maintenance is due takes no extra maintenance
+control job beyond the immediate pause and seek that `return_positions` already performed.
 
 Maintenance starts with one control job, a blocking call behind the connector semaphore that pauses
 every assigned partition. From then on the connector waits on the driver's stream as a read does,
