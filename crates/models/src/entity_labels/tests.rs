@@ -478,13 +478,20 @@ fn bolero_label_decoders_reject_invalid_current_keys_and_duplicate_assignments()
 }
 
 fn generated_model(variant: nervix_arbitrary::ModelVariant) -> crate::Model {
+    generated_model_in(nervix_arbitrary::Domain::Vocabulary, variant)
+}
+
+/// The Model of `variant` that fixed bytes build from the values of `domain`.
+pub(crate) fn generated_model_in(
+    domain: nervix_arbitrary::Domain,
+    variant: nervix_arbitrary::ModelVariant,
+) -> crate::Model {
     // The generator's dev-dependency sees the library build; decode the complete current value
     // into the unit harness's instance of the same vocabulary before exercising its owner.
-    let generated =
-        nervix_arbitrary::Arbitrary::new(&[37; 2048], nervix_arbitrary::Domain::Vocabulary)
-            .model_of(variant)
-            .try_map_resource_versions(|_, _| Ok::<u64, std::convert::Infallible>(1))
-            .assured("the fixture pins every resource version to one");
+    let generated = nervix_arbitrary::Arbitrary::new(&[37; 2048], domain)
+        .model_of(variant)
+        .try_map_resource_versions(|_, _| Ok::<u64, std::convert::Infallible>(1))
+        .assured("the fixture pins every resource version to one");
     let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&generated)
         .assured("the complete current generated model archives");
     rkyv::from_bytes::<crate::Model, rkyv::rancor::Error>(&archive)

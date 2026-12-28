@@ -1,12 +1,16 @@
 # Capacity Planning For Parametrized Graphs
 
-Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
-processing through bounded [relay capacity](relay.md#capacity). The required `MAX BRANCHES <n>
-EVICT LRU` clause limits the live branch population of each parametrizer across its partitions,
-each partition holding its share, and `TTL` determines when an idle branch expires. The capacity-planning contract
-also requires observable eviction and resource consumption. Current signals cover process memory,
-traffic, latency, relay-buffer occupancy, branch population, eviction counts, and branch-local
-relay inspection, but not per-node state size. Remaining signals are stated in
+Nervix bounds work; the operator sizes it. [Planning Memory For A Graph](memory-planning.md) shows how
+Nervix adds the bounds of a graph up, warns when a server lacks the room for them, and takes the
+memory you expect instead. This chapter says what a branch costs and which knobs change it.
+
+The runtime provides backpressure for message-batch processing through bounded
+[relay capacity](relay.md#capacity). The required `MAX BRANCHES <n> EVICT LRU` clause limits the live
+branch population of each parametrizer across its partitions, each partition holding its share, and
+`TTL` determines when an idle branch expires. The capacity-planning contract also requires observable
+eviction and resource consumption. Current signals cover process memory, the state each graph node
+retains, the memory planned for it, traffic, latency, relay-buffer occupancy, branch population,
+eviction counts, and branch-local relay inspection. Remaining signals are stated in
 [Branch Lifecycle Signals](metrics-and-observability.md#branch-lifecycle-signals).
 
 Sizing inside those mechanisms is the operator's responsibility. There is no universal
@@ -343,9 +347,13 @@ The claim does not itself resize executor pools or memory budgets.
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A
   parametrizer whose observed inherited partitions outnumber its `MAX BRANCHES` holds one branch per
-  partition; see [Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count). Use
-  the declared maximum to plan placement and the live branch metric to see how much of that
-  population is present.
+  partition; see [Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count).
+  Nervix [plans memory](memory-planning.md#how-many-branches-one-unit-serves) for the declared maximum,
+  so a maximum far above the keys that ever arrive warns about memory nobody will use. The live branch
+  metric shows how much of that population is present.
+- `MEMORY REQUEST <bytes>` changes nothing a graph node does. It tells the planner what one running
+  copy normally uses, in place of the most it can hold. See [Write Down What You
+  Expect](memory-planning.md#write-down-what-you-expect).
 - Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
@@ -475,6 +483,10 @@ defaults.
   Its `bound` label names that limit, and `coverage="partial"` says that another one could not be
   read. `DESCRIBE CLUSTER` and `SHOW NODES` name the control group and every missing figure.
   [How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the figures.
+- `nervix_domain_memory_planned_bytes` is what the graphs of a domain are planned to hold on a server,
+  and `nervix_graph_node_planned_memory_bytes` the same for each unit. A plan above the server's room
+  is no fault by itself: compare `nervix_graph_node_planned_branches` with `nervix_branches` to see how
+  far the graph is from it. See [Planned Memory](metrics-and-observability.md#planned-memory).
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
   show which graph steps retain state on each server. Use these when the `state` line grows.
   Private bytes identify the state structures and allocations each step owns. Shared bytes

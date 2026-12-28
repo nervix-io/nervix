@@ -41,6 +41,7 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> INGESTOR <name>
   [DECODE USING <codec>]
   [TIMESTAMP NOW | TIMESTAMP AT <field> | TIMESTAMP AT metadata.<field>]
   [FILTER WHERE <expression>]
+  [MEMORY REQUEST <bytes>]
   [ON <class> ERROR [WHERE <condition>] <actions> [RETHROW] ...]
   TO <relay> <route body>
   [TO <relay> <route body> ...];
@@ -79,6 +80,8 @@ Every ingestor defines:
 - the delivery mode
 - the ingestor-specific quiesce mode and every variable it requires
 - optional node-level `FILTER WHERE` and route-local `INHERIT` / `SET` / `WHERE`
+- optionally the memory one branch normally uses, `MEMORY REQUEST`, which Nervix
+  [plans with](memory-planning.md#write-down-what-you-expect) and never enforces
 
 `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IMMEDIATE` is required after every `TO
 <relay>`. The [Plexus Overview](plexus-overview.md) defines the system-owned 100 µs minimum batching
@@ -294,8 +297,10 @@ most 4,294,967,295 units, and the time the burst takes to refill must stay below
 unit. With
 `OF`, a payload costs the value its measure computes, which must be an exact, required `U64`:
 
-- `OF payload.bytes` charges the payload's size before it is decoded, read directly. A
-  `CLIENT PRODUCER` ingestor also reads `payload.rows`, the rows of the submitted batch.
+- `OF payload.bytes` charges the payload's size before it is decoded, read directly. On
+  `CLIENT PRODUCER`, `payload.rows` and `payload.bytes` describe the whole submitted batch rather
+  than one row, so both are refused as `RATE LIMIT` measures while remaining readable in filters
+  and routes; a `CLIENT PRODUCER` rate-limit clause counts rows without `OF`.
 - Any other measure is an expression over what a payload carries before its codec decodes it: its
   [payload facts](#payload-facts), its `metadata` fields and its headers where the entity has them.
   It calls only deterministic functions, uses no aggregate, and reads no decoded field, so it runs
@@ -318,7 +323,7 @@ producers all share it. An allowance starts full when its unit starts, after an 
 the unit or when the unit moves to another node, and nothing of it is stored. Its waits are on the
 node's physical clock, not the domain clock, so a paced or stopped domain clock changes nothing.
 
-Entities that declare `PAUSE` handle it in one of two ways:
+Entities that declare `PAUSE` handle it in one of three ways:
 
 - **Stop and return (`KAFKA TOPIC`):** The ingestor reads its delivery mode's full window without a
   pre-read budget, judges each payload in read order against the clauses in written order, accepts
@@ -330,13 +335,32 @@ Entities that declare `PAUSE` handle it in one of two ways:
   `OFFSET BY CONSUMER GROUP`). Under `ACK PARALLEL MAX n`, returning the suffix after a pause
   sends back at most `n - 1` records behind an accepted prefix, costing only repeated fetches when
   the pause ends.
+- **Per-row judgement and "not taken" return (`CLIENT PRODUCER`):** Rows are the messages and are
+  judged in submission order against the clauses in written order:
+  - Under `SKIP`, each row a clause refuses is consumed as a `THROTTLED` error (offered to the
+    ingestor's `ON THROTTLED ERROR` arms and counted in `nervix_ingestor_rate_limit_throttled_total`)
+    and reported in the batch outcome as `Throttled` with the clause's wait `DURATION`. Accepted rows
+    continue into the graph.
+  - Under `PAUSE`, judgement stops at the first row a clause refuses. Earlier accepted rows enter the
+    graph, the refusing row and every row after it are answered `NotTaken` (counted in
+    `nervix_ingestor_rate_limit_returned_total`) with their credit released immediately, and admission
+    for every producer of that ingestor suspends via `ProducerAdmissionChanged` until the limiter's
+    refill instant for the first unaccepted row. The client library keeps the `NotTaken` rows, waits
+    until admission opens, asks for fresh credit, and sends them as the continuation of the same
+    submission ahead of any later batch of that producer. `send` and `rejoin` resolve once every row
+    of the original batch has a result against its original zero-based index. If a domain `STOP` or
+    contract change ends the producer while rows are still held, `send`/`rejoin` resolves with
+    `ProducerOutcome::Rows` reporting the accepted rows as completed and the held suffix as
+    `NotTaken`.
+  - A row over a clause's `BURST` or whose measure fails keeps its `LIMIT` or `EVALUATION` error and
+    receives the `Rejected` row result.
 - **Pre-read budget (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in
   `ACK SEQUENTIAL` or `ACK PARALLEL`):** Counting `PAUSE` clauses budget each read before reading
   so the ingestor reads no more messages than its `PAUSE` clauses admit now, and pauses before
   reading while any `PAUSE` clause has no room. Measured clauses (`OF …`) with `PAUSE` remain
   refused on these types until they can return already-read messages.
 
-In both paths, the transport keeps unread or returned records under its own rules while the host
+In broker paths, the transport keeps unread or returned records under its own rules while the host
 flushes its open ingest group on cadence, and a quiesce change, `STOP`, move, or `ALTER` ends the
 wait immediately.
 
@@ -351,9 +375,10 @@ further cost.
 An ingestor's `ON THROTTLED ERROR` arm is accepted only when at least one `RATE LIMIT` clause says
 `SKIP`. Those arms may read the message's metadata, headers, sensitive `error.payload` bytes and
 optional `error.retry_after` duration from the refusing clause. No clause is charged for a throttled
-payload. Nervix counts and reports an unhandled rejection and drops that payload. When a `CLIENT
-PRODUCER` sends a batch that the rate limit consumes, each row receives the `rejected` result.
-Ordinary producer credit and quiesce admission continue to govern its submissions.
+payload. Nervix counts and reports an unhandled rejection and drops that payload. On a `CLIENT
+PRODUCER` ingestor, throttled rows receive the `Throttled` row result (with the wait duration),
+while rows rejected for `LIMIT` or `EVALUATION` errors receive the `Rejected` row result. Ordinary
+producer credit and quiesce admission continue to govern its submissions.
 
 A paused transport keeps what it holds within its own bounds, as under any other pause of the loop;
 see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A Kafka ingestor
@@ -375,7 +400,8 @@ allowance returns. Kafka's retention governs records the ingestor has yet to rea
 Every ingestor type that accepts `RATE LIMIT` accepts `SKIP`. Types that cannot leave an unread
 message at their source refuse `PAUSE` when the statement is created or altered, naming why:
 `RABBITMQ QUEUE` in `MODE NO ACK`, `MQTT TOPIC`, `ZEROMQ PULL`, `SYSLOG LISTENER`, `NATS SUBJECT`,
-`REDIS PUBSUB`, `WEBSOCKETS CONNECTION`, and `CLIENT PRODUCER`.
+`REDIS PUBSUB`, and `WEBSOCKETS CONNECTION`. `CLIENT PRODUCER` accepts both `PAUSE` and `SKIP` in
+`ACK SEQUENTIAL` and `ACK PARALLEL`, returning excess rows as `NotTaken` under `PAUSE`.
 
 The `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` entities do not accept `RATE LIMIT`. A polling entity
 whose `EVERY` cadence already decides how often it reads also refuses the clause, naming why:
@@ -383,7 +409,7 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 <!-- connector-matrix:rate-limit:start -->
 | Entity | `PAUSE` in | `SKIP` in | Refuses `RATE LIMIT` in | Why / refusal reason |
 | --- | --- | --- | --- | --- |
-| `CLIENT PRODUCER` | Refused | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Its batches cannot be answered per row yet |
+| `CLIENT PRODUCER` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `HTTP REQUEST` | Refused | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
 | `HTTP ENDPOINT` | Refused | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
 | `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
@@ -404,9 +430,9 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 `DESCRIBE INGESTOR` lists each clause as a `rate limit:` line in written order with its `PAUSE` or
 `SKIP` word (for example `rate limit: 100 PER 1s BURST 20 PAUSE`). `SHOW CREATE` writes the clauses
 after the mode. For a unit whose ingestor writes `RATE LIMIT`, its `source:` section counts the
-times the unit paused its source, how long it paused it, the read messages returned on `PAUSE`, its
-throttled payloads, rejections and program rejections, as the `nervix_ingestor_rate_limit_*`
-families do; see
+times the unit paused its source, how long it paused it, the messages returned or answered not taken
+on `PAUSE`, its throttled payloads, rejections and program rejections, as the
+`nervix_ingestor_rate_limit_*` families do; see
 [Ingestor Rate Limits](metrics-and-observability.md#ingestor-rate-limits).
 
 ## Altering Ingestors
@@ -433,6 +459,8 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <ingestor>
   | DROP TIMESTAMP
   | SET FILTER WHERE <expression>
   | DROP FILTER WHERE
+  | SET MEMORY REQUEST <bytes>
+  | DROP MEMORY REQUEST
   | ADD ROUTE TO <relay> <full ingestor route body>
   | DROP ROUTE TO <relay>
   | REPLACE ROUTE TO <relay> <full ingestor route body>
@@ -521,7 +549,8 @@ Duplicate routes to the same relay remain legal, so `DROP ROUTE`, `REPLACE ROUTE
 reject an ambiguous target. An ingestor must retain at least one route. The altered ingestor is
 validated against the candidate graph exactly as the `CREATE` that writes it would be.
 
-Every ingestor alteration uses `ENTITY_PAUSE`. Nervix quiesces only the affected ingestor instances
+Every ingestor alteration uses `ENTITY_PAUSE`, except one that changes only the `MEMORY REQUEST`,
+which touches nothing that runs. Nervix quiesces only the affected ingestor instances
 on all live nodes and waits for their already accepted in-flight work to drain before commit. That
 work includes route output still held behind a `FLUSH EACH` interval: the hold force-flushes those
 branch buffers, so a slow or stopped domain clock cannot keep accepted rows out of the drain.
@@ -1361,7 +1390,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Refuses `PAUSE` elsewhere: Its batches cannot be answered per row yet. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: the server answers every unaccepted row as not taken and releases its credit immediately, leaving those rows with the client library to resend once admission opens. |
 | Metadata | metadata.user: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64<br>payload.rows: U64 |
 | Every live node | no; scheduled owner |

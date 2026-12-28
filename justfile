@@ -522,6 +522,15 @@ test-memory-room *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_room.feature {{ quote(args) }}
 
+# The memory a graph is planned to hold: the figure of every kind of graph node, a memory request and
+# its alterations, each partition's share of the branches, the server a figure chooses, the warning
+# of a change that does not fit, Kafka partitions that are reported late, and a restore.
+test-memory-planning *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_planning.feature {{ quote(args) }}
+
 # The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
 # a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
 # no library while the node runs an inferencer.

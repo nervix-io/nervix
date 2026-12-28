@@ -1954,6 +1954,7 @@ mod tests {
                 })),
                 scheduled_model(Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("events"),
                     schema: named("payload"),
                     buffer: nonzero!(7usize),
@@ -2064,6 +2065,7 @@ mod tests {
     fn tenant_relay(name: &str, parametrization: RelayParametrization) -> Model {
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named("payload"),
             buffer: nonzero!(4usize),
@@ -2076,6 +2078,7 @@ mod tests {
     fn repartitioning_reingestor() -> Model {
         Model::Reingestor(CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("repartition"),
             from: ProcessorInputs::single(named("incoming")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("outgoing")))
@@ -2163,6 +2166,7 @@ mod tests {
         source.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
         let generator = Model::Generator(CreateGenerator {
             labels: Default::default(),
+            memory_request: None,
             name: named("synth"),
             materialized_relay: source.name.clone(),
             parametrized_by: NodeParametrization::unparametrized(),

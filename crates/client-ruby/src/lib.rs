@@ -30,6 +30,7 @@ mod enums;
 mod errors;
 mod gvl;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notices;
 mod schema;
@@ -57,6 +58,7 @@ pub fn register(ruby: &Ruby) -> Result<(), Error> {
     user_inspection::register(ruby, client)?;
     command_reports::register(ruby, client)?;
     state_change::register(ruby, client)?;
+    memory_warnings::register(ruby, client)?;
     cluster_status::register(ruby, client)?;
     subscriptions::register(ruby, client)?;
     clocks::register(ruby, client)?;

@@ -1779,6 +1779,7 @@ fn durable_command_result(
         restore: result.restore.as_deref().cloned(),
         drop_report: result.drop_report.as_deref().cloned(),
         stop_report: result.stop_report.as_deref().cloned(),
+        memory_warnings: result.memory_warnings.as_deref().cloned(),
     })
 }
 
@@ -1845,6 +1846,7 @@ fn command_result(result: CommandExecutionResult) -> CommandResult {
         restore: result.restore.map(Box::new),
         drop_report: result.drop_report.map(Box::new),
         stop_report: result.stop_report.map(Box::new),
+        memory_warnings: result.memory_warnings.map(Box::new),
         ..CommandResult::new(disposition, result.message)
     }
 }
@@ -1895,12 +1897,12 @@ mod tests {
     #[cfg(feature = "testing")]
     use nervix_consensus::{ConsensusTestProbe, StorageBoundary};
     use nervix_models::{
-        ClusterNodeName, CreateStatement, CreateUser, DiscardedWork, DiscardedWorkKind,
-        DomainStopReport, DropReport, ImpactPlanningBasis, ModelKind, ModelName, NodeRef,
-        NodeStopReport, ResetWasmState, StateBranchSelection, StopCutKind, StopCuts, StopEnding,
-        StopReport, StopRequestId, TransactionLifecycle, TransactionOperationAdmission,
-        TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity,
-        WasmProcessorName,
+        AwaitingMemory, ClusterNodeName, CreateStatement, CreateUser, DiscardedWork,
+        DiscardedWorkKind, DomainStopReport, DropReport, ImpactPlanningBasis, MemoryWarnings,
+        ModelKind, ModelName, NodeRef, NodeStopReport, PlanBasis, PlannedMemory, ResetWasmState,
+        StateBranchSelection, StopCutKind, StopCuts, StopEnding, StopReport, StopRequestId,
+        TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
+        TransactionPosition, TransactionPreviewIdentity, WasmProcessorName,
     };
     use nervix_recovery::Discarded as _;
 
@@ -2492,7 +2494,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reports_of_a_drop_and_of_a_stop_survive_the_durable_record() {
+    fn the_reports_of_a_drop_and_a_stop_and_memory_warnings_survive_the_durable_record() {
         let reorderer = NodeRef::new(
             ModelKind::Reorderer,
             ModelName::parse("held").assured("the test entity name is valid"),
@@ -2519,12 +2521,20 @@ mod tests {
                         cuts: {
                             let mut cuts = StopCuts::default();
                             cuts.add(reorderer.clone(), StopCutKind::ReordererRows, 3);
-                            cuts.add(reorderer, StopCutKind::NodeWorkInMotion, 1);
+                            cuts.add(reorderer.clone(), StopCutKind::NodeWorkInMotion, 1);
                             cuts
                         },
                     },
                 )]),
             },
+        };
+        let memory_warnings = MemoryWarnings {
+            awaiting: vec![AwaitingMemory {
+                node: reorderer,
+                planned: PlannedMemory::AtLeast(12),
+                basis: PlanBasis::Maximum,
+            }],
+            ..MemoryWarnings::default()
         };
         let completed = || {
             CommandResult::new(
@@ -2543,6 +2553,10 @@ mod tests {
                 stop_report: Some(Box::new(stop_report)),
                 ..completed()
             },
+            CommandResult {
+                memory_warnings: Some(Box::new(memory_warnings)),
+                ..completed()
+            },
             completed(),
         ] {
             let durable = durable_command_result(&result, &holder())
@@ -2550,6 +2564,10 @@ mod tests {
 
             assert_eq!(durable.drop_report.as_ref(), result.drop_report.as_deref());
             assert_eq!(durable.stop_report.as_ref(), result.stop_report.as_deref());
+            assert_eq!(
+                durable.memory_warnings.as_ref(),
+                result.memory_warnings.as_deref()
+            );
             assert_eq!(command_result(durable), result);
         }
     }

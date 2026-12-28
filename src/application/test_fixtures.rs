@@ -563,6 +563,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
     match kind {
         ModelKind::Ingestor => Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named(identifier_raw),
             output_routes: ProcessorOutputs::new(Vec::new()),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
@@ -589,6 +590,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
         }),
         ModelKind::Emitter => Model::Emitter(CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: nervix_models::EmitterInstances::ONE,
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
@@ -618,6 +620,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
         }),
         ModelKind::Junction => Model::Junction(CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
@@ -629,6 +632,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
         }),
         ModelKind::Deduplicator => Model::Deduplicator(CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
@@ -646,6 +650,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
         }),
         ModelKind::WasmProcessor => Model::WasmProcessor(CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),

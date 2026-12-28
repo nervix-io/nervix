@@ -42,6 +42,7 @@ impl Arbitrary<'_> {
         };
         CreateRelay {
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name,
             schema,
             buffer: NonZeroUsize::new(capacity).verified("the range above starts at one"),

@@ -573,6 +573,7 @@ mod tests {
     ) -> Vec<Model> {
         let ingestor = CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_ingestor"),
             output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(named(
                 "events",
@@ -619,6 +620,7 @@ mod tests {
             }),
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("events"),
                 schema: named("payload"),
                 buffer: nonzero_ext::nonzero!(2usize),

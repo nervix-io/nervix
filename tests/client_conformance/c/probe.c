@@ -1721,7 +1721,8 @@ static void print_outcome(const nx_producer *producer, uint64_t submission) {
         break;
     }
     case NX_SUBMISSION_ROW_OUTCOMES: {
-        static const char *const names[] = {"", "ack_timed_out", "rejected", "interrupted"};
+        static const char *const names[] = {
+            "", "ack_timed_out", "rejected", "interrupted", "throttled", "not_taken"};
         printf("OUTCOME row_outcomes rows=%" PRIu32, nx_submission_outcome_row_count(outcome));
         for (size_t i = 0; i < nx_submission_outcome_incomplete_count(outcome); ++i) {
             uint32_t row = 0;

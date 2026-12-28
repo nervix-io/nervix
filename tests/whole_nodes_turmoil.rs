@@ -7,6 +7,8 @@
 
 #[path = "whole_nodes_turmoil/blocked_replica.rs"]
 mod blocked_replica;
+#[path = "whole_nodes_turmoil/branch_counts.rs"]
+mod branch_counts;
 #[path = "whole_nodes_turmoil/broken_transfer.rs"]
 mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
@@ -1152,6 +1154,22 @@ fn whole_nodes_never_show_a_memory_reading_for_another_run_of_its_node() {
     });
 }
 
+#[test]
+fn whole_nodes_count_every_live_branch_or_name_the_partitions_nobody_counted() {
+    Scenario {
+        name: "a count of a domain's branches is whole or names what it lacks",
+        fault_plan: "hold the link between a node that describes the domain and the node that \
+                     runs both partitions of its parametrizer, release it, hold it again and \
+                     crash that node before it can answer, and restart it with its own files",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BranchCounts)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -1189,6 +1207,7 @@ enum Check {
     ResourceJoin,
     ForwardedConsumers,
     ForwardedProducerRows(producer_rows::ResultLink),
+    ForwardedProducerPausePartition,
     Placement,
     OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
@@ -1222,6 +1241,7 @@ enum Check {
     Handover(HandoverFault),
     ReplannedCommit,
     MemoryReading,
+    BranchCounts,
 }
 
 impl Check {
@@ -1561,6 +1581,7 @@ impl Fixture {
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
             | Check::ForwardedProducerRows(_)
+            | Check::ForwardedProducerPausePartition
             | Check::Placement
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
@@ -1591,7 +1612,8 @@ impl Fixture {
             | Check::Registry(_)
             | Check::Handover(_)
             | Check::ReplannedCommit
-            | Check::MemoryReading => run.simulate_with_control(setup, move |simulation| {
+            | Check::MemoryReading
+            | Check::BranchCounts => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1884,6 +1906,15 @@ async fn exercise(
             )
             .await;
         }
+        Check::ForwardedProducerPausePartition => {
+            return producer_rows::exercise_pause_partition(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+            )
+            .await;
+        }
         Check::RecordDelivery => {
             return record_delivery_plan(trace, faults, pauses, leader).await;
         }
@@ -2115,6 +2146,10 @@ async fn exercise(
                 &leader,
             )
             .await;
+        }
+        Check::BranchCounts => {
+            let sessions = [&first, &second, &third];
+            return branch_counts::branch_count_plan(trace, sessions, &faults, &leader).await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(

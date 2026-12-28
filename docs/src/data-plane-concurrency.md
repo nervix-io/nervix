@@ -9341,15 +9341,20 @@ A source-holding broker loop may wait for allowance before starting a read. Its 
 allowance deadline or an intake change, and the loop services its ingest group's flush cadence
 meanwhile. The read count starts only when the loop asks the transport. At intake an excess
 payload becomes a `THROTTLED` refusal, so the read and its batch settlement can finish without
-waiting for allowance. A client producer's worker applies the same immediate decision to each
-batch it takes.
+waiting for allowance. A client producer's worker judges each row of a submitted batch in order:
+`SKIP` consumes excess rows as `THROTTLED` errors and reports them with their wait duration, while
+`PAUSE` stops at the first excess row, admits earlier rows, answers the remaining suffix `NotTaken`
+(releasing credit immediately), and tells the endpoint to suspend admission across all producers of
+the ingestor until the limiter's refill instant.
 
 `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops`
 exercises the pre-read wait. `shuttle_planned_operations_settle_an_excess_payload_once` covers
-a read that reaches its rate-limit decision while a planned operation drains the unit. The
-allowance's exclusive transactions keep the engine's Shuttle and Loom evidence.
-`rate-limit-capacity` holds the read budget's capacity equal to what admission takes at the same
-instant. The host path is async and takes no tracked lock.
+a read that reaches its rate-limit decision while a planned operation drains the unit.
+`shuttle_per_row_judgement_answers_every_row_once_and_reopens_admission_no_earlier_than_the_limiter`
+exercises per-row client-producer judgement and `NotTaken` admission pauses against quiesce
+changes, producer ends and stops. The allowance's exclusive transactions keep the engine's Shuttle
+and Loom evidence. `rate-limit-capacity` holds the read budget's capacity equal to what admission
+takes at the same instant. The host path is async and takes no tracked lock.
 
 Kafka's allowance maintenance pauses the consumer's fetches in one job of the existing per-consumer
 connector control turn and then polls the driver's stream on the ingestor's own task, as a read does,

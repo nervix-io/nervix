@@ -829,8 +829,9 @@ session is bound to while the command was served, the operation admission when t
 one operation into the transaction, the typed inspection, WASM state, or resource description a
 describing statement produced, the summary of a backup's archive or the report of a restore, the
 [drop report or stop report](#drop-and-stop-reports) of a command that dropped entities or stopped a
-domain, the [state change report](#state-change-report) of a statement that changed state rows, and
-the [sync report](#sync-reports) of a `SYNC`.
+domain, the [state change report](#state-change-report) of a statement that changed state rows, the
+[sync report](#sync-reports) of a `SYNC`, and the [memory warnings](#memory-warnings) of a change its
+servers may lack the memory for.
 
 Before interpreting any outcome, the client checks that its execution reference equals the
 request's. A matching transport request identity alone does not establish that the outcome belongs
@@ -1028,11 +1029,12 @@ The leader serializes the requests that carry one reference, then consults its r
 The first reply is itself rebuilt from the durable record, so the reply to the original attempt and
 the reply to a repetition are identical except for their origin. The record keeps the disposition,
 message, diagnostics, per-statement outcomes, transaction status, operation admission, the
-archive summary of a completed backup, the report of a restore, and the drop and stop reports. It
-does not keep the typed inspection, WASM state, or resource description that a describing statement
-returns, because those statements are reads and record nothing, nor the report of a
-`DELETE ... STATE`, of an `UPDATE ... STATE` or of a `SYNC`, which record nothing either: a [sync
-report](#sync-reports) travels only in the reply of the request that waited for it.
+archive summary of a completed backup, the report of a restore, the drop and stop reports, and the
+[memory warnings](#memory-warnings). It does not keep the typed inspection, WASM state, or resource
+description that a describing statement returns, because those statements are reads and record
+nothing, nor the report of a `DELETE ... STATE`, of an `UPDATE ... STATE` or of a `SYNC`, which
+record nothing either: a [sync report](#sync-reports) travels only in the reply of the request that
+waited for it.
 
 An execution whose attempt returns `OutcomeUnknown`, a leader redirect, or `TransactionDetached`
 stays applying. The finalization boundary returns that disposition unchanged and leaves recovery
@@ -1203,7 +1205,8 @@ and the limits, and [Transaction Quiescence And Impact Inspection](./transaction
 planning, previews, and reports. This section describes how a transaction travels over the protocol.
 
 The impact report uses `UnparametrizedCoverage` for the single execution of a node or relay that
-has no branch key.
+has no branch key. A step's `memory` carries the [memory plan](#memory-warnings) of the transaction up
+to and including that step.
 
 **Opening.** `BEGIN` is an ordinary `CommandRequest` for the selected domain, which must already
 exist, and every later request of the transaction names that domain. The outcome's
@@ -2166,21 +2169,31 @@ the outcome lists those rows in submission order. Row indexes start at zero.
   the producer's next attachment.
 - **`Completed`.** Every row completed under the graph's acknowledgement rules. This reply
   carries no row table.
-- **Row results.** The typed table names each row whose acknowledgement failed or remained
-  unresolved. A failure is `AckTimedOut` or `Rejected` and carries a bounded, non-sensitive
-  message. `Interrupted` names a row still unresolved when execution stopped or the producer
-  ended. The acknowledged rows complete even when other rows in the same batch fail or are
-  interrupted.
+- **Row results.** The typed table names each row whose result is not completed:
+  - `AckTimedOut` or `Rejected` carries a bounded, non-sensitive message and may already have had
+    effects.
+  - `Interrupted` names a row still unresolved when execution stopped or the producer ended, and
+    may already have had effects.
+  - `Throttled` names a row refused by a `RATE LIMIT … SKIP` clause before entering the graph; its
+    message is empty and it carries a non-negative `retry_after_nanos` wait duration from the
+    refusing clause.
+  - `NotTaken` names a row that never entered the graph because a `RATE LIMIT … PAUSE` clause
+    stopped admission at or before it; its message is empty and `retry_after_nanos` is absent. Its
+    batch credit is released with the answer, and the server sends `ProducerAdmissionChanged`
+    (`Suspended`) ahead of the answer until the limiter's refill instant, then `Open`.
+  The acknowledged rows complete even when other rows in the same batch fail, are throttled, are
+  not taken, or are interrupted.
 - **`OutcomeUnknown`.** `OwnerLost` means the node executing the ingestor, or the connection to
   it, was lost before the serving node could establish the batch's results.
 
 A row table can be larger than the connection's reply byte or collection limits. The server sends
 `SubmissionRowsPart` frames with the submission request ID after every row has a result. Each part
 carries the original row count, the total number of noncompleted rows and the offset of its first
-entry in that ordered list. Its entries carry the original row index, a typed result and up to
-256 bytes of diagnostic text. The frame's negotiated string limit may shorten that text.
-The client verifies the counts, order and original row indices across parts. It returns one batch
-outcome only after the complete table arrives.
+entry in that ordered list. Its entries carry the original row index, a typed result, an optional
+non-negative `retry_after_nanos` duration (present only for `Throttled`), and up to 256 bytes of
+diagnostic text (empty for `Interrupted`, `Throttled`, and `NotTaken`). The frame's negotiated
+string limit may shorten that text. The client verifies the counts, order and original row indices
+across parts. It returns one batch outcome only after the complete table arrives.
 
 An individual row can be rejected when one of its routes fails, even if another route has already
 produced an effect. Later submissions follow the configured route buffering, so their rows can
@@ -2218,12 +2231,13 @@ instead of being refused. Neither the receive loop nor a producer's task ever wa
 acknowledgements, settlements, commands, subscriptions, and clock frames keep moving beside a
 producer that waits for credit.
 
-The ingestor admits a producer's batches in the order they reach it. A batch refused as `Busy`,
-`Suspended` or `Draining` reaches it again only when the client sends it again after the backoff,
-and one its attachment did not take only on the next attachment, behind every batch the client sent
-in the meantime. Batches outstanding at the same time can therefore be admitted, and their output
-delivered, in another order than they were first submitted. A client that needs submission order
-keeps one batch outstanding.
+The ingestor admits a producer's batches in the order they reach it. When a `RATE LIMIT … PAUSE`
+clause stops a batch mid-way, the server suspends admission across every producer of that ingestor
+and refuses queued unadmitted batches as `Suspended`, releasing their credit. The client keeps the
+`NotTaken` suffix of that batch and submits it as a continuation once admission opens again, ahead
+of any later batch of the same producer so later batches never overtake rows not taken. A batch
+refused as `Busy`, `Suspended` or `Draining` reaches the ingestor again only when the client sends
+it again once admission is open and earlier continuations have finished.
 
 ### Forwarding To The Executing Node
 
@@ -3492,6 +3506,51 @@ its union value, a count of zero replicas, a failure without its reason, an empt
 awaited nodes, and a list that repeats an entry or leaves its declared order. Counts of replicas and
 servers use unsigned 32-bit integers and the limit unsigned 64-bit nanoseconds. Large reports use
 the ordinary reply-transfer and `ReplyTooLarge` contracts.
+
+## Memory Warnings
+
+`CommandOutcome.memory_warnings` carries a `MemoryWarnings` when the command changed a graph and what the
+graph is planned to hold in memory does not fit a server, or is not known yet. Its disposition is
+`CommandCompleted`: a warning refuses nothing. A command whose changes fit, one that changed no graph and
+one that failed carry none. [Planning Memory For A Graph](./memory-planning.md) owns how the figures come
+about and when a change warns.
+
+`shortfalls` lists the servers that lack the room. Each `ServerShortfall` has the `MemoryRoom` of its
+server and, in `nodes`, a `NodeShortfall` for everything the change adds there. `awaiting` lists the graph
+nodes whose input has not reported how many partitions it has, each with what is planned for all of them
+together. `crowded` lists the parametrizers whose input has more partitions than `max_branches`. For one
+change, servers and parametrizers come in name order and graph nodes in the order of their kind's text and
+name. A command that makes several changes appends the lists of each change in turn, so a server can appear
+more than once. Such a command never carries a `MemoryWarnings` whose three lists are all empty.
+
+A `PlannedMemory` is a number of bytes, `known_bytes`, and `at_least`, which says that more can be needed:
+something the figure counts has no declared limit, or the sum is past what 64 bits hold. A reader keeps
+both. `PlanBasis` says what the figure stands on, `Request` for the `MEMORY REQUEST` of the graph node and
+`Maximum` for the most its declared limits let it hold. A `MemoryRoom` has its `bytes`, the
+`MemoryRoomBound` that left them, `DataRoom`, `AvailableRamRoom` or a `ControlGroupRoom` with its group,
+and in `missing` the figures the server could not read. A room with missing figures can be smaller than it
+says. What is planned for a server in all and how much more that is than its room are not on the wire: a
+reader adds the figures of `nodes` up, a sum being `at_least` as soon as one of them is, and takes the
+room from it.
+
+The plan behind the warnings travels in the impact report. `ExecutionStepReport.memory` is a
+`MemoryAssessment`: a `NodeMemoryPlan` for each graph node the transaction adds, plans otherwise or brings
+to another server, the room of every server a unit can run on, or why it is not known, and the crowded
+parametrizers. A plan carries what its figures are worked out from and no figure itself: the request, what
+one unit holds with the declared limit of each holding, the branches each run of equal units serves, and
+the servers that run them. The schema's comments give the sums. A step without a graph change carries no
+assessment, and neither does a report whose servers nobody asked for their room.
+
+A restore warns for each domain it creates. `RestoredDomain.applied_memory_warnings` carries what the
+servers lacked for the models it applied there, and is absent when they lacked nothing. The domains of a dry
+run carry their whole plan instead, in the impact report of `planned_models`.
+
+The message is rendered from the same value, so a client reads the tables and shows the message. The
+receiver refuses a request, a relay capacity, a number of buffers or saves, a unit count, a partition count or
+a `max_branches` of zero, a union without its value and an undeclared value. In an assessment it also refuses
+servers, parametrizers or copies that are out of order or listed twice, and a plan whose parts describe none,
+such as a holding of a parametrizer its units serve no branches of. Counts and bytes use unsigned 64-bit
+integers.
 
 ## State Inspection Envelope
 

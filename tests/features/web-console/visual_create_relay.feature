@@ -414,6 +414,40 @@ Feature: Web console visual relay and subscription creation
     And selector ".create-name" has value "retained_relay"
     And selector ".create-capacity" has value "3"
 
+  @memory_planning
+  Scenario: A relay form writes the memory request it was given and refuses a size no statement can write
+    Given a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA requested_event ( value I64 );
+      """
+    And the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='relay']" is clicked
+    And selector ".create-name" is filled with "requested_relay"
+    And selector ".create-schema-ref .create-choice-search" is filled with "requested_event"
+    Then selector ".create-schema-ref [data-value='requested_event']" exists
+    When selector ".create-schema-ref [data-value='requested_event']" is clicked
+    And selector ".create-parametrization-options [data-value='UNPARAMETRIZED']" is clicked
+    And selector ".create-memory-request" is filled with "0MiB"
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Enter MEMORY REQUEST as a whole byte size above zero"
+    When selector ".create-memory-request" is filled with "2MiB"
+    Then selector ".create-preview" contains "MEMORY REQUEST 2MiB"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE RELAY requested_relay;
+      """
+    Then the last command output contains
+      """
+      MEMORY REQUEST 2MiB
+      """
+
   Scenario: Relay and subscription forms without a domain stay local
     Given a 1 node nervix cluster is started
     When the web console is opened on the leader node

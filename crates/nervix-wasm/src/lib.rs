@@ -144,7 +144,7 @@ const GUEST_MEMORY_CLASS: MemoryClass = MemoryClass::StateRead;
                   and the WASM Processor Guests chapter charges each slot one pointer"
     )
 )]
-const TABLE_SLOT_BYTES: usize = size_of::<usize>();
+pub const TABLE_SLOT_BYTES: usize = size_of::<usize>();
 
 /// The bytes of one WebAssembly page, the unit a module states its memory's initial size in.
 #[cfg_attr(

@@ -126,6 +126,7 @@ fn outcome(disposition: CommandDisposition) -> CommandOutcome {
         drop_report: None,
         stop_report: None,
         state_change: None,
+        memory_warnings: None,
         cluster_status: None,
         sync_report: None,
         user_inspection: None,
@@ -733,6 +734,7 @@ fn restore_report(mode: RestoreMode, outcomes: [RestoreStepOutcome; 3]) -> Resto
             status: DomainStatus::Stopped,
             start_version: 3,
             planned_models,
+            applied_memory_warnings: None,
         }],
         steps: vec![
             RestoreStepReport {

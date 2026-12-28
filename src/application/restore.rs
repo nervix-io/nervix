@@ -36,6 +36,7 @@ mod materialized;
 #[cfg(all(test, feature = "testing"))]
 mod memory_tests;
 mod partitions;
+mod planned_memory;
 mod prepare;
 mod runner;
 #[cfg(all(test, feature = "shuttle"))]
@@ -68,6 +69,7 @@ pub(in crate::application) use self::{
 };
 use self::{
     archives::{RetainedArchive, StagingOutcome, stage_restore_archive},
+    planned_memory::RestoredMemory,
     prepare::{PlannedRestore, RestoreRefusal},
     runner::{RestoreRunEnd, applied_steps, run_restore_steps},
     staging_room::{RestoreRoom, StagedRestoreArchive},
@@ -82,6 +84,7 @@ use super::{
     },
     domain_clock::current_timestamp,
     maintenance::StepFailure,
+    memory_report::MemoryWarningText,
     model_mutation::{command_error, command_ok},
     session_service::SessionServiceImpl,
     subscription::SessionSubscriptions,
@@ -191,6 +194,7 @@ impl SessionServiceImpl {
             Ok(report) => {
                 let message = dry_run_message(&request.restore, &report);
                 CommandResult {
+                    diagnostics: memory_diagnostics(&report),
                     restore: Some(Box::new(report)),
                     ..command_ok(message)
                 }
@@ -226,6 +230,7 @@ impl SessionServiceImpl {
                 status: domain.activation.status.clone(),
                 start_version: domain.activation.start_version,
                 planned_models,
+                applied_memory_warnings: None,
             });
         }
         let steps = plan
@@ -614,6 +619,9 @@ impl SessionServiceImpl {
                 Err(refusal) => return restore_failed_before_steps(format!("{refusal:#}")),
             },
         };
+        // What the servers have left before this run changes anything.
+        let live = self.member_runs().await.voter_identities();
+        let mut memory = RestoredMemory::new(self.server_rooms(&live).await);
         let mut recorded = restore.completed_steps().clone();
         let mut resumption = StepResumption::default();
         let applied = loop {
@@ -632,6 +640,7 @@ impl SessionServiceImpl {
                 archive: &archive,
                 state: restore.restore.state,
                 resumption,
+                memory: &mut memory,
             };
             let run = run_restore_steps(&plan.steps(), &recorded, &mut effects).await;
             let steps = run.steps;
@@ -665,8 +674,10 @@ impl SessionServiceImpl {
                     resumption.room = Some(reopened.conversions);
                 }
                 RestoreRunEnd::Failed { step, reason } => {
+                    self.count_restored_memory(&plan, None, &mut memory).await;
                     let restored = self.restored_users(&execution.reference).await;
-                    let mut report = restore_report(&restore, &plan, &archive, restored, steps);
+                    let mut report =
+                        restore_report(&restore, &plan, &archive, restored, steps, &memory);
                     let stopped = self.restored_domains_stopped_by_licensing(&report).await;
                     settle_licensing_stops(&mut report, &stopped);
                     return restore_failed_at(&step, &reason, report);
@@ -678,12 +689,15 @@ impl SessionServiceImpl {
             plan,
             steps,
         } = applied;
+        self.count_restored_memory(&plan, None, &mut memory).await;
         let restored = self.restored_users(&execution.reference).await;
-        let mut report = restore_report(&restore, &plan, &archive, restored, steps);
+        let mut report = restore_report(&restore, &plan, &archive, restored, steps, &memory);
         let stopped = self.restored_domains_stopped_by_licensing(&report).await;
         settle_licensing_stops(&mut report, &stopped);
         let schedule = self.inner.consensus.current_schedule().await;
-        let warnings = restore_state_warnings(&plan, &archive, &schedule, restore.restore.state);
+        let mut warnings =
+            restore_state_warnings(&plan, &archive, &schedule, restore.restore.state);
+        warnings.extend(memory_diagnostics(&report));
         let message = restore_message(&restore.restore, &report, &stopped);
         info!(
             execution_reference = %execution.reference,
@@ -773,13 +787,15 @@ fn count(items: usize) -> u64 {
     items.arch_into()
 }
 
-/// The report of a restore that applied `outcomes`.
+/// The report of a restore that applied `outcomes`, with what the servers lack for the domains
+/// `memory` counts.
 fn restore_report(
     restore: &RestoreExecution,
     plan: &RestorePlan,
     archive: &VerifiedArchive,
     users: Option<RestoredUsers>,
     outcomes: Vec<RestoreStepReport>,
+    memory: &RestoredMemory,
 ) -> RestoreReport {
     let domains = plan
         .domains
@@ -792,6 +808,7 @@ fn restore_report(
             status: domain.activation.status.clone(),
             start_version: domain.activation.start_version,
             planned_models: None,
+            applied_memory_warnings: memory.warnings_of(&domain.target),
         })
         .collect();
     RestoreReport {
@@ -918,6 +935,24 @@ fn restore_state_warnings(
         }
     }
     warnings
+}
+
+/// What the servers lack of the memory planned for each domain of a restore or of its dry run.
+fn memory_diagnostics(report: &RestoreReport) -> Vec<CommandDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for restored in &report.domains {
+        let Some(warnings) = restored.memory_warnings() else {
+            continue;
+        };
+        let text = MemoryWarningText {
+            warnings: &warnings,
+            domain: Some(&restored.domain),
+        };
+        for message in text.messages() {
+            diagnostics.push(CommandDiagnostic::unlocated(message));
+        }
+    }
+    diagnostics
 }
 
 /// The schema fingerprint under which the restored schedule installs state archived for `node` in
@@ -1106,6 +1141,7 @@ mod backup_state_warning_tests {
             ParametrizerName::parse("by_tenant").assured("the test parametrizer name is valid");
         let relay = CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::parse("events").assured("the test relay name is valid"),
             schema: SchemaName::parse("event").assured("the test schema name is valid"),
             buffer: NonZeroUsize::MIN,
@@ -1179,6 +1215,7 @@ mod licensing_stop_report_tests {
             status,
             start_version: 4,
             planned_models: None,
+            applied_memory_warnings: None,
         }
     }
 

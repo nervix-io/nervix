@@ -600,4 +600,105 @@ public final class ClusterTests {
         completed(session, "LIST DOMAINS;");
     }
 
+    private static Nervix.Batch buildPair(Nervix.Schema schema, int first, int second) {
+        try (var builder = new Nervix.BatchBuilder(schema, 2)) {
+            builder.fixed(0, 0, ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
+                .putInt(first).putInt(second).array());
+            builder.varlen(1, 0, new long[] {0, 4, 8}, "acmeacme".getBytes(StandardCharsets.UTF_8));
+            builder.fixed(2, 0, ByteBuffer.allocate(16).order(ByteOrder.nativeOrder())
+                .putLong(Long.MIN_VALUE).putLong(1L).array());
+            builder.fixed(3, 0, ByteBuffer.allocate(16).order(ByteOrder.nativeOrder())
+                .putLong(Double.doubleToRawLongBits(-0.0)).putLong(1L).array());
+            builder.fixed(4, 0, new byte[] {1, 0});
+            builder.states(5, new byte[] {
+                (byte) Nervix.CellState.NULL.code(),
+                (byte) Nervix.CellState.NULL.code()
+            });
+            builder.varlen(5, 0, new long[] {0, 0, 0}, new byte[0]);
+            builder.states(6, new byte[] {
+                (byte) Nervix.CellState.VALUE.code(),
+                (byte) Nervix.CellState.NULL.code()
+            });
+            builder.varlen(6, 0, new long[] {0, 3, 3}, new byte[] {0, 1, -1});
+            builder.fixed(7, 0, ByteBuffer.allocate(16).order(ByteOrder.nativeOrder())
+                .putLong(1_893_456_000_000_000_000L).putLong(1_893_456_000_000_000_001L).array());
+            builder.offsets(8, 0, new long[] {0, 2, 2});
+            builder.varlen(8, 1, new long[] {0, 1, 3}, "aβ".getBytes(StandardCharsets.UTF_8));
+            builder.fixed(9, 1, ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
+                .putShort(Short.MIN_VALUE).putShort(Short.MAX_VALUE)
+                .putShort((short) -1).putShort((short) 0).array());
+            builder.varlen(10, 0, new long[] {0, 6, 12}, "hiddenhidden".getBytes(StandardCharsets.UTF_8));
+            return builder.finish();
+        }
+    }
+
+    @Test
+    void rateLimitSkipPauseAndNotTaken() {
+        String skipName = cluster.unique("rl_skip");
+        completed(session, "CREATE CLIENT PRODUCER INGESTOR " + skipName + " FROM SCHEMA suite_row "
+            + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+            + "RATE LIMIT 1 PER 1h BURST 1 SKIP ON QUIESCE SUSPEND TIMESTAMP NOW "
+            + "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+            + "FLUSH IMMEDIATE;");
+        try (var producer = cluster.producer(session, skipName); var schema = producer.schema();
+                var batch = buildPair(schema, 601, 602); var cancel = deadline()) {
+            long submitted = producer.submit(batch, cancel);
+            try (var outcome = producer.rejoin(submitted, cancel)) {
+                var info = outcome.info();
+                assertEquals(Nervix.SubmissionResult.ROW_OUTCOMES, info.result());
+                assertEquals(2L, info.rowCount().longValue());
+                assertEquals(1, info.incomplete().size());
+                var row = info.incomplete().getFirst();
+                assertEquals(1, row.row());
+                assertEquals(Nervix.SubmissionRowResult.THROTTLED, row.result());
+                assertEquals("", row.message());
+                assertNotNull(row.retryAfterNanos());
+                assertTrue(row.retryAfterNanos() > 0L);
+            }
+            producer.end(cancel);
+        }
+
+        String pauseName = cluster.unique("rl_pause");
+        completed(session, "CREATE CLIENT PRODUCER INGESTOR " + pauseName + " FROM SCHEMA suite_row "
+            + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+            + "RATE LIMIT 1 PER 200ms BURST 1 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW "
+            + "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+            + "FLUSH IMMEDIATE;");
+        try (var producer = cluster.producer(session, pauseName); var schema = producer.schema();
+                var batch = buildPair(schema, 611, 612); var cancel = deadline()) {
+            long submitted = producer.submit(batch, cancel);
+            try (var outcome = producer.rejoin(submitted, cancel)) {
+                assertEquals(Nervix.SubmissionResult.COMPLETED, outcome.info().result(), outcome.info().message());
+            }
+            producer.end(cancel);
+        }
+
+        String heldName = cluster.unique("rl_held");
+        completed(session, "CREATE CLIENT PRODUCER INGESTOR " + heldName + " FROM SCHEMA suite_row "
+            + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+            + "RATE LIMIT 1 PER 1h BURST 1 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW "
+            + "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+            + "FLUSH IMMEDIATE;");
+        try (var producer = cluster.producer(session, heldName); var schema = producer.schema();
+                var batch = buildPair(schema, 621, 622); var cancel = deadline()) {
+            long submitted = producer.submit(batch, cancel);
+            waitUntil(() -> producer.admission() == Nervix.Admission.SUSPENDED,
+                "the rate-limit pause never suspended admission");
+            completed(session, "ALTER CLIENT PRODUCER INGESTOR " + heldName + " SET FROM SCHEMA suite_row "
+                + "MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s "
+                + "RATE LIMIT 1 PER 1h BURST 1 PAUSE ON QUIESCE SUSPEND;");
+            try (var outcome = producer.rejoin(submitted, cancel)) {
+                var info = outcome.info();
+                assertEquals(Nervix.SubmissionResult.ROW_OUTCOMES, info.result());
+                assertEquals(2L, info.rowCount().longValue());
+                assertEquals(1, info.incomplete().size());
+                var row = info.incomplete().getFirst();
+                assertEquals(1, row.row());
+                assertEquals(Nervix.SubmissionRowResult.NOT_TAKEN, row.result());
+                assertEquals("", row.message());
+                assertNull(row.retryAfterNanos());
+            }
+        }
+    }
+
 }

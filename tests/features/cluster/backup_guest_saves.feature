@@ -50,6 +50,7 @@ Feature: Backups of large guest saves
         SET tenant = branch.tenant, note = coalesce(note, "even");
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
+      <spread>
       """
     When round 1 of Kafka messages for 2 restore tenants is published to topic "backup_guest_in_{{test_id}}"
     Then within "300s" DESCRIBE WASM PROCESSOR "filter_even_rows" on the leader node contains
@@ -105,6 +106,6 @@ Feature: Backups of large guest saves
     Then within "300s" the restore subscription receives one isolated even row for each of 2 tenants
 
     Examples:
-      | cluster_size | owners | replicas |
-      | 1            | 1      | 0        |
-      | 3            | 2      | 1        |
+      | cluster_size | owners | replicas | spread                                                                        |
+      | 1            | 1      | 0        |                                                                               |
+      | 3            | 2      | 1        | RELOCATE WASM PROCESSOR filter_even_rows ONTO NODE node-2 IGNORE PREFERENCES; |

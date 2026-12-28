@@ -734,6 +734,10 @@ branch-key positions, its end with its counts, failed branches and visited key p
 tables that a run and its end say the statement had confirmed, with the name of the unit's task that
 this holds for, and the start of the holding unit that a claimed key's release names.
 
+The fingerprint also covers the `MEMORY REQUEST` a graph node's Model and the `ALTER` statements a
+transaction keeps can carry, the memory planned for each step of a transaction report, and the memory
+warnings a command's stored result keeps.
+
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
 retained in transactions, with their committed acceptance limits. It identifies the combined label,
 inferencer-description, state table page, listener-capability, licensing stop-gate, licensing
@@ -775,7 +779,9 @@ wire fingerprint fences that request shape during connection setup. The fingerpr
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
 It also covers the node memory observation: the `describe_node_memory` request and the reading
 that answers it, the run that took it, what the node's graphs hold and what bounds the room for more
-([Node Memory Observation](#node-memory-observation)), and the
+([Node Memory Observation](#node-memory-observation)), the `count_branches` request with the domain it
+names, and the answer with the branches of each partition the asked node owns and the epoch it owns
+them in ([Live Branch Counts](#live-branch-counts)), and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
 those executing ([Awaited Client Endpoints](#awaited-client-endpoints)). It covers the
 `materialized_units_awaited` request with the materialized relay units it names, what the asking
@@ -4986,6 +4992,39 @@ answer through the production typed-request codec.
 The request and its answer are part of the [wire contract](#wire-contract-and-payloads). A node of
 another wire contract is refused at join, so a cluster moves to this observation through a
 coordinated stop and start with every node on the same version, never a rolling restart.
+
+[Memory planning](memory-planning.md) asks for the same readings. `COMMIT` of a change that can give a
+server more to hold, `DESCRIBE TRANSACTION`, `RESTORE` and its dry run ask every live node at once
+before they choose servers and check what fits. So does the leader when an input reports its partitions
+for the first time or reports another number of them. `DESCRIBE DOMAIN` asks only the nodes that run a
+part of the domain. Queueing a statement in a transaction asks nobody. All of them wait as described
+above, and a node that gives no reading is shown as a server whose room is not known. The readings are
+no part of a transaction's [preview
+identity](transaction-quiescence.md#coherent-preview-and-guarded-commit).
+
+## Live Branch Counts
+
+`DESCRIBE DOMAIN` shows how many branches live under each parametrizer beside its `MAX BRANCHES`. Only
+the owner of a partition knows how many branches the partition holds, so the node that answers the
+command counts those of the partitions it owns itself. At the same time it sends every other live node
+that owns a partition of the domain a `count_branches` request, in the Commands class.
+
+The asked node answers with each partition it owns: the parametrizer, the unit, the partition epoch it
+owns the partition in, and its branches. That counts the branches that take input and those that finish
+what they hold before they end. While nodes change over to another partition epoch, a node can own the
+same partition in both, and it answers for each. An answer names no branch key.
+
+The node that answers the command counts only the partition and the epoch the committed schedule names.
+It adds the partitions up, and says beside the sum how many partitions nobody counted and why: no
+server runs them, the server that runs them is not live or gave no answer, or it has yet to install
+them. The sum then reads `at least`. During a transition to fewer partitions a branch can briefly live
+in two partitions, so the sum can exceed `MAX BRANCHES`.
+
+The counts are taken when they are asked for. Gossip never carries them and no node publishes them on
+a timer. Counting takes the owner's lock once for each partition, as every other step of the owner
+does, and never waits for work of a branch. The request has no timer of its own: it ends with the
+peer's answer, or when the transport's liveness gives up on the peer. The `branch-counts-wire` Bolero
+target checks the request and every answer through the production typed-request codec.
 
 ## Cluster Parameter Observations
 
