@@ -1,14 +1,11 @@
-# The overlay of the crowded-links scenario: a node-3 that keeps little memory for what other nodes
-# send to its relays, and the client program that confirms deliveries and submits batches while other
-# work holds that memory. The program runs in the prepared client image, outside the nodes.
+# The overlay of the crowded-links scenario: the client program that confirms deliveries and submits
+# batches while other work holds node-3's Data memory. Node-3's small Data limit is applied through
+# compose.node-settings.yaml and node-launch.sh. The program runs in the prepared client image,
+# outside the nodes.
 x-run-labels: &run-labels
   io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
 
 services:
-  nervix-3:
-    environment:
-      NERVIX_EXECUTION_RELAY_MEMORY_BYTES: 8MiB
-
   crowded-links-client:
     image: ${CHAOS_BINDING_IMAGE:?CHAOS_BINDING_IMAGE is required}
     profiles:

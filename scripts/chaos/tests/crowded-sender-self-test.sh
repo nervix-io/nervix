@@ -121,34 +121,138 @@ grep -Fxq 'INGESTOR sender_acked node-2' "${tmp_dir}/plan.txt" \
 
 # --- What the small servers report ----------------------------------------------------------------
 
-# The memory the deployment gives the node SERVICE.
-memory_of() {
-    awk -v service="  $1:" '$0 == service { inside = 1; next } /^  [^ ]/ { inside = 0 }
-        inside && $1 == "NERVIX_NODE_MEMORY_LIMIT:" { print $2 }' "${chaos_dir}/compose.crowded-sender.yaml"
-}
-[[ "$(memory_of nervix-2)" == 1GiB ]] || fail 'the deployment does not make node-2 small'
-[[ "$(memory_of nervix-3)" == 1GiB ]] || fail 'the deployment does not make node-3 small'
-[[ -z "$(memory_of nervix-1)" ]] || fail 'the deployment makes node-1, which keeps the baseline path, small'
-cat >"${tmp_dir}/metrics.txt" <<'EOF'
-# TYPE nervix_execution_memory_capacity_bytes gauge
-nervix_execution_memory_capacity_bytes{class="relay"} 67108864
-nervix_execution_memory_capacity_bytes{class="bulk"} 268435456
-nervix_execution_memory_reserved_bytes{class="relay"} 50331648
-nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="memory"} 7
-nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="memory"} 40
-nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_busy"} 3
-nervix_interconnect_relay_admissions_total{outcome="admitted"} 40
+grep -Fq 'write_small_data_settings 2 64MiB 11MiB 11MiB 5MiB 4MiB 64KiB' "${chaos_dir}/run-baseline.sh" \
+    || fail 'the deployment does not size node-2 Data to 64 MiB through node-launch.sh'
+grep -Fq 'write_small_data_settings 3 64MiB 11MiB 11MiB 5MiB 4MiB 64KiB' "${chaos_dir}/run-baseline.sh" \
+    || fail 'the deployment does not size node-3 Data to 64 MiB through node-launch.sh'
+# Captured verbatim from nervix-2 (sender) and nervix-3 (receiver) during a crowded-sender run (c8693d5600d6).
+cat >"${tmp_dir}/metrics-nervix-2.txt" <<'EOF'
+# HELP nervix_data_limit_bytes Data: the limit on the node's total for every request without an extra.
+# TYPE nervix_data_limit_bytes gauge
+nervix_data_limit_bytes 67108864
+# HELP nervix_data_requests_waiting Requests of one kind waiting for room in the node's total now, holding nothing.
+# TYPE nervix_data_requests_waiting gauge
+nervix_data_requests_waiting{kind="arriving"} 0
+nervix_data_requests_waiting{kind="completion"} 0
+nervix_data_requests_waiting{kind="emitting"} 0
+nervix_data_requests_waiting{kind="quiesce"} 0
+nervix_data_requests_waiting{kind="source"} 2
+nervix_data_requests_waiting{kind="transfer"} 0
+# HELP nervix_data_waits_total Requests of one kind granted room in the node's total after waiting for it.
+# TYPE nervix_data_waits_total counter
+nervix_data_waits_total{kind="arriving"} 0
+nervix_data_waits_total{kind="completion"} 0
+nervix_data_waits_total{kind="emitting"} 0
+nervix_data_waits_total{kind="quiesce"} 0
+nervix_data_waits_total{kind="source"} 24
+nervix_data_waits_total{kind="transfer"} 0
+# HELP nervix_held_memory_bytes Bytes this node's graphs hold, in motion and at rest, with every buffer that batches share counted once.
+# TYPE nervix_held_memory_bytes gauge
+nervix_held_memory_bytes 65254259
+# HELP nervix_interconnect_relay_admissions_total Relay attempts this node resolved, by how they left its unresolved set.
+# TYPE nervix_interconnect_relay_admissions_total counter
+nervix_interconnect_relay_admissions_total{outcome="admitted"} 5
+nervix_interconnect_relay_admissions_total{outcome="cancelled"} 0
+nervix_interconnect_relay_admissions_total{outcome="rejected"} 0
+# HELP nervix_interconnect_relay_grant_refusals_total Relay grants refused, by direction and reason: inbound grants this node refused its peers, and outbound refusals its peers answered this node's deliveries with.
+# TYPE nervix_interconnect_relay_grant_refusals_total counter
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="admission_active"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="channel_busy"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="channel_unopened"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="content_conflict"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="foreign_registrar"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="memory"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="missing_admission"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="out_of_order"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="queue_item"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="receive_bounds"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="row_descriptions"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="sender_epoch"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="terminal_outcome"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="admission_active"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_busy"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_unopened"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="content_conflict"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="foreign_registrar"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="memory"} 28
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="missing_admission"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="out_of_order"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="queue_item"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="receive_bounds"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="row_descriptions"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="sender_epoch"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="terminal_outcome"} 0
 EOF
-deliveries="$(crowded_sender_deliveries "${tmp_dir}/metrics.txt")"
-jq -e '. == {capacity: 67108864, in_use: 50331648, held: 40, refused: 7}' <<<"${deliveries}" >/dev/null \
-    || fail "what a small server reports about its deliveries is misread as ${deliveries}"
-crowded_sender_small "${deliveries}" || fail 'a server with 64 MiB for deliveries does not count as small'
-! crowded_sender_small '{"capacity": 201326592}' || fail 'a server with 192 MiB for deliveries counts as small'
-! crowded_sender_small '{"capacity": 0}' || fail 'a server that reports no memory for deliveries counts as small'
-crowded_sender_oversubscribed "${deliveries}" || fail 'the burst fits in the 64 MiB of a small sender'
-! crowded_sender_oversubscribed '{"capacity": 201326592}' || fail 'the burst does not fit in 192 MiB'
-crowded_sender_crowd_held '{"held": 39}' "${deliveries}" || fail 'a delivery held back for want of room is not a crowd'
-! crowded_sender_crowd_held '{"held": 40}' "${deliveries}" || fail 'a sender that was never held back counts as crowded'
+cat >"${tmp_dir}/metrics-nervix-3.txt" <<'EOF'
+# HELP nervix_data_limit_bytes Data: the limit on the node's total for every request without an extra.
+# TYPE nervix_data_limit_bytes gauge
+nervix_data_limit_bytes 67108864
+# HELP nervix_data_requests_waiting Requests of one kind waiting for room in the node's total now, holding nothing.
+# TYPE nervix_data_requests_waiting gauge
+nervix_data_requests_waiting{kind="arriving"} 0
+nervix_data_requests_waiting{kind="completion"} 0
+nervix_data_requests_waiting{kind="emitting"} 0
+nervix_data_requests_waiting{kind="quiesce"} 0
+nervix_data_requests_waiting{kind="source"} 0
+nervix_data_requests_waiting{kind="transfer"} 0
+# HELP nervix_data_waits_total Requests of one kind granted room in the node's total after waiting for it.
+# TYPE nervix_data_waits_total counter
+nervix_data_waits_total{kind="arriving"} 70
+nervix_data_waits_total{kind="completion"} 0
+nervix_data_waits_total{kind="emitting"} 0
+nervix_data_waits_total{kind="quiesce"} 0
+nervix_data_waits_total{kind="source"} 0
+nervix_data_waits_total{kind="transfer"} 0
+# HELP nervix_held_memory_bytes Bytes this node's graphs hold, in motion and at rest, with every buffer that batches share counted once.
+# TYPE nervix_held_memory_bytes gauge
+nervix_held_memory_bytes 3344
+# HELP nervix_interconnect_relay_admissions_total Relay attempts this node resolved, by how they left its unresolved set.
+# TYPE nervix_interconnect_relay_admissions_total counter
+nervix_interconnect_relay_admissions_total{outcome="admitted"} 41
+nervix_interconnect_relay_admissions_total{outcome="cancelled"} 0
+nervix_interconnect_relay_admissions_total{outcome="rejected"} 0
+# HELP nervix_interconnect_relay_grant_refusals_total Relay grants refused, by direction and reason: inbound grants this node refused its peers, and outbound refusals its peers answered this node's deliveries with.
+# TYPE nervix_interconnect_relay_grant_refusals_total counter
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="admission_active"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="channel_busy"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="channel_unopened"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="content_conflict"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="foreign_registrar"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="memory"} 28
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="missing_admission"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="out_of_order"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="queue_item"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="receive_bounds"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="row_descriptions"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="sender_epoch"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="terminal_outcome"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="admission_active"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_busy"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_unopened"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="content_conflict"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="foreign_registrar"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="memory"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="missing_admission"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="out_of_order"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="queue_item"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="receive_bounds"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="row_descriptions"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="sender_epoch"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="terminal_outcome"} 0
+EOF
+sender_deliveries="$(crowded_sender_deliveries "${tmp_dir}/metrics-nervix-2.txt")"
+jq -e '. == {data_limit: 67108864, held: 65254259, waiting: 0, waits: 0, turned_away: 28, refused: 0}' <<<"${sender_deliveries}" >/dev/null \
+    || fail "what the small sender reports about its deliveries is misread as ${sender_deliveries}"
+receiver_deliveries="$(crowded_sender_deliveries "${tmp_dir}/metrics-nervix-3.txt")"
+jq -e '. == {data_limit: 67108864, held: 3344, waiting: 0, waits: 70, turned_away: 0, refused: 28}' <<<"${receiver_deliveries}" >/dev/null \
+    || fail "what the small receiver reports about its deliveries is misread as ${receiver_deliveries}"
+crowded_sender_small "${sender_deliveries}" || fail 'a server with 64 MiB Data does not count as small'
+! crowded_sender_small '{"data_limit": 201326592}' || fail 'a server with 192 MiB Data counts as small'
+! crowded_sender_small '{"data_limit": 0}' || fail 'a server that reports no Data limit counts as small'
+crowded_sender_oversubscribed "${sender_deliveries}" || fail 'the burst fits in the 64 MiB of a small sender'
+! crowded_sender_oversubscribed '{"data_limit": 201326592}' || fail 'the burst does not fit in 192 MiB'
+crowded_sender_crowd_held '{"turned_away": 27}' "${sender_deliveries}" || fail 'a delivery held back for want of room is not a crowd'
+! crowded_sender_crowd_held '{"turned_away": 28}' "${sender_deliveries}" || fail 'a sender that was never held back counts as crowded'
 
 # --- The slowed link -------------------------------------------------------------------------------
 
@@ -172,7 +276,7 @@ crowded_sender_link_paces_the_crowd || fail 'the slowed link does not crowd the 
 topic_end_offset() { printf '%s\n' "${settled_end}"; }
 capture_metrics() {
     mkdir -p "${artifact_dir}/public"
-    cp "${tmp_dir}/metrics.txt" "${artifact_dir}/public/metrics-$1.txt"
+    cp "${tmp_dir}/metrics-$1.txt" "${artifact_dir}/public/metrics-$1.txt"
 }
 epoch_ms() { printf '1000\n'; }
 sleep() { :; }
@@ -193,7 +297,7 @@ settled_after() {
 records="$(crowded_sender_records)"
 settled_after "${records}" "${records}" "${records}" || fail 'a complete output that stands still has not settled'
 jq -e -s --argjson records "${records}" \
-    'length == 3 and all(.[]; .output_end == $records and .sender.held == 40 and .receiver.refused == 7)' \
+    'length == 3 and all(.[]; .output_end == $records and .sender.turned_away == 28 and .receiver.refused == 28)' \
     "${case_dir}/settle.ndjson" >/dev/null || fail 'the observations of the output are not kept'
 ! settled_after "${records}" "${records}" || fail 'two observations settle the output'
 ! settled_after "$((records - 1))" "$((records - 1))" "$((records - 1))" \

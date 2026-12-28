@@ -1601,12 +1601,35 @@ if [[ "${scenario}" == restore-fault && "${fault}" == reclamation-owner-crash ]]
     # of its execution reference ends; three minutes bound the run's wait for that failure.
     export CHAOS_COMMAND_RETRY_VALIDITY=3m
 fi
-# Each node of a node-settings scenario starts with the settings its own directory names: none, the
-# deployment's own, until the scenario chooses others for one of its processes. So does each node of
-# a run that fills one of them. The node reads its directory through a read-only mount, so the
-# directory and its file are readable by the image's user.
+# Each node of a node-settings scenario or a scenario that sizes a node's Data starts with the
+# settings its own directory names: none, the deployment's own, until the controller chooses others
+# for one of its processes. The node reads its directory through a read-only mount, so the directory
+# and its file are readable by the image's user.
+write_small_data_settings() {
+    local node_number="$1"
+    local data_bytes="$2"
+    local relay_encoded="$3"
+    local relay_decoded="$4"
+    local relay_scratch="$5"
+    local http_body="$6"
+    local http1_buffer="$7"
+    printf '%s\n' \
+        "NERVIX_EXECUTION_DATA_MEMORY_BYTES=${data_bytes}" \
+        "NERVIX_EXECUTION_RELAY_ENCODED_BYTES=${relay_encoded}" \
+        "NERVIX_EXECUTION_RELAY_DECODED_BYTES=${relay_decoded}" \
+        "NERVIX_EXECUTION_RELAY_SCRATCH_BYTES=${relay_scratch}" \
+        "NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES=${http_body}" \
+        "NERVIX_PUBLIC_LISTENER_HTTP1_BUFFER_BYTES=${http1_buffer}" \
+        >"${node_launch_dir}/nervix-${node_number}/settings.env"
+}
+
+small_data_scenario=false
+if [[ "${fill_data}" == true || "${scenario}" == crowded-relays || "${scenario}" == many-rows \
+    || "${scenario}" == crowded-sender || "${scenario}" == crowded-links ]]; then
+    small_data_scenario=true
+fi
 node_launch_dir=""
-if [[ "${node_settings_scenario}" == true || "${fill_data}" == true ]]; then
+if [[ "${node_settings_scenario}" == true || "${small_data_scenario}" == true ]]; then
     node_launch_dir="${artifact_dir}/node-launch"
     for launch_number in 1 2 3; do
         mkdir -p "${node_launch_dir}/nervix-${launch_number}"
@@ -1632,14 +1655,17 @@ if [[ "${node_settings_scenario}" == true || "${fill_data}" == true ]]; then
         if [[ "${fault_node}" == node-1 ]]; then
             launch_number=2
         fi
-        printf '%s\n' \
-            "NERVIX_EXECUTION_DATA_MEMORY_BYTES=${fill_data_bytes}" \
-            NERVIX_EXECUTION_RELAY_ENCODED_BYTES=192KiB \
-            NERVIX_EXECUTION_RELAY_DECODED_BYTES=192KiB \
-            NERVIX_EXECUTION_RELAY_SCRATCH_BYTES=96KiB \
-            NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES=64KiB \
-            NERVIX_PUBLIC_LISTENER_HTTP1_BUFFER_BYTES=8KiB \
-            >"${node_launch_dir}/nervix-${launch_number}/settings.env"
+        write_small_data_settings "${launch_number}" "${fill_data_bytes}" 192KiB 192KiB 96KiB 64KiB 8KiB
+    elif [[ "${scenario}" == crowded-relays || "${scenario}" == many-rows ]]; then
+        # Node-3 gets a 64 MiB Data limit with 11/11/5 MiB relay operation bounds (pair 54 MiB <= 64 MiB).
+        write_small_data_settings 3 64MiB 11MiB 11MiB 5MiB 4MiB 64KiB
+    elif [[ "${scenario}" == crowded-sender ]]; then
+        # Both node-2 (sender) and node-3 (receiver) get a 64 MiB Data limit with 11/11/5 MiB relay bounds.
+        write_small_data_settings 2 64MiB 11MiB 11MiB 5MiB 4MiB 64KiB
+        write_small_data_settings 3 64MiB 11MiB 11MiB 5MiB 4MiB 64KiB
+    elif [[ "${scenario}" == crowded-links ]]; then
+        # Node-3 gets an 8 MiB Data limit with 1536/1536/768 KiB relay operation bounds (pair 7680 KiB <= 8 MiB).
+        write_small_data_settings 3 8MiB 1536KiB 1536KiB 768KiB 1MiB 32KiB
     fi
     export CHAOS_NODE_LAUNCH_DIR="${node_launch_dir}"
 fi
@@ -1929,10 +1955,6 @@ if [[ "${scenario}" == capability-roll ]]; then
 fi
 if [[ "${scenario}" == acknowledgements ]]; then
     compose_args+=(--file "${script_dir}/compose.acknowledgements.yaml")
-elif [[ "${scenario}" == crowded-relays || "${scenario}" == many-rows ]]; then
-    compose_args+=(--file "${script_dir}/compose.small-node.yaml")
-elif [[ "${scenario}" == crowded-sender ]]; then
-    compose_args+=(--file "${script_dir}/compose.crowded-sender.yaml")
 fi
 if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica \
         || "${scenario}" == missed-move ]]; then

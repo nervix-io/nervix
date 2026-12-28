@@ -400,7 +400,7 @@ cat >"${tmp_dir}/metrics.txt" <<'EOF'
 # HELP nervix_data_limit_bytes Data, the limit on the held memory.
 # TYPE nervix_data_limit_bytes gauge
 nervix_data_limit_bytes 1048576
-nervix_data_requests_waiting{kind="accepted"} 0
+nervix_data_requests_waiting{kind="completion"} 0
 nervix_data_requests_waiting{kind="source"} 4
 nervix_data_wait_seconds_total{kind="source"} 1.5
 nervix_database_bytes{keyspace="state"} 77
@@ -408,7 +408,7 @@ nervix_held_memory_by_holder_bytes{holder="waiting_for_room"} 12
 nervix_held_memory_bytes 1099000
 EOF
 lifetimes_fill_memory "${tmp_dir}/metrics.txt" | jq -e '
-    . == {data_limit_bytes: 1048576, data_requests_waiting: {accepted: 0, source: 4},
+    . == {data_limit_bytes: 1048576, data_requests_waiting: {completion: 0, source: 4},
           data_wait_seconds_total: {source: 1.5}, held_memory_by_holder_bytes: {waiting_for_room: 12},
           held_memory_bytes: 1099000}
 ' >/dev/null || fail "a filled node's memory was misread: $(lifetimes_fill_memory "${tmp_dir}/metrics.txt" | jq -c .)"

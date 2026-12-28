@@ -4,14 +4,15 @@
 # which has room for only a few of them at a time, judged by a strict delivery ledger. The baseline
 # path keeps its own traffic and exact ledger in its domain.
 #
-# Node-2 is the small sender and node-3 the small receiver: compose.crowded-sender.yaml gives each of
-# them 1 GiB of memory, of which each keeps a sixteenth, 64 MiB, for relay deliveries. A sender takes
-# one charge for each delivery it has on its way, its encoded body of about 9.6 MB, the records of its
-# rows and its question to the receiver, and keeps it until the receiver takes the delivery, so node-2
-# can have about six of the scenario's batches on their way at a time. A receiver charges a delivery
-# its body, the largest batch it decodes and the room to decode it, about 26 MB, from its grant until
-# the delivery's rows are in. So node-3 has room for two deliveries at a time, and turns a waiting one
-# away once it has waited as long as its sender waits at most between two asks, 2.5 seconds.
+# Node-2 is the small sender and node-3 the small receiver: node-launch.sh gives each of them a
+# 64 MiB Data limit with 11 MiB encoded, 11 MiB decoded and 5 MiB scratch relay operation bounds. A
+# sender takes one charge for each delivery it has on its way, its encoded body of about 9.6 MB, the
+# records of its rows and its question to the receiver, and keeps it until the receiver takes the
+# delivery, so node-2 can have about six of the scenario's batches on their way at a time. A receiver
+# charges a delivery its body, the largest batch it decodes and the room to decode it, about 26 MB,
+# from its grant until the delivery's rows are in. So node-3 has room for two deliveries at a time,
+# and turns a waiting one away once it has waited as long as its sender waits at most between two
+# asks, 2.5 seconds.
 #
 # Over a link at full speed a delivery's rows are in within milliseconds of its grant, so node-3 never
 # keeps a delivery waiting that long. The scenario therefore holds the link from node-2 to node-3 to 32
@@ -68,8 +69,8 @@ crowded_sender_sender_host='nervix-2'
 crowded_sender_receiver='node-3'
 crowded_sender_receiver_host='nervix-3'
 crowded_sender_baseline_node='node-1'
-# What each small server may keep at most for relay deliveries. More would hold more of the burst at
-# once, and the run would not exercise what it is for.
+# What each small server may keep at most for Data. More would hold more of the burst at once, and
+# the run would not exercise what it is for.
 crowded_sender_most_memory=$((64 * 1024 * 1024))
 # The rate the link from the sender to the receiver is held to while the burst crosses it, in megabits
 # a second.
@@ -165,20 +166,23 @@ crowded_sender_place() {
         || crowded_sender_fail product 'the crowded-sender graph did not report its planned owners; see crowded-sender/placement.json'
 }
 
-# What the metrics FILE of one node says about its relay deliveries, as {capacity, in_use, held,
-# refused}: the size of the memory it keeps for them and what is taken of it, in bytes, how often
-# another node turned one of its own deliveries away for want of room, and how often it turned one of
-# another node's away.
+# What the metrics FILE of one node says about its Data memory and relay deliveries, as
+# {data_limit, held, waiting, waits, turned_away, refused}: Data limit and held memory in bytes,
+# arriving deliveries currently waiting for room, arriving deliveries granted room after waiting, how
+# often another node turned one of its own deliveries away for want of room, and how often it turned
+# one of another node's away.
 crowded_sender_deliveries() {
     awk '
         /^#/ || NF < 2 { next }
-        /^nervix_execution_memory_capacity_bytes[{]/ && /class="relay"/ { capacity += $2 }
-        /^nervix_execution_memory_reserved_bytes[{]/ && /class="relay"/ { in_use += $2 }
-        /^nervix_interconnect_relay_grant_refusals_total[{]/ && /direction="outbound"/ && /reason="memory"/ { held += $2 }
+        /^nervix_data_limit_bytes / { data_limit += $2 }
+        /^nervix_held_memory_bytes / { held += $2 }
+        /^nervix_data_requests_waiting[{]/ && /kind="arriving"/ { waiting += $2 }
+        /^nervix_data_waits_total[{]/ && /kind="arriving"/ { waits += $2 }
+        /^nervix_interconnect_relay_grant_refusals_total[{]/ && /direction="outbound"/ && /reason="memory"/ { turned_away += $2 }
         /^nervix_interconnect_relay_grant_refusals_total[{]/ && /direction="inbound"/ && /reason="memory"/ { refused += $2 }
         END {
-            printf "{\"capacity\": %d, \"in_use\": %d, \"held\": %d, \"refused\": %d}\n",
-                capacity, in_use, held, refused
+            printf "{\"data_limit\": %d, \"held\": %d, \"waiting\": %d, \"waits\": %d, \"turned_away\": %d, \"refused\": %d}\n",
+                data_limit, held, waiting, waits, turned_away, refused
         }
     ' "$1"
 }
@@ -186,19 +190,19 @@ crowded_sender_deliveries() {
 # True when DELIVERIES, a crowded_sender_deliveries reading, is that of a server small enough to be
 # crowded.
 crowded_sender_small() {
-    jq -e --argjson most "${crowded_sender_most_memory}" '.capacity > 0 and .capacity <= $most' <<<"$1" >/dev/null
+    jq -e --argjson most "${crowded_sender_most_memory}" '.data_limit > 0 and .data_limit <= $most' <<<"$1" >/dev/null
 }
 
-# True when the batches the sender has to send at once need more than the memory for deliveries its
-# reading DELIVERIES reports, so it cannot hold them all.
+# True when the batches the sender has to send at once need more than the Data limit its reading
+# DELIVERIES reports, so it cannot hold them all.
 crowded_sender_oversubscribed() {
-    jq -e --argjson burst "$(crowded_sender_burst_bytes)" '$burst > .capacity' <<<"$1" >/dev/null
+    jq -e --argjson burst "$(crowded_sender_burst_bytes)" '$burst > .data_limit' <<<"$1" >/dev/null
 }
 
 # True when the receiver turned at least one of the sender's deliveries away for want of room between
 # the sender's readings BEFORE and AFTER the burst.
 crowded_sender_crowd_held() {
-    jq -ne --argjson before "$1" --argjson after "$2" '$after.held - $before.held >= 1' >/dev/null
+    jq -ne --argjson before "$1" --argjson after "$2" '$after.turned_away - $before.turned_away >= 1' >/dev/null
 }
 
 # The milliseconds the slowed link takes to carry BYTES.
@@ -382,11 +386,11 @@ run_crowded_sender() {
     receiver="$(crowded_sender_deliveries "${case_dir}/metrics-before/metrics-${crowded_sender_receiver_host}.txt")"
     failure_category=injection
     crowded_sender_small "${before}" \
-        || crowded_sender_fail injection "node-2 must keep at most ${crowded_sender_most_memory} bytes for relay deliveries, but reports ${before}"
+        || crowded_sender_fail injection "node-2 must keep at most ${crowded_sender_most_memory} bytes for Data, but reports ${before}"
     crowded_sender_small "${receiver}" \
-        || crowded_sender_fail injection "node-3 must keep at most ${crowded_sender_most_memory} bytes for relay deliveries, but reports ${receiver}"
+        || crowded_sender_fail injection "node-3 must keep at most ${crowded_sender_most_memory} bytes for Data, but reports ${receiver}"
     crowded_sender_oversubscribed "${before}" \
-        || crowded_sender_fail injection "the burst of $(crowded_sender_burst_bytes) bytes must need more than node-2 keeps for relay deliveries, ${before}"
+        || crowded_sender_fail injection "the burst of $(crowded_sender_burst_bytes) bytes must need more than node-2 keeps for Data, ${before}"
     crowded_sender_link_paces_the_crowd \
         || crowded_sender_fail injection "a link at ${crowded_sender_link_mbit} Mbit/s does not keep two batches on their way longer than ${crowded_sender_longest_ask_wait_ms} ms with the burst across in a third of ${crowded_sender_delivery_timeout_seconds} s"
     failure_category=controller
@@ -419,8 +423,9 @@ run_crowded_sender() {
     crowded_sender_heal_link "${case_dir}"
     failure_category=controller
     crowded_sender_counters "${case_dir}" after
-    local after
+    local after receiver_after
     after="$(crowded_sender_deliveries "${case_dir}/metrics-after/metrics-${crowded_sender_sender_host}.txt")"
+    receiver_after="$(crowded_sender_deliveries "${case_dir}/metrics-after/metrics-${crowded_sender_receiver_host}.txt")"
     check_support_containers
 
     crowded_sender_verify "${case_dir}" "${before}" "${after}"
@@ -428,13 +433,15 @@ run_crowded_sender() {
     jq -n --arg domain "${crowded_sender_domain}" --argjson started "${started_ms}" \
         --argjson relays "${crowded_sender_relays}" --argjson records "$(crowded_sender_records)" \
         --argjson burst_bytes "$(crowded_sender_burst_bytes)" \
-        --argjson before "${before}" --argjson after "${after}" --argjson receiver "${receiver}" \
+        --argjson before "${before}" --argjson after "${after}" \
+        --argjson receiver "${receiver}" --argjson receiver_after "${receiver_after}" \
         --argjson settled "${crowded_sender_settled_within_bound}" \
         --argjson link_mbit "${crowded_sender_link_mbit}" \
         --slurpfile settle "${case_dir}/settle.ndjson" --slurpfile delivery "${case_dir}/delivery.json" \
         '{domain: $domain, relays: $relays, records: $records, burst_bytes: $burst_bytes,
           link: {from: "node-2", to: "node-3", mbit: $link_mbit},
-          sender: {before: $before, after: $after}, receiver: {before: $receiver}, settled: $settled,
+          sender: {before: $before, after: $after},
+          receiver: {before: $receiver, after: $receiver_after}, settled: $settled,
           observations: [$settle[] | {after_ms: (.at_ms - $started), output_end, sender, receiver}],
           verdict: $delivery[0].verdict, symptoms: $delivery[0].symptoms,
           evidence: {delivery: "crowded-sender/delivery.json", settle: "crowded-sender/settle.ndjson",

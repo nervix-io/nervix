@@ -6,13 +6,13 @@
 #
 # A server needs memory for every row of a batch it sends to another one, twice. Before it sends the
 # batch it describes every row, two times and a receipt number, in at least 48 bytes a row, and a
-# server neither writes nor reads a description that is longer than a sixth of the memory it keeps for
-# deliveries. Then it follows every row until the row's outcome is reported, which takes 88 bytes and
-# the name of the other server. The server that takes a batch needs memory for the rows themselves, and
-# takes no more of them at once than fit into another sixth. Node-3 is a small server:
-# compose.small-node.yaml gives it 1 GiB of memory, of which it keeps a sixteenth, 64 MiB, for
-# deliveries. So it can describe about 233,000 rows at once, follow about 714,000 rows it sent to
-# node-1, and take about 10,900 rows that hold a list of 128 numbers each.
+# server neither writes nor reads a description longer than its encoded relay limit. Then it follows
+# every row until the row's outcome is reported, which takes 88 bytes and the name of the other
+# server, within its Data limit. The server that takes a batch needs memory for the rows themselves,
+# and takes no more of them at once than fit into its decoded relay limit. Node-3 is a small server:
+# node-launch.sh gives it a 64 MiB Data limit with 11 MiB encoded, 11 MiB decoded and 5 MiB scratch
+# relay operation bounds. So it can describe about 240,000 rows at once, follow about 714,000 rows
+# it sent to node-1, and take about 11,200 rows that hold a list of 128 numbers each.
 #
 # The domain chaos_many_rows installs fixtures/many-rows.plexus, which holds three paths, one for each
 # of these limits:
@@ -68,14 +68,17 @@ many_rows_payload=1000
 many_rows_list_bytes=$((128 * 8 + 4))
 many_rows_node_host='nervix-3'
 many_rows_baseline_emitter_node='node-2'
-# What the small server may keep at most for deliveries, the rows it can then describe at once, a sixth
-# of it at 48 bytes a row, the rows sent to node-1 that it can then follow at once, all of it at 94
-# bytes a row, and the rows with a list that it can then take at once, a sixth of it. A larger server
-# could handle a whole burst, and the run would not exercise what it is for.
+# What the small server may keep at most for Data, its encoded and decoded relay operation limits,
+# the rows it can then describe at once (encoded limit at 48 bytes a row), the rows sent to node-1
+# that it can then follow at once (Data at 94 bytes a row), and the rows with a list that it can then
+# take at once (decoded limit at 1,028 bytes a row). A larger server could handle a whole burst, and
+# the run would not exercise what it is for.
 many_rows_most_memory=$((64 * 1024 * 1024))
-many_rows_describable=$((many_rows_most_memory / 6 / 48))
+many_rows_encoded_limit=$((11 * 1024 * 1024))
+many_rows_decoded_limit=$((11 * 1024 * 1024))
+many_rows_describable=$((many_rows_encoded_limit / 48))
 many_rows_followable=$((many_rows_most_memory / 94))
-many_rows_takeable=$((many_rows_most_memory / 6 / many_rows_list_bytes))
+many_rows_takeable=$((many_rows_decoded_limit / many_rows_list_bytes))
 # The rows the batches of each source have to exceed.
 declare -A many_rows_at_once=([acked]="${many_rows_describable}" [unacked]="${many_rows_followable}"
     [lists]="${many_rows_takeable}")
@@ -125,16 +128,43 @@ many_rows_fixture() {
         -f "${script_dir}/fixtures/generate-many-rows.jq" >"${artifact_dir}/fixtures/many-rows-${source}.ndjson"
 }
 
+# What the metrics FILE of the small server says about its Data memory and arriving waits, as
+# {data_limit, held, waiting, waits, source_waiting, source_waits, refused}.
+many_rows_memory() {
+    awk '
+        /^#/ || NF < 2 { next }
+        /^nervix_data_limit_bytes / { data_limit += $2 }
+        /^nervix_held_memory_bytes / { held += $2 }
+        /^nervix_data_requests_waiting[{]/ && /kind="arriving"/ { waiting += $2 }
+        /^nervix_data_waits_total[{]/ && /kind="arriving"/ { waits += $2 }
+        /^nervix_data_requests_waiting[{]/ && /kind="source"/ { source_waiting += $2 }
+        /^nervix_data_waits_total[{]/ && /kind="source"/ { source_waits += $2 }
+        /^nervix_interconnect_relay_grant_refusals_total[{]/ && /direction="inbound"/ && /reason="memory"/ { refused += $2 }
+        END {
+            printf "{\"data_limit\": %d, \"held\": %d, \"waiting\": %d, \"waits\": %d, \"source_waiting\": %d, \"source_waits\": %d, \"refused\": %d}\n",
+                data_limit, held, waiting, waits, source_waiting, source_waits, refused
+        }
+    ' "$1"
+}
+
+# True when MEMORY, a many_rows_memory reading, is that of a server small enough to cut the bursts.
+many_rows_small() {
+    jq -e --argjson most "${many_rows_most_memory}" '.data_limit > 0 and .data_limit <= $most' <<<"$1" >/dev/null
+}
+
 # True once the output holds as many records as the sources and its end has not moved for three
-# observations in a row, about five seconds apart. Appends every observation to CASE_DIR/settle.ndjson.
+# observations in a row, about five seconds apart. Appends every observation, with the small server's
+# Data memory at that moment, to CASE_DIR/settle.ndjson.
 many_rows_settled_ends=()
 many_rows_settled() {
     local case_dir="$1"
     local output_end
     output_end="$(topic_end_offset "${many_rows_output_topic}")" || return 1
+    capture_metrics "${many_rows_node_host}" || return 1
     many_rows_settled_ends+=("${output_end}")
     jq -nc --argjson at_ms "$(epoch_ms)" --argjson output_end "${output_end}" \
-        '{at_ms: $at_ms, output_end: $output_end}' >>"${case_dir}/settle.ndjson"
+        --argjson small_node "$(many_rows_memory "${artifact_dir}/public/metrics-${many_rows_node_host}.txt")" \
+        '{at_ms: $at_ms, output_end: $output_end, small_node: $small_node}' >>"${case_dir}/settle.ndjson"
     local count="${#many_rows_settled_ends[@]}"
     if ((output_end < $(many_rows_expected) || count < 3)) \
         || [[ "${many_rows_settled_ends[count - 1]}" != "${many_rows_settled_ends[count - 2]}" \
@@ -269,12 +299,11 @@ run_many_rows() {
     phase 'many rows: burst backlog of every source'
     failure_category=controller
     many_rows_counters "${case_dir}" before
-    local delivery_memory
-    delivery_memory="$(metric_value "${case_dir}/metrics-before/metrics-${many_rows_node_host}.txt" \
-        nervix_execution_memory_capacity_bytes 'class="relay"')"
+    local before
+    before="$(many_rows_memory "${case_dir}/metrics-before/metrics-${many_rows_node_host}.txt")"
     failure_category=injection
-    ((${delivery_memory:-0} > 0 && delivery_memory <= many_rows_most_memory)) \
-        || many_rows_fail injection "node-3 must keep at most ${many_rows_most_memory} bytes for deliveries, but reports ${delivery_memory:-none}"
+    many_rows_small "${before}" \
+        || many_rows_fail injection "node-3 must keep at most ${many_rows_most_memory} bytes for Data, but reports ${before}"
     failure_category=controller
     local source
     for source in "${many_rows_sources[@]}"; do
@@ -299,7 +328,8 @@ run_many_rows() {
     fi
     failure_category=controller
     many_rows_counters "${case_dir}" after
-    local handed_on
+    local after handed_on
+    after="$(many_rows_memory "${case_dir}/metrics-after/metrics-${many_rows_node_host}.txt")"
     handed_on="$(many_rows_handed_on "${case_dir}/metrics-after")"
     check_support_containers
 
@@ -307,15 +337,16 @@ run_many_rows() {
     recovery_final_boundary
     jq -n --arg domain "${many_rows_domain}" --argjson started "${started_ms}" \
         --argjson records "$(many_rows_expected)" \
-        --argjson delivery_memory "${delivery_memory}" --argjson describable "${many_rows_describable}" \
+        --argjson before "${before}" --argjson after "${after}" \
+        --argjson describable "${many_rows_describable}" \
         --argjson followable "${many_rows_followable}" --argjson takeable "${many_rows_takeable}" \
         --argjson handed_on "${handed_on}" --argjson settled "${many_rows_settled_within_bound}" \
         --slurpfile settle "${case_dir}/settle.ndjson" --slurpfile delivery "${case_dir}/delivery.json" \
         '{domain: $domain, records: $records,
-          small_node: {delivery_memory: $delivery_memory, describable_rows: $describable,
+          small_node: {before: $before, after: $after, describable_rows: $describable,
                        followable_rows: $followable, takeable_rows: $takeable},
           handed_on: $handed_on, settled: $settled,
-          observations: [$settle[] | {after_ms: (.at_ms - $started), output_end}],
+          observations: [$settle[] | {after_ms: (.at_ms - $started), output_end, small_node}],
           verdict: $delivery[0].verdict, symptoms: $delivery[0].symptoms,
           evidence: {delivery: "many-rows/delivery.json", settle: "many-rows/settle.ndjson",
                      placement: "many-rows/placement.txt", symptoms: "results/symptoms.json"}}' \

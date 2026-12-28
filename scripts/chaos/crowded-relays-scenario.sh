@@ -4,9 +4,9 @@
 # once, judged by a strict delivery ledger. The baseline path keeps its own traffic and exact ledger
 # in its domain.
 #
-# Node-3 is the small server: compose.small-node.yaml gives it 1 GiB of memory, of which it keeps
-# a sixteenth, 64 MiB, for what other nodes send to its relays. A delivery reserves about 16 MiB of
-# that before its rows are sent, so three deliveries fit at a time and every other one waits.
+# Node-3 is the small server: node-launch.sh gives it a 64 MiB Data limit with 11 MiB encoded,
+# 11 MiB decoded and 5 MiB scratch relay operation bounds. A delivery reserves about 16 MiB of Data
+# before its rows are sent, so three deliveries fit at a time and every other one waits.
 #
 # The domain chaos_crowded installs fixtures/crowded-relays.plexus. Node-3 owns its sixteen relays and
 # the emitter that reads them all. An acknowledged Kafka source on node-1 and a source without
@@ -44,8 +44,8 @@ crowded_relays_rounds=8
 crowded_relays_node='node-3'
 crowded_relays_node_host='nervix-3'
 crowded_relays_baseline_emitter_node='node-2'
-# What the small server may keep at most for deliveries to its relays. A larger budget would hold more
-# of the burst at once, and the run would not exercise what it is for.
+# What the small server may keep at most for Data. A larger limit would hold more of the burst at
+# once, and the run would not exercise what it is for.
 crowded_relays_most_memory=$((64 * 1024 * 1024))
 crowded_relays_delivery_timeout='20s'
 # The longest both bursts may take to arrive. A healthy server delivers them within a few seconds.
@@ -115,34 +115,38 @@ crowded_relays_place() {
         || crowded_relays_fail product 'the crowded-relays graph did not report its planned owners; see crowded-relays/placement.json'
 }
 
-# What the metrics FILE of one node says about the deliveries it takes from other nodes, as
-# {capacity, in_use, refused, admitted}: the size of the memory it keeps for them and what is taken
-# of it, in bytes, how often it has turned a delivery away for want of room, and how many it took.
+# What the metrics FILE of one node says about its Data memory and the deliveries it takes from
+# other nodes, as {data_limit, held, waiting, waits, refused, admitted}: Data limit and held memory
+# in bytes, arriving deliveries currently waiting for room, arriving deliveries granted room after
+# waiting, how often it turned a delivery away for want of room, and how many it took.
 crowded_relays_intake() {
     awk '
         /^#/ || NF < 2 { next }
-        /^nervix_execution_memory_capacity_bytes[{]/ && /class="relay"/ { capacity += $2 }
-        /^nervix_execution_memory_reserved_bytes[{]/ && /class="relay"/ { in_use += $2 }
+        /^nervix_data_limit_bytes / { data_limit += $2 }
+        /^nervix_held_memory_bytes / { held += $2 }
+        /^nervix_data_requests_waiting[{]/ && /kind="arriving"/ { waiting += $2 }
+        /^nervix_data_waits_total[{]/ && /kind="arriving"/ { waits += $2 }
         /^nervix_interconnect_relay_grant_refusals_total[{]/ && /direction="inbound"/ && /reason="memory"/ { refused += $2 }
         /^nervix_interconnect_relay_admissions_total[{]/ && /outcome="admitted"/ { admitted += $2 }
         END {
-            printf "{\"capacity\": %d, \"in_use\": %d, \"refused\": %d, \"admitted\": %d}\n",
-                capacity, in_use, refused, admitted
+            printf "{\"data_limit\": %d, \"held\": %d, \"waiting\": %d, \"waits\": %d, \"refused\": %d, \"admitted\": %d}\n",
+                data_limit, held, waiting, waits, refused, admitted
         }
     ' "$1"
 }
 
 # True when INTAKE, a crowded_relays_intake reading, is that of a server small enough to be crowded.
 crowded_relays_small() {
-    jq -e --argjson most "${crowded_relays_most_memory}" '.capacity > 0 and .capacity <= $most' <<<"$1" >/dev/null
+    jq -e --argjson most "${crowded_relays_most_memory}" '.data_limit > 0 and .data_limit <= $most' <<<"$1" >/dev/null
 }
 
 # True when the small server took at least one delivery from each source for every relay between the
-# readings BEFORE and AFTER the burst.
+# readings BEFORE and AFTER the burst, and arriving data actually waited for room.
 crowded_relays_crowd_taken() {
     local least=$((${#crowded_relays_sources[@]} * crowded_relays_relays))
     jq -ne --argjson before "$1" --argjson after "$2" --argjson least "${least}" \
-        '$after.admitted - $before.admitted >= $least' >/dev/null
+        '($after.admitted - $before.admitted >= $least)
+         and (($after.waits - $before.waits >= 1) or ($after.refused - $before.refused >= 1))' >/dev/null
 }
 
 # Writes the burst of SOURCE into the run's fixtures.
@@ -237,7 +241,7 @@ crowded_relays_verify() {
         crowded_relays_fail observation "the output did not settle within ${crowded_relays_settle_bound}s after START; see crowded-relays/settle.ndjson"
     fi
     if ! crowded_relays_crowd_taken "${before}" "${after}"; then
-        crowded_relays_fail observation "the records arrived, but node-3 took fewer deliveries than the sources and relays make, from ${before} to ${after}, so the run was not crowded"
+        crowded_relays_fail observation "the records arrived, but node-3 did not show a crowded delivery wait from ${before} to ${after}, so the run was not crowded"
     fi
 }
 
@@ -275,7 +279,7 @@ run_crowded_relays() {
     before="$(crowded_relays_intake "${case_dir}/metrics-before/metrics-${crowded_relays_node_host}.txt")"
     failure_category=injection
     crowded_relays_small "${before}" \
-        || crowded_relays_fail injection "node-3 must keep at most ${crowded_relays_most_memory} bytes for deliveries to its relays, but reports ${before}"
+        || crowded_relays_fail injection "node-3 must keep at most ${crowded_relays_most_memory} bytes for Data, but reports ${before}"
     failure_category=controller
     local source
     for source in "${crowded_relays_sources[@]}"; do

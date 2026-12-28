@@ -186,11 +186,16 @@ class Cluster:
             "FieldType": FieldType, "BatchBuilder": Batch, "Session": Session})
 
     def metrics(self, url, timeout):
-        reserved = 8388608 if self.full else 4096
+        held = 7340032 if self.full else 4096
+        waiting = 2 if self.full else 0
+        waits = 4 if self.full else 0
+        refused = 1 if self.full else 0
         return io.BytesIO(
-            'nervix_execution_memory_capacity_bytes{class="bulk"} 1\n'
-            'nervix_execution_memory_capacity_bytes{class="relay"} 8388608\n'
-            f'nervix_execution_memory_reserved_bytes{{class="relay"}} {reserved}\n'.encode())
+            'nervix_data_limit_bytes 8388608\n'
+            f'nervix_held_memory_bytes {held}\n'
+            f'nervix_data_requests_waiting{{kind="arriving"}} {waiting}\n'
+            f'nervix_data_waits_total{{kind="arriving"}} {waits}\n'
+            f'nervix_interconnect_relay_grant_refusals_total{{direction="inbound",reason="memory"}} {refused}\n'.encode())
 
 
 class CrowdedLinksClientTests(unittest.TestCase):
@@ -311,12 +316,41 @@ class CrowdedLinksLedgerTests(unittest.TestCase):
             **row, "content": f"2 bytes sha256:{hashlib.sha256('é'.encode()).hexdigest()}"})
         self.assertEqual(row["content"], "é")
 
-    def test_a_metrics_page_without_the_relay_memory_is_refused(self):
-        page = 'nervix_execution_memory_capacity_bytes{class="relay"} 8.388608e+06\n'
-        with self.assertRaisesRegex(RuntimeError, "no reserved"):
-            crowded_links_client.relay_memory(page)
-        page += 'nervix_execution_memory_reserved_bytes{class="relay"} 0\n'
-        self.assertEqual(crowded_links_client.relay_memory(page), {"capacity": 8388608, "reserved": 0})
+    def test_a_metrics_page_without_the_data_memory_is_refused(self):
+        # Excerpt captured verbatim from nervix-3 after a crowded-links run.
+        captured = (
+            "# HELP nervix_data_limit_bytes Data: the limit on the node's total for every request without an extra.\n"
+            "# TYPE nervix_data_limit_bytes gauge\n"
+            "nervix_data_limit_bytes 8388608\n"
+            "# HELP nervix_data_requests_waiting Requests of one kind waiting for room in the node's total now, holding nothing.\n"
+            "# TYPE nervix_data_requests_waiting gauge\n"
+            'nervix_data_requests_waiting{kind="arriving"} 0\n'
+            'nervix_data_requests_waiting{kind="source"} 0\n'
+            "# HELP nervix_data_waits_total Requests of one kind granted room in the node's total after waiting for it.\n"
+            "# TYPE nervix_data_waits_total counter\n"
+            'nervix_data_waits_total{kind="arriving"} 60\n'
+            'nervix_data_waits_total{kind="source"} 56\n'
+            "# HELP nervix_held_memory_bytes Bytes this node's graphs hold, in motion and at rest, with every buffer that batches share counted once.\n"
+            "# TYPE nervix_held_memory_bytes gauge\n"
+            "nervix_held_memory_bytes 1584\n"
+            "# HELP nervix_interconnect_relay_grant_refusals_total Relay grants refused, by direction and reason: inbound grants this node refused its peers, and outbound refusals its peers answered this node's deliveries with.\n"
+            "# TYPE nervix_interconnect_relay_grant_refusals_total counter\n"
+            'nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="memory"} 12\n'
+            'nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="memory"} 0\n'
+        )
+        self.assertEqual(
+            crowded_links_client.data_memory(captured),
+            {"data_limit": 8388608, "held": 1584, "waiting": 0, "waits": 60, "refused": 12},
+        )
+        page = 'nervix_data_limit_bytes 8.388608e+06\n'
+        with self.assertRaisesRegex(RuntimeError, "no held"):
+            crowded_links_client.data_memory(page)
+        page += 'nervix_held_memory_bytes 0\n'
+        with self.assertRaisesRegex(RuntimeError, "no waiting"):
+            crowded_links_client.data_memory(page)
+        page += 'nervix_data_requests_waiting{kind="arriving"} 0\n'
+        with self.assertRaisesRegex(RuntimeError, "no waits"):
+            crowded_links_client.data_memory(page)
 
     def test_an_event_is_one_line_of_json(self):
         with patch("sys.stdout", new_callable=io.StringIO) as output:

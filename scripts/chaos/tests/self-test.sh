@@ -1192,6 +1192,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/crowded-links-self-test.sh"
 "${script_dir}/crowded-sender-self-test.sh"
 "${script_dir}/hostname-handover-self-test.sh"
+python3 "${script_dir}/check_product_references.py"
 "${script_dir}/backup-fault-self-test.sh"
 "${script_dir}/restore-self-test.sh"
 "${script_dir}/backup-state-self-test.sh"

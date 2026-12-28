@@ -42,14 +42,28 @@ def ledger_record(row):
     return {**row, "content": f"{len(content)} bytes sha256:{hashlib.sha256(content).hexdigest()}"}
 
 
-def relay_memory(metrics):
-    """What METRICS, a node's /metrics text, says about its memory for what other nodes send."""
+def data_memory(metrics):
+    """What METRICS, a node's /metrics text, says about its Data memory and arriving waits."""
+    patterns = (
+        ("data_limit", r"^nervix_data_limit_bytes (\S+)$"),
+        ("held", r"^nervix_held_memory_bytes (\S+)$"),
+        ("waiting", r'^nervix_data_requests_waiting\{kind="arriving"\} (\S+)$'),
+        ("waits", r'^nervix_data_waits_total\{kind="arriving"\} (\S+)$'),
+    )
     sizes = {}
-    for name in ("capacity", "reserved"):
-        found = re.search(rf'^nervix_execution_memory_{name}_bytes{{class="relay"}} (\S+)$', metrics, re.M)
+    for name, pattern in patterns:
+        found = re.search(pattern, metrics, re.M)
         if found is None:
-            raise RuntimeError(f"the crowded server reports no {name} of its relay memory")
+            raise RuntimeError(f"the crowded server reports no {name} of its Data memory")
         sizes[name] = int(float(found[1]))
+    refused = re.search(
+        r'^nervix_interconnect_relay_grant_refusals_total\{[^}]*direction="inbound"[^}]*reason="memory"[^}]*\} (\S+)$',
+        metrics, re.M)
+    if refused is None:
+        refused = re.search(
+            r'^nervix_interconnect_relay_grant_refusals_total\{[^}]*reason="memory"[^}]*direction="inbound"[^}]*\} (\S+)$',
+            metrics, re.M)
+    sizes["refused"] = int(float(refused[1])) if refused is not None else 0
     return sizes
 
 
@@ -241,9 +255,9 @@ class CrowdedLinks:
 
     def memory(self, phase):
         with urllib.request.urlopen(self.args.metrics, timeout=5) as response:
-            sizes = relay_memory(response.read().decode())
+            sizes = data_memory(response.read().decode())
         self.ledger.emit("memory", phase=phase, at_ms=self.ledger.now_ms(), **sizes)
-        return sizes["reserved"] == sizes["capacity"]
+        return sizes["waiting"] > 0 or sizes["held"] >= sizes["data_limit"]
 
     def fill_memory(self):
         """Sends the crowd and waits until it has taken the crowded server's memory."""
