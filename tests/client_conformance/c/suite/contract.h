@@ -2965,7 +2965,7 @@ static void test_b17_a_record_too_large_for_its_destination_is_a_destination_lim
     suite_completed(session, "CREATE SCHEMA c_audit_event (facility U8, severity U8, message STRING);");
     suite_completed(session, "CREATE SYSLOG CODEC c_audit_codec TO SCHEMA c_audit_event;");
     suite_completed(session, "CREATE SYSLOG CLIENT c_audit_collector "
-        "CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };");
+        "CONFIG { protocol = 'udp', addr = '127.0.0.1:1' };");
     /* A datagram carries at most 65,507 bytes, and the message alone is longer than that. */
     suite_completed(session,
         "CREATE SYSLOG COLLECTOR EMITTER c_audit_log FROM c_audit_rows TO c_audit_collector "

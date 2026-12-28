@@ -87,8 +87,8 @@ CREATE WIRE JSON CODEC event_body_codec
 CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
 
 CREATE HTTP CLIENT api CONFIG {
-  'endpoint' = 'https://api.example.com',
-  'timeout_ms' = 5000,
+  endpoint = 'https://api.example.com',
+  timeout_ms = 5000,
   'secret.api_token' = 'Bearer example-token'
 };
 

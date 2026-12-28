@@ -19,10 +19,10 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = 'redis://{{redis_peer}}',
-        'connect_timeout_ms' = '1000',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = 'redis://{{redis_peer}}',
+        connect_timeout_ms = '1000',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in
         FROM redis_main CHANNEL 'stalled_{{test_id}}' MODE NO ACK
@@ -63,10 +63,10 @@ Feature: Stalled peers
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://{{redis_peer}}',
-        'connect_timeout_ms' = '1000',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = 'redis://{{redis_peer}}',
+        connect_timeout_ms = '1000',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
         TO redis_main CHANNEL 'stalled_{{test_id}}'
@@ -110,9 +110,9 @@ Feature: Stalled peers
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{redis_peer}}'
+        addr = '{{redis_peer}}'
       } EMITTER {
-        'timeout_ms' = '1000'
+        timeout_ms = '1000'
       };
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
         TO redis_main CHANNEL 'unanswered_{{test_id}}'
@@ -148,9 +148,9 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = 'amqps://{{rabbitmq_peer}}/%2f',
-        'connect_timeout_ms' = '1000'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = 'amqps://{{rabbitmq_peer}}/%2f',
+        connect_timeout_ms = '1000'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM rabbit_main QUEUE 'stalled_{{test_id}}' INSTANCES 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -184,8 +184,8 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = 'amqps://{{rabbitmq_peer}}/%2f',
-        'connect_timeout_ms' = '1000'
+        addr = 'amqps://{{rabbitmq_peer}}/%2f',
+        connect_timeout_ms = '1000'
       };
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM notifications
         TO rabbit_main <destination>
@@ -221,9 +221,9 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = 'amqp://{{rabbitmq_peer}}/%2f',
-        'connect_timeout_ms' = '1000'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = 'amqp://{{rabbitmq_peer}}/%2f',
+        connect_timeout_ms = '1000'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM rabbit_main QUEUE 'stalled_{{test_id}}' INSTANCES 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -257,8 +257,8 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = 'amqp://{{rabbitmq_peer}}/%2f',
-        'connect_timeout_ms' = '1000'
+        addr = 'amqp://{{rabbitmq_peer}}/%2f',
+        connect_timeout_ms = '1000'
       };
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM notifications
         TO rabbit_main <destination>
@@ -306,8 +306,8 @@ Feature: Stalled peers
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = '{{rabbitmq_stallable_addr}}',
-        'timeout_ms' = '1000'
+        addr = '{{rabbitmq_stallable_addr}}',
+        timeout_ms = '1000'
       };
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM notifications
         TO rabbit_main <destination>
@@ -369,9 +369,9 @@ Feature: Stalled peers
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
-        'protocol' = 'tls',
-        'addr' = '{{syslog_peer}}',
-        'connect_timeout_ms' = '1000'
+        protocol = 'tls',
+        addr = '{{syslog_peer}}',
+        connect_timeout_ms = '1000'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
@@ -417,9 +417,9 @@ Feature: Stalled peers
         TO events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_peer}}'
-      } EMITTER { 'timeout_ms' = '1000' };
+        protocol = 'tcp',
+        addr = '{{syslog_peer}}'
+      } EMITTER { timeout_ms = '1000' };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
@@ -454,8 +454,8 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main CONFIG {
-        'endpoint' = 'ws://{{websocket_peer}}/stalled',
-        'connect_timeout_ms' = '1000'
+        endpoint = 'ws://{{websocket_peer}}/stalled',
+        connect_timeout_ms = '1000'
       };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_in
         FROM ws_main MODE NO ACK
@@ -489,8 +489,8 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE HTTP CLIENT poll_source CONFIG {
-        'endpoint' = 'http://{{http_peer}}/notifications',
-        'timeout_ms' = 1000
+        endpoint = 'http://{{http_peer}}/notifications',
+        timeout_ms = 1000
       };
       CREATE HTTP REQUEST INGESTOR poll_reader
         FROM poll_source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -524,8 +524,8 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'http://{{prometheus_peer}}',
-        'timeout_ms' = 1000
+        addr = 'http://{{prometheus_peer}}',
+        timeout_ms = 1000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'vector(1)' EVERY 1s
@@ -566,8 +566,8 @@ Feature: Stalled peers
         TO errors INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@{{sentry_peer}}/private-project-route/1',
-        'timeout_ms' = 1000
+        dsn = 'http://public@{{sentry_peer}}/private-project-route/1',
+        timeout_ms = 1000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING error_event_codec
@@ -614,9 +614,9 @@ Feature: Stalled peers
         TO events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = 'http://{{otel_peer}}',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 1000
+        endpoint = 'http://{{otel_peer}}',
+        protocol = '<protocol>',
+        timeout_ms = 1000
       };
       CREATE OTEL <signal> EMITTER stalled_export FROM events
         TO otel_main <signal_options>
@@ -666,8 +666,8 @@ Feature: Stalled peers
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG {
-        'addr' = 'http://{{clickhouse_peer}}',
-        'timeout_ms' = 1000
+        addr = 'http://{{clickhouse_peer}}',
+        timeout_ms = 1000
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_main TABLE 'stalled_{{test_id}}'
@@ -704,8 +704,8 @@ Feature: Stalled peers
       CREATE SCHEMA notification (user_id I64);
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'postgres://nervix@{{postgres_peer}}/nervix?sslmode=disable',
-        'pool_acquire_timeout_ms' = '1000'
+        addr = 'postgres://nervix@{{postgres_peer}}/nervix?sslmode=disable',
+        pool_acquire_timeout_ms = '1000'
       };
       CREATE POSTGRES TABLE EMITTER outgoing FROM notifications TO db TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -747,11 +747,11 @@ Feature: Stalled peers
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_peer}}',
-        'region' = 'us-east-1',
-        'timeout_ms' = 1000,
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_peer}}',
+        region = 'us-east-1',
+        timeout_ms = 1000,
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER sqs_out FROM notifications
         TO sqs_main QUEUE 'stalled_{{test_id}}'
@@ -802,11 +802,11 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_peer}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret',
-        'timeout_ms' = 1000
+        endpoint = '{{sqs_peer}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret',
+        timeout_ms = 1000
       };
       CREATE SQS QUEUE INGESTOR sqs_in
         FROM sqs_main QUEUE 'stalled_in_{{test_id}}'
@@ -859,9 +859,9 @@ Feature: Stalled peers
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = 'tcp://{{zeromq_peer}}',
-        'connect_timeout_ms' = '1000',
-        'max_message_size' = '16777216'
+        addr = 'tcp://{{zeromq_peer}}',
+        connect_timeout_ms = '1000',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
@@ -905,9 +905,9 @@ Feature: Stalled peers
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_peer}}',
-        'timeout_ms' = '1000',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_peer}}',
+        timeout_ms = '1000',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
@@ -972,8 +972,8 @@ Feature: Stalled peers
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576,
-        'timeout_ms' = '1000'
+        addr = '{{nats_controlled_addr}}', max_message_size = 1048576,
+        timeout_ms = '1000'
       };
       CREATE NATS SUBJECT EMITTER nats_out FROM notifications
         TO nats_main SUBJECT 'stalled_{{test_id}}'

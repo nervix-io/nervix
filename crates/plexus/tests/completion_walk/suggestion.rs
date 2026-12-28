@@ -12,7 +12,9 @@
 //! silently truncating the walk.
 
 use ahash_compile_time::HashMap;
-use nervix_models::{ConnectorKind, EmitterEntityKind, defined_names};
+use nervix_models::{
+    ClientConfigKeyWrittenForm, ClientDeclaration, ConnectorKind, EmitterEntityKind, defined_names,
+};
 use nervix_plexus::{Token, lex};
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
@@ -54,8 +56,13 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // Deliberately constant: a conflict target has to name a column the VALUES record already
     // maps, so a fresh name per occurrence would never match.
     ("column_name", "'nx_column'"),
+    ("adls_config_key", "'adls.nx_key'"),
+    ("client_config_key", "'client.nx_key'"),
     ("config_key", "'nx.key'"),
     ("config_value", "'nx_value'"),
+    ("gcs_config_key", "'gcs.nx_key'"),
+    ("header_config_key", "'header.nx_key'"),
+    ("s3_config_key", "'s3.nx_key'"),
     ("duration_literal", "100ms"),
     // The unit after a number in an expression makes the number a DURATION literal part.
     ("duration_unit", "s"),
@@ -193,11 +200,19 @@ impl SuggestionClass {
     }
 }
 
-/// Whether `label` is a lower-case declared option-block key (protobuf `CONFIG`, emitter
-/// `PROPERTIES`, or closed `VALUES`). Such names are literal keywords rather than placeholders to
-/// synthesize.
+/// Whether `label` is a lower-case declared option-block key (client configuration, protobuf
+/// `CONFIG`, emitter `PROPERTIES`, or closed `VALUES`). Such names are literal keywords rather
+/// than placeholders to synthesize.
 fn is_declared_option_name(label: &str) -> bool {
     nervix_models::ProtobufConfigKey::from_exact_name(label).is_some()
+        || ConnectorKind::iter().any(|connector| {
+            ClientDeclaration::of(connector).is_some_and(|declaration| {
+                declaration
+                    .config
+                    .key(label)
+                    .is_some_and(|key| key.written_form() == ClientConfigKeyWrittenForm::Keyword)
+            })
+        })
         || EmitterEntityKind::all().any(|entity| {
             defined_names(entity.connector())
                 .property(entity, label)

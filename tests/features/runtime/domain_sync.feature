@@ -173,7 +173,7 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
         MAX TIME 10m PARAMETRIZED BY tenants
         TO ordered_payments INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE HTTP CLIENT receipt_api CONFIG {
-        'endpoint' = '{{http_receiver.receipts}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.receipts}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER receipts_out FROM unique_payments
         TO receipt_api METHOD 'POST' PATH '/receipts'

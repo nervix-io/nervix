@@ -336,7 +336,10 @@ Multi-word creation heads are offered as one item, such as `PACED DOMAIN`, `WIRE
 after its name, suggestions follow that kind's body.
 
 Connector completion follows the selected entity's declaration: delivery modes, options,
-envelope clauses, property keys and client configuration keys stay specific to that entity.
+envelope clauses, property keys and client configuration keys stay specific to that entity. Inside
+a client's `CONFIG`, `INGESTOR`, `EMITTER`, or `QUERY` block, completion offers that block's
+remaining unquoted lower-case Nervix setting names and declared quoted driver properties, omitting
+keys already written in the block.
 Expression positions offer ordinary functions, ingestor expressions also offer the header reads
 their entity supports, and emitter `INVOKE` offers header writes only for an entity that supports
 them. This includes ingestor `FILTER WHERE`, emitter input `WHERE`, and constructions inside

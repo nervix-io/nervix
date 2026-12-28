@@ -9,7 +9,7 @@ Feature: MongoDB collection declarations
       CREATE SCHEMA event (value I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:27017/events'
+        addr = 'mongodb://127.0.0.1:27017/events'
       };
       """
     And a NUL character placeholder "nul" is prepared
@@ -34,7 +34,7 @@ Feature: MongoDB collection declarations
       CREATE SCHEMA event (value I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:27017/events'
+        addr = 'mongodb://127.0.0.1:27017/events'
       };
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION 'events' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -70,7 +70,7 @@ Feature: MongoDB collection declarations
       CREATE SCHEMA event (value I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:27017/events'
+        addr = 'mongodb://127.0.0.1:27017/events'
       };
       """
     When these Plexus commands are executed on the leader node
@@ -100,7 +100,7 @@ Feature: MongoDB collection declarations
     When these Plexus commands fail with "<diagnostic>"
       """
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:27017/events?<option>'
+        addr = 'mongodb://127.0.0.1:27017/events?<option>'
       };
       """
 
@@ -119,7 +119,7 @@ Feature: MongoDB collection declarations
       CREATE SCHEMA event (value I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:27017/events'
+        addr = 'mongodb://127.0.0.1:27017/events'
       };
       """
     When these Plexus commands fail with "<diagnostic>"

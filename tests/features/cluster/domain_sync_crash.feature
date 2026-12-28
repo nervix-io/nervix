@@ -228,7 +228,7 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT order_api CONFIG {
-        'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.orders}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders
         ATTACHED

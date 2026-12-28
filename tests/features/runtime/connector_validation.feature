@@ -7,7 +7,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( event_ts DATETIME, body STRING );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE OTEL CLIENT destination CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
+      CREATE OTEL CLIENT destination CONFIG { endpoint = 'http://127.0.0.1:4317', protocol = 'grpc', timeout_ms = 5000 };
       """
     When these Plexus statements fail with "RESOURCE"
       """
@@ -30,7 +30,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( event_ts DATETIME, body STRING, severity I32 );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE OTEL CLIENT destination CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
+      CREATE OTEL CLIENT destination CONFIG { endpoint = 'http://127.0.0.1:4317', protocol = 'grpc', timeout_ms = 5000 };
       """
     When these Plexus statements are executed on the leader node
       """
@@ -103,7 +103,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE <connector> CLIENT destination <pool> CONFIG { 'addr' = '<address>' <config> };
+      CREATE <connector> CLIENT destination <pool> CONFIG { addr = '<address>' <config> };
       """
     When these Plexus statements fail with "duplicate VALUES key 'seq'"
       """
@@ -116,15 +116,15 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
 
     Examples:
-      | nodes | connector  | entity     | pool                  | address                                     | config                  | lost_in_flight           |
-      | 1     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' | ON LOST IN FLIGHT RESEND |
-      | 3     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' | ON LOST IN FLIGHT RESEND |
-      | 1     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |                          |
-      | 3     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |                          |
-      | 1     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |                          |
-      | 3     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |                          |
-      | 1     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |                          |
-      | 3     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |                          |
+      | nodes | connector  | entity     | pool                  | address                                     | config                | lost_in_flight           |
+      | 1     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , timeout_ms = '5000' | ON LOST IN FLIGHT RESEND |
+      | 3     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , timeout_ms = '5000' | ON LOST IN FLIGHT RESEND |
+      | 1     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                       |                          |
+      | 3     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                       |                          |
+      | 1     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                       |                          |
+      | 3     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                       |                          |
+      | 1     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , database = 'events' |                          |
+      | 3     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , database = 'events' |                          |
 
   Scenario Outline: OTEL mapped values require the declared exact type on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -133,7 +133,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( event_ts DATETIME, body STRING );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE OTEL CLIENT destination CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
+      CREATE OTEL CLIENT destination CONFIG { endpoint = 'http://127.0.0.1:4317', protocol = 'grpc', timeout_ms = 5000 };
       """
     When these Plexus statements fail with "VALUES key 'severity_number' requires I32, found Int64"
       """
@@ -280,7 +280,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE HTTP CLIENT api CONFIG { 'endpoint' = 'http://127.0.0.1:8080', 'timeout_ms' = 5000 };
+      CREATE HTTP CLIENT api CONFIG { endpoint = 'http://127.0.0.1:8080', timeout_ms = 5000 };
       CREATE HTTP REQUEST EMITTER accepted_request FROM events TO api
         METHOD 'GET' PATH '/' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;

@@ -7815,8 +7815,8 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE MQTT CLIENT logic_mqtt
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-logic-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-logic-{{test_id}}'
         };
 "#
             }
@@ -7824,7 +7824,7 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE NATS CLIENT logic_nats
         CONFIG {
-          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_addr}}', max_message_size = 1048576
         };
 "#
             }
@@ -7841,11 +7841,11 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE ZEROMQ CLIENT logic_zeromq
         CONFIG {
-          'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_ingest_addr}}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
 "#
             }
@@ -27890,57 +27890,57 @@ impl UnacknowledgedSourceFixture {
             Self::Mqtt => {
                 r#"
       CREATE MQTT CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-unacknowledged-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-unacknowledged-{{test_id}}'
       };"#
             }
             Self::Nats => {
                 r#"
       CREATE NATS CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+        addr = '{{nats_addr}}', max_message_size = 1048576
       };"#
             }
             Self::Pulsar => {
                 r#"
       CREATE PULSAR CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
       };"#
             }
             Self::RabbitMq => {
                 r#"
       CREATE RABBITMQ CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };"#
+        addr = '{{rabbitmq_addr}}'
+      } INGESTOR { max_message_size = 1048576 };"#
             }
             Self::RedisPubSub => {
                 r#"
       CREATE REDIS CLIENT unacknowledged_client POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{redis_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };"#
             }
             Self::Syslog => {
                 r#"
       CREATE SYSLOG CLIENT unacknowledged_client CONFIG {
-        'protocol' = 'udp',
-        'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp',
+        addr = '{{syslog_ingest_addr}}'
       };"#
             }
             Self::WebsocketClient => {
                 r#"
       CREATE WEBSOCKETS CLIENT unacknowledged_client CONFIG {
-        'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+        endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
       };"#
             }
             Self::ZeroMq => {
                 r#"
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };"#
             }
         }

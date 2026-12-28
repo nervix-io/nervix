@@ -7,8 +7,8 @@ Feature: ClickHouse declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE CLICKHOUSE CLIENT checked CONFIG {
-        'addr' = 'http://127.0.0.1:8123', 'timeout_ms' = '5000',
-        'password' = 'secret-client-password'
+        addr = 'http://127.0.0.1:8123', timeout_ms = '5000',
+        password = 'secret-client-password'
       };
       """
     When these Plexus commands are executed
@@ -59,8 +59,8 @@ Feature: ClickHouse declarations
     When these Plexus commands are executed
       """
       CREATE CLICKHOUSE CLIENT checked CONFIG {
-        'addr' = 'http://127.0.0.1:8123', 'timeout_ms' = '5000',
-        'tcp_keepalive_ms' = '<keepalive>', 'pool_idle_timeout_ms' = '250'
+        addr = 'http://127.0.0.1:8123', timeout_ms = '5000',
+        tcp_keepalive_ms = '<keepalive>', pool_idle_timeout_ms = '250'
       };
       DESCRIBE CLIENT checked;
       """
@@ -90,24 +90,24 @@ Feature: ClickHouse declarations
     When these Plexus commands fail with "<diagnostic>"
       """
       CREATE CLICKHOUSE CLIENT checked CONFIG {
-        'addr' = 'http://127.0.0.1:8123', 'timeout_ms' = '5000', <entry>
+        addr = 'http://127.0.0.1:8123', timeout_ms = '5000', <entry>
       };
       """
 
     Examples:
-      | cluster_size | entry                           | diagnostic                                       |
-      | 1            | 'pool_idle_timeout_ms' = '0'    | invalid client config key 'pool_idle_timeout_ms' |
-      | 3            | 'pool_idle_timeout_ms' = '0'    | invalid client config key 'pool_idle_timeout_ms' |
-      | 1            | 'tcp_keepalive_ms' = 'invalid'  | invalid client config key 'tcp_keepalive_ms'     |
-      | 3            | 'tcp_keepalive_ms' = 'invalid'  | invalid client config key 'tcp_keepalive_ms'     |
-      | 1            | 'tcp_keepalive_ms' = '1'        | invalid client config key 'tcp_keepalive_ms'     |
-      | 3            | 'tcp_keepalive_ms' = '1'        | invalid client config key 'tcp_keepalive_ms'     |
-      | 1            | 'tcp_keepalive_ms' = '1001'     | invalid client config key 'tcp_keepalive_ms'     |
-      | 3            | 'tcp_keepalive_ms' = '1001'     | invalid client config key 'tcp_keepalive_ms'     |
-      | 1            | 'tcp_keepalive_ms' = '32768000' | invalid client config key 'tcp_keepalive_ms'     |
-      | 3            | 'tcp_keepalive_ms' = '32768000' | invalid client config key 'tcp_keepalive_ms'     |
-      | 1            | 'pool_idle_timout_ms' = '250'   | unknown client config key 'pool_idle_timout_ms'  |
-      | 3            | 'pool_idle_timout_ms' = '250'   | unknown client config key 'pool_idle_timout_ms'  |
+      | cluster_size | entry                         | diagnostic                                       |
+      | 1            | pool_idle_timeout_ms = '0'    | invalid client config key 'pool_idle_timeout_ms' |
+      | 3            | pool_idle_timeout_ms = '0'    | invalid client config key 'pool_idle_timeout_ms' |
+      | 1            | tcp_keepalive_ms = 'invalid'  | invalid client config key 'tcp_keepalive_ms'     |
+      | 3            | tcp_keepalive_ms = 'invalid'  | invalid client config key 'tcp_keepalive_ms'     |
+      | 1            | tcp_keepalive_ms = '1'        | invalid client config key 'tcp_keepalive_ms'     |
+      | 3            | tcp_keepalive_ms = '1'        | invalid client config key 'tcp_keepalive_ms'     |
+      | 1            | tcp_keepalive_ms = '1001'     | invalid client config key 'tcp_keepalive_ms'     |
+      | 3            | tcp_keepalive_ms = '1001'     | invalid client config key 'tcp_keepalive_ms'     |
+      | 1            | tcp_keepalive_ms = '32768000' | invalid client config key 'tcp_keepalive_ms'     |
+      | 3            | tcp_keepalive_ms = '32768000' | invalid client config key 'tcp_keepalive_ms'     |
+      | 1            | 'pool_idle_timout_ms' = '250' | unknown client config key 'pool_idle_timout_ms'  |
+      | 3            | 'pool_idle_timout_ms' = '250' | unknown client config key 'pool_idle_timout_ms'  |
 
   Scenario Outline: ClickHouse table declaration keeps a valid one- or two-part locator
     Given a 1 node nervix cluster is started
@@ -117,8 +117,8 @@ Feature: ClickHouse declarations
       CREATE SCHEMA event (id I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
-        'addr' = 'http://127.0.0.1:8123',
-        'timeout_ms' = '5000'
+        addr = 'http://127.0.0.1:8123',
+        timeout_ms = '5000'
       };
       """
     When these Plexus commands are executed
@@ -148,15 +148,15 @@ Feature: ClickHouse declarations
       """
 
     Examples:
-      | cluster_size | config                                                                                                    | diagnostic                                      |
-      | 1            | 'addr' = 'http://127.0.0.1:8123'                                                                          | missing required client config key 'timeout_ms' |
-      | 3            | 'addr' = 'http://127.0.0.1:8123'                                                                          | missing required client config key 'timeout_ms' |
-      | 1            | 'addr' = 'http://127.0.0.1:8123', 'timeout_ms' = '0'                                                      | invalid client config key 'timeout_ms'          |
-      | 3            | 'addr' = 'http://127.0.0.1:8123', 'timeout_ms' = '0'                                                      | invalid client config key 'timeout_ms'          |
-      | 1            | 'addr' = 'https://127.0.0.1:8124', 'timeout_ms' = '5000'                                                  | client config key 'addr' requires 'tls_ca_file' |
-      | 3            | 'addr' = 'https://127.0.0.1:8124', 'timeout_ms' = '5000'                                                  | client config key 'addr' requires 'tls_ca_file' |
-      | 1            | 'addr' = 'http://127.0.0.1:8123', 'timeout_ms' = '5000', 'tls_ca_file' = '/tmp/missing-clickhouse-ca.pem' | invalid client config key 'tls_ca_file'         |
-      | 3            | 'addr' = 'http://127.0.0.1:8123', 'timeout_ms' = '5000', 'tls_ca_file' = '/tmp/missing-clickhouse-ca.pem' | invalid client config key 'tls_ca_file'         |
+      | cluster_size | config                                                                                              | diagnostic                                      |
+      | 1            | addr = 'http://127.0.0.1:8123'                                                                      | missing required client config key 'timeout_ms' |
+      | 3            | addr = 'http://127.0.0.1:8123'                                                                      | missing required client config key 'timeout_ms' |
+      | 1            | addr = 'http://127.0.0.1:8123', timeout_ms = '0'                                                    | invalid client config key 'timeout_ms'          |
+      | 3            | addr = 'http://127.0.0.1:8123', timeout_ms = '0'                                                    | invalid client config key 'timeout_ms'          |
+      | 1            | addr = 'https://127.0.0.1:8124', timeout_ms = '5000'                                                | client config key 'addr' requires 'tls_ca_file' |
+      | 3            | addr = 'https://127.0.0.1:8124', timeout_ms = '5000'                                                | client config key 'addr' requires 'tls_ca_file' |
+      | 1            | addr = 'http://127.0.0.1:8123', timeout_ms = '5000', tls_ca_file = '/tmp/missing-clickhouse-ca.pem' | invalid client config key 'tls_ca_file'         |
+      | 3            | addr = 'http://127.0.0.1:8123', timeout_ms = '5000', tls_ca_file = '/tmp/missing-clickhouse-ca.pem' | invalid client config key 'tls_ca_file'         |
 
   Scenario Outline: ClickHouse table locators refuse a three-part path
     Given a <cluster_size> node nervix cluster is started
@@ -166,8 +166,8 @@ Feature: ClickHouse declarations
       CREATE SCHEMA event (id I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
-        'addr' = 'http://127.0.0.1:8123',
-        'timeout_ms' = '5000'
+        addr = 'http://127.0.0.1:8123',
+        timeout_ms = '5000'
       };
       """
     When these Plexus statements fail
@@ -193,8 +193,8 @@ Feature: ClickHouse declarations
       CREATE SCHEMA event (id I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
-        'addr' = 'http://127.0.0.1:8123',
-        'timeout_ms' = '5000'
+        addr = 'http://127.0.0.1:8123',
+        timeout_ms = '5000'
       };
       """
     When these Plexus statements fail

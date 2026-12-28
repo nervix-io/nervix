@@ -21,7 +21,7 @@ Feature: Exact decimal numbers in JSON
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
         TO payments INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination CONFIG {
-        'endpoint' = '{{http_receiver.decimal_prices}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.decimal_prices}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER payment_emitter FROM payments
         TO destination METHOD 'POST' PATH '/prices'

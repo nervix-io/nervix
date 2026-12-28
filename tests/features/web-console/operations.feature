@@ -31,7 +31,7 @@ Feature: The web console ends a waiting operation
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
-        'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.held}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

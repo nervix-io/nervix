@@ -27,7 +27,7 @@ Feature: Redis command pool minimum
         TO metrics INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN <minimum> MAX 4 CONFIG {
-        'addr' = '{{redis_counted}}'
+        addr = '{{redis_counted}}'
       };
       CREATE REDIS PUBSUB EMITTER redis_out FROM metrics
         TO redis_main CHANNEL 'pool_minimum_{{test_id}}'
