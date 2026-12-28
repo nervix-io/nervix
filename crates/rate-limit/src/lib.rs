@@ -22,8 +22,11 @@
 mod cell;
 mod clock;
 mod generation;
+#[cfg(kani)]
+mod kani_proofs;
 mod keyed;
 mod quota;
+mod split;
 
 use std::{fmt, num::NonZeroU32, time::Duration};
 
@@ -39,6 +42,9 @@ use keyed::{KeyLease, KeyedStore};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::time::Instant;
 pub use quota::{KeyedOptions, Quota, QuotaError};
+pub use split::{
+    ReadMessageVerdict, ReturnedSuffix, SkippedMessage, SplitRead, split_read, split_read_into,
+};
 use thiserror::Error;
 
 /// A caller's already-fingerprinted key; the engine never inspects or renders its original values.

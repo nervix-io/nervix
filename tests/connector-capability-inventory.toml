@@ -448,6 +448,14 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "KAFKA TOPIC INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Kafka ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every record once in order" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Kafka ingestor honors a measured bytes PAUSE clause across delivery and offset modes without losing or throttling records" },
+]
+
+[[capability]]
 capability = "metadata.offset"
 entity = "KAFKA TOPIC INGESTOR"
 scenarios = [
