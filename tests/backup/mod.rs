@@ -158,6 +158,22 @@ fn cli_command(
     node: &str,
     arguments: Vec<String>,
 ) -> tokio::process::Command {
+    cli_command_as(
+        world,
+        node,
+        arguments,
+        TEST_AUTH_USERNAME,
+        TEST_AUTH_PASSWORD,
+    )
+}
+
+fn cli_command_as(
+    world: &mut ScenarioWorld,
+    node: &str,
+    arguments: Vec<String>,
+    user: &str,
+    password: &str,
+) -> tokio::process::Command {
     let node = expand_placeholders(world, node);
     let grpc_uri = world
         .cluster()
@@ -170,9 +186,9 @@ fn cli_command(
         "--domain",
         &world.domain,
         "--username",
-        TEST_AUTH_USERNAME,
+        user,
         "--password",
-        TEST_AUTH_PASSWORD,
+        password,
     ]);
     command.args(arguments);
     command.kill_on_drop(true);
@@ -181,7 +197,24 @@ fn cli_command(
 
 /// Runs the CLI with `arguments` after the connection arguments for `node`.
 async fn run_cli(world: &mut ScenarioWorld, node: &str, arguments: Vec<String>) {
-    let mut command = cli_command(world, node, arguments);
+    run_cli_as(
+        world,
+        node,
+        arguments,
+        TEST_AUTH_USERNAME,
+        TEST_AUTH_PASSWORD,
+    )
+    .await;
+}
+
+async fn run_cli_as(
+    world: &mut ScenarioWorld,
+    node: &str,
+    arguments: Vec<String>,
+    user: &str,
+    password: &str,
+) {
+    let mut command = cli_command_as(world, node, arguments, user, password);
     let output = nervix_primitives::time::timeout(CLI_BACKUP_TIMEOUT, command.output())
         .await
         .expect("the CLI finishes within its budget")

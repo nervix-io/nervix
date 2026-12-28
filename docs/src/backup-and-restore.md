@@ -3,9 +3,11 @@
 *Plexus, the Nervix graph definition language.*
 
 A backup writes a whole cluster, or one domain, into one archive file on the
-machine of the client that ran it. The archive holds each domain's committed models as Plexus, each
-domain's lifecycle and clock, its resource catalog with the original bytes of every resource
-version, and, for a cluster backup, every user. The archive is a public format: a tar stream whose
+machine of the client that ran it. The archive holds each domain's committed models as canonical
+Plexus, each domain's lifecycle and clock, its resource catalog with the original bytes of every
+resource version, and, for a cluster backup, every user. Because client Nervix settings are now
+written without quotes, create a fresh backup archive rather than restoring an archive produced
+before that syntax change. The archive is a public format: a tar stream whose
 sections standard tools can list and extract, and whose records every reader validates before
 using them.
 
@@ -391,6 +393,10 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
   existing user and its password. `REPLACE` gives the existing user the archived credential.
   Every other archived user is created with its archived credential, so its original password
   authenticates.
+  Replacing a password ends the affected account's earlier sessions on each server as it applies
+  the import, even when the password is the same. The destination account keeps its work. If the
+  restoring account is replaced, sign in again and recover the restore with its original execution
+  reference. `FAIL`, `SKIP` and `DRY RUN` keep sessions for the unchanged accounts.
 - `DRY RUN` receives and verifies the archive and plans the whole restore, and changes nothing.
 - `RESUME` makes each restored domain running after its complete state set is published on every
   assigned owner and replica. Its start generation and latest start point stay exactly as archived.
@@ -602,10 +608,10 @@ Published checkpoint data is outside this quota; leftover receipts remain stagin
 Lowering the allowance on restart preserves retained installations that already exceed it and
 refuses additional staging until usage fits or those attempts end.
 A quota refusal reports the limit, used bytes and requested bytes and leaves the target stopped
-with its installation gate closed. After terminal failure, maintenance reclaims the attempt. An
-uncertain applying restore is recovered by sending it again under its execution reference, as the
-Rust client's `restore_with_reference` does; `nervix-cli restore` starts every restore under a
-fresh reference. A terminal failed restore requires a fresh target domain for another restore.
+with its installation gate closed. After terminal failure, maintenance reclaims the attempt. To
+recover a restore whose outcome is uncertain, send it again under its execution reference with
+the Rust client's `restore_with_reference` or `nervix-cli restore --execution-reference`.
+A terminal failed restore requires a fresh target domain for another restore.
 
 Maintenance runs no sweep on a timer. A node sweeps once at startup, when a domain's committed
 restore installation changes or a restore that installs state stops applying, and when it stages or
@@ -792,10 +798,15 @@ nervix-cli restore cluster --input cluster.nvxb --on-existing-user replace --for
 | `--resume` | Makes the complete restored domain running at its archived generation and clock mapping. |
 | `--without-state` | Installs configuration without runtime checkpoints. |
 | `--without-source-offsets` | Installs WASM, branch and materialized state, and leaves Kafka ingestor positions unset. |
+| `--execution-reference REFERENCE` | Recovers a restore the CLI previously reported as uncertain. Use the same archive and restore options. |
 | `--format text` or `--format json` | How the report is printed. Text is the default. |
 
 While the archive streams, the command shows how much of it was sent on standard error, when
-standard error is a terminal. It exits with a nonzero status whenever the restore did not complete.
+standard error is a terminal. Exit status 0 confirms completion. If Nervix may have applied the
+restore and the result did not arrive, the CLI exits with status 3 and prints its execution
+reference. If the restore replaced the signed-in account's password, sign in with the installed
+password and run the restore again with that reference, archive and options. The server recovers
+the existing result.
 With `--format json` the report is one JSON document:
 
 ```json
@@ -838,9 +849,10 @@ warnings after the steps.
 
 A failure prints `{"error": {"code": "...", "message": "..."}}` instead. The codes are
 `INVALID_ARGUMENTS`, `CONNECTION_FAILED`, `RESTORE_FAILED` for a failure between client and server,
-`RESTORE_REFUSED` for a restore refused before it changed anything, and `RESTORE_INCOMPLETE` for a
-restore that failed at a step. A `RESTORE_INCOMPLETE` error carries the restore's report as
-`report`, in the shape above.
+`RESTORE_REFUSED` for a restore refused before it changed anything, `RESTORE_INCOMPLETE` for a
+restore that failed at a step, and `RESTORE_OUTCOME_UNKNOWN` when the outcome could not be learned.
+A `RESTORE_INCOMPLETE` error carries the restore's report as `report`, in the shape above.
+A `RESTORE_OUTCOME_UNKNOWN` error carries the original `execution_reference` inside `error`.
 
 ## From The Web Console
 

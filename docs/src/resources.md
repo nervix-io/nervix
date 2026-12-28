@@ -249,8 +249,8 @@ CREATE IF NOT EXISTS REDIS CLIENT redis_tls
   POOL SIZE MIN 1 MAX 4
   MOUNT dev_tls VERSION 1
   CONFIG {
-    'addr' = 'rediss://127.0.0.1:6380/',
-    'tls_ca_file' = '{{ dev_tls }}/ca.pem'
+    addr = 'rediss://127.0.0.1:6380/',
+    tls_ca_file = '{{ dev_tls }}/ca.pem'
   };
 ```
 

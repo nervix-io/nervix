@@ -7,14 +7,14 @@ Feature: Iceberg declarations
       CREATE SCHEMA event (id I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
-        'endpoint' = 'http://127.0.0.1:9000',
-        'region' = 'us-east-1',
-        'access_key_id' = 'fixture',
-        'secret_access_key' = 'fixture'
+        endpoint = 'http://127.0.0.1:9000',
+        region = 'us-east-1',
+        access_key_id = 'fixture',
+        secret_access_key = 'fixture'
       };
       CREATE ICEBERG_REST CLIENT catalog CONFIG {
-        'uri' = 'http://127.0.0.1:8181',
-        'warehouse' = 's3://warehouse'
+        uri = 'http://127.0.0.1:8181',
+        warehouse = 's3://warehouse'
       };
       """
     When these Plexus commands fail with "LOCATION"
@@ -41,7 +41,7 @@ Feature: Iceberg declarations
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE <connector> CLIENT storage CONFIG { <storage> };
       CREATE ICEBERG_REST CLIENT catalog CONFIG {
-        'uri' = 'http://127.0.0.1:8181',
+        uri = 'http://127.0.0.1:8181',
         <catalog>
       };
       """
@@ -58,15 +58,15 @@ Feature: Iceberg declarations
       """
 
     Examples:
-      | cluster_size | connector  | storage                                                      | catalog                                 | property            | storage_key         | location                                              |
-      | 1            | S3         | 'region' = 'us-east-1', 'endpoint' = 'http://127.0.0.1:9000' | 's3.endpoint' = 'http://127.0.0.1:9001' | s3.endpoint         | endpoint            | s3://warehouse/events                                 |
-      | 3            | S3         | 'region' = 'us-east-1', 'endpoint' = 'http://127.0.0.1:9000' | 's3.endpoint' = 'http://127.0.0.1:9001' | s3.endpoint         | endpoint            | s3://warehouse/events                                 |
-      | 1            | S3         | 'region' = 'us-east-1', 's3.driver_extension' = 'storage'    | 's3.driver_extension' = 'catalog'       | s3.driver_extension | s3.driver_extension | s3://warehouse/events                                 |
-      | 3            | S3         | 'region' = 'us-east-1', 's3.driver_extension' = 'storage'    | 's3.driver_extension' = 'catalog'       | s3.driver_extension | s3.driver_extension | s3://warehouse/events                                 |
-      | 1            | GCS        | 'no_auth' = true                                             | 'gcs.no-auth' = 'false'                 | gcs.no-auth         | no_auth             | gs://warehouse/events                                 |
-      | 3            | GCS        | 'no_auth' = true                                             | 'gcs.no-auth' = 'false'                 | gcs.no-auth         | no_auth             | gs://warehouse/events                                 |
-      | 1            | AZURE_BLOB | 'account_name' = 'fixture', 'account_key' = 'ZmFrZQ=='       | 'adls.account-name' = 'other'           | adls.account-name   | account_name        | abfss://container@fixture.dfs.core.windows.net/events |
-      | 3            | AZURE_BLOB | 'account_name' = 'fixture', 'account_key' = 'ZmFrZQ=='       | 'adls.account-name' = 'other'           | adls.account-name   | account_name        | abfss://container@fixture.dfs.core.windows.net/events |
+      | cluster_size | connector  | storage                                                  | catalog                                 | property            | storage_key         | location                                              |
+      | 1            | S3         | region = 'us-east-1', endpoint = 'http://127.0.0.1:9000' | 's3.endpoint' = 'http://127.0.0.1:9001' | s3.endpoint         | endpoint            | s3://warehouse/events                                 |
+      | 3            | S3         | region = 'us-east-1', endpoint = 'http://127.0.0.1:9000' | 's3.endpoint' = 'http://127.0.0.1:9001' | s3.endpoint         | endpoint            | s3://warehouse/events                                 |
+      | 1            | S3         | region = 'us-east-1', 's3.driver_extension' = 'storage'  | 's3.driver_extension' = 'catalog'       | s3.driver_extension | s3.driver_extension | s3://warehouse/events                                 |
+      | 3            | S3         | region = 'us-east-1', 's3.driver_extension' = 'storage'  | 's3.driver_extension' = 'catalog'       | s3.driver_extension | s3.driver_extension | s3://warehouse/events                                 |
+      | 1            | GCS        | no_auth = true                                           | 'gcs.no-auth' = 'false'                 | gcs.no-auth         | no_auth             | gs://warehouse/events                                 |
+      | 3            | GCS        | no_auth = true                                           | 'gcs.no-auth' = 'false'                 | gcs.no-auth         | no_auth             | gs://warehouse/events                                 |
+      | 1            | AZURE_BLOB | account_name = 'fixture', account_key = 'ZmFrZQ=='       | 'adls.account-name' = 'other'           | adls.account-name   | account_name        | abfss://container@fixture.dfs.core.windows.net/events |
+      | 3            | AZURE_BLOB | account_name = 'fixture', account_key = 'ZmFrZQ=='       | 'adls.account-name' = 'other'           | adls.account-name   | account_name        | abfss://container@fixture.dfs.core.windows.net/events |
 
   Scenario Outline: An Iceberg emitter preserves its explicit catalog namespace independently of the Nervix domain
     Given a <cluster_size> node nervix cluster is started
@@ -76,14 +76,14 @@ Feature: Iceberg declarations
       CREATE SCHEMA event (id I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
-        'endpoint' = 'http://127.0.0.1:9000',
-        'region' = 'us-east-1',
-        'access_key_id' = 'fixture',
-        'secret_access_key' = 'fixture'
+        endpoint = 'http://127.0.0.1:9000',
+        region = 'us-east-1',
+        access_key_id = 'fixture',
+        secret_access_key = 'fixture'
       };
       CREATE ICEBERG_REST CLIENT catalog CONFIG {
-        'uri' = 'http://127.0.0.1:8181',
-        'warehouse' = 's3://warehouse'
+        uri = 'http://127.0.0.1:8181',
+        warehouse = 's3://warehouse'
       };
       """
     When these Plexus commands are executed
@@ -113,14 +113,14 @@ Feature: Iceberg declarations
       CREATE SCHEMA event (id I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
-        'endpoint' = 'http://127.0.0.1:9000',
-        'region' = 'us-east-1',
-        'access_key_id' = 'fixture',
-        'secret_access_key' = 'fixture'
+        endpoint = 'http://127.0.0.1:9000',
+        region = 'us-east-1',
+        access_key_id = 'fixture',
+        secret_access_key = 'fixture'
       };
       CREATE ICEBERG_REST CLIENT catalog CONFIG {
-        'uri' = 'http://127.0.0.1:8181',
-        'warehouse' = 's3://warehouse'
+        uri = 'http://127.0.0.1:8181',
+        warehouse = 's3://warehouse'
       };
       """
     When these Plexus commands fail with "COMMIT MAX SIZE"
@@ -147,8 +147,8 @@ Feature: Iceberg declarations
     When these Plexus commands fail with "no_auth"
       """
       CREATE GCS CLIENT storage CONFIG {
-        'service_path' = 'http://127.0.0.1:4443',
-        'no_auth' = 'yes'
+        service_path = 'http://127.0.0.1:4443',
+        no_auth = 'yes'
       };
       """
 
@@ -197,15 +197,15 @@ Feature: Iceberg declarations
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main
       CONFIG {
-        <storage_endpoint>'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        <storage_endpoint>region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
       CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'<catalog_properties>
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'<catalog_properties>
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'namespace_{{test_id}}' NAMESPACE 'Analytics_{{test_id}}.Events' LOCATION 's3://nervix-iceberg/tables/namespace_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -237,11 +237,11 @@ Feature: Iceberg declarations
       """
 
     Examples:
-      | cluster_size | storage_endpoint                | catalog_properties                  |
-      | 1            | 'endpoint' = '{{rustfs_addr}}', |                                     |
-      | 3            | 'endpoint' = '{{rustfs_addr}}', |                                     |
-      | 1            |                                 | , 's3.endpoint' = '{{rustfs_addr}}' |
-      | 3            |                                 | , 's3.endpoint' = '{{rustfs_addr}}' |
+      | cluster_size | storage_endpoint              | catalog_properties                  |
+      | 1            | endpoint = '{{rustfs_addr}}', |                                     |
+      | 3            | endpoint = '{{rustfs_addr}}', |                                     |
+      | 1            |                               | , 's3.endpoint' = '{{rustfs_addr}}' |
+      | 3            |                               | , 's3.endpoint' = '{{rustfs_addr}}' |
 
 
   @iceberg_namespace_alteration
@@ -290,16 +290,16 @@ Feature: Iceberg declarations
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main
       CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
       CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'moved_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/moved_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action }
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -352,14 +352,14 @@ Feature: Iceberg declarations
       CREATE SCHEMA event (id I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
-        'endpoint' = 'http://127.0.0.1:9000',
-        'region' = 'us-east-1',
-        'access_key_id' = 'fixture',
-        'secret_access_key' = 'fixture'
+        endpoint = 'http://127.0.0.1:9000',
+        region = 'us-east-1',
+        access_key_id = 'fixture',
+        secret_access_key = 'fixture'
       };
       CREATE ICEBERG_REST CLIENT catalog CONFIG {
-        'uri' = 'http://127.0.0.1:8181',
-        'warehouse' = 's3://warehouse'
+        uri = 'http://127.0.0.1:8181',
+        warehouse = 's3://warehouse'
       };
       """
     When these Plexus commands fail
@@ -393,11 +393,11 @@ Feature: Iceberg declarations
       CREATE SCHEMA notification (user_id I64);
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE AZURE_BLOB CLIENT azure_main CONFIG {
-        'account_name' = 'fixture',
-        'account_key' = 'ZmFrZS1hY2NvdW50LWtleQ=='
+        account_name = 'fixture',
+        account_key = 'ZmFrZS1hY2NvdW50LWtleQ=='
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{http_receiver.azure_catalog}}'
+        uri = '{{http_receiver.azure_catalog}}'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications
         FROM notifications
@@ -438,25 +438,25 @@ Feature: Iceberg declarations
       """
 
     Examples:
-      | cluster_size | connector    | key                    | config                                                                         |
-      | 1            | S3           | path_style_access      | 'path_style_access' = 'yes'                                                    |
-      | 3            | S3           | path_style_access      | 'path_style_access' = 'yes'                                                    |
-      | 1            | AZURE_BLOB   | account_nmae           | 'account_name' = 'fixture', 'account_key' = 'fixture', 'account_nmae' = 'typo' |
-      | 3            | AZURE_BLOB   | account_nmae           | 'account_name' = 'fixture', 'account_key' = 'fixture', 'account_nmae' = 'typo' |
-      | 1            | ICEBERG_REST | uri                    | 'uri' = 'file:///catalog'                                                      |
-      | 3            | ICEBERG_REST | uri                    | 'uri' = 'file:///catalog'                                                      |
-      | 1            | ICEBERG_REST | tls_key_file           | 'uri' = 'http://127.0.0.1:8181', 'tls_cert_file' = 'certificate.pem'           |
-      | 3            | ICEBERG_REST | tls_key_file           | 'uri' = 'http://127.0.0.1:8181', 'tls_cert_file' = 'certificate.pem'           |
-      | 1            | S3           | endpoint_typo          | 'region' = 'us-east-1', 'endpoint_typo' = 'http://127.0.0.1:9000'              |
-      | 3            | S3           | endpoint_typo          | 'region' = 'us-east-1', 'endpoint_typo' = 'http://127.0.0.1:9000'              |
-      | 1            | GCS          | no_auth_typo           | 'no_auth' = true, 'no_auth_typo' = true                                        |
-      | 3            | GCS          | no_auth_typo           | 'no_auth' = true, 'no_auth_typo' = true                                        |
-      | 1            | ICEBERG_REST | warehouse_typo         | 'uri' = 'http://127.0.0.1:8181', 'warehouse_typo' = 'fixture'                  |
-      | 3            | ICEBERG_REST | warehouse_typo         | 'uri' = 'http://127.0.0.1:8181', 'warehouse_typo' = 'fixture'                  |
-      | 1            | S3           | s3.sse.type            | 's3.sse.type' = 'not-an-encryption-kind'                                       |
-      | 3            | S3           | s3.sse.type            | 's3.sse.type' = 'not-an-encryption-kind'                                       |
-      | 1            | AZURE_BLOB   | adls.connection-string | 'adls.connection-string' = 'opaque'                                            |
-      | 3            | AZURE_BLOB   | adls.connection-string | 'adls.connection-string' = 'opaque'                                            |
+      | cluster_size | connector    | key                    | config                                                                     |
+      | 1            | S3           | path_style_access      | path_style_access = 'yes'                                                  |
+      | 3            | S3           | path_style_access      | path_style_access = 'yes'                                                  |
+      | 1            | AZURE_BLOB   | account_nmae           | account_name = 'fixture', account_key = 'fixture', 'account_nmae' = 'typo' |
+      | 3            | AZURE_BLOB   | account_nmae           | account_name = 'fixture', account_key = 'fixture', 'account_nmae' = 'typo' |
+      | 1            | ICEBERG_REST | uri                    | uri = 'file:///catalog'                                                    |
+      | 3            | ICEBERG_REST | uri                    | uri = 'file:///catalog'                                                    |
+      | 1            | ICEBERG_REST | tls_key_file           | uri = 'http://127.0.0.1:8181', tls_cert_file = 'certificate.pem'           |
+      | 3            | ICEBERG_REST | tls_key_file           | uri = 'http://127.0.0.1:8181', tls_cert_file = 'certificate.pem'           |
+      | 1            | S3           | endpoint_typo          | region = 'us-east-1', 'endpoint_typo' = 'http://127.0.0.1:9000'            |
+      | 3            | S3           | endpoint_typo          | region = 'us-east-1', 'endpoint_typo' = 'http://127.0.0.1:9000'            |
+      | 1            | GCS          | no_auth_typo           | no_auth = true, 'no_auth_typo' = true                                      |
+      | 3            | GCS          | no_auth_typo           | no_auth = true, 'no_auth_typo' = true                                      |
+      | 1            | ICEBERG_REST | warehouse_typo         | uri = 'http://127.0.0.1:8181', 'warehouse_typo' = 'fixture'                |
+      | 3            | ICEBERG_REST | warehouse_typo         | uri = 'http://127.0.0.1:8181', 'warehouse_typo' = 'fixture'                |
+      | 1            | S3           | s3.sse.type            | 's3.sse.type' = 'not-an-encryption-kind'                                   |
+      | 3            | S3           | s3.sse.type            | 's3.sse.type' = 'not-an-encryption-kind'                                   |
+      | 1            | AZURE_BLOB   | adls.connection-string | 'adls.connection-string' = 'opaque'                                        |
+      | 3            | AZURE_BLOB   | adls.connection-string | 'adls.connection-string' = 'opaque'                                        |
 
   Scenario Outline: An Iceberg client accepts its declared driver property namespace
     Given a <cluster_size> node nervix cluster is started
@@ -475,12 +475,12 @@ Feature: Iceberg declarations
       """
 
     Examples:
-      | cluster_size | connector    | property              | config                          |
-      | 1            | S3           | s3.driver_extension   | 'region' = 'us-east-1'          |
-      | 3            | S3           | s3.driver_extension   | 'region' = 'us-east-1'          |
-      | 1            | GCS          | gcs.driver_extension  | 'no_auth' = true                |
-      | 3            | GCS          | gcs.driver_extension  | 'no_auth' = true                |
-      | 1            | AZURE_BLOB   | adls.driver_extension | 'account_name' = 'fixture'      |
-      | 3            | AZURE_BLOB   | adls.driver_extension | 'account_name' = 'fixture'      |
-      | 1            | ICEBERG_REST | header.x-fixture      | 'uri' = 'http://127.0.0.1:8181' |
-      | 3            | ICEBERG_REST | header.x-fixture      | 'uri' = 'http://127.0.0.1:8181' |
+      | cluster_size | connector    | property              | config                        |
+      | 1            | S3           | s3.driver_extension   | region = 'us-east-1'          |
+      | 3            | S3           | s3.driver_extension   | region = 'us-east-1'          |
+      | 1            | GCS          | gcs.driver_extension  | no_auth = true                |
+      | 3            | GCS          | gcs.driver_extension  | no_auth = true                |
+      | 1            | AZURE_BLOB   | adls.driver_extension | account_name = 'fixture'      |
+      | 3            | AZURE_BLOB   | adls.driver_extension | account_name = 'fixture'      |
+      | 1            | ICEBERG_REST | header.x-fixture      | uri = 'http://127.0.0.1:8181' |
+      | 3            | ICEBERG_REST | header.x-fixture      | uri = 'http://127.0.0.1:8181' |

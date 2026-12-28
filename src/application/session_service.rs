@@ -27,7 +27,7 @@ use nervix_models::{
     BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, KeyedProcessor,
     Model, ModelIndex, ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion,
     ReportedError, RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus,
-    SchemaField, SemanticReference, Setting, Statement, TransactionPosition, UserName,
+    SchemaField, SemanticReference, Statement, TransactionPosition, UserName,
 };
 use nervix_plexus::{
     Token, Word,
@@ -79,6 +79,8 @@ use super::{
 };
 use crate::{cluster, registry::RegistryError, resource::ResourceStore, runtime::Runtime};
 
+mod command_submission;
+mod opening;
 mod runtime_application;
 mod state_table_completion;
 
@@ -1370,31 +1372,6 @@ fn rebind_resource_before_for(input: &str, cursor: usize) -> Option<ResourceName
 }
 
 impl SessionServiceImpl {
-    pub(in crate::application) fn session_limits(&self) -> nervix_client_wire::SessionLimits {
-        self.inner.session_limits
-    }
-
-    /// What a console WebSocket's opening announces: the session's limits, and how this node
-    /// paces the session and the web console it serves. The cluster's command retry validity is
-    /// announced once this node has applied the committed cluster parameters.
-    pub(in crate::application) fn session_opening(&self) -> nervix_client_wire::SessionOpened {
-        let operational = &self.inner.operational;
-        let snapshot_interval = Setting::new(operational.session.snapshot_interval(), &())
-            .assured("the node's resolved snapshot interval passed its definition's validation");
-        let command_retry_validity = self.inner.consensus.cluster_parameters().map(|applied| {
-            Setting::new(applied.values.command_retry_validity(), &())
-                .assured("committed parameters passed their definitions' validation")
-        });
-        nervix_client_wire::SessionOpened {
-            limits: self.session_limits(),
-            pacing: nervix_client_wire::SessionPacing::new(
-                snapshot_interval,
-                command_retry_validity,
-                operational.web_console,
-            ),
-        }
-    }
-
     pub(in crate::application) async fn apply_current_cluster_state(
         &self,
     ) -> error_stack::Result<(), crate::runtime::RuntimeError> {
@@ -1737,33 +1714,12 @@ impl SessionServiceImpl {
         page_basis.page(&req, response_suggestions)
     }
 
-    /// Serves one command request of a session, from its text to its typed result.
-    ///
-    /// `admission` is decided immediately before the command's first effect: a request cancelled
-    /// before that point returns [`CancelledBeforeAdmission`] having changed nothing.
-    pub(in crate::application) async fn process_command(
-        &self,
-        req: CommandRequest,
-        subscriptions: &mut SessionSubscriptions,
-        admission: &RequestAdmission,
-        output: &mut super::command_result::CommandRecordOutput<'_>,
-    ) -> Result<CommandResponse, CancelledBeforeAdmission> {
-        let response =
-            Box::pin(self.process_command_with_reference(req, subscriptions, admission, output))
-                .await?;
-        #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .pause_command_response_delivery_if_armed(self.inner.consensus.local_node_id())
-            .await;
-        Ok(response)
-    }
-
     async fn process_command_with_reference(
         &self,
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
+        authenticated_at: Option<nervix_models::CredentialRevision>,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let execution_reference = &req.execution_reference;
@@ -1783,6 +1739,19 @@ impl SessionServiceImpl {
                 return Ok(CommandResponse::executed(result));
             }
         };
+
+        if client_statements.len() != 1
+            && client_statements.iter().any(|parsed| {
+                matches!(
+                    parsed.statement,
+                    ClientStatement::Server(Statement::SetUserPassword(_))
+                )
+            })
+        {
+            return Ok(CommandResponse::executed(command_error(
+                "submit ALTER USER SET PASSWORD as a separate command".to_owned(),
+            )));
+        }
 
         let observes_cluster = client_statements.iter().all(|parsed| {
             matches!(
@@ -2052,11 +2021,19 @@ impl SessionServiceImpl {
                     execution_reference.clone(),
                     subscriptions.user.clone(),
                     request,
+                    authenticated_at,
                 )
                 .await;
             let admitted = match admitted {
                 Ok(admitted) => admitted,
-                Err(result) => return Ok(CommandResponse::executed(*result)),
+                Err(result) => {
+                    request.record_password_change(
+                        &subscriptions.user,
+                        execution_reference,
+                        &result.disposition,
+                    );
+                    return Ok(CommandResponse::executed(*result));
+                }
             };
             #[cfg(feature = "testing")]
             self.inner
@@ -2098,6 +2075,13 @@ impl SessionServiceImpl {
                 )
             }
         };
+        if let Some(request) = &persistent_request {
+            request.record_password_change(
+                &subscriptions.user,
+                execution_reference,
+                &response.result.disposition,
+            );
+        }
         drop(execution_guard);
         Ok(response)
     }

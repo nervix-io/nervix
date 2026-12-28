@@ -92,6 +92,18 @@ impl ConnectionEvents for EventLoop {
     }
 }
 
+/// Fallback bound for waiting on `UNSUBACK` while draining a live MQTT subscription before
+/// suspending when the broker disabled keep-alive.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "fallback bound when keep-alive is zero so an unresponsive broker never stalls \
+                  suspension indefinitely"
+    )
+)]
+const DEFAULT_UNSUBSCRIBE_DRAIN_BUDGET: Duration = Duration::from_secs(5);
+
 /// Where an ingestor requests the acknowledgement of a publish: the client, which queues it for the
 /// event loop to write, and a fake client in the checks.
 #[cfg_attr(
@@ -107,11 +119,21 @@ pub(super) trait AcknowledgementRequests: Send + Sync + 'static {
         &self,
         acknowledgement: &ManualAck,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
+
+    /// Queues an `UNSUBSCRIBE` for `filter` so the broker stops routing new publishes to this
+    /// connection and confirms with `UNSUBACK`.
+    fn unsubscribe(&self, _filter: &str) -> impl Future<Output = Result<(), ClientError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 impl AcknowledgementRequests for AsyncClient {
     async fn request(&self, acknowledgement: &ManualAck) -> Result<(), ClientError> {
         self.manual_ack(acknowledgement.clone()).await
+    }
+
+    async fn unsubscribe(&self, filter: &str) -> Result<(), ClientError> {
+        AsyncClient::unsubscribe(self, filter).await
     }
 }
 
@@ -119,6 +141,7 @@ impl AcknowledgementRequests for AsyncClient {
 pub(super) enum IngestorPacket {
     Message(Publish),
     Oversized(Option<ManualAck>),
+    Unsubscribed,
 }
 
 impl IngestorPacket {
@@ -311,6 +334,16 @@ impl<E: ConnectionEvents> ConnectionDriver<E> {
                     self.grant = SubscriptionGrant::Held;
                     self.progress
                         .send_modify(|progress| progress.granted = true);
+                }
+                Event::Incoming(Incoming::UnsubAck(_)) => {
+                    if self
+                        .replies
+                        .send(IngestorPacket::Unsubscribed)
+                        .await
+                        .is_err()
+                    {
+                        return self.end(Report::new(MqttTopicIngestorError::Disconnected));
+                    }
                 }
                 Event::Incoming(_) | Event::Outgoing(_) | Event::Auth(_) => {}
             }
@@ -594,6 +627,58 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
         }
     }
 
+    /// Unsubscribes `filter` on the live connection and collects every publish that arrived before
+    /// the broker's `UNSUBACK`, leaving the connection open so callers can still acknowledge those
+    /// publishes before disconnecting.
+    pub(super) async fn unsubscribe_and_drain(&mut self, filter: &str) -> Vec<Publish> {
+        let budget = match self.keep_alive {
+            Some(keep_alive) => keep_alive.min(DEFAULT_UNSUBSCRIBE_DRAIN_BUDGET),
+            None => DEFAULT_UNSUBSCRIBE_DRAIN_BUDGET,
+        };
+        let Some(deadline) = Instant::now().checked_add(budget) else {
+            return Vec::new();
+        };
+        let requested = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds queuing an MQTT UNSUBSCRIBE before suspending",
+            timeout_at(deadline, self.requests.unsubscribe(filter))
+        )
+        .await;
+        if !matches!(requested, Ok(Ok(()))) {
+            return Vec::new();
+        }
+        let mut drained = Vec::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if self.pending_oversized.is_some() {
+                let finished = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds settling an oversized publish while draining an MQTT unsubscribe",
+                    timeout_at(deadline, self.finish_oversized())
+                )
+                .await;
+                if !matches!(finished, Ok(Ok(_))) {
+                    break;
+                }
+                continue;
+            }
+            let packet = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds draining publishes ahead of MQTT UNSUBACK",
+                timeout_at(deadline, self.take_packet())
+            )
+            .await;
+            match packet {
+                Ok(Ok(IngestorPacket::Message(publish))) => drained.push(publish),
+                Ok(Ok(IngestorPacket::Oversized(acknowledgement))) => {
+                    self.pending_oversized = Some(PendingOversized::Deferred(acknowledgement));
+                }
+                Ok(Ok(IngestorPacket::Unsubscribed)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        drained
+    }
+
     /// Takes the next classified outcome without advancing a discard's acknowledgement.
     async fn take_packet(&mut self) -> MqttTopicIngestorResult<IngestorPacket> {
         let reply = {
@@ -622,6 +707,7 @@ impl<R: AcknowledgementRequests> PublishRead for MqttConnection<R> {
                 self.pending_oversized = Some(PendingOversized::Deferred(acknowledgement));
                 self.finish_oversized().await
             }
+            IngestorPacket::Unsubscribed => Err(Report::new(MqttTopicIngestorError::Disconnected)),
         }
     }
 
@@ -636,6 +722,7 @@ impl<R: AcknowledgementRequests> PublishRead for MqttConnection<R> {
                 self.pending_oversized = Some(PendingOversized::Deferred(acknowledgement));
                 Ok(GatherPublishOutcome::Boundary)
             }
+            IngestorPacket::Unsubscribed => Err(Report::new(MqttTopicIngestorError::Disconnected)),
         }
     }
 }

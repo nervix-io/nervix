@@ -18,8 +18,8 @@ Feature: Sentry emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
-        'timeout_ms' = 5000
+        dsn = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        timeout_ms = 5000
       };
       """
     When these Plexus commands are executed on the leader node
@@ -84,17 +84,17 @@ Feature: Sentry emission
       """
 
     Examples:
-      | cluster_size | config                                                                                                       | diagnostic                                                |
-      | 1            | 'dsn' = 'https://private-sentry-key@sentry.invalid/', 'timeout_ms' = 5000                                    | invalid client config key 'dsn'                           |
-      | 3            | 'dsn' = 'https://private-sentry-key@sentry.invalid/', 'timeout_ms' = 5000                                    | invalid client config key 'dsn'                           |
-      | 1            | 'dsn' = '{{ "https://private-sentry-key@sentry.invalid/" }}', 'timeout_ms' = 5000                            | invalid client config key 'dsn'                           |
-      | 3            | 'dsn' = '{{ "https://private-sentry-key@sentry.invalid/" }}', 'timeout_ms' = 5000                            | invalid client config key 'dsn'                           |
-      | 1            | 'dsn' = 'https://private-sentry-key@sentry.invalid/1'                                                        | missing required client config key 'timeout_ms'           |
-      | 3            | 'dsn' = 'https://private-sentry-key@sentry.invalid/1'                                                        | missing required client config key 'timeout_ms'           |
-      | 1            | 'dsn' = 'https://private-sentry-key@sentry.invalid/1', 'timeout_ms' = 5000, 'extra' = 'x'                    | unknown client config key 'extra'                         |
-      | 3            | 'dsn' = 'https://private-sentry-key@sentry.invalid/1', 'timeout_ms' = 5000, 'extra' = 'x'                    | unknown client config key 'extra'                         |
-      | 1            | 'dsn' = 'https://private-sentry-key@sentry.invalid/1', 'timeout_ms' = 5000, 'tls_cert_file' = '/missing.pem' | client config key 'tls_cert_file' requires 'tls_key_file' |
-      | 3            | 'dsn' = 'https://private-sentry-key@sentry.invalid/1', 'timeout_ms' = 5000, 'tls_cert_file' = '/missing.pem' | client config key 'tls_cert_file' requires 'tls_key_file' |
+      | cluster_size | config                                                                                                 | diagnostic                                                |
+      | 1            | dsn = 'https://private-sentry-key@sentry.invalid/', timeout_ms = 5000                                  | invalid client config key 'dsn'                           |
+      | 3            | dsn = 'https://private-sentry-key@sentry.invalid/', timeout_ms = 5000                                  | invalid client config key 'dsn'                           |
+      | 1            | dsn = '{{ "https://private-sentry-key@sentry.invalid/" }}', timeout_ms = 5000                          | invalid client config key 'dsn'                           |
+      | 3            | dsn = '{{ "https://private-sentry-key@sentry.invalid/" }}', timeout_ms = 5000                          | invalid client config key 'dsn'                           |
+      | 1            | dsn = 'https://private-sentry-key@sentry.invalid/1'                                                    | missing required client config key 'timeout_ms'           |
+      | 3            | dsn = 'https://private-sentry-key@sentry.invalid/1'                                                    | missing required client config key 'timeout_ms'           |
+      | 1            | dsn = 'https://private-sentry-key@sentry.invalid/1', timeout_ms = 5000, 'extra' = 'x'                  | unknown client config key 'extra'                         |
+      | 3            | dsn = 'https://private-sentry-key@sentry.invalid/1', timeout_ms = 5000, 'extra' = 'x'                  | unknown client config key 'extra'                         |
+      | 1            | dsn = 'https://private-sentry-key@sentry.invalid/1', timeout_ms = 5000, tls_cert_file = '/missing.pem' | client config key 'tls_cert_file' requires 'tls_key_file' |
+      | 3            | dsn = 'https://private-sentry-key@sentry.invalid/1', timeout_ms = 5000, tls_cert_file = '/missing.pem' | client config key 'tls_cert_file' requires 'tls_key_file' |
 
   @domain_execution_time
   Scenario Outline: Sentry emitter publishes codec JSON as authenticated event envelopes
@@ -137,8 +137,8 @@ Feature: Sentry emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SENTRY CLIENT sentry_main
       CONFIG {
-        'dsn' = '{{sentry_dns_dsn}}',
-        'timeout_ms' = 5000
+        dsn = '{{sentry_dns_dsn}}',
+        timeout_ms = 5000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors
       FROM errors
@@ -200,8 +200,8 @@ Feature: Sentry emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING refused_ingest
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
-        'timeout_ms' = 5000
+        dsn = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        timeout_ms = 5000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -263,8 +263,8 @@ Feature: Sentry emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retry_ingest
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
-        'timeout_ms' = 5000
+        dsn = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        timeout_ms = 5000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -329,8 +329,8 @@ Feature: Sentry emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retry_ingest
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
-        'timeout_ms' = 5000
+        dsn = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        timeout_ms = 5000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -391,9 +391,9 @@ Feature: Sentry emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retained_ingest
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'https://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
-        'timeout_ms' = 30000,
-        'tls_ca_file' = '{{sentry_tls}}/ca.pem'
+        dsn = 'https://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        timeout_ms = 30000,
+        tls_ca_file = '{{sentry_tls}}/ca.pem'
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -448,8 +448,8 @@ Feature: Sentry emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
-        'timeout_ms' = 60000
+        dsn = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        timeout_ms = 60000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
@@ -539,8 +539,8 @@ Feature: Sentry emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://revoked@127.0.0.1:{{http_receiver_port.refusing}}/1',
-        'timeout_ms' = 5000
+        dsn = 'http://revoked@127.0.0.1:{{http_receiver_port.refusing}}/1',
+        timeout_ms = 5000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 2s
@@ -582,8 +582,8 @@ Feature: Sentry emission
       BEGIN;
       DROP CLIENT sentry_main;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://accepted@127.0.0.1:{{http_receiver_port.accepting}}/1',
-        'timeout_ms' = 5000
+        dsn = 'http://accepted@127.0.0.1:{{http_receiver_port.accepting}}/1',
+        timeout_ms = 5000
       };
       """
     And client "operator" executes these Plexus commands
@@ -637,8 +637,8 @@ Feature: Sentry emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
-        'timeout_ms' = 5000
+        dsn = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        timeout_ms = 5000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s

@@ -25,9 +25,12 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::Consensus;
+use nervix_consensus::{Consensus, UserAuthentication, UserRecord};
 use nervix_execution::Cancellation;
-use nervix_models::{CommandExecutionReference, DomainStatus, Restore, RestoreMode, RestoreState};
+use nervix_models::{
+    CommandExecutionReference, DomainStatus, EntityLabels, PasswordCredential, Restore,
+    RestoreMode, RestoreState,
+};
 use nervix_primitives::{
     sync::{StdArc, oneshot, watch},
     task::JoinHandle,
@@ -184,6 +187,19 @@ impl RestoringNode {
         // itself among the assigned ones only once it has joined its cluster.
         let service = &fixture.service.inner;
         runtime.attach_remote_dispatcher(service.cluster.clone(), service.interconnect.clone());
+        let name = user();
+        if consensus.current_user(&name).await.is_none() {
+            let password_credential = PasswordCredential::from_parts(1000, [1; 16], [1; 64])
+                .assured("the fixture credential uses the password work floor");
+            consensus
+                .create_user(UserRecord {
+                    name,
+                    password_credential,
+                    labels: EntityLabels::default(),
+                })
+                .await
+                .assured("the fixture leader installs its user");
+        }
         Self {
             fixture,
             consensus,
@@ -211,6 +227,18 @@ impl RestoringNode {
         self.send_as(test_execution_reference(), restore, archive, chunks)
     }
 
+    fn authentication(&self) -> UserAuthentication {
+        let name = user();
+        let revision = self
+            .consensus
+            .authentication_input(Some(&name))
+            .and_then(|input| input.revision())
+            .assured("the fixture installed the test user");
+        self.consensus
+            .authenticate_current_credential(name, revision)
+            .assured("the fixture credential is current")
+    }
+
     /// Sends `restore` under `reference`, with `chunks` as the stream of its `archive`.
     fn send_as(
         &self,
@@ -219,12 +247,19 @@ impl RestoringNode {
         archive: &[u8],
         chunks: BoxStream<'static, Result<RestoreStreamPart, Infallible>>,
     ) -> RestoreCall {
+        fn revoked() -> Infallible {
+            unreachable!("test credentials are not revoked")
+        }
+
         let (counter, read) = watch::channel(0);
         let chunks = chunks.inspect(move |_| counter.send_modify(|chunks| *chunks += 1));
         let service = self.service().clone();
+        let authentication = self.authentication();
         let request = request_of(reference, restore, archive);
         let answer = nervix_primitives::task::spawn(async move {
-            service.serve_restore_stream(user(), request, chunks).await
+            service
+                .serve_restore_stream(&authentication, request, chunks, revoked)
+                .await
         });
         RestoreCall { answer, read }
     }

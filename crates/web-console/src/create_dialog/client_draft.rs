@@ -439,9 +439,18 @@ mod tests {
             draft.minimum = "1".to_string();
             draft.maximum = "4".to_string();
         }
+        let schema = draft
+            .config_schema()
+            .assured("every client transport declares its keys");
+        let first_key = schema
+            .keys()
+            .iter()
+            .find(|key| key.block == ClientConfigBlock::Global)
+            .assured("every client declares at least one CONFIG key")
+            .name;
         draft.config.push(ClientConfigDraft {
-            block: Default::default(),
-            key: "endpoint".to_string(),
+            block: ClientConfigBlock::Global,
+            key: first_key.to_string(),
             value: "http://example.com".to_string(),
             secret: false,
         });
@@ -498,23 +507,49 @@ mod tests {
                     {
                         draft.max_requests = count.to_string();
                     }
-                    draft.config[0].value = arbitrary.string();
-                    draft.config[0].secret = arbitrary.entropy().flag();
                     let schema = draft
                         .config_schema()
                         .assured("the transport declares its keys");
-                    for entry in 0..arbitrary.entropy().count(3) {
-                        let block = arbitrary.entropy().pick(ClientConfigBlock::ALL);
+                    draft.config.clear();
+                    let global = arbitrary.client_config_entries(schema, ClientConfigBlock::Global);
+                    for entry in global {
                         draft.config.push(ClientConfigDraft {
-                            block: if schema.supports_block(block) {
-                                block
-                            } else {
-                                ClientConfigBlock::Global
-                            },
-                            key: format!("option_{entry}"),
+                            block: ClientConfigBlock::Global,
+                            key: entry.key,
+                            value: entry.value,
+                            secret: arbitrary.entropy().flag(),
+                        });
+                    }
+                    if draft.config.is_empty() {
+                        let first_key = schema
+                            .keys()
+                            .iter()
+                            .find(|key| key.block == ClientConfigBlock::Global)
+                            .assured("every client declares at least one CONFIG key")
+                            .name;
+                        draft.config.push(ClientConfigDraft {
+                            block: ClientConfigBlock::Global,
+                            key: first_key.to_string(),
                             value: arbitrary.string(),
                             secret: arbitrary.entropy().flag(),
                         });
+                    }
+                    for block in [
+                        ClientConfigBlock::Ingestor,
+                        ClientConfigBlock::Emitter,
+                        ClientConfigBlock::Query,
+                    ] {
+                        if !schema.supports_block(block) || !arbitrary.entropy().flag() {
+                            continue;
+                        }
+                        for entry in arbitrary.client_config_entries(schema, block) {
+                            draft.config.push(ClientConfigDraft {
+                                block,
+                                key: entry.key,
+                                value: entry.value,
+                                secret: arbitrary.entropy().flag(),
+                            });
+                        }
                     }
                     if arbitrary.entropy().flag() {
                         draft.mount_enabled = true;

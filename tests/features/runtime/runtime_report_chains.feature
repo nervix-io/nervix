@@ -13,8 +13,8 @@ Feature: Runtime report chains
       CREATE WIRE JSON CODEC cadence_codec FROM WIRE SCHEMA cadence_wire TO SCHEMA cadence_record;
       CREATE RELAY cadence_records SCHEMA cadence_record UNPARAMETRIZED;
       CREATE HTTP CLIENT cadence_http CONFIG {
-        'endpoint' = 'http://127.0.0.1:1/events',
-        'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:1/events',
+        timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR cadence_reader
         FROM cadence_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1d

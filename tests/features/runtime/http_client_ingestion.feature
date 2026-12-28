@@ -17,7 +17,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA routed_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
@@ -55,7 +55,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA routed_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
@@ -99,12 +99,12 @@ Feature: HTTP client ingestion
       """
     When these Plexus statements fail with "missing required client config key 'timeout_ms'"
       """
-      CREATE HTTP CLIENT missing_timeout CONFIG { 'endpoint' = 'http://127.0.0.1:9/events' };
+      CREATE HTTP CLIENT missing_timeout CONFIG { endpoint = 'http://127.0.0.1:9/events' };
       """
     When these Plexus statements are executed on the leader node
       """
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}', 'timeout_ms' = 5000
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source
         METHOD 'GET' HEADERS { 'accept' = 'application/json' }
@@ -167,8 +167,8 @@ Feature: HTTP client ingestion
       CREATE PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
       CREATE HTTP CLIENT http_main CONFIG {
-        'endpoint' = '{{mock_http_dns_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000
+        endpoint = '{{mock_http_dns_addr}}/http/{{test_id}}',
+        timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR http_notifications
       FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -217,8 +217,8 @@ Feature: HTTP client ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE HTTP CLIENT http_main
         CONFIG {
-          'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-          'timeout_ms' = 5000
+          endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+          timeout_ms = 5000
         };
         CREATE HTTP REQUEST INGESTOR http_notifications
         FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -268,8 +268,8 @@ Feature: HTTP client ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE HTTP CLIENT http_main
         CONFIG {
-          'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-          'timeout_ms' = 5000
+          endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+          timeout_ms = 5000
         };
         CREATE HTTP REQUEST INGESTOR http_notifications
         FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -322,7 +322,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
@@ -375,7 +375,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       """
     When these Plexus statements are executed on the leader node
@@ -416,7 +416,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       """
     When these Plexus statements are executed on the leader node
@@ -459,7 +459,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       """
     When these Plexus statements are executed on the leader node
@@ -511,7 +511,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000,
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000,
         'secret.api_token' = 'Bearer fixture-token'
       };
       """
@@ -599,7 +599,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = 'http://polling.nervix.test/poll', 'timeout_ms' = 5000,
+        endpoint = 'http://polling.nervix.test/poll', timeout_ms = 5000,
         'secret.api_token' = 'Bearer fixture-token',
         'secret.padded' = ' padded value'
       };
@@ -646,7 +646,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = 'http://polling.nervix.test/poll', 'timeout_ms' = 5000
+        endpoint = 'http://polling.nervix.test/poll', timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "ingestor 'polled' in domain '{{domain}}' cannot use its METHOD: method is not a supported HTTP token"
@@ -697,7 +697,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 3s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
@@ -737,7 +737,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 3s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
@@ -791,7 +791,7 @@ Feature: HTTP client ingestion
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RELAY refused_polls SCHEMA refused_poll UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
         ON RESPONSE 2xx OK
@@ -839,7 +839,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
         ON RESPONSE 2xx, 404 OK ON RESPONSE ANY RETRY EVERY 1s
@@ -881,7 +881,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
         ON RESPONSE 2xx OK ON RESPONSE 401 MISCONFIGURED ON RESPONSE ANY RETRY EVERY 1s

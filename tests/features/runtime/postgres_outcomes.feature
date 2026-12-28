@@ -22,7 +22,7 @@ Feature: Postgres answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'verified_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "postgres_user_id" = input.seq, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
@@ -68,7 +68,7 @@ Feature: Postgres answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "postgres_user_id" = input.seq, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
@@ -122,7 +122,7 @@ Feature: Postgres answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{postgres_addr}}&user=writer_{{test_id}}&password=writer'
+        addr = '{{postgres_addr}}&user=writer_{{test_id}}&password=writer'
       };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'privileged_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -170,7 +170,7 @@ Feature: Postgres answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{postgres_addr}}&user=late_{{test_id}}&password=late'
+        addr = '{{postgres_addr}}&user=late_{{test_id}}&password=late'
       };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'login_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -219,8 +219,8 @@ Feature: Postgres answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{postgres_addr}}&user=counter_{{test_id}}&password=counter',
-        'pool_test_before_acquire' = 'false'
+        addr = '{{postgres_addr}}&user=counter_{{test_id}}&password=counter',
+        pool_test_before_acquire = 'false'
       };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'counted_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -270,7 +270,7 @@ Feature: Postgres answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'retyped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES {

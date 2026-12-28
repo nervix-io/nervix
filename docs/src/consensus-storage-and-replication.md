@@ -728,9 +728,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_69116196071816d8_logs`,
-`raft_69116196071816d8_meta`, `raft_69116196071816d8_state` and
-`raft_69116196071816d8_snapshots`, named by the stored-shape marker `69116196071816d8` ([Keyspace
+owns exactly four current keyspaces: `raft_30a4a38048be6f0c_logs`,
+`raft_30a4a38048be6f0c_meta`, `raft_30a4a38048be6f0c_state` and
+`raft_30a4a38048be6f0c_snapshots`, named by the stored-shape marker `30a4a38048be6f0c` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -1280,6 +1280,24 @@ keyed lookup and no user scan. Recovery validates that the count covers both the
 creation policy and every recovered user before publishing the state. Snapshot metadata and
 user records preserve the complete values. The namespace and state-encoding checks above fence
 this shape before rkyv reads any user record or log entry.
+
+A committed user also records the Raft revision that installed its credential. A password change
+replaces the credential and records the finished command under its original reference in the same
+apply. The finished command keeps the submitted credential verifier for exact replay. A cluster
+restore that replaces a matching user installs that credential at the restore step's revision.
+An edit to user labels keeps the credential revision. The same holds when a restore skips the user
+or only plans the restore.
+
+A node compares the verified login's revision with the current record as it binds the login to a
+local revocation notification. Apply revokes existing holders before publishing the new directory
+to sign-ins. Snapshot installation uses that same publication path, so an earlier session ends
+even when the node missed every intermediate change and the password now has the same spelling.
+The notification belongs to the credential and wakes idle and backpressured sessions. When the
+user changes their own password, the optional final reply belongs to the exact replaced revision
+and execution reference. A snapshot can end an earlier session that skipped that revision without
+granting it the reply. The
+[client session protocol](client-session-protocol.md#authentication) owns what those calls end and
+what the original user can recover.
 
 Recovery checks every recovered label map against the committed label acceptance limits
 recovered with it; a permissive node-local default cannot reinterpret the stored policy. The

@@ -122,9 +122,8 @@ fn password_credential_work_refuses_inconsistent_recovered_policy_and_users() {
         };
         if let Some(cost) = user_cost {
             let name: nervix_models::UserName = fixture_name("operator");
-            state.users.insert(
-                name.clone(),
-                crate::UserRecord {
+            let record = crate::CommittedUser {
+                record: crate::UserRecord {
                     labels: nervix_models::EntityLabels::default(),
                     name,
                     password_credential: nervix_models::PasswordCredential::from_parts(
@@ -132,7 +131,10 @@ fn password_credential_work_refuses_inconsistent_recovered_policy_and_users() {
                     )
                     .assured("the credential has a bounded current cost"),
                 },
-            );
+                credential_revision: state.credential_revision(),
+                credential_change: None,
+            };
+            state.users.insert(record.record.name.clone(), record);
         }
         let keyspace = StateKeyspace::open();
         keyspace
@@ -323,7 +325,7 @@ fn assert_readers_can_rely_on(state: &StateMachineData) {
         assert_eq!(&record.id, domain);
     }
     for (name, user) in state.users.iter() {
-        assert_eq!(&user.name, name);
+        assert_eq!(&user.record.name, name);
     }
     for (node, committed) in state.node_records.iter() {
         assert_eq!(committed.record.identity().node_id(), node);

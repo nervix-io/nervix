@@ -131,6 +131,7 @@ impl SessionServiceImpl {
             request,
             subscriptions,
             &admission,
+            None,
             &mut super::command_result::discard_command_record,
         )
         .await
