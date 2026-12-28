@@ -47,13 +47,13 @@ use crate::{
         domain_clock::current_timestamp,
         session_service::SessionServiceImpl,
     },
-    runtime::StagedArtifact,
+    runtime::StagedAssembly,
 };
 
 /// How a node answers one download request.
 enum DownloadAnswer {
     /// The node retains the archive and streams it.
-    Stream(ArchiveLease<StagedArtifact>),
+    Stream(ArchiveLease<StagedAssembly>),
     /// The recorded outcome names another live node's process as the one retaining the archive.
     Holder(NodeEndpoints),
     /// The node has not applied the backup's recorded outcome and is not the leader.
@@ -126,23 +126,7 @@ impl SessionServiceImpl {
                 return Ok(DownloadFrames::Answer(frame));
             }
         };
-        let reader = match lease.archive().open_reader().await {
-            Ok(reader) => reader,
-            Err(error) => {
-                debug!(
-                    execution_reference = %reference,
-                    error = %format_args!("{error:#}"),
-                    "a retained backup archive could not be opened for download"
-                );
-                let failed = BackupDownloadFailed {
-                    failure: BackupDownloadFailure::ReadFailed,
-                    message: "the retained archive could not be read; download it again"
-                        .to_string(),
-                };
-                let frame = BackupDownloadMessage::encode_failed(&failed, &limits)?;
-                return Ok(DownloadFrames::Answer(frame));
-            }
-        };
+        let reader = lease.archive().reader();
         let (frames, archive_frames) =
             mpsc::channel(self.inner.operational.session.download_capacity());
         #[cfg(feature = "testing")]

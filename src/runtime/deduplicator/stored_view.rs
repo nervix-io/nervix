@@ -439,7 +439,7 @@ mod tests {
             let mut bytes = SNAPSHOT_HEADER.to_vec();
             bytes.extend_from_slice(&archive);
             let mut writer = staging
-                .try_stage(u64::try_from(bytes.len()).assured("fixture fits"))
+                .stage(u64::try_from(bytes.len()).assured("fixture fits"))
                 .await
                 .assured("the fixture has disk quota");
             writer

@@ -121,7 +121,7 @@ pub(super) struct Waiting {
 
 /// A state store and a staging area, which end with the test that opened them.
 pub(super) struct Storage {
-    pub(super) store: RuntimeStateStore,
+    pub(super) store: Arc<RuntimeStateStore>,
     pub(super) staging: SnapshotStaging,
     _directories: [TempDir; 2],
 }
@@ -734,13 +734,15 @@ impl Storage {
         let database = fjall::Database::builder(state.path())
             .open()
             .assured("the state database opens");
-        let store = RuntimeStateStore::from_database(
-            database,
-            executor.clone(),
-            RestoreStagingMaxBytes::default_value(&()).as_u64(),
-            LocalDatabaseFailures::unowned(LocalDatabase::Node),
-        )
-        .assured("the state store opens");
+        let store = Arc::new(
+            RuntimeStateStore::from_database(
+                database,
+                executor.clone(),
+                RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                LocalDatabaseFailures::unowned(LocalDatabase::Node),
+            )
+            .assured("the state store opens"),
+        );
         Self {
             store,
             staging,

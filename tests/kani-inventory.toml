@@ -787,6 +787,66 @@ timeout_seconds = 45
 witnesses = 4
 
 [[proof]]
+assumptions = "the area is positive, as its type states"
+bound = "every positive u64 area"
+harness = "ledger::totals::kani_proofs::an_empty_area_has_all_its_room"
+id = "staging-room-empty-area"
+invariant = "a new area reports its exact size and can give or promise the whole of it at once"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 2
+
+[[proof]]
+assumptions = "nothing is held or promised beyond the area, and kept and leaving copies are part of what files hold, the only states the ledger's checked steps reach"
+bound = "every positive u64 area, every u64 count of held, promised, kept and leaving blocks satisfying the assumptions, and every u64 size"
+harness = "ledger::totals::kani_proofs::a_file_is_given_room_exactly_when_it_fits"
+id = "staging-room-file-fit"
+invariant = "a file fits exactly when what is held and its size together are at most the area, computed without a wrap; giving it room adds exactly its size to what is held, never exceeds the area and changes nothing else"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "nothing is held or promised beyond the area, and kept and leaving copies are part of what files hold, the only states the ledger's checked steps reach"
+bound = "every positive u64 area, every u64 count of held, promised, kept and leaving blocks satisfying the assumptions, and every pair of u64 sizes"
+harness = "ledger::totals::kani_proofs::a_promise_is_made_exactly_when_all_can_be_kept"
+id = "staging-room-promise"
+invariant = "a promise is made exactly when every earlier promise, the new one and the file that has waited longest together are at most the area, and afterwards that file is still certain to fit one day"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "nothing is held or promised beyond the area, and kept and leaving copies are part of what files hold, the only states the ledger's checked steps reach; the claims hold any part of what they were promised"
+bound = "every positive u64 area, every u64 count of held, promised, kept and leaving blocks satisfying the assumptions, and every u64 size"
+harness = "ledger::totals::kani_proofs::a_certain_file_fits_once_the_other_files_end"
+id = "staging-room-certain-file"
+invariant = "a file called certain fits once no file is left beside those of the claims, whatever part of their promises they hold"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 2
+
+[[proof]]
+assumptions = "nothing is held or promised beyond the area, and kept and leaving copies are part of what files hold, the only states the ledger's checked steps reach; a copy given up is one of the kept ones"
+bound = "every positive u64 area, every u64 count of held, promised, kept and leaving blocks satisfying the assumptions, and every u64 size"
+harness = "ledger::totals::kani_proofs::a_kept_copy_is_given_up_exactly_while_its_room_is_needed"
+id = "staging-room-kept-copies"
+invariant = "another kept copy is given up exactly while one is left and the asked size exceeds what is free or already leaving; the copy holds its room until its last reader ends, and then exactly its size is given back"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
 assumptions = "the verdict callback returns one of Accepted, Skipped, NeverAdmissible or Paused for every index in 0..len without error"
 bound = "every verdict sequence of length 0..=6 over all four verdict kinds"
 harness = "kani_proofs::split_read_partitions_every_verdict_sequence_in_order"
