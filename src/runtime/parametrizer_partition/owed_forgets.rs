@@ -158,9 +158,7 @@ impl ParametrizerPartitionService {
     pub(super) fn take_completed_forget(&self) -> Option<ForgetRequest> {
         let completed = self.forget_finished.borrow().clone();
         let mut pending = self.forget_request.lock();
-        let Some(request) = pending.as_ref() else {
-            return None;
-        };
+        let request = pending.as_ref()?;
         let signaled = match completed.as_ref() {
             Some(identity) => Arc::ptr_eq(&request.identity, identity),
             None => false,

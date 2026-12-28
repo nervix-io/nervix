@@ -5553,7 +5553,7 @@ workloads = [
 ]
 
 [[owner]]
-gap = "These workloads reach the tracked maintenance-handle lock during partition installation and retirement. The partition registry's async owner lock and immutable table publication are outside Deloxide; the targeted Shuttle and Turmoil tests cover their ordering and transport faults."
+gap = "These workloads reach the tracked maintenance-handle lock during partition installation and retirement. Retirement also takes the final-forget worker-slot lock when a request exists; these workloads do not establish that a request exists there. The partition registry's async owner lock and immutable table publication are outside Deloxide; the targeted Shuttle and Turmoil tests cover their ordering and transport faults."
 path = "src/runtime/parametrizer_partition.rs"
 workloads = [
   "scenario.branch-state-resume",
@@ -5593,7 +5593,7 @@ workloads = [
 ]
 
 [[owner]]
-gap = "The listed schedule-transition workloads reach the tracked maintenance-handle lock when an existing partition service is replaced. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
+gap = "The listed schedule-transition workloads reach the tracked maintenance-handle lock when an existing partition service is replaced. Replacement also takes the final-forget worker-slot lock when a request exists; these workloads do not establish that a request exists there. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
 path = "src/runtime/parametrizer_partition/install.rs"
 workloads = [
   "scenario.inherited-count-agreement",
@@ -5601,7 +5601,7 @@ workloads = [
 ]
 
 [[owner]]
-gap = "The listed workloads reach the tracked maintenance-handle lock when a partition's maintenance task is installed. The task's async owner lock and branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
+gap = "The listed workloads reach the tracked maintenance-handle and final-forget worker-slot locks when a partition's maintenance task is installed. The task's async owner lock and branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
 path = "src/runtime/parametrizer_partition/maintenance.rs"
 workloads = [
   "scenario.branch-state-resume",
@@ -5609,6 +5609,11 @@ workloads = [
   "scenario.inherited-count-agreement",
   "stress.inherited-count-agreement",
 ]
+
+[[owner]]
+gap = "No registered Deloxide workload establishes a claimed key whose final forget reaches this worker-slot lock. The lock is held only while a worker is installed or taken, never across a remote wait or another tracked lock. The focused Shuttle check exercises worker completion and slot reuse; the public repartition scenarios and diagnostic chaos image exercise the remote confirmation outside Deloxide."
+path = "src/runtime/parametrizer_partition/owed_forgets.rs"
+workloads = []
 
 [[owner]]
 gap = "No registered workload undoes a failed schedule change, so none reaches the tracked maintenance-handle lock read for a partition service that is put back. The lock is taken and released in one expression, with no other tracked lock held. The two tests of service_restore_tests run this path outside the lane. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; no Deloxide claim covers this file."
