@@ -239,6 +239,11 @@ fn every_failure_kind_raises_its_exception() {
             "REOPEN_REQUIRED",
         ),
         (FailureKind::Fatal, "FatalError", "FATAL"),
+        (
+            FailureKind::AuthenticationRevoked,
+            "AuthenticationRevokedError",
+            "AUTHENTICATION_REVOKED",
+        ),
     ];
     for (kind, class, member) in kinds {
         let reference = CommandExecutionReference::parse("cer-test-reference")

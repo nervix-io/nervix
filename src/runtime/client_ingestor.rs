@@ -1158,7 +1158,7 @@ impl Endpoint {
         enum Next {
             Resolved(ResolvedAcknowledgement),
             RateLimitPauseElapsed,
-            Command(Option<EndpointCommand>),
+            Command(Option<Box<EndpointCommand>>),
         }
 
         loop {
@@ -1182,7 +1182,7 @@ impl Endpoint {
                         nervix_primitives::select! {
                             biased;
                             Some(resolved) = self.acknowledgements.next() => Next::Resolved(resolved),
-                            command = self.commands.recv() => Next::Command(command),
+                            command = self.commands.recv() => Next::Command(command.map(Box::new)),
                         }
                     })
                 )
@@ -1194,7 +1194,7 @@ impl Endpoint {
                 None => nervix_primitives::select! {
                     biased;
                     Some(resolved) = self.acknowledgements.next() => Next::Resolved(resolved),
-                    command = self.commands.recv() => Next::Command(command),
+                    command = self.commands.recv() => Next::Command(command.map(Box::new)),
                 },
             };
             let command = match next {
@@ -1210,7 +1210,7 @@ impl Endpoint {
                     self.publish_gauges();
                     continue;
                 }
-                Next::Command(Some(command)) => command,
+                Next::Command(Some(command)) => *command,
                 Next::Command(None) => {
                     // Every command sender is gone: the node is shutting down and ended no
                     // producer itself.
@@ -2597,9 +2597,11 @@ impl IngestorQuiesceControl {
     pub(in crate::runtime) fn client_intake_state(&self) -> ClientIntakeState {
         match self.cause() {
             None => ClientIntakeState::Open,
-            Some(IngestorQuiesceCause::OwnershipHandoff | IngestorQuiesceCause::Shutdown) => {
-                ClientIntakeState::Draining
-            }
+            Some(
+                IngestorQuiesceCause::OwnershipHandoff
+                | IngestorQuiesceCause::DepartingUnit
+                | IngestorQuiesceCause::Shutdown,
+            ) => ClientIntakeState::Draining,
             Some(
                 IngestorQuiesceCause::EntityHold
                 | IngestorQuiesceCause::DomainPause

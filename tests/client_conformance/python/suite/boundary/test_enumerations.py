@@ -84,6 +84,7 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.FailureKind.INTERRUPTED, 12),
     (nx.FailureKind.REOPEN_REQUIRED, 13),
     (nx.FailureKind.FATAL, 14),
+    (nx.FailureKind.AUTHENTICATION_REVOKED, 15),
     (nx.Disposition.COMPLETED, 1),
     (nx.Disposition.FAILED, 2),
     (nx.Disposition.NOT_LEADER, 3),
@@ -93,6 +94,9 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.Disposition.EXECUTION_REFERENCE_CONFLICT, 7),
     (nx.Disposition.EXECUTION_REFERENCE_EXPIRED, 8),
     (nx.Disposition.PREVIEW_STALE, 9),
+    (nx.Disposition.USER_NOT_FOUND, 10),
+    (nx.Disposition.PASSWORD_TOO_SHORT, 11),
+    (nx.Disposition.PASSWORD_TOO_LONG, 12),
     (nx.UploadFailure.INVALID_STREAM, 1),
     (nx.UploadFailure.RESOURCE_NOT_DECLARED, 2),
     (nx.UploadFailure.SIZE_MISMATCH, 3),
@@ -262,8 +266,9 @@ def test_every_failure_kind_has_its_exception_class_under_client_error() -> None
         nx.ConsumerInterruptedError,
         nx.ReopenRequiredError,
         nx.FatalError,
+        nx.AuthenticationRevokedError,
     )
     assert issubclass(nx.ClientError, Exception)
     for exception in classes:
         assert issubclass(exception, nx.ClientError), exception
-    assert len(set(classes)) == 14
+    assert len(set(classes)) == 15

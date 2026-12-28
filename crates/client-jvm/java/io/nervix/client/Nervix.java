@@ -67,7 +67,7 @@ public final class Nervix {
         static Part of(int code) { return decode(values(), code); }
     }
     public enum Disposition implements Coded {
-        COMPLETED(1), FAILED(2), NOT_LEADER(3), TRANSACTION_DETACHED(4), TRANSACTION_TAKEN_OVER(5), OUTCOME_UNKNOWN(6), EXECUTION_REFERENCE_CONFLICT(7), EXECUTION_REFERENCE_EXPIRED(8), PREVIEW_STALE(9);
+        COMPLETED(1), FAILED(2), NOT_LEADER(3), TRANSACTION_DETACHED(4), TRANSACTION_TAKEN_OVER(5), OUTCOME_UNKNOWN(6), EXECUTION_REFERENCE_CONFLICT(7), EXECUTION_REFERENCE_EXPIRED(8), PREVIEW_STALE(9), USER_NOT_FOUND(10), PASSWORD_TOO_SHORT(11), PASSWORD_TOO_LONG(12);
         private final int code;
         Disposition(int code) { this.code = code; }
         public int code() { return code; }
@@ -377,7 +377,7 @@ public final class Nervix {
         static CompletionKind of(int code) { return decode(values(), code); }
     }
     public enum FailureKind implements Coded {
-        INVALID_ARGUMENT(1), CONNECT(2), TRANSPORT(3), UNCERTAIN(4), REJECTED(5), DEADLINE(6), CANCELLED(7), OVERFLOW(8), PROTOCOL(9), TYPE(10), CLOSED(11), INTERRUPTED(12), REOPEN_REQUIRED(13), FATAL(14);
+        INVALID_ARGUMENT(1), CONNECT(2), TRANSPORT(3), UNCERTAIN(4), REJECTED(5), DEADLINE(6), CANCELLED(7), OVERFLOW(8), PROTOCOL(9), TYPE(10), CLOSED(11), INTERRUPTED(12), REOPEN_REQUIRED(13), FATAL(14), AUTHENTICATION_REVOKED(15);
         private final int code;
         FailureKind(int code) { this.code = code; }
         public int code() { return code; }
@@ -486,6 +486,14 @@ public final class Nervix {
         private static final long serialVersionUID = 1L;
         FatalException(String message, String reference, int refusal) {
             super(FailureKind.FATAL, message, reference, refusal);
+        }
+    }
+
+    /** The credential that opened the session was superseded. Sign in again. */
+    public static final class AuthenticationRevokedException extends ClientException {
+        private static final long serialVersionUID = 1L;
+        AuthenticationRevokedException(String message, String reference, int refusal) {
+            super(FailureKind.AUTHENTICATION_REVOKED, message, reference, refusal);
         }
     }
 

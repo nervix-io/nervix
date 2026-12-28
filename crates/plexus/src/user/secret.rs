@@ -21,6 +21,7 @@ use std::ops::Range;
 
 use meticulous::OptionExt as _;
 
+use super::PasswordStatementKind;
 use crate::lexer::{Identifier, LexPrefix, SpannedToken, Token, Word, lex_prefix};
 
 /// Visible placeholder that replaces a redacted user password in diagnostics, previews, and
@@ -170,8 +171,6 @@ impl CompletionRedaction {
 /// Classifies whether `input` enters a user password position using the shared Plexus lexer and
 /// user-command grammar rules.
 ///
-/// Later credential commands (such as `ALTER USER ... SET PASSWORD`) extend
-/// [`classify_statement`] in this same module so every client and diagnostic shares one contract.
 #[must_use]
 pub fn classify_user_password_source(input: &str) -> SecretSourceProtection {
     let LexPrefix {
@@ -216,7 +215,7 @@ pub fn should_omit_from_history(input: &str) -> bool {
     }
     let LexPrefix { tokens, .. } = lex_prefix(input);
     for slice in split_statements(&tokens) {
-        if is_create_user_head(slice).is_some() && has_top_level_password_keyword(slice) {
+        if password_statement_head(slice).is_some() && has_top_level_password_keyword(slice) {
             return true;
         }
     }
@@ -301,8 +300,8 @@ fn split_statements(tokens: &[SpannedToken]) -> Vec<&[SpannedToken]> {
 }
 
 fn classify_statement(tokens: &[SpannedToken], has_unlexed_tail: bool) -> StatementSecret {
-    if let Some(after_head) = is_create_user_head(tokens) {
-        return classify_create_user_tail(after_head, has_unlexed_tail);
+    if let Some((kind, after_head)) = password_statement_head(tokens) {
+        return classify_password_tail(kind, after_head, has_unlexed_tail);
     }
     if has_loose_password_clause(tokens) {
         return StatementSecret::ProtectWhole;
@@ -310,29 +309,36 @@ fn classify_statement(tokens: &[SpannedToken], has_unlexed_tail: bool) -> Statem
     StatementSecret::Clean
 }
 
-/// Matches `CREATE [IF NOT EXISTS] USER` and returns the remaining tokens after `USER`.
-fn is_create_user_head(tokens: &[SpannedToken]) -> Option<&[SpannedToken]> {
-    let first = tokens.first()?;
-    if !first.token.is_keyword(Identifier::Create) {
+/// Recognizes user credential statements and returns the tokens after `USER`.
+fn password_statement_head(
+    tokens: &[SpannedToken],
+) -> Option<(PasswordStatementKind, &[SpannedToken])> {
+    let (first, mut rest) = tokens.split_first()?;
+    let kind = if first.token.is_keyword(Identifier::Create) {
+        PasswordStatementKind::Create
+    } else if first.token.is_keyword(Identifier::Alter) {
+        PasswordStatementKind::Alter
+    } else {
         return None;
-    }
-    let mut rest = &tokens[1..];
-    if rest.len() >= 3
+    };
+    if kind == PasswordStatementKind::Create
+        && rest.len() >= 3
         && rest[0].token.is_keyword(Identifier::If)
         && rest[1].token.is_keyword(Identifier::Not)
         && rest[2].token.is_keyword(Identifier::Exists)
     {
         rest = &rest[3..];
     }
-    let kind = rest.first()?;
-    if kind.token.is_keyword(Identifier::User) {
-        Some(&rest[1..])
+    let (user, tail) = rest.split_first()?;
+    if user.token.is_keyword(Identifier::User) {
+        Some((kind, tail))
     } else {
         None
     }
 }
 
-fn classify_create_user_tail(
+fn classify_password_tail(
+    kind: PasswordStatementKind,
     after_user: &[SpannedToken],
     has_unlexed_tail: bool,
 ) -> StatementSecret {
@@ -354,13 +360,16 @@ fn classify_create_user_tail(
         };
     };
 
-    if first_clause.token.is_keyword(Identifier::With) {
-        return classify_after_with(rest, has_unlexed_tail);
+    let prefix = kind.clause_prefix();
+    if first_clause.token.is_keyword(prefix) {
+        return classify_after_clause_prefix(kind, rest, has_unlexed_tail);
     }
 
-    // Allow partial typing of `WITH` (e.g. `CREATE USER sam W`) for completion when there is no
-    // unlexed tail and no further tokens.
-    if !has_unlexed_tail && rest.is_empty() && is_keyword_prefix(&first_clause.token, "WITH") {
+    // An unfinished clause keyword with nothing after it can be sent for completion.
+    if !has_unlexed_tail
+        && rest.is_empty()
+        && is_keyword_prefix(&first_clause.token, prefix.as_ref())
+    {
         return StatementSecret::Clean;
     }
 
@@ -369,8 +378,12 @@ fn classify_create_user_tail(
     StatementSecret::ProtectWhole
 }
 
-fn classify_after_with(after_with: &[SpannedToken], has_unlexed_tail: bool) -> StatementSecret {
-    let Some((second, after_password)) = after_with.split_first() else {
+fn classify_after_clause_prefix(
+    kind: PasswordStatementKind,
+    after_prefix: &[SpannedToken],
+    has_unlexed_tail: bool,
+) -> StatementSecret {
+    let Some((second, after_password)) = after_prefix.split_first() else {
         return if has_unlexed_tail {
             StatementSecret::ProtectWhole
         } else {
@@ -410,12 +423,13 @@ fn classify_after_with(after_with: &[SpannedToken], has_unlexed_tail: bool) -> S
     // quote) means the password boundary may have been broken.
     let trailing_safe = match trailing.first() {
         None => true,
-        Some(next) => {
+        Some(next) if kind == PasswordStatementKind::Create => {
             (next.token.is_keyword(Identifier::Labels) && !has_top_level_password_keyword(trailing))
                 || (trailing.len() == 1
                     && next.span.start > literal.span.end
                     && is_keyword_prefix(&next.token, "LABELS"))
         }
+        Some(_) => false,
     };
 
     if trailing_safe {
@@ -643,7 +657,9 @@ mod tests {
             "CREATE USER sam PASSWORD 'missing-with-secret';",
             "CREATE USER sam PASSWRD 'typo-keyword-secret';",
             "CREATE USRE sam WITH PASSWORD 'typo-head-secret';",
-            "ALTER USER sam SET PASSWORD 'future-alter-secret';",
+            "ALTER USER sam SET PASSWORD 'unclosed-change-secret",
+            "ALTER USER sam SET PASSWORD 'changed''secret';",
+            "ALTER USER sam SET PASSWORD 'secret-change' EXTRA;",
             "USE demo; CREATE USER sam WITH PASSWORD 'mixed-unclosed",
         ];
 
@@ -659,6 +675,17 @@ mod tests {
             assert_eq!(redacted.text(), REDACTED_USER_PASSWORD_MARKER);
             assert_eq!(redacted.map_span(0..4), None);
         }
+    }
+
+    #[test]
+    fn password_changes_mask_the_literal_and_stay_out_of_history() {
+        let query = "aLtEr USER sam SET PASSWORD $pw$new secret$pw$;";
+        let redacted = redact_user_passwords(query);
+        assert_eq!(redacted.text(), "aLtEr USER sam SET PASSWORD <redacted>;");
+        assert!(should_omit_from_history(query));
+        assert!(should_omit_from_history("ALTER USER sam SET PASSWORD "));
+        assert!(parse_statement(redacted.text()).is_err());
+        assert!(redact_user_passwords_for_completion(query, query.len() - 6).is_none());
     }
 
     #[test]
@@ -731,60 +758,62 @@ mod tests {
     }
 
     #[test]
-    fn bolero_create_user_password_redaction_never_leaks_and_maps_clean_spans() {
+    fn bolero_user_password_redaction_never_leaks_and_maps_clean_spans() {
         bolero::check!()
-            .with_type::<(bool, u8, String, bool)>()
-            .for_each(
-                |(if_not_exists, quote_kind, raw_secret, with_trailing_bad)| {
-                    let secret: String = raw_secret
-                        .chars()
-                        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-                        .take(40)
-                        .collect();
-                    let marker = format!("secmark_{secret}_end");
-                    let literal = match quote_kind % 3 {
-                        0 => format!("'{marker}'"),
-                        1 => format!("\"{marker}\""),
-                        _ => format!("$pw${marker}$pw$"),
-                    };
-                    let head = if *if_not_exists {
-                        "CREATE IF NOT EXISTS USER alice WITH PASSWORD"
-                    } else {
-                        "CREATE USER alice WITH PASSWORD"
-                    };
-                    let source = if *with_trailing_bad {
-                        format!("{head} {literal} EXTRA;")
-                    } else {
-                        format!("{head} {literal} LABELS {{ team = 'ops' }};")
-                    };
+            .with_type::<(u8, u8, String, bool)>()
+            .for_each(|(form, quote_kind, raw_secret, with_trailing_bad)| {
+                let secret: String = raw_secret
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+                    .take(40)
+                    .collect();
+                let marker = format!("secmark_{secret}_end");
+                let literal = match quote_kind % 3 {
+                    0 => format!("'{marker}'"),
+                    1 => format!("\"{marker}\""),
+                    _ => format!("$pw${marker}$pw$"),
+                };
+                let kind = form % 3;
+                let head = match kind {
+                    0 => "CREATE IF NOT EXISTS USER alice WITH PASSWORD",
+                    1 => "CREATE USER alice WITH PASSWORD",
+                    _ => "ALTER USER alice SET PASSWORD",
+                };
+                let source = if *with_trailing_bad {
+                    format!("{head} {literal} EXTRA;")
+                } else if kind == 2 {
+                    format!("{head} {literal}; LIST DOMAINS;")
+                } else {
+                    format!("{head} {literal} LABELS {{ team = 'ops' }};")
+                };
 
-                    let redacted = redact_user_passwords(&source);
-                    assert!(
-                        !redacted.text().contains(&marker),
-                        "redacted source must never contain password marker"
-                    );
-                    assert!(contains_user_password(&source));
-                    assert!(should_omit_from_history(&source));
-                    assert!(
-                        parse_statement(redacted.text()).is_err(),
-                        "redacted rendering must never parse as a runnable statement"
-                    );
+                let redacted = redact_user_passwords(&source);
+                assert!(
+                    !redacted.text().contains(&marker),
+                    "redacted source must never contain password marker"
+                );
+                assert!(contains_user_password(&source));
+                assert!(should_omit_from_history(&source));
+                assert!(
+                    parse_statement(redacted.text()).is_err(),
+                    "redacted rendering must never parse as a runnable statement"
+                );
 
-                    if *with_trailing_bad {
-                        assert!(redacted.whole_submission_redacted());
-                        assert!(
-                            redact_user_passwords_for_completion(&source, source.len()).is_none()
-                        );
-                    } else {
-                        assert!(!redacted.whole_submission_redacted());
-                        let labels_start = source.find("LABELS").expect("LABELS present");
-                        let mapped = redacted
-                            .map_span(labels_start..labels_start + "LABELS".len())
-                            .expect("LABELS span must map");
-                        assert_eq!(&redacted.text()[mapped], "LABELS");
-                    }
-                },
-            );
+                if *with_trailing_bad {
+                    assert!(redacted.whole_submission_redacted());
+                    assert!(redact_user_passwords_for_completion(&source, source.len()).is_none());
+                } else {
+                    assert!(!redacted.whole_submission_redacted());
+                    let anchor = if kind == 2 { "LIST DOMAINS" } else { "LABELS" };
+                    let start = source
+                        .find(anchor)
+                        .verified("the generated clean tail contains its anchor");
+                    let mapped = redacted
+                        .map_span(start..start + anchor.len())
+                        .verified("the anchor is outside the password span");
+                    assert_eq!(&redacted.text()[mapped], anchor);
+                }
+            });
     }
 
     #[test]
@@ -798,12 +827,15 @@ mod tests {
                     .take(32)
                     .collect();
                 let marker = format!("malmark_{secret}_end");
-                let source = match shape % 5 {
+                let source = match shape % 8 {
                     0 => format!("CREATE USER bob WITH PASSWORD '{marker}"),
                     1 => format!("CREATE USER bob WITH PASSWORD '{marker}\\'tail';"),
                     2 => format!("CREATE USER bob WITH PASSWORD '{marker}''tail';"),
                     3 => format!("CREATE USER bob WITH PASSWORD {marker};"),
-                    _ => format!("CREATE USRE bob WITH PASSWORD '{marker}';"),
+                    4 => format!("CREATE USRE bob WITH PASSWORD '{marker}';"),
+                    5 => format!("ALTER USER bob SET PASSWORD '{marker}"),
+                    6 => format!("ALTER USER bob SET PASSWORD '{marker}''tail';"),
+                    _ => format!("ALTER USRE bob SET PASSWORD '{marker}';"),
                 };
                 let redacted = redact_user_passwords(&source);
                 assert!(redacted.whole_submission_redacted());

@@ -1323,7 +1323,7 @@ impl ProducerInner {
                 },
                 Delivery::Resolved(ProducerOutcome::Completed) => return state.finish_completed(),
                 Delivery::Resolved(ProducerOutcome::Rows(rows)) => {
-                    if let Some(outcome) = state.apply_rows(rows) {
+                    if let Some(outcome) = state.apply_rows(*rows) {
                         return outcome;
                     }
                     self.order.mark_continuing(id);
@@ -1655,7 +1655,7 @@ impl DeliveryState {
         )
     }
 
-    fn apply_rows(&mut self, rows: Box<ClientSubmissionRows>) -> Option<ProducerOutcome> {
+    fn apply_rows(&mut self, rows: ClientSubmissionRows) -> Option<ProducerOutcome> {
         let original_rows = *self.original_row_count.get_or_insert(rows.row_count);
         let mut not_taken_positions = Vec::new();
         for entry in rows.incomplete {

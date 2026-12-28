@@ -569,6 +569,8 @@ cancelled backup or restore with the same `Execution`; see [Backup And Restore](
 
 ## Errors
 
+`AuthenticationRevokedError` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
+
 All host failures inherit `ClientError`. Branch on their subclass or `kind`, never the display
 message. `execution_reference` identifies a command interrupted before its outcome was learned;
 `open_refusal` identifies an endpoint refusal. Other calls leave these attributes `nil` (R-4).

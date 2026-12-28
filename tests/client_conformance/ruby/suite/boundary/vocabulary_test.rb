@@ -104,6 +104,7 @@ module RubySuite
           NX::FailureKind::INTERRUPTED => 12,
           NX::FailureKind::REOPEN_REQUIRED => 13,
           NX::FailureKind::FATAL => 14,
+          NX::FailureKind::AUTHENTICATION_REVOKED => 15,
         },
         NX::Disposition => {
           NX::Disposition::COMPLETED => 1,
@@ -115,6 +116,9 @@ module RubySuite
           NX::Disposition::EXECUTION_REFERENCE_CONFLICT => 7,
           NX::Disposition::EXECUTION_REFERENCE_EXPIRED => 8,
           NX::Disposition::PREVIEW_STALE => 9,
+          NX::Disposition::USER_NOT_FOUND => 10,
+          NX::Disposition::PASSWORD_TOO_SHORT => 11,
+          NX::Disposition::PASSWORD_TOO_LONG => 12,
         },
         NX::UploadFailure => {
           NX::UploadFailure::INVALID_STREAM => 1,
@@ -331,6 +335,7 @@ module RubySuite
         NX::ConsumerInterruptedError,
         NX::ReopenRequiredError,
         NX::FatalError,
+        NX::AuthenticationRevokedError,
       ]
       classes.each { |klass| assert_operator klass, :<, NX::ClientError }
     end

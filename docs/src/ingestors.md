@@ -663,6 +663,26 @@ Only moved ingestors take this hold. Every other ingestor keeps its session open
 ingesting, including ingestors on the former and destination cluster nodes. A failed fence or drain
 releases the former ingestor and leaves the schedule unchanged.
 
+An `ALTER` that changes `INSTANCES` on an ingestor follows a different rule from a node-to-node
+move. Surviving instances that stay on their current node keep honoring their declared `ON QUIESCE`
+mode (`BUFFER`, `DROP`, or `SUSPEND`) from the start of the alteration until the next layout runs,
+and preserve their broker listener across the layout swap (including an overlap handover when a
+clean-session or QoS 0 `MQTT TOPIC` transitions default client identity between one instance and
+multiple instances on the same shared subscription). Before surviving instances pause, Nervix
+disables quiesce buffering on departing instances that the alteration removes or moves off their
+node (`quiesce state: departing unit`): each departing instance replays any earlier retained
+records, cleanly unsubscribes from the broker (`UNSUB` and drain for `NATS SUBJECT`; `UNSUBSCRIBE`,
+`UNSUBACK`, and drain for `MQTT TOPIC`), and delivers all already-pushed messages into the
+still-running graph while surviving instances remain subscribed and receive new arrivals. If the
+alteration fails or rolls back, the departing-unit hold is released and those instances resume and
+re-subscribe.
+
+When any other suspension (`ownership handoff`, `shutdown`, `domain stop`, or `ON QUIESCE SUSPEND`)
+begins while an earlier pause still retains records, input already in hand never jumps ahead of the
+retained records: under a buffering mode it joins the pause buffer behind them so a cancelled
+operation replays in arrival order and a retiring unit counts and reports all retained records
+together.
+
 Graceful shutdown then stops intake the same way on every ingestor of the terminating node,
 including endpoint ingestors, which serve on every node, and ingestors whose scheduled owner did not
 move. It also ignores `ON QUIESCE`. Already admitted payloads continue through their routes, route
@@ -707,8 +727,9 @@ drops and counts new payloads, polling ingestors skip polls, and endpoints rejec
 buffered by an overlapping alteration remain retained. `DROP` continues to discard and `SUSPEND`
 continues to hold at the ingestor.
 
-`DESCRIBE INGESTOR` renders `quiesce:`, `quiesce state: none|entity hold|ownership handoff|domain
-pause|memory pressure`, `status: quiesced` for every active hold, and the four quiesce counters.
+`DESCRIBE INGESTOR` renders `quiesce:`, `quiesce state: none|entity hold|ownership handoff|departing
+unit|domain pause|domain stop|memory pressure|shutdown`, `status: quiesced` for every active hold,
+and the four quiesce counters.
 It also renders `nervix_ingestor_transport_redeliveries_total`, the acknowledgements and rejections
 the node discarded after a RabbitMQ, SQS or MQTT ingestor reconnected, because the broker redelivers
 what the lost connection did not acknowledge; see
@@ -3508,9 +3529,11 @@ subject or a JetStream request; it answers that only with a notice that names th
 each ingestor shows the notice as misconfigured too, as described below. Nervix does not create
 accounts or users on the broker.
 
-Core NATS retains no backlog, so `SUSPEND` is unavailable to `NATS SUBJECT`. A quiesced instance remains a member of
-its queue group and keeps receiving its share; that share is buffered or discarded rather than
-shifted to other members.
+Core NATS retains no backlog, so `SUSPEND` is unavailable to `NATS SUBJECT`. A quiesced surviving
+instance remains a member of its queue group and keeps receiving its share; that share is buffered
+or discarded rather than shifted to other members. When an `ALTER` lowers `INSTANCES`, departing
+instances disable quiesce buffering and cleanly drain (`UNSUB` + flush) before surviving instances
+pause so the NATS server shifts arriving messages to the surviving queue-group members.
 
 A server that refuses the client's user the subscription delivers nothing to it and says so in a
 notice of its own. The notice ends the subscription once the messages received before it were

@@ -234,6 +234,8 @@ function member<T>(value: T | null): T {
 const DISPOSITIONS = new Map<wire.CommandDisposition, string>([
   [wire.CommandDisposition.CommandCompleted, 'completed'],
   [wire.CommandDisposition.RequestFailed, 'failed'],
+  [wire.CommandDisposition.UserNotFound, 'user_not_found'],
+  [wire.CommandDisposition.PasswordProfileRefused, 'password_profile_refused'],
   [wire.CommandDisposition.LeaderRedirect, 'not_leader'],
   [wire.CommandDisposition.TransactionDetached, 'transaction_detached'],
   [wire.CommandDisposition.TransactionTakenOver, 'transaction_taken_over'],
@@ -821,6 +823,14 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
     const unknown = member(outcome.disposition(new wire.OutcomeUnknown()) as wire.OutcomeUnknown | null);
     lines.push(`UNKNOWN cause=${wire.UnknownOutcomeCause[member(unknown.cause())]}`);
   }
+  if (outcome.dispositionType() === wire.CommandDisposition.UserNotFound) {
+    const refused = member(outcome.disposition(new wire.UserNotFound()) as wire.UserNotFound | null);
+    lines.push(`USER_NOT_FOUND name=${member(refused.name())}`);
+  }
+  if (outcome.dispositionType() === wire.CommandDisposition.PasswordProfileRefused) {
+    const refused = member(outcome.disposition(new wire.PasswordProfileRefused()) as wire.PasswordProfileRefused | null);
+    lines.push(`PASSWORD_PROFILE_REFUSED reason=${wire.PasswordProfileRefusal[member(refused.reason())]}`);
+  }
   const archive = outcome.backup();
   if (archive !== null) {
     lines.push(...backupLines(archive));
@@ -1317,8 +1327,16 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
       const opened = member(message.body(new wire.SessionOpened()) as wire.SessionOpened | null);
       const validity = opened.commandRetryValidityNanos() ?? 'absent';
       return [
-        `EVENT SESSION_OPENED frame=${opened.frameBytes()} transfer=${opened.transferBytes()} depth=${opened.nestingDepth()} entries=${opened.collectionEntries()} string=${opened.stringBytes()} snapshot_interval_nanos=${opened.snapshotIntervalNanos()} command_retry_validity_nanos=${validity} web_console_request_timeout_nanos=${opened.webConsoleRequestTimeoutNanos()} web_console_connect_timeout_nanos=${opened.webConsoleConnectTimeoutNanos()} web_console_retry_backoff_nanos=${opened.webConsoleRetryBackoffNanos()} web_console_retry_max_backoff_nanos=${opened.webConsoleRetryMaxBackoffNanos()} web_console_restoration_backoff_nanos=${opened.webConsoleRestorationBackoffNanos()} web_console_restore_frame_capacity=${opened.webConsoleRestoreFrameCapacity()}`,
+        `EVENT SESSION_OPENED frame=${opened.frameBytes()} transfer=${opened.transferBytes()} depth=${opened.nestingDepth()} entries=${opened.collectionEntries()} string=${opened.stringBytes()} credential_revision=${member(opened.credentialRevision())} snapshot_interval_nanos=${opened.snapshotIntervalNanos()} command_retry_validity_nanos=${validity} web_console_request_timeout_nanos=${opened.webConsoleRequestTimeoutNanos()} web_console_connect_timeout_nanos=${opened.webConsoleConnectTimeoutNanos()} web_console_retry_backoff_nanos=${opened.webConsoleRetryBackoffNanos()} web_console_retry_max_backoff_nanos=${opened.webConsoleRetryMaxBackoffNanos()} web_console_restoration_backoff_nanos=${opened.webConsoleRestorationBackoffNanos()} web_console_restore_frame_capacity=${opened.webConsoleRestoreFrameCapacity()}`,
       ];
+    }
+    case wire.ServerBody.SessionEnding: {
+      const ending = member(message.body(new wire.SessionEnding()) as wire.SessionEnding | null);
+      if (ending.reasonType() !== wire.SessionEndReason.AuthenticationRevoked) {
+        throw new Error('the corpus session must end with revoked authentication');
+      }
+      member(ending.reason(new wire.AuthenticationRevoked()));
+      return ['EVENT SESSION_ENDING reason=AuthenticationRevoked'];
     }
     case wire.ServerBody.Reply: {
       const reply = member(message.body(new wire.Reply()) as wire.Reply | null);
