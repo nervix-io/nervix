@@ -5632,11 +5632,12 @@ claim is confirmed only after its own node stores a state without them **and eve
 by the committed schedule confirms that state**. An older record waiting at the holder may resume
 after the local save, before the replica confirmation, while the removed key stays in the
 transition's held count but is no longer a claimable copy. That local-only request does not bring
-forward a processor or relay removal offer to the holder's replicas. The later settlement request
-offers the saved removal promptly once the claimant's replicas have the key; the regular snapshot
-can offer it earlier. Settlement waits for the holder's assigned replicas to confirm the removal.
-Until the replica confirmation a crash or
-promotion can bring the unit back with the keys as live branches or as rows, and the claimant asks
+forward a processor or relay removal offer to the holder's replicas. The claimant starts a separate
+settlement request after that local save, so the older record and other local forgets do not wait
+for replica catch-up. The settlement request offers the saved removal promptly once the claimant's
+replicas have the key; the regular snapshot can offer it earlier. Settlement waits for the holder's
+assigned replicas to confirm the removal. Until the replica confirmation a crash or promotion can
+bring the unit back with the keys as live branches or as rows, and the claimant asks
 again to settle the claim. After confirmation the claimant never asks again. A copy that came back
 then would keep the transition
 open for as long as the key lives. The assigned replicas must therefore be current before the

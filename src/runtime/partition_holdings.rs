@@ -1084,19 +1084,23 @@ impl HoldingsTracker {
                                    which it holds exclusively")
     )]
     pub(super) fn retain(&mut self, holds: impl Fn(&BranchKey) -> bool) -> bool {
-        let gone = self.take_missing(holds);
         // Ordinary removals leave the publication even while another key waits for replicas.
         if self.unreplicated.is_some() {
-            self.publication.withdraw_removed(&gone);
+            drop(self.take_missing(holds, true));
+            return false;
         }
-        !gone.is_empty() && self.unreplicated.is_none()
+        !self.take_missing(holds, false).is_empty()
     }
 
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the predicate reads only this owner's branch registry")
     )]
-    fn take_missing(&mut self, holds: impl Fn(&BranchKey) -> bool) -> Vec<BranchKeyFingerprint> {
+    fn take_missing(
+        &mut self,
+        holds: impl Fn(&BranchKey) -> bool,
+        withdraw_published: bool,
+    ) -> Vec<BranchKeyFingerprint> {
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -1112,6 +1116,9 @@ impl HoldingsTracker {
         }
         for fingerprint in &gone {
             self.misplaced.remove(fingerprint);
+        }
+        if withdraw_published {
+            self.publication.withdraw_removed(&gone);
         }
         gone
     }
@@ -1129,7 +1136,7 @@ impl HoldingsTracker {
         revision: u64,
         holds: impl Fn(&BranchKey) -> bool,
     ) {
-        let gone = self.take_missing(holds);
+        let gone = self.take_missing(holds, false);
         if !gone.is_empty() {
             self.unreplicated = Some(match self.unreplicated {
                 Some(previous) => previous.max(revision),
