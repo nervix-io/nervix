@@ -2441,13 +2441,23 @@ tracks the floors' lock, which the lane's refused-commit shutdown workloads reac
 the rejection of the refused batch and at the commit that reads it again; the mock-cluster
 regressions and the one- and three-node broker restart scenario own the driver evidence.
 
-The same lock keeps which partitions a [read hold](./connector-contract.md#read-budgets-and-rate-limit-holds)
+The same lock keeps which partitions a
+[rate-limit return or read hold](./connector-contract.md#read-budgets-returning-excess-reads-and-rate-limit-holds)
 paused, from the job that pauses them to the job that resumes them, and whether the driver refused to
-pause one the group assigned. A connector worker takes it to record the partitions before it asks the
-driver to pause them, both as the hold starts and for each assignment during it, to note a refusal,
-and again to read and to forget them as it resumes them. The ingestor takes it to read that note
-before it polls a consumer it already paused. The job of a hold that was stopped may hold the lock
-beside the ingestor, which then waits no longer than it takes to copy one set of partition numbers.
+pause one the group assigned. Returning excess read positions on `PAUSE` records their earliest
+offsets in `RejectionFloors` under that same lock, pauses the assigned returned partitions
+immediately, and seeks them back to those offsets; the next read resumes both return-paused and
+hold-paused partitions while leaving inherited topology pauses intact. A connector worker takes the
+lock to record the partitions before it asks the driver to pause them, both as a return or hold
+starts and for each assignment during it, to note a refusal, and again to read and to forget them as
+it resumes them. The ingestor takes it to read that note before it polls a consumer it already paused.
+The job of a hold that was stopped may hold the lock beside the ingestor, which then waits no longer
+than it takes to copy one set of partition numbers. On the host side, the registered
+`runtime::ingestors::connector::shuttle_tests::shuttle_a_pause_and_return_preserve_prefix_return_order_and_immediate_stop`
+check explores interleavings between an acknowledged split batch, prefix settlement, `return_positions`,
+a rate-limit pause, and a concurrent `STOP`, verifying that accepted prefixes confirm before returning
+suffixes, failed prefixes return suffixes before rejecting the prefix, and `STOP` ends a pause
+without starting another read.
 
 ### Kafka producer retention
 
