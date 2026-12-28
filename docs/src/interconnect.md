@@ -2344,21 +2344,23 @@ data. It shapes this delivery alone, and the next one on the channel is asked fo
 A delivery can also need room that only the receiver's own batches in parts can give back. The
 receiver sends such batches too, and the way of their rows can lead back to it. For example, node-1
 sends a batch in parts to a relay on node-2, and an emitter on node-1 publishes what node-2 makes of
-it. node-1 keeps the records of the rows it sent until they are answered, which is once they are
-published. A delivery that brings them back and waited for the room of those records would wait for
-itself. A node therefore counts what the batches it sends in parts hold of its total: the records of
-their unanswered rows, and what a part on its way holds beside them. It compares each delivery that
-asks for a grant with the rest of Data. When a delivery of several rows needs more than that, its
-sender hears `row_descriptions` at once and goes on with half of the rows, as above. The count
-reserves nothing, and a node that sends no batch in parts counts nothing.
+it. node-1 keeps the records of the rows it sent, and holds the unsent rows of the batch in Data,
+until they are answered, which is once they are published. A delivery that brings them back and
+waited for that room would wait for itself. A node therefore tracks whether it currently has batches
+in parts (`RelayPartsMemory`, which counts the records of their unanswered rows and what a part on
+its way holds beside them). While that count is nonzero, it compares each incoming delivery of
+several rows against the free room actually left in Data beside what the node currently holds
+(taking the larger of Data's total and the parts count). When the delivery needs more than that
+free room, its sender hears `row_descriptions` at once and goes on with half of the rows, as above.
+When a node has no batch in parts, a full Data total is ordinary backpressure and the delivery waits
+whole unless it exceeds Data itself.
 
-The receiver asks for fewer rows in this way only while the rest of Data has room for one whole
-operation: `--execution-relay-encoded-bytes`, `--execution-relay-decoded-bytes` and
-`--execution-relay-scratch-bytes` together. One batch in parts leaves that much at the default
-settings, whatever its rows hold. Several at once can leave less. A smaller delivery would then
-carry only a few rows, and so would all that follow it from the same batch, since a sender never
-goes back to more rows within a batch. So the delivery waits for the answers to the parts instead,
-no longer than its `REMOTE_RELAY_TOTAL_TIMEOUT`.
+The receiver asks for fewer rows in this way only while free Data still exceeds the fixed minimum
+charge of a smaller part of that delivery: `--execution-relay-decoded-bytes` and
+`--execution-relay-scratch-bytes` together, the channel watermark, and one row's acknowledgement
+watch when every row registers an acknowledgement. When free Data is at or below that floor, not
+even a single-row part could fit, so the delivery waits whole instead of splitting, no longer than
+its `REMOTE_RELAY_TOTAL_TIMEOUT`.
 
 A receiver refuses a grant for capacity when Data cannot reserve the body, the largest
 decoded batch, decode scratch and the acknowledgement watches of the batch's rows, when its
