@@ -2839,7 +2839,8 @@ misconfiguration follows the same growing waits. A successful connection alone d
 cadence: the next accepted batch, or a paced ingestor's next successful poll, resets it and clears
 the transient failure. This prevents a peer that accepts and immediately closes from keeping every reconnect at
 the shortest wait. Stop and quiesce changes interrupt the wait, including the change that cancelled
-the read the wait follows; see [Interrupted reads](#interrupted-reads). The host flushes the open
+the read the wait follows; see [Interrupted reads](#interrupted-reads). A loop that is told to stop
+before the wait ends makes no further attempt, whatever ended the wait. The host flushes the open
 ingest group before it waits, so rows already taken in never wait for their transport to recover.
 
 Each wait publishes its failure and its length as it starts, so `reconnect wait:` in

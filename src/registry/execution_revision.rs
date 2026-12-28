@@ -783,15 +783,30 @@ impl PlannedClusterRevision {
         }
     }
 
+    /// The graph node `unit` belongs to, as this revision has it.
+    fn node_of(&self, unit: &DomainNodeUnitRef) -> Option<&ExecutionNode> {
+        let domain = self.domains.get(&unit.entity.domain)?;
+        domain.revision.nodes.get(&unit.entity.node)
+    }
+
     /// Whether `unit` executes on `node` once this revision is applied.
     pub(crate) fn executes_on(&self, unit: &DomainNodeUnitRef, node: &ClusterNodeName) -> bool {
-        let Some(domain) = self.domains.get(&unit.entity.domain) else {
-            return false;
-        };
-        let Some(entity) = domain.revision.nodes.get(&unit.entity.node) else {
+        let Some(entity) = self.node_of(unit) else {
             return false;
         };
         entity.unit_executes_on(unit.unit, node)
+    }
+
+    /// Whether this revision keeps `unit` but has no cluster node for it, neither to execute it nor
+    /// to keep a replica of it.
+    pub(crate) fn leaves_unplaced(&self, unit: &DomainNodeUnitRef) -> bool {
+        let Some(entity) = self.node_of(unit) else {
+            return false;
+        };
+        let Some(placed) = entity.units.get(&unit.unit) else {
+            return false;
+        };
+        placed.primary_node.is_none() && placed.assigned_nodes.is_empty()
     }
 }
 
@@ -1408,6 +1423,34 @@ mod tests {
                 "a node that still runs the previous schedule names the source"
             );
         }
+    }
+
+    /// A unit that waits for a node is still part of its plan, and one the plan does not hold waits
+    /// for none.
+    #[test]
+    fn a_plan_tells_a_unit_it_has_no_node_for_from_one_it_does_not_hold() {
+        let unit_of = |domain: &str, relay: NodeRef| {
+            DomainNodeUnitRef::new(DomainNodeRef::new(named(domain), relay), Unit::SINGLE)
+        };
+        let unit = unit_of("testing", relay());
+        let node = named::<ClusterNodeName>("node-1");
+        let mut scheduled = schedule(nonzero!(2usize));
+        let plan_of = |scheduled: &ScheduledDomain| {
+            PlannedClusterRevision::of(&ClusterSchedule::from_iter([scheduled.clone()]))
+                .assured("a schema and its relay form one complete plan")
+        };
+        assert!(plan_of(&scheduled).leaves_unplaced(&unit));
+
+        let replicas_alone = vec![node.clone(), named("node-2")];
+        relay_placement(&mut scheduled).place_every_unit(None, replicas_alone);
+        assert!(!plan_of(&scheduled).leaves_unplaced(&unit));
+        place_relay(&mut scheduled, &node);
+        let placed = plan_of(&scheduled);
+        assert!(!placed.leaves_unplaced(&unit));
+
+        let dropped = NodeRef::new(ModelKind::Relay, named::<ModelName>("dropped"));
+        assert!(!placed.leaves_unplaced(&unit_of("testing", dropped)));
+        assert!(!placed.leaves_unplaced(&unit_of("another", relay())));
     }
 
     /// The next owner of a unit goes on from the state its previous owner kept while both revisions

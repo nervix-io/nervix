@@ -1,5 +1,5 @@
-//! A pause, a domain stop, a rebind of its domain offsets, or the installation of its partitions,
-//! meeting a composed unit under Shuttle.
+//! A pause, a domain stop, a takeover by another node, a rebind of its domain offsets, or the
+//! installation of its partitions, meeting a composed unit under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariant that a unit the composition path composed takes in what its connector
@@ -9,10 +9,11 @@
 //!   a pause's buffer, until its route holds its row, however a domain stop interleaves with its
 //!   intake, its replay and its flush. The invariant that a unit that keeps its positions in its
 //!   domain commits each record it acknowledges, however the rebinds that keep it running
-//!   interleave with its commits. And the invariant that a unit waiting for the partitions its
-//!   domain commits is told of the installation that commits them, however that installation
-//!   interleaves with its registration and its read, and that a burst of installations costs it
-//!   one more read.
+//!   interleave with its commits. The invariant that a stop ends such a unit once another node took
+//!   it over, wherever the stop finds it, and that the unit reads nothing after a position it gave
+//!   up. And the invariant that a unit waiting for the partitions its domain commits is told of the
+//!   installation that commits them, however that installation interleaves with its registration and
+//!   its read, and that a burst of installations costs it one more read.
 //! - **Depends on.** The production composition path, broker loop, ingestor host, quiesce control,
 //!   domain-offset provider and replicated offset state, the composing-node fixture, the scripted
 //!   connectors and Shuttle.
@@ -33,19 +34,20 @@ use nervix_connector::{
 };
 use nervix_connector_fake::{
     FakeIngestor, FakeIngestorEntity, FakeKafkaTopic, FakeMqttTopic, FakeNatsSubject,
-    FakeOffsetPartition, FakeWebsocketsConnection, IngestorObservations,
+    FakeOffsetPartition, FakeWebsocketsConnection, IngestorInput, IngestorObservations,
 };
 use nervix_model_harness::shuttle::{check_pct, check_random};
-use nervix_models::{IngestQuiesceMode, IngestQuiesceOverflow};
+use nervix_models::{CheckpointLineage, IngestQuiesceMode, IngestQuiesceOverflow};
 use nervix_primitives::sync::blocking::Mutex;
+use shuttle::rand::{Rng as _, thread_rng};
 
 use super::{
     super::*,
     IngestorStartError,
     composition::{BrokerLoop, ComposedUnit, IngestorComposition, NoClient, RequestLoop},
     composition_fixture::{
-        ComposingNode, FakeMode, FakeStartPlan, HostedUnit, LOCAL_NODE, OFFSET_TOPIC, message,
-        payload,
+        ComposingNode, FakeMode, FakeStartPlan, HostedUnit, LOCAL_NODE, OFFSET_TOPIC, UnitOffsets,
+        message, payload,
     },
     connector::{IngestorInstance, RuntimeIngestorHost, StartedIngestor},
 };
@@ -563,6 +565,151 @@ fn shuttle_a_composed_unit_commits_its_domain_offsets_through_every_rebind() {
         100,
         3,
     );
+}
+
+/// How far a unit whose commit needs a replica has come when its node pauses it and then stops it,
+/// because another node took it over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakenOver {
+    /// It starts, so the stop can precede its read.
+    Starting,
+    /// It read its record and is on the way to its commit.
+    Read,
+    /// It recorded the position after the record, and waits for the replica or is about to. The
+    /// replica follows the new owner by now and reports nothing.
+    Recorded,
+    /// The same, and the replica reports the position after all, because it was offered it before.
+    Confirming,
+}
+
+impl TakenOver {
+    const ALL: [Self; 4] = [Self::Starting, Self::Read, Self::Recorded, Self::Confirming];
+
+    /// Whether the unit has come this far.
+    fn has_come(self, offsets: &UnitOffsets, observations: &Mutex<IngestorObservations>) -> bool {
+        match self {
+            Self::Starting => true,
+            Self::Read => !observations.lock().read.is_empty(),
+            Self::Recorded | Self::Confirming => offsets.recorded().is_some(),
+        }
+    }
+
+    /// Gives the unit turns until it has come this far. Without this the stop would precede the
+    /// commit in nearly every schedule, and nothing would wait for the replica when it arrives.
+    async fn reached(self, offsets: &UnitOffsets, observations: &Mutex<IngestorObservations>) {
+        let mut turns = 0;
+        while !self.has_come(offsets, observations) {
+            nervix_primitives::task::consume_budget().await;
+            turns += 1;
+            assert!(
+                turns < ACCOUNTING_TURNS,
+                "the unit did not come as far as {self:?}"
+            );
+            nervix_primitives::task::yield_now().await;
+        }
+    }
+}
+
+/// A unit that keeps its positions in its domain, composed and hosted through the production path,
+/// reads one record and commits the position after it, which one replica has to confirm. Once the
+/// unit has come as far as `TakenOver` says, its node learns that another node took it over, and
+/// stops it.
+///
+/// The stop ends wherever it finds the unit, although nothing else ends a wait for that replica. A
+/// position the replica does not hold is given up and never taken for confirmed. The transport
+/// presents it again, and the unit reads nothing more, even when a pause ended while it waited.
+///
+/// The explored schedule picks the mode and how far the unit has come, so one that fails replays
+/// with both.
+fn a_stop_meets_a_composed_unit_another_node_took_over() {
+    let mode = if thread_rng().gen_bool(0.5) {
+        FakeMode::NoAck
+    } else {
+        FakeMode::AckSequential
+    };
+    let taken_over = TakenOver::ALL[thread_rng().gen_range(0..TakenOver::ALL.len())];
+    shuttle::future::block_on(async move {
+        let mut node = ComposingNode::resolving().await;
+        let offsets = node.offsets();
+        offsets.learn_history(CheckpointLineage::new(10));
+        let originator = offsets.bind_confirmed_by("node-2");
+        let observations = Arc::new(Mutex::new(IngestorObservations::default()));
+        let mut connector = FakeIngestor::empty(observations.clone());
+        connector.input = IngestorInput::Queued(VecDeque::from([message(1)]));
+        connector.replay_rejected = true;
+        connector.offset_partition = Some(FakeOffsetPartition {
+            topic: OFFSET_TOPIC.to_owned(),
+            partition: 0,
+        });
+        let plan = FakeStartPlan::<FakeKafkaTopic, BrokerLoop>::opening(connector)
+            .in_mode(mode)
+            .committing_through(originator);
+        let quiesce = node.start_copy(plan).await;
+        let mut stopping = nervix_primitives::task::spawn({
+            let observations = observations.clone();
+            let runtime = node.runtime.clone();
+            let domain = node.domain.clone();
+            let ingestor = node.ingestor().name.clone();
+            let unit = node.ingestor().unit;
+            async move {
+                taken_over.reached(&offsets, &observations).await;
+                let reporting = nervix_primitives::task::spawn({
+                    let offsets = offsets.clone();
+                    async move {
+                        if taken_over == TakenOver::Confirming {
+                            offsets.confirm("node-2", 1);
+                        }
+                    }
+                });
+                quiesce.engage(IngestorQuiesceCause::EntityHold);
+                nervix_primitives::task::yield_now().await;
+                quiesce.release(IngestorQuiesceCause::EntityHold);
+                offsets.learn_history(CheckpointLineage::new(11));
+                let stopped = runtime
+                    .stop_ingestor_unit(&domain, &ingestor, unit, RouteStop::Finish)
+                    .await;
+                if let Err(report) = stopped {
+                    panic!("the unit runs until this stop: {report:#}");
+                }
+                reporting.await.assured(JOIN);
+            }
+        });
+
+        let mut delivered = Vec::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                values = node.delivered(1) => delivered.extend(values),
+                stopped = &mut stopping => {
+                    stopped.assured(JOIN);
+                    break;
+                }
+            }
+        }
+
+        delivered.extend(node.delivered_now());
+        let observations = observations.lock();
+        assert_eq!(
+            observations.closes, 1,
+            "the stopped unit closed its connector"
+        );
+        assert!(observations.read.len() <= 1, "read {:?}", observations.read);
+        assert!(delivered.len() <= 1, "delivered {delivered:?}");
+        assert!(observations.acknowledged.len() <= 1);
+        if taken_over != TakenOver::Confirming {
+            assert_eq!(
+                observations.rejected, observations.acknowledged,
+                "a position nobody confirmed passed for confirmed"
+            );
+        }
+    });
+}
+
+/// Nothing a former owner of a unit waits for holds the unit's stop back.
+#[test]
+fn shuttle_a_stop_ends_a_composed_unit_another_node_took_over() {
+    check_random(a_stop_meets_a_composed_unit_another_node_took_over, 800);
+    check_pct(a_stop_meets_a_composed_unit_another_node_took_over, 800, 3);
 }
 
 /// An entity that only suspends loses nothing it had read, not even to memory pressure, whose

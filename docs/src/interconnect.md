@@ -3749,8 +3749,10 @@ work. Cancellation is checked between file blocks and native entries. Only compl
 reaches the replica's assignment-token installation barrier; a promoted or replaced assignment
 rejects a delayed transfer. The replica acknowledges its installed revision afterward. A Kafka
 commit or reset waits for that acknowledgement without a deadline of its own, so a replica that
-needs long for a large checkpoint costs the commit latency, never failure. Transfer and admission
-failures preserve their typed causes in the replica diagnostic and retry on a later round.
+needs long for a large checkpoint costs the commit latency, never failure. A replica acknowledges to
+no node the schedule took the unit from, so that node gives up the commit it still waits for [when
+it stops the unit](shutdown.md#when-the-former-owner-is-gone). Transfer and admission failures
+preserve their typed causes in the replica diagnostic and retry on a later round.
 A round that finds the checkpoint unchanged acknowledges the held revision again without another
 transfer, and so does an acknowledgement that sets out again once the owner is back.
 The replica checks its installation assignment before reporting that revision; promotion or

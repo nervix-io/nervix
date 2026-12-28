@@ -649,9 +649,8 @@ use ingestor_quiesce::{
 use ingestor_start::IngestorRuntime;
 use internal_batch_payloads::{PreparedPayload, PreparedWrite};
 use kafka_offset_state::{
-    CommittedUnitOffset, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
-    KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,
-    UnitOffsetOriginator,
+    KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment, KafkaOffsetStateOriginator,
+    KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState, UnitOffsetOriginator,
 };
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
