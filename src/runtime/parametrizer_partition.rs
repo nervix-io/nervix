@@ -119,7 +119,7 @@ use self::{
     confirmation::TableConfirmation,
     followers::{FollowerNews as _, PartitionFollowers},
     moving_branches::DepartureSettling,
-    owed_forgets::OwedForget,
+    owed_forgets::{ForgetOrigin, ForgetRequest, OwedForget},
     registry_saves::RegistrySave,
     transition::OwnerTransition,
 };
@@ -1105,6 +1105,12 @@ pub(super) struct ParametrizerPartitionService {
     /// Asks the owner's maintenance to look for keys that another partition still has for this one.
     takeovers: watch::Sender<()>,
     maintenance: blocking::Mutex<Option<AbortOnDropHandle<()>>>,
+    /// One final forget at a time, outside the claim turn. The request can wait indefinitely for a
+    /// former holder's assigned replicas without holding up another key's claim.
+    forget_request: blocking::Mutex<Option<ForgetRequest>>,
+    /// The worker publishes its identity when it ends so maintenance can take its result and begin
+    /// the next owed forget. The watch retains completion even if maintenance is busy.
+    forget_finished: watch::Sender<Option<Arc<()>>>,
     /// Finds out where the branches went that left the partition while the count changes.
     settling: DepartureSettling,
     /// The freeze of the partition's unit on this node. It outlives the service, so an owner that
@@ -1183,6 +1189,8 @@ impl ParametrizerPartitionService {
             withheld: watch::channel(0).0,
             takeovers: watch::channel(()).0,
             maintenance: blocking::Mutex::new(None),
+            forget_request: blocking::Mutex::new(None),
+            forget_finished: watch::channel(None).0,
             settling: DepartureSettling::idle(),
             freeze,
         };
@@ -2531,6 +2539,7 @@ impl Runtime {
                 tracing::debug!(?error, "retired branch maintenance task ended");
             }
         }
+        drop(service.forget_request.lock().take());
         let _claiming = service.claims.lock().await;
         let mut guard = service.owner.lock().await;
         if let Some(owner) = guard.as_mut() {

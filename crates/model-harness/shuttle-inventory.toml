@@ -370,6 +370,7 @@ checks = [
   "runtime::branch_work::shuttle_tests::shuttle_a_row_from_another_node_is_counted_until_that_node_has_its_answer",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_a_lost_units_last_lifecycle_never_replaces_the_new_owners",
   "runtime::parametrizer_partition::transition_shuttle_tests::shuttle_a_claim_never_takes_the_branch_an_older_record_got",
+  "runtime::parametrizer_partition::transition_shuttle_tests::shuttle_a_finished_partition_forget_is_seen_and_another_can_start",
   "runtime::parametrizer_partition::transition_shuttle_tests::shuttle_a_partition_leaving_its_transition_never_refuses_a_late_claimant",
   "runtime::parametrizer_partition::transition_shuttle_tests::shuttle_a_partition_set_aside_by_a_retirement_never_refuses_a_late_claimant",
   "runtime::parametrizer_partition::transition_shuttle_tests::shuttle_a_key_demanded_around_a_pause_is_in_one_of_the_two_copies",

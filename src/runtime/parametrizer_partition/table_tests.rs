@@ -23,6 +23,7 @@ use nervix_models::{
     ExternalPartition, InheritedPartitionOrigin, ParametrizerPartitionEpoch, ParseAsType,
     RemoteBranchKey, RemoteRuntimeField, RemoteRuntimeValue, SchemaField,
 };
+use nervix_primitives::sync::Arc;
 use nonzero_ext::nonzero;
 
 use super::{
@@ -123,6 +124,36 @@ fn ordered(key: BranchKey) -> OrderedBranchKey {
     order()
         .ordered(key)
         .assured("a customer's key is of the declared schema")
+}
+
+#[test]
+fn a_completed_forget_finds_the_next_pending_key_in_table_order() {
+    let mut table = BranchTable::empty(order());
+    let keys = Customer::all()
+        .take(4)
+        .map(|customer| customer.key_in_partition(0, PartitionEpochNumber::FIRST))
+        .collect::<Vec<_>>();
+    for (position, key) in keys.iter().enumerate() {
+        let pending = if position == 1 || position == 3 {
+            Some(Arc::new(OwedForget {
+                holders: vec![FORMER],
+                since: 1,
+            }))
+        } else {
+            None
+        };
+        table.admit(ordered(key.clone()), 1, pending);
+    }
+
+    let (first, _) = table
+        .next_owed_forget_after(&keys[0])
+        .assured("the second key still owes a forget");
+    let (second, _) = table
+        .next_owed_forget_after(&first)
+        .assured("the fourth key still owes a forget");
+    assert_eq!(first, keys[1]);
+    assert_eq!(second, keys[3]);
+    assert!(table.next_owed_forget_after(&second).is_none());
 }
 
 /// The node that owns the partition.

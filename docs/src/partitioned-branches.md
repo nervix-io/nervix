@@ -607,7 +607,9 @@ Keys then move one at a time, when they are needed:
   nobody asks for any more. A settled forget offers the removal to processor and relay replicas
   promptly, even when the holder already removed the key locally; an older record's local-only
   forget starts a separate settlement request or waits for the regular snapshot. A parametrizer
-  partition publishes its saved branch list.
+  partition publishes its saved branch list. It answers the waiting record after that publication;
+  the final forget runs one at a time in the background, so a holder replica that cannot confirm
+  removal does not stop other keys from being claimed.
   A holder that is itself being moved to another node forgets no key until that move is over.
   If the claimant already has an outdated copy of the key, it first saves the removal of that copy
   on its own node, then installs the newer copy without waiting for its replica. The former holder

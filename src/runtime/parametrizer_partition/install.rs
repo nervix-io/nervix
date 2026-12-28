@@ -579,6 +579,7 @@ impl Runtime {
                         tracing::debug!(?error, "replaced branch maintenance task ended");
                     }
                 }
+                drop(existing.forget_request.lock().take());
             }
         }
         let owner = if runs_here {

@@ -130,7 +130,8 @@ impl<E: Clone> LinkedBranches<E> {
         self.sorted.values()
     }
 
-    /// The first decided branch after `place`: what its key sorts by, and the key.
+    /// The first decided branch at or after `place`: what its key sorts by, and the key. Use
+    /// `AfterKey` as `place` to start strictly after a key already examined.
     pub(super) fn following(
         &self,
         place: &impl Comparable<BranchSortKey>,

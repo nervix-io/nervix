@@ -28,9 +28,11 @@ use nervix_interconnect::{
 };
 use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random};
 use nervix_models::{DomainStatus, ResolvedParametrizerPartitions};
+use nervix_primitives::sync::Arc;
 
 use super::{
     linked_branches::LinkedBranches,
+    owed_forgets::FormerPartitionForget,
     paused_takeover_tests::copied_branches,
     tests::{at, ordered, tenant},
     transition_tests::{
@@ -56,6 +58,58 @@ fn partitions(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(
         NonZeroU16::new(count).assured("the model counts are positive"),
     )
+}
+
+/// A final forget can finish before maintenance polls its completion, and its slot must then be
+/// available for another key. The domain capture withholds the remote request so this check
+/// exercises the worker's production signal and slot without a network simulation.
+#[test]
+fn shuttle_a_finished_partition_forget_is_seen_and_another_can_start() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            install_unpaced_test_domain(&runtime, &domain);
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            runtime
+                .hold_domain_for_capture(&domain)
+                .assured("the test installed its domain");
+            let service = runtime
+                .install_test_owned_branch_partition(
+                    &domain,
+                    &named("by_tenant"),
+                    Unit::partition(1),
+                    named("node-1"),
+                )
+                .service;
+            let mut finished = service.forget_finished.subscribe();
+            let owed = Arc::new(OwedForget {
+                holders: vec![Unit::SINGLE],
+                since: 1,
+            });
+            for key in [tenant("alpha"), tenant("beta")] {
+                nervix_primitives::task::consume_budget().await;
+                runtime.queue_claimed_partition_forget(
+                    &service,
+                    &key,
+                    &owed,
+                    ForgetOrigin::TrackedKey,
+                );
+                finished
+                    .changed()
+                    .await
+                    .assured("the worker retains its completion for maintenance");
+                let request = service
+                    .take_completed_forget()
+                    .assured("the signal names the current worker");
+                assert_eq!(request.key, key);
+                assert_eq!(
+                    request.task.await.assured(MODEL_TASK_JOINS),
+                    FormerPartitionForget::Withheld,
+                );
+            }
+        });
+    });
 }
 
 /// Partition `holder` of a parametrizer whose count changes from `from` to `to` keeps `kept` and
@@ -381,7 +435,12 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                             .assured(RELEASED)
                             .assured(RELEASED);
                         runtime
-                            .forget_claimed_partition_key(&current, &turn, &gamma, &owed)
+                            .forget_claimed_partition_key(
+                                &current.subject,
+                                current.generation,
+                                &gamma,
+                                &owed,
+                            )
                             .await
                             .assured("the former partition answers");
                     }

@@ -1785,8 +1785,10 @@ Feature: Changing a running parametrizer's partition count
       "tenant":"upsilon" | "seq":2
       """
     And the relay subscription does not receive a payload within "2s"
-    # No node is left that could keep a replica of partition 5, so the change ends.
-    And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    # The former holder keeps its saved removal pending while its assigned replica declines it.
+    # Once that replica takes offers again, the change can finish.
+    When runtime state replicas take offers again
+    Then within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
 
   # As above, eight partitions place beta, zeta and upsilon in partition 5, and no replica takes any
   # copy. Here the server that runs the parametrizer's partition 5 runs no other partition 5, so only
@@ -1966,8 +1968,10 @@ Feature: Changing a running parametrizer's partition count
       "tenant":"upsilon" | "seq":2
       """
     And the relay subscription does not receive a payload within "2s"
-    # No node is left that could keep a replica of partition 5, so the change ends.
-    And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    # The former holder keeps its saved removal pending while its assigned replica declines it.
+    # Once that replica takes offers again, the change can finish.
+    When runtime state replicas take offers again
+    Then within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
 
   Scenario Outline: A promoted holder keeps its own window state after another branch has moved to a claimant on <claimant_node>
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"

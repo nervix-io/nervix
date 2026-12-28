@@ -43,6 +43,24 @@ pub(super) enum FormerPartitionForget {
     Withheld,
 }
 
+/// Where the pending forget is remembered after its worker ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForgetOrigin {
+    /// The claimant's branch table keeps the request until confirmation.
+    TrackedKey,
+    /// Only the former holder's catalog still names this ended key.
+    CatalogedEndedKey,
+}
+
+/// The one final forget this partition has in flight. The worker holds no service reference while
+/// it waits for a former holder, so retiring the service can abort it.
+pub(super) struct ForgetRequest {
+    pub(super) identity: Arc<()>,
+    pub(super) key: BranchKey,
+    pub(super) origin: ForgetOrigin,
+    pub(super) task: AbortOnDropHandle<FormerPartitionForget>,
+}
+
 /// What an owner does about a key that the catalog of another partition names for it.
 enum CatalogedStep {
     /// The owner lacks the key, so it takes the key over.
@@ -134,6 +152,17 @@ impl ParametrizerPartitionService {
         self.withheld
             .send_modify(|awaited| *awaited = since.max(*awaited));
     }
+
+    /// Takes only the worker whose completion the watch currently names. The worker sends that
+    /// identity before returning, and a later worker cannot start until this one is taken.
+    pub(super) fn take_completed_forget(&self) -> Option<ForgetRequest> {
+        let completed = self.forget_finished.borrow().clone()?;
+        let mut pending = self.forget_request.lock();
+        match pending.as_ref() {
+            Some(request) if Arc::ptr_eq(&request.identity, &completed) => pending.take(),
+            Some(_) | None => None,
+        }
+    }
 }
 
 impl Runtime {
@@ -144,8 +173,8 @@ impl Runtime {
     /// another partition can be the only one on another server. And while this node's capture holds
     /// the domain, the other partition keeps its copy for its own capture. It is not asked then,
     /// and the owner keeps its mark, so its maintenance asks as soon as nothing speaks against it.
-    /// Nothing waits here for that: the caller can hold a record that needs no replica, and this
-    /// node's capture of the partition needs the caller's `turn`.
+    /// The worker waits outside the partition's claim turn. It looks up the service afresh around
+    /// every remote request, so the service can be retired while a former holder waits for replicas.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -156,20 +185,26 @@ impl Runtime {
     )]
     pub(super) async fn forget_claimed_partition_key(
         &self,
-        service: &ParametrizerPartitionService,
-        _turn: &MutexGuard<'_, ()>,
+        subject: &BranchPartitionSubject,
+        generation: u64,
         key: &BranchKey,
         owed: &Arc<OwedForget>,
     ) -> error_stack::Result<FormerPartitionForget, PartitionClaimError> {
         for holder in owed.holders.iter().copied() {
             nervix_primitives::task::consume_budget().await;
-            if self.is_domain_held_for_capture(&service.subject.domain) {
+            let Ok(service) = self.branch_partition_service(subject) else {
+                return Ok(FormerPartitionForget::Withheld);
+            };
+            if service.generation != generation {
+                return Ok(FormerPartitionForget::Withheld);
+            }
+            if self.is_domain_held_for_capture(&subject.domain) {
                 return Ok(FormerPartitionForget::Withheld);
             }
             // The schedule can give the partition another replica while a holder answers, so each
             // holder is asked on a look of its own.
             if self
-                .registry_replicas_holding(&service.subject, owed.since)
+                .registry_replicas_holding(subject, owed.since)
                 .is_none()
             {
                 service.await_replicas(owed.since);
@@ -184,13 +219,67 @@ impl Runtime {
             }
             let claim = service.claim_from(holder);
             let page = ForgetPage::of(key, holder);
+            drop(service);
             self.request_partition_forget(&claim, &page, ForgetAwaitedBy::Transition)
                 .await?;
         }
-        if let Some(owner) = service.owner.lock().await.as_mut() {
-            owner.confirm_forgotten(key, owed);
+        let Ok(service) = self.branch_partition_service(subject) else {
+            return Ok(FormerPartitionForget::Withheld);
+        };
+        if service.generation != generation {
+            return Ok(FormerPartitionForget::Withheld);
         }
+        let mut installed = service.owner.lock().await;
+        let Some(owner) = installed.as_mut() else {
+            return Ok(FormerPartitionForget::Withheld);
+        };
+        owner.confirm_forgotten(key, owed);
         Ok(FormerPartitionForget::Confirmed)
+    }
+
+    /// Starts at most one final forget per partition. A completed worker wakes maintenance to take
+    /// its result before another is started; a withheld or failed attempt retries on the next
+    /// relevant wake or maintenance tick.
+    pub(super) fn queue_claimed_partition_forget(
+        &self,
+        service: &ParametrizerPartitionService,
+        key: &BranchKey,
+        owed: &Arc<OwedForget>,
+        origin: ForgetOrigin,
+    ) {
+        let mut request = service.forget_request.lock();
+        if request.is_some() {
+            return;
+        }
+        let runtime = self.clone();
+        let subject = service.subject.clone();
+        let generation = service.generation;
+        let key = key.clone();
+        let request_key = key.clone();
+        let owed = owed.clone();
+        let identity = Arc::new(());
+        let finished = service.forget_finished.clone();
+        let worker_identity = identity.clone();
+        let task = nervix_primitives::task::spawn(async move {
+            let result = runtime
+                .forget_claimed_partition_key(&subject, generation, &key, &owed)
+                .await;
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    Err::<(), _>(error).reported("have a claimed key's former partition forget it");
+                    FormerPartitionForget::Withheld
+                }
+            };
+            finished.send_replace(Some(worker_identity));
+            outcome
+        });
+        *request = Some(ForgetRequest {
+            identity,
+            key: request_key,
+            origin,
+            task: AbortOnDropHandle::new(task),
+        });
     }
 
     /// Settles what the catalog of another partition says about one key: claims the key, or has the
@@ -240,9 +329,7 @@ impl Runtime {
         };
         if let Some(owed) = owed {
             // The owner keeps its mark until every copy is gone, so the maintenance asks again.
-            self.forget_claimed_partition_key(service, turn, key, &owed)
-                .await
-                .reported("have a claimed key's former partition forget it");
+            self.queue_claimed_partition_forget(service, key, &owed, ForgetOrigin::TrackedKey);
         }
         Ok(outcome)
     }
@@ -262,7 +349,7 @@ impl Runtime {
     pub(super) async fn forget_reappeared_cataloged_key(
         &self,
         service: &ParametrizerPartitionService,
-        turn: &MutexGuard<'_, ()>,
+        _turn: &MutexGuard<'_, ()>,
         cataloged: &CatalogedKey,
     ) -> bool {
         let key = &cataloged.key;
@@ -298,13 +385,12 @@ impl Runtime {
                 }
             }
         };
-        let forgotten = self
-            .forget_claimed_partition_key(service, turn, key, &owed)
-            .await;
-        if matches!(forgotten, Ok(FormerPartitionForget::Confirmed)) {
-            return true;
-        }
-        forgotten.reported("have a cataloged key's former partition forget it");
+        let origin = if held_here {
+            ForgetOrigin::TrackedKey
+        } else {
+            ForgetOrigin::CatalogedEndedKey
+        };
+        self.queue_claimed_partition_forget(service, key, &owed, origin);
         // The owner's own mark has the request repeated for a branch that it has. For one that
         // ended, only the catalog tells the next pass to.
         held_here

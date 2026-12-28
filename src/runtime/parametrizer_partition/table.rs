@@ -32,7 +32,7 @@ use super::{
 };
 use crate::runtime::{
     BranchKey,
-    branch_key_order::{BranchKeyOrder, OrderedBranchKey},
+    branch_key_order::{AfterKey, BranchKeyOrder, OrderedBranchKey},
     branch_work::BranchWork,
 };
 
@@ -119,6 +119,28 @@ impl BranchTable {
     /// The copies of the branch of `key` that other partitions have yet to forget.
     pub(super) fn owed_forget(&self, key: &BranchKey) -> Option<&Arc<OwedForget>> {
         self.branches.get(key)?.pending_forget.as_ref()
+    }
+
+    /// The next pending forget after `key` in the table's key order. A final-forget worker keeps
+    /// this cursor across confirmations, so draining many keys walks the table once.
+    pub(super) fn next_owed_forget_after(
+        &self,
+        key: &BranchKey,
+    ) -> Option<(BranchKey, Arc<OwedForget>)> {
+        let mut place = self
+            .branches
+            .order()
+            .sort_key(key)
+            .assured("a tracked branch key belongs to this table's declared order");
+        // `following` includes an equal key. Start strictly after the last key we examined,
+        // including when that key no longer has a pending forget.
+        while let Some((next, branch)) = self.branches.following(&AfterKey(&place)) {
+            if let Some(owed) = self.owed_forget(branch) {
+                return Some((branch.clone(), owed.clone()));
+            }
+            place = next.clone();
+        }
+        None
     }
 
     /// Whether the owner began with the branch of `key`.

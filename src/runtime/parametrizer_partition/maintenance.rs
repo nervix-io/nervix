@@ -14,7 +14,7 @@
 use nervix_interconnect::MemberReturns;
 
 use super::{
-    owed_forgets::{CatalogedOutcome, WithheldForgets},
+    owed_forgets::{CatalogedOutcome, FormerPartitionForget, WithheldForgets},
     transition::DueCatalog,
     *,
 };
@@ -40,6 +40,8 @@ enum MaintenanceEvent {
     TakeOver,
     /// The partition's replicas have the saved registry revision a forget needed.
     Forget(u64),
+    /// A former partition answered one final forget, or the attempt was withheld or failed.
+    ForgetFinished,
     /// Membership lists nodes again that it did not list before. Followers may be among them.
     MembersReturned,
 }
@@ -280,7 +282,7 @@ impl Runtime {
     async fn retry_claimed_key_forgets(
         &self,
         service: &ParametrizerPartitionService,
-        turn: &MutexGuard<'_, ()>,
+        _turn: &MutexGuard<'_, ()>,
         table: &BranchTable,
     ) {
         for key in table.branches.keys() {
@@ -291,14 +293,7 @@ impl Runtime {
             let Some(owed) = &entry.pending_forget else {
                 continue;
             };
-            let forgotten = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a moved key is forgotten only after its claimant and the claimant's replicas \
-                 have the branch lifetime; a failed attempt retries on the next maintenance tick",
-                self.forget_claimed_partition_key(service, turn, key, owed),
-            )
-            .await;
-            forgotten.reported("have a claimed key's former partition forget it again");
+            self.queue_claimed_partition_forget(service, key, owed, ForgetOrigin::TrackedKey);
         }
     }
 
@@ -631,6 +626,65 @@ impl Runtime {
                 // A former partition may keep a key until such a node knows where it is.
                 self.forget_confirmed_keys(service, clock).await;
             }
+            MaintenanceEvent::ForgetFinished => {
+                let Some(request) = service.take_completed_forget() else {
+                    return;
+                };
+                match request.task.await {
+                    Ok(FormerPartitionForget::Confirmed) => {
+                        if request.origin == ForgetOrigin::CatalogedEndedKey {
+                            self.claim_moved_keys(service, clock).await;
+                            return;
+                        }
+                        let next = {
+                            let installed = service.owner.lock().await;
+                            let Some(owner) = installed.as_ref() else {
+                                return;
+                            };
+                            if let Some(owed) = owner.table.owed_forget(&request.key) {
+                                Some((request.key.clone(), owed.clone()))
+                            } else {
+                                owner.table.next_owed_forget_after(&request.key)
+                            }
+                        };
+                        if let Some((key, owed)) = next {
+                            self.queue_claimed_partition_forget(
+                                service,
+                                &key,
+                                &owed,
+                                ForgetOrigin::TrackedKey,
+                            );
+                        } else {
+                            self.claim_moved_keys(service, clock).await;
+                        }
+                    }
+                    Ok(FormerPartitionForget::Withheld) => {
+                        // A replica or capture can hold back this key without holding back the
+                        // others. The next maintenance tick starts at the first key again.
+                        let next = {
+                            let installed = service.owner.lock().await;
+                            let Some(owner) = installed.as_ref() else {
+                                return;
+                            };
+                            owner.table.next_owed_forget_after(&request.key)
+                        };
+                        if let Some((key, owed)) = next {
+                            self.queue_claimed_partition_forget(
+                                service,
+                                &key,
+                                &owed,
+                                ForgetOrigin::TrackedKey,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            ?error,
+                            "partition forget worker ended before confirmation"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -680,6 +734,26 @@ impl Runtime {
         let finished = service.finished.clone();
         let mut withheld = WithheldForgets::of(self, service);
         let mut takeovers = service.takeovers.subscribe();
+        let mut forget_finished = service.forget_finished.subscribe();
+        // A worker publishes its identity just before it returns. A maintenance restart can
+        // subscribe in that gap, after the notification but before the task is finished.
+        let resume_forget = {
+            let completed = forget_finished.borrow().clone();
+            let pending = service.forget_request.lock();
+            match pending.as_ref() {
+                Some(request) => {
+                    let signaled = match completed.as_ref() {
+                        Some(identity) => Arc::ptr_eq(&request.identity, identity),
+                        None => false,
+                    };
+                    signaled || request.task.is_finished()
+                }
+                None => false,
+            }
+        };
+        if resume_forget {
+            forget_finished.mark_changed();
+        }
         #[cfg_attr(
             nervix_lint,
             nervix::context(
@@ -721,6 +795,9 @@ impl Runtime {
                         MaintenanceWake::Event(MaintenanceEvent::TakeOver)
                     },
                     _ = takeovers.changed() => MaintenanceWake::Event(MaintenanceEvent::TakeOver),
+                    _ = forget_finished.changed() => {
+                        MaintenanceWake::Event(MaintenanceEvent::ForgetFinished)
+                    },
                     since = withheld.released() => {
                         MaintenanceWake::Event(MaintenanceEvent::Forget(since))
                     },
