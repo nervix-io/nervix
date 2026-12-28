@@ -1016,10 +1016,23 @@ a pass succeeds. All other routes follow the revision at once.
 
 Endpoint definitions carry `EndpointKind` into activation. The installed route carries the
 corresponding kind and request handling state. WebSockets routes can carry a prepared signaling
-protocol beside the seats of their ingestors. A Prometheus endpoint owns one measurement registry
-on each node, shared by the route's hostnames. A scrape retains that route and reads the registry it
-published. The route-table and acknowledgement Shuttle checks exercise the publication and intake
-owners for HTTP and WebSockets.
+protocol beside the seats of their ingestors. A Prometheus endpoint owns one lock-free
+`PrometheusExpositionRegistry` (`ArcSwap<Vec<RegisteredCollector>>`) on each node, shared by the
+route's hostnames, introducing no new lock site on either the emitter hot path or the scrape path.
+Each bound `PROMETHEUS EXPOSITION EMITTER` owns its series map (`HashMap<Vec<String>, SeriesHandle>`)
+of single-series handles exclusively in its emitter task — never `prometheus::MetricVec` — and
+republishes an immutable `StdArc<Vec<SeriesHandle>>` snapshot through
+`nervix_primitives::publication::ArcSwap` only when a series is added. Closing or dropping the
+emitter clears its snapshot and unregisters its collector via `rcu` before subsequent scrapes read
+the registry. A scrape retains that route, loads the registered collectors and per-emitter snapshots
+without locking, and encodes the gathered `MetricFamily` values with `prometheus::TextEncoder`.
+The route-table and acknowledgement Shuttle checks exercise the publication and intake owners for
+HTTP and WebSockets, and `nervix-connector-prometheus`'s three registered Shuttle checks
+(`shuttle_scrape_interleaved_with_writes_and_first_series_never_observes_partial_snapshot`,
+`shuttle_unregistration_racing_scrape_never_exposes_ended_emitter_family`, and
+`shuttle_drain_finish_close_and_alter_reregister_racing_scrape_never_exposes_stale_or_duplicate_family`)
+verify snapshot publication, unregistration, drain, and `ALTER` re-registration racing concurrent
+scrapes.
 
 The table also records whether a revision installed it since the node started or the runtime last
 cleared it. The first pass that succeeds marks it installed: after a failed one, a missing route may
