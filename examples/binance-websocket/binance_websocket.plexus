@@ -66,7 +66,7 @@ CREATE SIGNALING PROTOCOL binance_ws_subscribe_to_btcusd FORMAT JSON FAIL JAQ '.
 CREATE WEBSOCKETS CLIENT binance_ws
   WITH SIGNALING PROTOCOL binance_ws_subscribe_to_btcusd
   CONFIG {
-    'endpoint' = 'wss://stream.binance.com:9443/ws'
+    endpoint = 'wss://stream.binance.com:9443/ws'
   };
 
 CREATE IF NOT EXISTS SCHEMA symbol_branch (

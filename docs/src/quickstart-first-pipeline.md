@@ -105,7 +105,7 @@ CREATE KAFKA CLIENT kafka_local
 CREATE REDIS CLIENT redis_local
   POOL SIZE MIN 1 MAX 4
   CONFIG {
-    'addr' = 'redis://127.0.0.1:6379/'
+    addr = 'redis://127.0.0.1:6379/'
   };
 ```
 
@@ -217,7 +217,7 @@ CREATE KAFKA CLIENT kafka_local
 CREATE REDIS CLIENT redis_local
   POOL SIZE MIN 1 MAX 4
   CONFIG {
-    'addr' = 'redis://127.0.0.1:6379/'
+    addr = 'redis://127.0.0.1:6379/'
   };
 
 CREATE KAFKA TOPIC INGESTOR kafka_orders

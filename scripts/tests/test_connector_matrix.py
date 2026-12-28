@@ -74,7 +74,7 @@ def declarations():
             "template": "CREATE EMITTER <name>\n  FROM <relay> TO KAFKA <client> TOPIC orders\n  MODE <mode> ENCODE USING <codec>\n  FLUSH IMMEDIATE;",
         }],
         "clients": [{"kind": "KAFKA", "pool": "unpooled", "config_owner": "driver", "options": [],
-                     "keys": [{"name": "sasl.password", "presence": "optional", "type": "string",
+                     "keys": [{"name": "sasl.password", "written": "quoted", "presence": "optional", "type": "string",
                                "owner": "driver; best effort", "confidential": True, "file": "none",
                                "block": "CONFIG", "readers": None}],
                      "namespaces": ["all driver property names"], "reserved": ["group.id"],
@@ -247,9 +247,9 @@ class ConnectorMatrixTests(unittest.TestCase):
             {**key, "name": "receive.message.max.bytes"},
         ]
         text = matrix.render_matrix(surface, reasons())
-        self.assertIn("| `fetch.max.bytes` | `INGESTOR` | `KAFKA TOPIC` ingestor |", text)
-        self.assertIn("| `queue.buffering.max.kbytes` | `EMITTER` | `KAFKA TOPIC` emitter |", text)
-        self.assertIn("| `receive.message.max.bytes` | `CONFIG` | every use of this block |", text)
+        self.assertIn("| `fetch.max.bytes` | quoted | `INGESTOR` | `KAFKA TOPIC` ingestor |", text)
+        self.assertIn("| `queue.buffering.max.kbytes` | quoted | `EMITTER` | `KAFKA TOPIC` emitter |", text)
+        self.assertIn("| `receive.message.max.bytes` | quoted | `CONFIG` | every use of this block |", text)
 
     def test_a_key_with_an_incompatible_reader_is_refused(self):
         surface = declarations()

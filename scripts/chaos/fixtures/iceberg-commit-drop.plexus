@@ -40,12 +40,12 @@ CREATE HTTP ENDPOINT INGESTOR chaos_iceberg_source
     PARAMETRIZED BY chaos_iceberg_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE;
 
-CREATE S3 CLIENT chaos_iceberg_objects CONFIG {'endpoint' = 'http://object-store:9000', 'region' = 'us-east-1', 'access_key_id' = 'rustfsadmin', 'secret_access_key' = 'rustfsadmin', 'path_style_access' = 'true'};
+CREATE S3 CLIENT chaos_iceberg_objects CONFIG {endpoint = 'http://object-store:9000', region = 'us-east-1', access_key_id = 'rustfsadmin', secret_access_key = 'rustfsadmin', path_style_access = 'true'};
 
 CREATE ICEBERG_REST CLIENT chaos_iceberg_catalog
   CONFIG {
-    'uri' = 'http://catalog:8181',
-    'warehouse' = 's3://nervix-iceberg/warehouse'
+    uri = 'http://catalog:8181',
+    warehouse = 's3://nervix-iceberg/warehouse'
   };
 
 // The emitter stages every carrier in a file of the node's temporary directory, and commits what it

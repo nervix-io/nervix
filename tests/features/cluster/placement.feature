@@ -810,9 +810,9 @@ Feature: Placement policies
       CREATE JUNCTION placement_timeout_junction FROM placement_timeout_input UNPARAMETRIZED
         TO placement_timeout_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT placement_timeout_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER placement_timeout_emitter FROM placement_timeout_output
         TO placement_timeout_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms

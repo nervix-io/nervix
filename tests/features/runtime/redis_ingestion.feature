@@ -15,9 +15,9 @@ Feature: Redis ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{wrong_redis_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{wrong_redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR refused
         FROM redis_main CHANNEL 'login_{{test_id}}' MODE NO ACK
@@ -50,9 +50,9 @@ Feature: Redis ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{refused_redis_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{refused_redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR refused
         FROM redis_main CHANNEL 'refused_{{test_id}}' MODE NO ACK
@@ -92,9 +92,9 @@ Feature: Redis ingestion
       CREATE WIRE JSON CODEC notification_after_hold FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{redis_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'bounded_{{test_id}}' MODE NO ACK
@@ -166,9 +166,9 @@ Feature: Redis ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{redis_addr}}',
-        'max_message_size' = '160',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_addr}}',
+        max_message_size = '160',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'sized_{{test_id}}' MODE NO ACK
@@ -225,9 +225,9 @@ Feature: Redis ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{redis_idle_peer}}',
-        'idle_timeout_ms' = '1000',
-        'max_message_size' = '1048576'
+        addr = '{{redis_idle_peer}}',
+        idle_timeout_ms = '1000',
+        max_message_size = '1048576'
       };
       CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'idle_{{test_id}}' MODE NO ACK
@@ -286,9 +286,9 @@ Feature: Redis ingestion
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{redis_addr}}',
-          'max_message_size' = '1048576',
-          'idle_timeout_ms' = '30000'
+          addr = '{{redis_addr}}',
+          max_message_size = '1048576',
+          idle_timeout_ms = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL '<channel>_{{test_id}}' MODE NO ACK
@@ -342,9 +342,9 @@ Feature: Redis ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA delivered_notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{redis_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main PATTERN 'orders_{{test_id}}.*' MODE NO ACK
@@ -455,9 +455,9 @@ Feature: Redis ingestion
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{redis_addr}}',
-          'max_message_size' = '1048576',
-          'idle_timeout_ms' = '30000'
+          addr = '{{redis_addr}}',
+          max_message_size = '1048576',
+          idle_timeout_ms = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'notifications_reconnect_{{test_id}}' MODE NO ACK

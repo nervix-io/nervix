@@ -23,7 +23,7 @@ Feature: Client producers across real node process faults
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -142,7 +142,7 @@ Feature: Client producers across real node process faults
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -251,7 +251,7 @@ Feature: Client producers across real node process faults
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api

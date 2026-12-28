@@ -30,7 +30,7 @@ Feature: A ClickHouse emitter chooses what to do when it loses an insert's answe
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_out CONFIG {
-        'addr' = '{{clickhouse_cut}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_cut}}', user = 'default', password = 'nervix', timeout_ms = '5000'
       };
       """
     When these Plexus commands are executed on the leader node
@@ -92,7 +92,7 @@ Feature: A ClickHouse emitter chooses what to do when it loses an insert's answe
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value STRING);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE CLICKHOUSE CLIENT clickhouse_out CONFIG { 'addr' = 'http://127.0.0.1:1', 'timeout_ms' = '100' };
+      CREATE CLICKHOUSE CLIENT clickhouse_out CONFIG { addr = 'http://127.0.0.1:1', timeout_ms = '100' };
       """
     When these Plexus commands fail
       """
