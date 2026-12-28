@@ -234,6 +234,8 @@ function member<T>(value: T | null): T {
 const DISPOSITIONS = new Map<wire.CommandDisposition, string>([
   [wire.CommandDisposition.CommandCompleted, 'completed'],
   [wire.CommandDisposition.RequestFailed, 'failed'],
+  [wire.CommandDisposition.UserNotFound, 'user_not_found'],
+  [wire.CommandDisposition.PasswordProfileRefused, 'password_profile_refused'],
   [wire.CommandDisposition.LeaderRedirect, 'not_leader'],
   [wire.CommandDisposition.TransactionDetached, 'transaction_detached'],
   [wire.CommandDisposition.TransactionTakenOver, 'transaction_taken_over'],
@@ -821,6 +823,14 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
     const unknown = member(outcome.disposition(new wire.OutcomeUnknown()) as wire.OutcomeUnknown | null);
     lines.push(`UNKNOWN cause=${wire.UnknownOutcomeCause[member(unknown.cause())]}`);
   }
+  if (outcome.dispositionType() === wire.CommandDisposition.UserNotFound) {
+    const refused = member(outcome.disposition(new wire.UserNotFound()) as wire.UserNotFound | null);
+    lines.push(`USER_NOT_FOUND name=${member(refused.name())}`);
+  }
+  if (outcome.dispositionType() === wire.CommandDisposition.PasswordProfileRefused) {
+    const refused = member(outcome.disposition(new wire.PasswordProfileRefused()) as wire.PasswordProfileRefused | null);
+    lines.push(`PASSWORD_PROFILE_REFUSED reason=${wire.PasswordProfileRefusal[member(refused.reason())]}`);
+  }
   const archive = outcome.backup();
   if (archive !== null) {
     lines.push(...backupLines(archive));
@@ -841,6 +851,8 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
   if (labels !== null) lines.push(...entityLabelLines(labels));
+  const users = outcome.userInspection();
+  if (users !== null) lines.push(...userInspectionLines(users));
   const nodes = outcome.nodeInspection();
   if (nodes !== null) lines.push(...nodeInspectionLines(nodes));
   return lines;
@@ -1305,8 +1317,16 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
       const opened = member(message.body(new wire.SessionOpened()) as wire.SessionOpened | null);
       const validity = opened.commandRetryValidityNanos() ?? 'absent';
       return [
-        `EVENT SESSION_OPENED frame=${opened.frameBytes()} transfer=${opened.transferBytes()} depth=${opened.nestingDepth()} entries=${opened.collectionEntries()} string=${opened.stringBytes()} snapshot_interval_nanos=${opened.snapshotIntervalNanos()} command_retry_validity_nanos=${validity} web_console_request_timeout_nanos=${opened.webConsoleRequestTimeoutNanos()} web_console_connect_timeout_nanos=${opened.webConsoleConnectTimeoutNanos()} web_console_retry_backoff_nanos=${opened.webConsoleRetryBackoffNanos()} web_console_retry_max_backoff_nanos=${opened.webConsoleRetryMaxBackoffNanos()} web_console_restoration_backoff_nanos=${opened.webConsoleRestorationBackoffNanos()} web_console_restore_frame_capacity=${opened.webConsoleRestoreFrameCapacity()}`,
+        `EVENT SESSION_OPENED frame=${opened.frameBytes()} transfer=${opened.transferBytes()} depth=${opened.nestingDepth()} entries=${opened.collectionEntries()} string=${opened.stringBytes()} credential_revision=${member(opened.credentialRevision())} snapshot_interval_nanos=${opened.snapshotIntervalNanos()} command_retry_validity_nanos=${validity} web_console_request_timeout_nanos=${opened.webConsoleRequestTimeoutNanos()} web_console_connect_timeout_nanos=${opened.webConsoleConnectTimeoutNanos()} web_console_retry_backoff_nanos=${opened.webConsoleRetryBackoffNanos()} web_console_retry_max_backoff_nanos=${opened.webConsoleRetryMaxBackoffNanos()} web_console_restoration_backoff_nanos=${opened.webConsoleRestorationBackoffNanos()} web_console_restore_frame_capacity=${opened.webConsoleRestoreFrameCapacity()}`,
       ];
+    }
+    case wire.ServerBody.SessionEnding: {
+      const ending = member(message.body(new wire.SessionEnding()) as wire.SessionEnding | null);
+      if (ending.reasonType() !== wire.SessionEndReason.AuthenticationRevoked) {
+        throw new Error('the corpus session must end with revoked authentication');
+      }
+      member(ending.reason(new wire.AuthenticationRevoked()));
+      return ['EVENT SESSION_ENDING reason=AuthenticationRevoked'];
     }
     case wire.ServerBody.Reply: {
       const reply = member(message.body(new wire.Reply()) as wire.Reply | null);
@@ -2413,4 +2433,57 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
     }
   }
   return lines;
+}
+
+function userInspectionLines(value: wire.UserInspection): string[] {
+  switch (value.bodyType()) {
+    case wire.UserInspectionBody.UserDirectoryPage: {
+      const page = member(value.body(new wire.UserDirectoryPage()) as wire.UserDirectoryPage | null);
+      const nextAfter = page.nextAfter() ?? 'none';
+      const lines = [`USER_DIRECTORY revision=${page.revision()} next_after=${nextAfter}`];
+      for (let index = 0; index < page.usersLength(); index += 1) {
+        const entry = member(page.users(index));
+        lines.push(`USER_ENTRY name=${member(entry.name())} status=${wire.UserAccessStatus[member(entry.status())]}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.CurrentUserInspection: {
+      const current = member(value.body(new wire.CurrentUserInspection()) as wire.CurrentUserInspection | null);
+      return [`USER_CURRENT current_user=${member(current.currentUser())}`];
+    }
+    case wire.UserInspectionBody.UserDescription: {
+      const description = member(value.body(new wire.UserDescription()) as wire.UserDescription | null);
+      const policy = member(description.policy());
+      const limits = member(policy.limits());
+      const lines = [
+        `USER_DESCRIPTION name=${member(description.name())} status=${wire.UserAccessStatus[member(description.status())]} revision=${description.revision()} policy=${policy.revision()} limits=${limits.count()}/${limits.keyBytes()}/${limits.valueBytes()}/${limits.bytes()}`,
+      ];
+      for (let index = 0; index < description.labelsLength(); index += 1) {
+        const entry = member(description.labels(index));
+        lines.push(`USER_LABEL key=${text(bytesOf((encoding) => entry.key(encoding)))} value=${text(bytesOf((encoding) => entry.value(encoding)))}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.UserCreateDeclaration: {
+      const created = member(value.body(new wire.UserCreateDeclaration()) as wire.UserCreateDeclaration | null);
+      const policy = member(created.policy());
+      const limits = member(policy.limits());
+      const lines = [
+        `USER_CREATE_DECLARATION name=${member(created.name())} status=${wire.UserAccessStatus[member(created.status())]} revision=${created.revision()} policy=${policy.revision()} limits=${limits.count()}/${limits.keyBytes()}/${limits.valueBytes()}/${limits.bytes()} declaration=${text(bytesOf((encoding) => created.declaration(encoding)))}`,
+      ];
+      for (let index = 0; index < created.labelsLength(); index += 1) {
+        const entry = member(created.labels(index));
+        lines.push(`USER_LABEL key=${text(bytesOf((encoding) => entry.key(encoding)))} value=${text(bytesOf((encoding) => entry.value(encoding)))}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.UserInspectionRefused: {
+      const refused = member(value.body(new wire.UserInspectionRefused()) as wire.UserInspectionRefused | null);
+      const detailBytes = refused.detail(flatbuffers.Encoding.UTF8_BYTES);
+      const detail = detailBytes === null ? 'none' : text(detailBytes as Uint8Array);
+      return [`USER_REFUSED reason=${wire.UserInspectionRefusal[member(refused.reason())]} detail=${detail}`];
+    }
+    default:
+      throw new Error(`undeclared user inspection body ${value.bodyType()}`);
+  }
 }

@@ -63,6 +63,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
+| Domain `PROMETHEUS ENDPOINT` scraping, `PROMETHEUS EXPOSITION EMITTER` (`COUNTER`, `GAUGE`, `HISTOGRAM BUCKETS`), `MAX SERIES`, unquoted `VALUES { value = ... }`, `LABELS`, failover counter resets and `DESCRIBE EMITTER` `exposition_series` | `Metrics And Observability` → `Domain Prometheus Endpoints`, `Emitters` → `Prometheus`, then `Connector Capabilities` → `PROMETHEUS EXPOSITION` |
 | Partition declarations, execution units, ingestor and emitter instances, hop classes and repartitioning | `Partitioned Branches` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
 | Hash maps and lookup expressions | `Lookups` |
@@ -249,10 +250,10 @@ keep that pair in its ALTER head. A client head names its connector. Follow the 
 declared reference kind and body; inspection and addressing use the Model kind and name. Read
 `Plexus Overview` → `Statement catalog` for the forms.
 
-Client CONFIG keys follow the generated schema: lowercase, case-sensitive, present once, required keys supplied and TLS identity files paired. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
+Client CONFIG keys follow the generated schema: Nervix-owned Plexus-word keys are written without quotes in exact lower case, while driver-owned keys, delegated driver namespaces, `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`) stay quoted. Unknown, wrong-case, misplaced-block, repeated unquoted, and disallowed quoted keys are syntax errors at the key. Declare each key at most once, supply required keys and pair TLS identity files. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
 
-For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'` on a
-socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
+For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `bind = 'true'` on a
+socket that listens for peers and `bind = 'false'` on a socket that connects; omission also
 selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
 set `max_connections`, without a default: its socket holds at most that many peer connections and
 closes one more at once, before its handshake. It must also set `handshake_timeout_ms`, without a
@@ -512,7 +513,7 @@ connection, retry and deadline limits.
   emitter retries it without end; a table whose properties declare `encryption.key-id` does the
   same, because the emitter writes no encrypted files. The emitter only appends Parquet data files with the Parquet library's
   default writer properties: it writes no deletes or upserts, never changes the table's schema and
-  commits only through an `ICEBERG_REST` catalog client. Set `'path_style_access' = true` on an
+  commits only through an `ICEBERG_REST` catalog client. Set `path_style_access = true` on an
   `S3` client whose S3-compatible store serves buckets as paths, or whose bucket name contains a
   dot; requests otherwise address the bucket as a virtual host. Read `Emitters` → `Iceberg data
   files` and `Iceberg object storage`.
@@ -906,7 +907,8 @@ Choose checks relevant to the configured graph:
   including batch-size resolution for tuning collection and flush boundaries. Read `Metrics And
   Observability` for the current histogram buckets. The endpoint also reports
   `nervix_branches` per domain, parametrizer, and physical node, plus
-  `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`.
+  `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`, and
+  `nervix_window_dropped_rows_total` for the rows that went with a removed branch's window.
 - A server error, negative acknowledgement or log names a branch as `branch <fingerprint>`
   or `unparametrized`, never by key values. Match the fingerprint to the one
   `SHOW WASM PROCESSOR <processor> STATE` and `DESCRIBE BACKUP` print, and read key values from a
@@ -970,12 +972,10 @@ Choose checks relevant to the configured graph:
   `nervix_restore_staging_limit_bytes` and `nervix_restore_staging_reclaimed_bytes_total` at
   `/metrics`, and the staged restore archives a node still retains as
   `nervix_restore_archive_bytes`; the backup chapter distinguishes logical usage from SST allocation
-  and says when a node releases a restore's archive. Recover an uncertain applying restore by
-  sending it again under its exact execution reference, as the Rust client's
-  `restore_with_reference` does; `nervix-cli restore` starts every run under a fresh reference,
-  while a `RESTORE` statement the CLI reported as not known yet is sent again under its reference
-  when it runs again at the prompt or with `--execution-reference`. After a terminal failed restore,
-  restore into a fresh target name.
+  and says when a node releases a restore's archive. Recover an uncertain restore under its
+  original execution reference. Read [Backup And Restore](https://docs.nervix.io/backup-and-restore.html)
+  for recovery through the CLI or a fresh sign-in after an account's password was replaced.
+  After a terminal failed restore, restore into a fresh target name.
   Restore metadata preparation has a separate per-node `restore_metadata` memory grant, defaulting
   to 2 GiB and admitted before decoding or planning. Native lifecycle, Kafka, deduplicator and
   window checkpoints stream through quota-owned files and 64 KiB windows with a fixed 2 MiB bulk

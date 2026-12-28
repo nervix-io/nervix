@@ -42,6 +42,13 @@
           "run": ["credential-renewal"]
         },
         {
+          "id": "password-rotation",
+          "shard": 1,
+          "budget_minutes": 7,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["password-rotation", "--nodes", "3"]
+        },
+        {
           "id": "lifetimes-fill-3-owner-crash",
           "shard": 1,
           "budget_minutes": 25,
@@ -262,6 +269,13 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
+          "id": "drained-expiry",
+          "shard": 1,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Graceful Lifecycle 12",
+          "run": ["drained-expiry"]
+        },
+        {
           "id": "correlator-takeover",
           "shard": 1,
           "budget_minutes": 15,
@@ -438,6 +452,13 @@
           "budget_minutes": 12,
           "note": "An MQTT load with no subscriber backlog while the ingestor changes running copies",
           "run": ["kept-records", "--kept-records-session", "clean"]
+        },
+        {
+          "id": "altered-instances",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "An MQTT load with no subscriber backlog while ALTER changes INSTANCES up and down under ON QUIESCE BUFFER",
+          "run": ["altered-instances"]
         },
         {
           "id": "mixed-seed-136",

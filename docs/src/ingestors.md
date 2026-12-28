@@ -638,6 +638,26 @@ Only moved ingestors take this hold. Every other ingestor keeps its session open
 ingesting, including ingestors on the former and destination cluster nodes. A failed fence or drain
 releases the former ingestor and leaves the schedule unchanged.
 
+An `ALTER` that changes `INSTANCES` on an ingestor follows a different rule from a node-to-node
+move. Surviving instances that stay on their current node keep honoring their declared `ON QUIESCE`
+mode (`BUFFER`, `DROP`, or `SUSPEND`) from the start of the alteration until the next layout runs,
+and preserve their broker listener across the layout swap (including an overlap handover when a
+clean-session or QoS 0 `MQTT TOPIC` transitions default client identity between one instance and
+multiple instances on the same shared subscription). Before surviving instances pause, Nervix
+disables quiesce buffering on departing instances that the alteration removes or moves off their
+node (`quiesce state: departing unit`): each departing instance replays any earlier retained
+records, cleanly unsubscribes from the broker (`UNSUB` and drain for `NATS SUBJECT`; `UNSUBSCRIBE`,
+`UNSUBACK`, and drain for `MQTT TOPIC`), and delivers all already-pushed messages into the
+still-running graph while surviving instances remain subscribed and receive new arrivals. If the
+alteration fails or rolls back, the departing-unit hold is released and those instances resume and
+re-subscribe.
+
+When any other suspension (`ownership handoff`, `shutdown`, `domain stop`, or `ON QUIESCE SUSPEND`)
+begins while an earlier pause still retains records, input already in hand never jumps ahead of the
+retained records: under a buffering mode it joins the pause buffer behind them so a cancelled
+operation replays in arrival order and a retiring unit counts and reports all retained records
+together.
+
 Graceful shutdown then stops intake the same way on every ingestor of the terminating node,
 including endpoint ingestors, which serve on every node, and ingestors whose scheduled owner did not
 move. It also ignores `ON QUIESCE`. Already admitted payloads continue through their routes, route
@@ -682,8 +702,9 @@ drops and counts new payloads, polling ingestors skip polls, and endpoints rejec
 buffered by an overlapping alteration remain retained. `DROP` continues to discard and `SUSPEND`
 continues to hold at the ingestor.
 
-`DESCRIBE INGESTOR` renders `quiesce:`, `quiesce state: none|entity hold|ownership handoff|domain
-pause|memory pressure`, `status: quiesced` for every active hold, and the four quiesce counters.
+`DESCRIBE INGESTOR` renders `quiesce:`, `quiesce state: none|entity hold|ownership handoff|departing
+unit|domain pause|domain stop|memory pressure|shutdown`, `status: quiesced` for every active hold,
+and the four quiesce counters.
 It also renders `nervix_ingestor_transport_redeliveries_total`, the acknowledgements and rejections
 the node discarded after a RabbitMQ, SQS or MQTT ingestor reconnected, because the broker redelivers
 what the lost connection did not acknowledge; see
@@ -1147,7 +1168,7 @@ CREATE [IF NOT EXISTS] <kind> CLIENT <name>
   MOUNT <tls_resource> VERSION <n>|LATEST
   CONFIG {
     ...
-    'tls_ca_file' = '{{ tls_resource }}/ca.pem'
+    tls_ca_file = '{{ tls_resource }}/ca.pem'
   };
 ```
 
@@ -1173,7 +1194,7 @@ Transport-specific schemes and keys:
   does not also trust AWS's certificates. `CREATE SQS CLIENT` refuses a file that holds no
   certificate it could trust. An SQS connection presents no client certificate, so
   `CREATE SQS CLIENT` refuses `tls_cert_file` and `tls_key_file`; see [SQS](#sqs).
-- `SYSLOG`: select `'protocol' = 'tls'`. An ingestor requires `tls_cert_file` and
+- `SYSLOG`: select `protocol = 'tls'`. An ingestor requires `tls_cert_file` and
   `tls_key_file`; optional `tls_client_ca_file` enables required client-certificate verification.
 
 A damaged TLS file keeps the ingestor from starting or from connecting. The answer of the statement
@@ -1215,9 +1236,9 @@ Example HTTP TLS client:
 CREATE IF NOT EXISTS HTTP CLIENT http_tls
   MOUNT dev_tls VERSION 1
   CONFIG {
-    'endpoint' = 'https://127.0.0.1:18443/http/notifications',
-    'timeout_ms' = 5000,
-    'tls_ca_file' = '{{ dev_tls }}/ca.pem'
+    endpoint = 'https://127.0.0.1:18443/http/notifications',
+    timeout_ms = 5000,
+    tls_ca_file = '{{ dev_tls }}/ca.pem'
   };
 ```
 
@@ -1615,8 +1636,8 @@ CREATE WIRE JSON CODEC order_status_codec FROM WIRE SCHEMA order_status_wire TO 
 CREATE RELAY order_statuses SCHEMA polled_order_status UNPARAMETRIZED;
 
 CREATE HTTP CLIENT orders_api CONFIG {
-  'endpoint' = 'https://api.example.com/orders/latest',
-  'timeout_ms' = 5000,
+  endpoint = 'https://api.example.com/orders/latest',
+  timeout_ms = 5000,
   'secret.api_token' = 'Bearer example-token'
 };
 
@@ -1934,7 +1955,7 @@ a `timeout_ms` or `idle_timeout_ms` that is not a positive whole number of milli
 `tls_cert_file` and `tls_key_file` without the other. A client change that would leave an
 `HTTP REQUEST` ingestor reading value by value without `idle_timeout_ms` is refused too. For example,
 `client 'orders_api' configuration is invalid in domain 'shop': missing required client config key 'timeout_ms'`.
-A value can name a file of the client's `MOUNT`, as in `'tls_ca_file' = '{{ api_tls }}/ca.pem'`.
+A value can name a file of the client's `MOUNT`, as in `tls_ca_file = '{{ api_tls }}/ca.pem'`.
 The rendered configuration must satisfy these rules before commitment, and a poll checks it again
 when its ingestor opens.
 
@@ -2238,10 +2259,13 @@ strongly consistent domain schedule, which is persisted through the control-plan
 Executing ingestors consume only the committed partition assignment.
 
 A commit or start-point reset waits for its replica acknowledgements for as long as they take, and
-the ingestor reads on once they are there. A slow replica costs time, never a failed commit. When the
-ingestor's node and a replica lose each other before the replica could acknowledge a position, it
-acknowledges once they can reach each other again. Large native checkpoints use bounded
-disk staging and transfer chunks, so checkpoint length is independent of the Bulk memory ceiling.
+the ingestor reads on once they are there. A slow replica costs time, never a failed commit. When
+the ingestor's node and a replica lose each other before the replica could acknowledge a position,
+it acknowledges once they can reach each other again. When the cluster took the ingestor from its
+node meanwhile, that node reports the commit as failed once it is back and stops its copy of the
+ingestor, and the node that runs the ingestor next reads the record again if its positions do not
+cover it. Large native checkpoints use bounded disk staging and transfer chunks, so checkpoint
+length is independent of the Bulk memory ceiling.
 
 Offset recovery details:
 
@@ -2445,7 +2469,7 @@ Every `PULSAR CLIENT` requires a positive `max_message_size` in its `CONFIG` blo
 announces its own `maxMessageSize` when a connection opens, Pulsar's 5 MiB default when it
 announces none, and no announcement changes the client's limit. Set it to at least the
 `maxMessageSize` of every broker the client reaches, such as
-`CREATE PULSAR CLIENT orders CONFIG { 'addr' = 'pulsar://pulsar.example.net:6650', 'max_message_size' = 5242880 }`
+`CREATE PULSAR CLIENT orders CONFIG { addr = 'pulsar://pulsar.example.net:6650', max_message_size = 5242880 }`
 for brokers that keep Pulsar's default.
 
 A broker that announces more than the client's `max_message_size`, on the first connection or on
@@ -2813,8 +2837,8 @@ handled as [Messages larger than the client allows](#messages-larger-than-the-cl
 describes.
 
 ```plexus
-CREATE RABBITMQ CLIENT orders_broker CONFIG { 'addr' = 'amqp://rabbitmq.example.net:5672' }
-  INGESTOR { 'max_message_size' = 1048576 };
+CREATE RABBITMQ CLIENT orders_broker CONFIG { addr = 'amqp://rabbitmq.example.net:5672' }
+  INGESTOR { max_message_size = 1048576 };
 ```
 
 A `RABBITMQ QUEUE` ingestor in `MODE NO ACK` reads `no_ack_buffer_messages` in the client's
@@ -2967,8 +2991,8 @@ neither key has an implicit default, and a client used only by emitters needs ne
 `max_message_size` is the longest message the ingestor reads, in bytes as Redis sends it: the
 channel, the pattern of a pattern subscription, the payload and Redis's framing, about 30 bytes plus
 the channel's and pattern's lengths more than the payload. It is a positive whole number of bytes
-that one allocation can hold. For example, choose `'max_message_size' = '1048576'` and
-`'idle_timeout_ms' = '30000'` for messages of up to 1 MiB and a 30-second idle interval. Malformed
+that one allocation can hold. For example, choose `max_message_size = '1048576'` and
+`idle_timeout_ms = '30000'` for messages of up to 1 MiB and a 30-second idle interval. Malformed
 values are refused at CREATE CLIENT, including after template rendering, and the ingestor still
 requires both keys when it opens.
 
@@ -3363,7 +3387,7 @@ reports a client error naming both sizes: `client receive limit exceeded: the pe
 maximum message size of 8388608 bytes, configured maximum is 2097152 bytes`. It opens no further
 connection and does not try again, and the refusal is no record's error: a `NATS STREAM`
 ingestor's unacknowledged deliveries stay with its consumer. A server announcing exactly the
-client's `max_message_size` is accepted, so `'max_message_size' = 1048576` works with a server at
+client's `max_message_size` is accepted, so `max_message_size = 1048576` works with a server at
 its default. To resume, bring the client's `max_message_size` and the server's `max_payload` into
 line, then restart the ingestor.
 
@@ -3385,7 +3409,7 @@ example, a `NATS SUBJECT` emitter can write through this client:
 
 ```plexus
 CREATE NATS CLIENT orders_writer CONFIG {
-  'addr' = 'nats://nats.example.net:4222', 'max_message_size' = 1048576, 'timeout_ms' = 2000
+  addr = 'nats://nats.example.net:4222', max_message_size = 1048576, timeout_ms = 2000
 };
 ```
 
@@ -3461,7 +3485,7 @@ The NATS client accepts one optional authentication key: `token`, `nkey_seed` fo
 seed, or `credentials_file` for a NATS user credentials file containing its JWT and signing seed.
 These three keys are mutually exclusive; `CREATE NATS CLIENT` refuses any pair before connecting.
 Mount a resource containing a credentials file and write its resolved path, such as
-`'credentials_file' = '{{identity}}/user.creds'`. All three keys are confidential in public
+`credentials_file = '{{identity}}/user.creds'`. All three keys are confidential in public
 inspection. URL user information remains delegated to the NATS driver.
 
 Ingestors and emitters use the same authentication and TLS options. A `tls://` address requires
@@ -3480,9 +3504,11 @@ subject or a JetStream request; it answers that only with a notice that names th
 each ingestor shows the notice as misconfigured too, as described below. Nervix does not create
 accounts or users on the broker.
 
-Core NATS retains no backlog, so `SUSPEND` is unavailable to `NATS SUBJECT`. A quiesced instance remains a member of
-its queue group and keeps receiving its share; that share is buffered or discarded rather than
-shifted to other members.
+Core NATS retains no backlog, so `SUSPEND` is unavailable to `NATS SUBJECT`. A quiesced surviving
+instance remains a member of its queue group and keeps receiving its share; that share is buffered
+or discarded rather than shifted to other members. When an `ALTER` lowers `INSTANCES`, departing
+instances disable quiesce buffering and cleanly drain (`UNSUB` + flush) before surviving instances
+pause so the NATS server shifts arriving messages to the surviving queue-group members.
 
 A server that refuses the client's user the subscription delivers nothing to it and says so in a
 notice of its own. The notice ends the subscription once the messages received before it were
@@ -3553,8 +3579,8 @@ Set a positive `max_pull_bytes` in the client’s `INGESTOR` block. A STREAM ing
 this key. A SUBJECT ingestor refuses a client whose INGESTOR block contains it.
 
 ```plexus
-CREATE NATS CLIENT orders_reader CONFIG { 'addr' = 'nats://nats.example.net:4222', 'max_message_size' = 1048576 }
-  INGESTOR { 'max_pull_bytes' = 65536 };
+CREATE NATS CLIENT orders_reader CONFIG { addr = 'nats://nats.example.net:4222', max_message_size = 1048576 }
+  INGESTOR { max_pull_bytes = 65536 };
 ```
 
 After connecting and before pulling messages, the instance looks up the named consumer on the
@@ -3684,8 +3710,8 @@ See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#
 <!-- connector-matrix:ingest-zeromq-pull:end -->
 
 The ingestor is a PULL socket on the client's `addr`, a `tcp://<host>:<port>` or `ipc://<path>`
-endpoint. With `'bind' = 'true'` the socket binds that address and pushing peers connect to it;
-with `'bind' = 'false'`, or when `bind` is omitted, it connects to a peer bound there. `bind`
+endpoint. With `bind = 'true'` the socket binds that address and pushing peers connect to it;
+with `bind = 'false'`, or when `bind` is omitted, it connects to a peer bound there. `bind`
 accepts only `true` or `false`, ignoring letter case; any other value is refused at `CREATE CLIENT`.
 `CREATE CLIENT` also checks `addr` with the socket driver's TCP/IPC endpoint parser before storing
 the configuration. Rendered address templates pass that same check before commit; it opens no
@@ -3718,7 +3744,7 @@ A PUSH peer usually reconnects and sends the same message again, so a message ab
 never gets in until the client's `max_message_size` grows. Each connected peer holds at most one
 such message at a time.
 
-A listening client, one with `'bind' = 'true'`, also sets `max_connections`, the most connections
+A listening client, one with `bind = 'true'`, also sets `max_connections`, the most connections
 its socket holds from the peers that connect to it. The key has no default: `CREATE CLIENT` refuses
 a listening client without it or with a value that is not a positive whole number, and refuses the
 key on a connecting client, which opens its one connection itself. A connection counts from the
@@ -4081,8 +4107,8 @@ CREATE RELAY samples SCHEMA evaluated_sample UNPARAMETRIZED;
 
 CREATE PROMETHEUS CLIENT prom_main
   CONFIG {
-    'addr' = 'https://prometheus.example.com/monitoring',
-    'timeout_ms' = 5000
+    addr = 'https://prometheus.example.com/monitoring',
+    timeout_ms = 5000
   };
 
 CREATE PROMETHEUS QUERY INGESTOR node_up
@@ -4254,7 +4280,7 @@ a key the client does not declare, a key written twice, a missing `addr` or `tim
 milliseconds, or one of `tls_cert_file` and `tls_key_file` without the other. For example,
 `client 'prom_main' configuration is invalid in domain 'shop': missing required client config key 'timeout_ms'`.
 Keys are lowercase and case-sensitive. A value can name a file
-of the client's `MOUNT`, as in `'tls_ca_file' = '{{ dev_tls }}/ca.pem'`. The rendered configuration
+of the client's `MOUNT`, as in `tls_ca_file = '{{ dev_tls }}/ca.pem'`. The rendered configuration
 must satisfy these rules before commitment. When Nervix prepares the ingestor's plan, it turns the
 rendered address into the checked API root the ingestor uses for its queries.
 
@@ -4760,9 +4786,9 @@ frame's kind:
 CREATE WEBSOCKETS CLIENT market_feed
   MOUNT feed_tls VERSION 1
   CONFIG {
-    'endpoint' = 'wss://stream.example.com/trades',
-    'ping_interval_ms' = 20000,
-    'tls_ca_file' = '{{ feed_tls }}/ca.pem'
+    endpoint = 'wss://stream.example.com/trades',
+    ping_interval_ms = 20000,
+    tls_ca_file = '{{ feed_tls }}/ca.pem'
   };
 
 CREATE WEBSOCKETS CONNECTION INGESTOR market_trades
@@ -4784,7 +4810,8 @@ reconnected when the client has kept its ping cadence. A client without `ping_in
 answers its peer's pings and allows 30 seconds of silence. A missed client ping has the bounded
 response opportunity described below.
 
-The client's Nervix-owned `CONFIG` is strict, with lowercase, case-sensitive keys:
+The client's Nervix-owned `CONFIG` is strict: keys are written without quotes in exact lower case,
+and an unknown, wrong-case, repeated, or quoted key is a syntax error at the key:
 
 | Key | Contract |
 | --- | --- |

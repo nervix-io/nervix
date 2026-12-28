@@ -449,7 +449,7 @@ fn credentials_that_change_during_the_opening_end_it_at_once() {
             "the connection still uses the page's credentials"
         );
         page.sign_out();
-        assert!(matches!(opening.as_mut().now_or_never(), Some(None)));
+        assert!(matches!(opening.as_mut().now_or_never(), Some(Ok(None))));
     });
 }
 
@@ -461,6 +461,7 @@ fn an_opening_installs_the_bounds_and_the_pacing_its_node_announced() {
         page.sign_in("operator".to_string());
         let mut credentials = page.follow();
         let opened = nervix_client_wire::SessionOpened {
+            credential_revision: nervix_models::CredentialRevision::at_revision(1),
             limits: SESSION_LIMITS,
             pacing: nervix_client_wire::SessionPacing::default(),
         };
@@ -476,7 +477,10 @@ fn an_opening_installs_the_bounds_and_the_pacing_its_node_announced() {
             let mut messages = futures_util::stream::iter([Ok(message)]);
             let read =
                 read_session_opening(&mut messages, session.signals, &mut credentials, "operator");
-            assert_eq!(read.now_or_never(), Some(limits));
+            let Some(Ok(announced_limits)) = read.now_or_never() else {
+                panic!("the opening must finish without a connection error");
+            };
+            assert_eq!(announced_limits, limits);
         }
     });
 }

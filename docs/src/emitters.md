@@ -144,7 +144,10 @@ unresolved host-buffered rows, its prepared output and a batch it is processing,
 waiting for materialized state, stay with the emitter and are delivered on the emitter's own flush.
 None of them is left unacknowledged because its branch was removed. A destination that is slow or
 unavailable therefore costs those rows latency, however long it holds them back, and never a
-negative acknowledgement. Rows already transferred to a staging connector keep its commit and
+negative acknowledgement. Seen from the branch, an attached emitter's answer is one the branch waits
+for: while the emitter holds a row undelivered, no branch the row went through on the attached path
+[expires](relay.md#ttl). A detached emitter answers when it takes the rows over, and the branch
+counts them no further. Rows already transferred to a staging connector keep its commit and
 acknowledgement lifecycle. These rules apply with and without `BATCH`, and the emitter retains no
 history of completed work.
 
@@ -746,8 +749,8 @@ provisioned.
 
 ```plexus
 CREATE HTTP CLIENT api CONFIG {
-  'endpoint' = 'https://api.example.com',
-  'timeout_ms' = 5000,
+  endpoint = 'https://api.example.com',
+  timeout_ms = 5000,
   'secret.api_token' = 'Bearer example-token'
 };
 
@@ -926,8 +929,8 @@ CREATE WIRE JSON CODEC chat_message_codec
   FROM WIRE SCHEMA chat_message_wire TO SCHEMA chat_message;
 
 CREATE HTTP CLIENT chat CONFIG {
-  'endpoint' = 'https://chat.example.com',
-  'timeout_ms' = 5000,
+  endpoint = 'https://chat.example.com',
+  timeout_ms = 5000,
   'secret.bot_token' = 'Bearer example-token'
 };
 
@@ -1047,10 +1050,10 @@ HTTP/2 when the endpoint's TLS negotiates it and HTTP/1.1 otherwise, and:
 
 ```plexus
 CREATE HTTP CLIENT partner MAX REQUESTS 4 CONFIG {
-  'endpoint' = 'https://partner.example.com',
-  'timeout_ms' = 5000,
-  'follow_redirects' = true,
-  'proxy' = 'http://egress.internal:3128'
+  endpoint = 'https://partner.example.com',
+  timeout_ms = 5000,
+  follow_redirects = true,
+  proxy = 'http://egress.internal:3128'
 };
 ```
 
@@ -1928,7 +1931,7 @@ CREATE [IF NOT EXISTS] <kind> CLIENT <name>
   MOUNT <tls_resource> VERSION <n>|LATEST
   CONFIG {
     ...
-    'tls_ca_file' = '{{ tls_resource }}/ca.pem'
+    tls_ca_file = '{{ tls_resource }}/ca.pem'
   };
 ```
 
@@ -1969,7 +1972,7 @@ Transport-specific expectations:
 - `MONGODB`: Nervix honors `tls_ca_file`, and `tls_cert_file` with `tls_key_file` as its client
   certificate; any of them enables TLS without `tls=true` in `addr`, and an `addr` with `tls=false`
   refuses them. See [MongoDB](#mongodb).
-- `SYSLOG`: select `'protocol' = 'tls'`. Optional `tls_ca_file` adds a server trust root;
+- `SYSLOG`: select `protocol = 'tls'`. Optional `tls_ca_file` adds a server trust root;
   optional `tls_cert_file` and `tls_key_file` configure client authentication and must appear
   together.
 - `S3`, `GCS`, `AZURE_BLOB` and `ICEBERG_REST`: the object-store and catalog clients of an Iceberg
@@ -3296,8 +3299,8 @@ it sends; see [Verification of provisioned
 entities](connector-contract.md#verification-of-provisioned-entities).
 
 The emitter is a PUSH socket on the client's `addr`, a `tcp://<host>:<port>` or `ipc://<path>`
-endpoint. With `'bind' = 'true'` the socket binds that address and peers connect to it; otherwise
-it connects to a peer bound there (`'bind' = 'false'` is also the default when omitted).
+endpoint. With `bind = 'true'` the socket binds that address and peers connect to it; otherwise
+it connects to a peer bound there (`bind = 'false'` is also the default when omitted).
 Only `true` and `false`, ignoring letter case, are accepted for `bind`; `CREATE CLIENT` refuses
 other values. Every value of the client's `CONFIG` is rendered the way an
 ingestor renders it, so it can name the client's `MOUNT`; see
@@ -3312,7 +3315,7 @@ Each publish sends one payload frame, including when `BATCH` packs several recor
 encoded message. The PUSH socket offers no transport headers, multipart envelope or delivery
 receipt from a PULL peer.
 
-A listening client, one with `'bind' = 'true'`, also sets `max_connections`, the most connections
+A listening client, one with `bind = 'true'`, also sets `max_connections`, the most connections
 its socket holds from the peers that connect to it. The key has no default: `CREATE CLIENT` refuses
 a listening client without it or with a value that is not a positive whole number, and refuses the
 key on a connecting client, which opens its one connection itself. A connection counts from the
@@ -3677,8 +3680,8 @@ Sentry emission uses a `SENTRY CLIENT` whose required `dsn` names the project an
 ```plexus
 CREATE SENTRY CLIENT sentry_main
   CONFIG {
-    'dsn' = 'https://<public-key>@sentry.example.com/<project-id>',
-    'timeout_ms' = 5000
+    dsn = 'https://<public-key>@sentry.example.com/<project-id>',
+    timeout_ms = 5000
   };
 
 CREATE SENTRY EVENT EMITTER sentry_errors
@@ -3969,11 +3972,11 @@ OTLP/HTTP-protobuf explicitly; there is no default protocol:
 ```plexus
 CREATE OTEL CLIENT otel_main
   CONFIG {
-    'endpoint' = 'http://127.0.0.1:4317',
-    'protocol' = 'grpc',
-    'headers' = 'authorization=Bearer%20<token>',
-    'compression' = 'gzip',
-    'timeout_ms' = 5000
+    endpoint = 'http://127.0.0.1:4317',
+    protocol = 'grpc',
+    headers = 'authorization=Bearer%20<token>',
+    compression = 'gzip',
+    timeout_ms = 5000
   };
 ```
 
@@ -4201,10 +4204,10 @@ ClickHouse clients use the HTTP endpoint:
 ```plexus
 CREATE CLICKHOUSE CLIENT ch MAX REQUESTS 4
   CONFIG {
-    'addr' = 'http://127.0.0.1:8123',
-    'user' = 'default',
-    'password' = 'nervix',
-    'timeout_ms' = 5000
+    addr = 'http://127.0.0.1:8123',
+    user = 'default',
+    password = 'nervix',
+    timeout_ms = 5000
   };
 ```
 
@@ -4535,7 +4538,7 @@ TLS files without `sslmode=verify-full`, each naming the key and the rule rather
 CREATE POSTGRES CLIENT pg
   POOL SIZE MIN 2 MAX 8
   CONFIG {
-    'addr' = 'postgresql://postgres:nervix@127.0.0.1:5432/postgres?sslmode=disable'
+    addr = 'postgresql://postgres:nervix@127.0.0.1:5432/postgres?sslmode=disable'
   };
 ```
 
@@ -4768,7 +4771,7 @@ MySQL clients declare their connection-pool bounds and use a mysql_async connect
 CREATE MYSQL CLIENT mysql
   POOL SIZE MIN 2 MAX 8
   CONFIG {
-    'addr' = 'mysql://nervix:nervix@127.0.0.1:3306/nervix'
+    addr = 'mysql://nervix:nervix@127.0.0.1:3306/nervix'
   };
 ```
 
@@ -4990,8 +4993,8 @@ for the accepted counts and how the driver waits for a connection:
 CREATE MONGODB CLIENT mongodb
   POOL SIZE MIN 2 MAX 8
   CONFIG {
-    'addr' = 'mongodb://root:nervix@127.0.0.1:27017/nervix?authSource=admin',
-    'database' = 'nervix'
+    addr = 'mongodb://root:nervix@127.0.0.1:27017/nervix?authSource=admin',
+    database = 'nervix'
   };
 ```
 
@@ -5101,17 +5104,17 @@ See the [ICEBERG TABLE capability and mirror reference](connector-capabilities.m
 ```plexus
 CREATE S3 CLIENT s3_main
   CONFIG {
-    'endpoint' = 'http://127.0.0.1:9900',
-    'region' = 'us-east-1',
-    'access_key_id' = 'rustfsadmin',
-    'secret_access_key' = 'rustfsadmin',
-    'path_style_access' = true
+    endpoint = 'http://127.0.0.1:9900',
+    region = 'us-east-1',
+    access_key_id = 'rustfsadmin',
+    secret_access_key = 'rustfsadmin',
+    path_style_access = true
   };
 
 CREATE ICEBERG_REST CLIENT iceberg_catalog
   CONFIG {
-    'uri' = 'http://127.0.0.1:8181',
-    'warehouse' = 's3://nervix-iceberg/warehouse'
+    uri = 'http://127.0.0.1:8181',
+    warehouse = 's3://nervix-iceberg/warehouse'
   };
 
 CREATE ICEBERG TABLE EMITTER iceberg_notifications
@@ -5149,7 +5152,7 @@ positive whole-byte size syntax as `BATCH MAX SIZE`.
 
 The four Iceberg client schemas distinguish Nervix-owned options from driver properties.
 Nervix validates declared addresses, booleans and deadlines at `CREATE CLIENT`; for example,
-`'path_style_access' = 'yes'` and `'no_auth' = 'yes'` are refused. A Boolean option means the value
+`path_style_access = 'yes'` and `no_auth = 'yes'` are refused. A Boolean option means the value
 it states: `'no_auth' = false` keeps the GCS client's authentication, and only `true` makes it send
 unsigned requests without loading credentials. Unknown unprefixed keys are
 refused rather than treated as driver settings. The generated
@@ -5203,14 +5206,14 @@ GCS uses the same emitter shape with a `GCS CLIENT` and `gs://` locations:
 ```plexus
 CREATE GCS CLIENT gcs_main
   CONFIG {
-    'service_path' = 'https://storage.googleapis.com',
-    'token' = '<oauth2-token>'
+    service_path = 'https://storage.googleapis.com',
+    token = '<oauth2-token>'
   };
 
 CREATE ICEBERG_REST CLIENT iceberg_catalog
   CONFIG {
-    'uri' = 'https://iceberg-rest.example.com',
-    'warehouse' = 'gs://nervix-iceberg/warehouse'
+    uri = 'https://iceberg-rest.example.com',
+    warehouse = 'gs://nervix-iceberg/warehouse'
   };
 
 CREATE ICEBERG TABLE EMITTER iceberg_notifications
@@ -5231,14 +5234,14 @@ Nervix reaches for each:
 ```plexus
 CREATE AZURE_BLOB CLIENT azure_main
   CONFIG {
-    'account_name' = 'myaccount',
-    'account_key' = '<account-key>'
+    account_name = 'myaccount',
+    account_key = '<account-key>'
   };
 
 CREATE ICEBERG_REST CLIENT iceberg_catalog
   CONFIG {
-    'uri' = 'https://iceberg-rest.example.com',
-    'warehouse' = 'wasbs://nervix-iceberg@myaccount.blob.core.windows.net/warehouse'
+    uri = 'https://iceberg-rest.example.com',
+    warehouse = 'wasbs://nervix-iceberg@myaccount.blob.core.windows.net/warehouse'
   };
 
 CREATE ICEBERG TABLE EMITTER iceberg_notifications

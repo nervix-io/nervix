@@ -29,6 +29,24 @@ host_enum! { EntityLabelViewKind from EntityLabelViewKind {
     Staged = 2 as "STAGED",
 } }
 
+host_enum! { UserInspectionKind from UserInspectionKind {
+    Directory = 1 as "DIRECTORY",
+    CurrentUser = 2 as "CURRENT_USER",
+    Description = 3 as "DESCRIPTION",
+    CreateDeclaration = 4 as "CREATE_DECLARATION",
+    Refused = 5 as "REFUSED",
+} }
+
+host_enum! { UserAccessStatus from UserAccessStatus {
+    Enabled = 1 as "ENABLED",
+} }
+
+host_enum! { UserInspectionRefusal from UserInspectionRefusal {
+    InvalidLimit = 1 as "INVALID_LIMIT",
+    UserNotFound = 2 as "USER_NOT_FOUND",
+    ReplyTooLarge = 3 as "REPLY_TOO_LARGE",
+} }
+
 host_enum! { DiscardedWorkKind from DiscardedWorkKind {
     UndeliveredRecords = 1 as "UNDELIVERED_RECORDS",
     HeldRows = 2 as "HELD_ROWS",
@@ -138,6 +156,7 @@ InvalidArgument = 1 as "INVALID_ARGUMENT",
         Interrupted = 12 as "INTERRUPTED",
         ReopenRequired = 13 as "REOPEN_REQUIRED",
         Fatal = 14 as "FATAL",
+        AuthenticationRevoked = 15 as "AUTHENTICATION_REVOKED",
 } }
 
 host_enum! { Disposition from Disposition {
@@ -150,6 +169,9 @@ Completed = 1 as "COMPLETED",
         ExecutionReferenceConflict = 7 as "EXECUTION_REFERENCE_CONFLICT",
         ExecutionReferenceExpired = 8 as "EXECUTION_REFERENCE_EXPIRED",
         PreviewStale = 9 as "PREVIEW_STALE",
+        UserNotFound = 10 as "USER_NOT_FOUND",
+        PasswordTooShort = 11 as "PASSWORD_TOO_SHORT",
+        PasswordTooLong = 12 as "PASSWORD_TOO_LONG",
 } }
 
 host_enum! { UploadFailure from UploadFailure {
@@ -431,5 +453,8 @@ fn register_inspection(module: RModule) -> Result<(), Error> {
     InspectionColumnScope::register(module)?;
     InspectionStage::register(module)?;
     InspectionUnitKind::register(module)?;
+    UserInspectionKind::register(module)?;
+    UserAccessStatus::register(module)?;
+    UserInspectionRefusal::register(module)?;
     Ok(())
 }

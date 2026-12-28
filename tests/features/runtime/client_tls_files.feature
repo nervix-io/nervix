@@ -21,16 +21,16 @@ Feature: TLS files a client names and a node cannot use
     When these Plexus commands are executed on the leader node
       """
       CREATE MQTT CLIENT mqtt_main CONFIG {
-        'addr' = 'mqtts://127.0.0.1:1', 'tls_ca_file' = '{{trust}}/ca.pem'
+        addr = 'mqtts://127.0.0.1:1', tls_ca_file = '{{trust}}/ca.pem'
       };
       CREATE HTTP CLIENT http_main CONFIG {
-        'endpoint' = 'https://127.0.0.1:1', 'timeout_ms' = 5000, 'tls_ca_file' = '{{trust}}/ca.pem'
+        endpoint = 'https://127.0.0.1:1', timeout_ms = 5000, tls_ca_file = '{{trust}}/ca.pem'
       };
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'rediss://127.0.0.1:1', 'tls_ca_file' = '{{trust}}/ca.pem'
+        addr = 'rediss://127.0.0.1:1', tls_ca_file = '{{trust}}/ca.pem'
       };
       CREATE RABBITMQ CLIENT rabbitmq_main CONFIG {
-        'addr' = 'amqps://127.0.0.1:1', 'tls_ca_file' = '{{trust}}/ca.pem'
+        addr = 'amqps://127.0.0.1:1', tls_ca_file = '{{trust}}/ca.pem'
       };
       """
     And the files of resource directory "trust" are removed
@@ -118,24 +118,24 @@ Feature: TLS files a client names and a node cannot use
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT http_main CONFIG {
-        'endpoint' = 'https://127.0.0.1:1', 'timeout_ms' = 5000,
-        'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/one-line.key'
+        endpoint = 'https://127.0.0.1:1', timeout_ms = 5000,
+        tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/one-line.key'
       };
       CREATE RABBITMQ CLIENT rabbitmq_main CONFIG {
-        'addr' = 'amqps://127.0.0.1:1',
-        'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/one-line.key'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = 'amqps://127.0.0.1:1',
+        tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/one-line.key'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE MQTT CLIENT mqtt_main CONFIG {
-        'addr' = 'mqtts://127.0.0.1:1', 'tls_ca_file' = '{{identity}}/ca.crt',
-        'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/dash-lost.key'
+        addr = 'mqtts://127.0.0.1:1', tls_ca_file = '{{identity}}/ca.crt',
+        tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/dash-lost.key'
       };
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'region' = 'us-east-1',
-        'access_key_id' = 'nobody', 'secret_access_key' = 'nobody', 'path_style_access' = true
+        endpoint = 'http://127.0.0.1:1', region = 'us-east-1',
+        access_key_id = 'nobody', secret_access_key = 'nobody', path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT catalog_main CONFIG {
-        'uri' = 'https://127.0.0.1:1', 'warehouse' = 's3://nervix-iceberg/warehouse',
-        'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/dash-lost.key'
+        uri = 'https://127.0.0.1:1', warehouse = 's3://nervix-iceberg/warehouse',
+        tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/dash-lost.key'
       };
       CREATE RABBITMQ QUEUE INGESTOR rabbitmq_in
         FROM rabbitmq_main QUEUE 'events_in_{{test_id}}' MODE NO ACK
@@ -233,20 +233,20 @@ Feature: TLS files a client names and a node cannot use
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_tls_addr}}', 'max_message_size' = 1048576,
-        'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/one-line.key'
+        addr = '{{nats_tls_addr}}', max_message_size = 1048576,
+        tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/one-line.key'
       };
       CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 1 MAX 2 CONFIG {
-        'addr' = '{{postgres_tls_addr}}',
-        'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/one-line.key'
+        addr = '{{postgres_tls_addr}}',
+        tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/one-line.key'
       };
       CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 1 MAX 2 CONFIG {
-        'addr' = '{{mysql_tls_addr}}',
-        'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/dash-lost.key'
+        addr = '{{mysql_tls_addr}}',
+        tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/dash-lost.key'
       };
       CREATE MONGODB CLIENT mongodb_main POOL SIZE MIN 1 MAX 2 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:1/?tls=true', 'database' = 'nervix',
-        'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/dash-lost.key'
+        addr = 'mongodb://127.0.0.1:1/?tls=true', database = 'nervix',
+        tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/dash-lost.key'
       };
       CREATE NATS SUBJECT INGESTOR nats_in
         FROM nats_main SUBJECT 'events_in_{{test_id}}' QUEUE GROUP 'events_{{test_id}}'
@@ -330,9 +330,9 @@ Feature: TLS files a client names and a node cannot use
       CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main
         CONFIG {
-          'protocol' = 'tls', 'addr' = '{{syslog_ingest_addr}}',
-          'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{identity}}/one-line.key'
-        } INGESTOR { 'max_connections' = '64' };
+          protocol = 'tls', addr = '{{syslog_ingest_addr}}',
+          tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{identity}}/one-line.key'
+        } INGESTOR { max_connections = '64' };
       CREATE SYSLOG LISTENER INGESTOR syslog_in
         FROM syslog_main MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
@@ -371,9 +371,9 @@ Feature: TLS files a client names and a node cannot use
       CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main
         CONFIG {
-          'protocol' = 'tls', 'addr' = '{{syslog_ingest_addr}}',
-          'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{<key_from>}}/tls.key'
-        } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{identity}}/<authority>' };
+          protocol = 'tls', addr = '{{syslog_ingest_addr}}',
+          tls_cert_file = '{{identity}}/tls.crt', tls_key_file = '{{<key_from>}}/tls.key'
+        } INGESTOR { max_connections = '64', tls_client_ca_file = '{{identity}}/<authority>' };
       CREATE SYSLOG LISTENER INGESTOR syslog_in
         FROM syslog_main MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
@@ -416,16 +416,16 @@ Feature: TLS files a client names and a node cannot use
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT http_main CONFIG {
-        'endpoint' = 'https://127.0.0.1:1', 'timeout_ms' = 5000,
-        'tls_cert_file' = '{{identity}}/client.pem', 'tls_key_file' = '{{identity}}/one-line.key'
+        endpoint = 'https://127.0.0.1:1', timeout_ms = 5000,
+        tls_cert_file = '{{identity}}/client.pem', tls_key_file = '{{identity}}/one-line.key'
       };
       CREATE RABBITMQ CLIENT rabbitmq_main CONFIG {
-        'addr' = 'amqps://127.0.0.1:1',
-        'tls_cert_file' = '{{identity}}/client.pem', 'tls_key_file' = '{{identity}}/one-line.key'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = 'amqps://127.0.0.1:1',
+        tls_cert_file = '{{identity}}/client.pem', tls_key_file = '{{identity}}/one-line.key'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_tls_addr}}', 'max_message_size' = 1048576,
-        'tls_cert_file' = '{{identity}}/client.pem', 'tls_key_file' = '{{identity}}/one-line.key'
+        addr = '{{nats_tls_addr}}', max_message_size = 1048576,
+        tls_cert_file = '{{identity}}/client.pem', tls_key_file = '{{identity}}/one-line.key'
       };
       CREATE RABBITMQ QUEUE INGESTOR rabbitmq_in
         FROM rabbitmq_main QUEUE 'events_in_{{test_id}}' MODE NO ACK

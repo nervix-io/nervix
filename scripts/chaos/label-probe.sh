@@ -101,6 +101,12 @@ label_probe_read() {
     for owner in "${label_probe_owners[@]}"; do
         pairs+=("labels-${owner}" "SHOW LABELS ON $(label_probe_target "${owner}" "${domain}") FORMAT JSON;")
     done
+    pairs+=(
+        "user-directory" "SHOW USERS FORMAT JSON;"
+        "user-current" "SHOW CURRENT USER FORMAT JSON;"
+        "user-describe" "DESCRIBE USER ${label_probe_user} FORMAT JSON;"
+        "user-create" "SHOW CREATE USER ${label_probe_user} FORMAT JSON;"
+    )
     local batch_status=0
     admin_cli_batch "${host}" "${domain}" "${output_dir}" 120 "${pairs[@]}" || batch_status=$?
     mkdir -p "${output_dir}"
@@ -112,6 +118,25 @@ label_probe_read() {
             map="$(jq -c 'select(.view.state == "committed") | .labels' \
                 "${output_dir}/labels-${owner}.txt" 2>/dev/null || true)"
             [[ -n "${map}" ]] || map=null
+        fi
+        if [[ "${owner}" == "user" && "${map}" != "null" ]]; then
+            if ! batch_read_succeeded "${output_dir}" "user-directory" \
+                || ! batch_read_succeeded "${output_dir}" "user-current" \
+                || ! batch_read_succeeded "${output_dir}" "user-describe" \
+                || ! batch_read_succeeded "${output_dir}" "user-create" \
+                || ! jq -e --arg user "${label_probe_user}" \
+                    '.kind == "directory" and any(.users[]; .name == $user and .status == "enabled")' \
+                    "${output_dir}/user-directory.txt" >/dev/null 2>&1 \
+                || ! jq -e '.kind == "current_user" and .current_user == "default"' \
+                    "${output_dir}/user-current.txt" >/dev/null 2>&1 \
+                || ! jq -e --arg user "${label_probe_user}" --argjson expected "${map}" \
+                    '.kind == "description" and .name == $user and .status == "enabled" and .labels == $expected' \
+                    "${output_dir}/user-describe.txt" >/dev/null 2>&1 \
+                || ! jq -e --arg user "${label_probe_user}" --argjson expected "${map}" \
+                    '.kind == "create_declaration" and .name == $user and .status == "enabled" and .labels == $expected and (.declaration | contains("WITH PASSWORD <redacted>")) and (.declaration | contains("chaos-label-probe") | not)' \
+                    "${output_dir}/user-create.txt" >/dev/null 2>&1; then
+                map=null
+            fi
         fi
         jq -nc --arg key "${owner}" --argjson value "${map}" '{key: $key, value: $value}' >>"${maps}"
     done

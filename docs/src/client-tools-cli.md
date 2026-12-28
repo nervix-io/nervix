@@ -330,7 +330,10 @@ Multi-word creation heads are offered as one item, such as `PACED DOMAIN`, `WIRE
 after its name, suggestions follow that kind's body.
 
 Connector completion follows the selected entity's declaration: delivery modes, options,
-envelope clauses, property keys and client configuration keys stay specific to that entity.
+envelope clauses, property keys and client configuration keys stay specific to that entity. Inside
+a client's `CONFIG`, `INGESTOR`, `EMITTER`, or `QUERY` block, completion offers that block's
+remaining unquoted lower-case Nervix setting names and declared quoted driver properties, omitting
+keys already written in the block.
 Expression positions offer ordinary functions, ingestor expressions also offer the header reads
 their entity supports, and emitter `INVOKE` offers header writes only for an entity that supports
 them. This includes ingestor `FILTER WHERE`, emitter input `WHERE`, and constructions inside
@@ -372,7 +375,8 @@ queued resource has no versions to suggest, because `UPLOAD RESOURCE` is not tra
 Submitted lines are stored in `.nervix_client_history`, relative to the directory the client was
 started in, capped at 200 entries. `ArrowUp` and `ArrowDown` walk it.
 
-Any submission that enters a user password position (such as `CREATE USER ... WITH PASSWORD ...`,
+Any submission that enters a user password position (such as `CREATE USER ... WITH PASSWORD ...`
+or `ALTER USER ... SET PASSWORD ...`,
 including unfinished, multiline, pasted, malformed, or mixed-statement input) is omitted from
 `.nervix_client_history` completely so it never enters on-disk history, `ArrowUp`/`Ctrl-R` recall,
 or inline hints. `nervix-cli` does not rewrite an existing history file on disk; remove any
@@ -387,6 +391,10 @@ the source excerpt is omitted altogether when a malformed or unfinished password
 recovered), keeping the error message and bounds visible without echoing the password. The
 `<redacted>` marker is not a valid literal and cannot execute as a password or retry. Autocomplete
 requests likewise never transmit an in-progress password literal.
+
+Submit `ALTER USER … SET PASSWORD` from an interactive prompt over TLS. When the affected login
+ends, restart the CLI with the current password. If the command's reply was lost, the CLI reports
+the execution reference so the same account can recover its outcome after signing in.
 
 ### Asynchronous Output
 
@@ -512,7 +520,8 @@ applying one model change:
 | `CREATE SUBSCRIPTION` / `DELETE SUBSCRIPTION` | start and stop a read-only relay subscription |
 | `ATTACH DOMAIN CLOCK` / `DETACH DOMAIN CLOCK` | start and stop following the active domain's clock |
 
-`USE`, `LIST DOMAINS`, `UPLOAD RESOURCE`, `BACKUP`, `DESCRIBE BACKUP`, `RESTORE`, and the domain
+`USE`, `LIST DOMAINS`, `UPLOAD RESOURCE`, `BACKUP`, `DESCRIBE BACKUP`, `RESTORE`,
+`ALTER USER … SET PASSWORD`, and the domain
 clock statements must be submitted on their own, and never inside a transaction. `ATTACH DOMAIN CLOCK` prints the clock the serving node
 has installed, then each change above the prompt as described in
 [Asynchronous Output](#asynchronous-output):
@@ -666,8 +675,10 @@ machine to the leader, and prints the restore's report when it ends; `--command`
 status of that outcome. A restore whose outcome is not known prints its execution reference, and
 sending it again under that reference, by running the statement again in the REPL or with
 `--execution-reference`, resumes it rather than repeating it. The `restore` subcommand does
-the same with arguments instead of Plexus, shows how much of the archive was sent while it streams,
-and exits with a nonzero status whenever the restore did not complete:
+the same with arguments instead of Plexus and shows how much of the archive was sent while it
+streams. An uncertain restore exits with status 3. Run the same subcommand with the reported
+`--execution-reference` to recover its outcome. If the restore replaced the password of the
+account that ran it, sign in with the installed password to recover the result.
 
 ```bash
 nervix-cli restore cluster --input cluster.nvxb --on-existing-user skip

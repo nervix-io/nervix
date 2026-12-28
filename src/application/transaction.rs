@@ -702,6 +702,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::RotateLicenseClusterKey(_) => "ROTATE LICENSE CLUSTER KEY",
         Statement::RotateContinuationSecret(_) => "ROTATE CONTINUATION SECRET",
         Statement::CreateUser(_) => "CREATE USER",
+        Statement::SetUserPassword(_) => "ALTER USER SET PASSWORD",
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
@@ -718,6 +719,9 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::ResolveOperation(resolve) => resolve.resolution.keyword(),
         Statement::LookupQuery(_) => "LOOKUP",
         Statement::ShowLabels(_)
+        | Statement::ShowUsers(_)
+        | Statement::ShowCurrentUser(_)
+        | Statement::ShowCreateUser(_)
         | Statement::ShowCreate(_)
         | Statement::ShowUdfs(_)
         | Statement::ShowIngestors(_)
@@ -752,7 +756,8 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         | Statement::DescribeRelocation(_)
         | Statement::DescribeTransaction(_)
         | Statement::DescribeCluster(_)
-        | Statement::DescribeLicense(_) => "DESCRIBE",
+        | Statement::DescribeLicense(_)
+        | Statement::DescribeUser(_) => "DESCRIBE",
         _ => "statement",
     }
 }

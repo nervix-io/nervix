@@ -79,6 +79,10 @@ pub fn statement_parser<'src>()
     );
     let processing_and_io = boxed_choice!(
         crate::user::create_user_parser().map(Statement::CreateUser),
+        crate::user::show_users_parser().map(Statement::ShowUsers),
+        crate::user::show_current_user_parser().map(Statement::ShowCurrentUser),
+        crate::user::describe_user_parser().map(Statement::DescribeUser),
+        crate::user::show_create_user_parser().map(Statement::ShowCreateUser),
         crate::describe_correlator::describe_correlator_parser().map(Statement::DescribeCorrelator),
         crate::endpoint::create_endpoint_parser()
             .map(|create| Statement::Create(create.map_body(Model::Endpoint).map_body(Box::new))),
@@ -125,6 +129,7 @@ pub fn statement_parser<'src>()
         crate::continuation_secret::rotate_continuation_secret_parser()
             .map(Statement::RotateContinuationSecret),
         crate::cluster_parameters::alter_cluster_parser().map(Statement::AlterCluster),
+        crate::user::set_user_password_parser().map(Statement::SetUserPassword),
         crate::placement::alter_placement_parser().map(Statement::AlterPlacement),
         crate::schema::alter_schema_parser().map(Statement::AlterSchema),
         crate::schema::alter_wire_schema_parser_any(),
@@ -277,6 +282,7 @@ pub(crate) fn completion_probe(tokens: &[Token], source: &str) -> bool {
     );
     if !selected
         && !crate::show_nodes::has_head(tokens)
+        && !crate::user::has_inspection_head(tokens)
         && !crate::change_state::names_its_table(tokens)
         && !may_continue_error_arms(tokens)
     {

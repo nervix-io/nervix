@@ -140,7 +140,8 @@ ownership. State the target contract and name any contradiction and the layer it
 - Define keywords and type literals as shared case-insensitive tokens. Original spelling may
   survive for diagnostics. Prohibit undeclared words and grammar-local string matches.
   Compose multi-word logical keywords as single parsing and completion units. Exception: names
-  Nervix defines inside option blocks (`CONFIG`, `PROPERTIES`, closed `VALUES`) are still
+  Nervix defines inside option blocks (client `CONFIG`/`INGESTOR`/`EMITTER`/`QUERY`, protobuf
+  `CONFIG`, emitter `PROPERTIES`, closed `VALUES`) are still
   declared tokens, but match and complete in lower case only, in their exact declared spelling;
   other letter cases are syntax errors at the word.
 - Use underscore grammar labels (`field_name`, `string_literal`) and space-separated,
@@ -358,7 +359,11 @@ checklists.
   the registry names no connector driver crate
   ([Entity declarations](docs/src/connector-contract.md#entity-declarations) owns the checklist).
 - Plexus writes only the modes each entity declares, with `MODE NO ACK`, `MODE ACK SEQUENTIAL`,
-  `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. Transport levers
+  `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. An emitter entity
+  whose write completes synchronously in process (such as `PROMETHEUS EXPOSITION`) may declare no
+  publishing modes (`publishing_modes: &[]`) and omit `MODE`; its typed execution plan explicitly
+  carries no reopen policy (`EmitterReopenPolicy::None`), never a hidden retry default, and the
+  host accepts no reopen policy only for an entity that declares none. Transport levers
   are entity options, not mode variants. External locators are string literals validated by the
   entity and sent with their spelling intact; Nervix references stay typed identifiers.
 - Every connector client declares its `CONFIG` keys, types, presence/defaults, confidentiality,
@@ -1459,6 +1464,15 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Hot-path logs and structured errors never expose sensitive payload values.
 - [Metrics And Observability](docs/src/metrics-and-observability.md#connector-interaction-metrics)
   owns the connector-interaction families, their labels, lifetimes and inspection format.
+- Server-served Prometheus exposition is encoded by the `prometheus` crate (`TextEncoder` over
+  `MetricFamily` values gathered from a route-owned registry); never concatenate or hand-write
+  Prometheus exposition text anywhere in product code.
+- A hot-path metric or exposition series owner keeps single-series handles in a task-owned
+  ordinary map and publishes immutable snapshots through `nervix_primitives::publication::ArcSwap`
+  (with lock-free collector registration and unregistration on the route's
+  `PrometheusExpositionRegistry` and lock-free series-count reporting for `DESCRIBE EMITTER`);
+  never use `prometheus::MetricVec` on a data-plane hot path, because its internal
+  `RwLock<HashMap>` is a hot-path lock.
 
 ## Node Settings
 

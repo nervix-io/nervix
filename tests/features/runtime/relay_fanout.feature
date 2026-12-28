@@ -25,9 +25,9 @@ Feature: Relay fan-out
 
       CREATE ZEROMQ CLIENT zeromq_fanout
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
 
       CREATE VHOST edge http-{{test_id}}-fanout.example.com;

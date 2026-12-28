@@ -167,7 +167,7 @@ Feature: Generator node
         TO readings INHERIT ALL PARAMETRIZED BY tenants
           SET tenant = message.tenant FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.generated}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.generated}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM generated_readings ATTACHED
         TO api METHOD 'POST' PATH '/generated'

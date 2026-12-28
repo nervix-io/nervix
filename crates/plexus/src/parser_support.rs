@@ -766,6 +766,11 @@ pub fn user_name<'src>()
     parse_name("user_name", UserName::parse)
 }
 
+pub fn user_ref<'src>()
+-> impl Parser<'src, &'src [Token], UserName, extra::Err<ParseError<'src>>> + Clone {
+    parse_name("ref:user", UserName::parse)
+}
+
 pub fn schema_name<'src>()
 -> impl Parser<'src, &'src [Token], SchemaName, extra::Err<ParseError<'src>>> + Clone {
     parse_name("schema_name", SchemaName::parse)

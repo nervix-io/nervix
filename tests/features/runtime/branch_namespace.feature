@@ -42,8 +42,8 @@ Feature: Branch namespace
 
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-branch-namespace-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-branch-namespace-{{test_id}}'
         };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main

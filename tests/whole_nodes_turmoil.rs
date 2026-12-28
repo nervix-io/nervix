@@ -11,6 +11,8 @@ mod blocked_replica;
 mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/delayed_answer.rs"]
+mod delayed_answer;
 #[path = "whole_nodes_turmoil/guest_replica.rs"]
 mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
@@ -155,6 +157,22 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapsho
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Registry(RegistryFault::SnapshotCatchUp))
+    });
+}
+
+#[test]
+fn whole_nodes_end_a_superseded_sign_in_when_the_isolated_node_installs_a_snapshot() {
+    Scenario {
+        name: "credential changes end a sign-in at the serving node's application",
+        fault_plan: "isolate the follower holding an open session, change its password and then \
+                     renew the original password on the majority, compact the missed log and heal \
+                     the follower",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::PasswordRotation)
     });
 }
 
@@ -781,8 +799,8 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
     Scenario {
         name: "a materialized relay on another node follows a delayed branch removal",
         fault_plan: "hold the link between a parametrizer partition's node and the node of its \
-                     materialized relay while the partition removes an idle branch by its TTL, \
-                     then release the held messages",
+                     materialized relay for longer than an idle branch's TTL and while the \
+                     partition removes that branch by its limit, then release the held messages",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -955,6 +973,22 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
 }
 
 #[test]
+fn whole_nodes_keep_a_branch_until_the_answer_it_waits_for_arrives_from_another_node() {
+    Scenario {
+        name: "a branch's TTL counts from the delayed answer of another node",
+        fault_plan: "hold the link between the node of a branch's relay and the node that \
+                     finishes the branch's only record for longer than the branch's TTL, while \
+                     the parametrizer partition hears both, then release the held answer",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::DelayedAnswer)
+    });
+}
+
+#[test]
 fn whole_nodes_read_a_partitioned_relay_to_its_end_while_a_partition_moves() {
     for (fault, plan) in [
         (
@@ -1099,8 +1133,10 @@ enum Check {
     FormerOwnerHistory,
     GuestReplica,
     BranchFollowing,
+    DelayedAnswer,
     SlowLink,
     CredentialReload,
+    PasswordRotation,
     FilteredStateTable,
     StateChange(StateChangeFault),
     CalledOffStateChange,
@@ -1115,6 +1151,21 @@ enum Check {
     Handover(HandoverFault),
     ReplannedCommit,
     MemoryReading,
+}
+
+impl Check {
+    fn bootstrap_replica_count(self) -> Option<usize> {
+        match self {
+            // In Disrupt, the leader coordinates the move without holding its state. The
+            // forwarding case fills each node's bulk pool with client deliveries, and the state
+            // change restart recovers from the owner's own files.
+            Self::Disrupt
+            | Self::ForwardedConsumers
+            | Self::StateChange(StateChangeFault::OwnerRestart) => Some(0),
+            Self::BackupOwnerDeparture | Self::OneWayLoss(_) => Some(1),
+            _ => None,
+        }
+    }
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1452,8 +1503,10 @@ impl Fixture {
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::DelayedAnswer
             | Check::SlowLink
             | Check::CredentialReload
+            | Check::PasswordRotation
             | Check::FilteredStateTable
             | Check::StateChange(_)
             | Check::CalledOffStateChange
@@ -1525,6 +1578,11 @@ impl Fixture {
         if identity.allow_bootstrap && first_start {
             settings.parameter_seeds.password_iterations =
                 Some(nervix_models::PasswordIterations::MINIMUM);
+            if let Some(replica_count) = check.bootstrap_replica_count() {
+                settings.scheduling =
+                    nervix_server::application::SchedulingSettings::resolve(Some(replica_count))
+                        .map_err(|report| io::Error::other(report.into_error()))?;
+            }
             if let Check::Retirement(_) = check {
                 settings.parameter_seeds.state_snapshot_interval =
                     Some(RETIREMENT_SNAPSHOT_INTERVAL);
@@ -1533,7 +1591,10 @@ impl Fixture {
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
         }
-        if check == Check::Registry(RegistryFault::SnapshotCatchUp) {
+        if matches!(
+            check,
+            Check::Registry(RegistryFault::SnapshotCatchUp) | Check::PasswordRotation
+        ) {
             settings.raft_retention = nervix_consensus::RaftRetentionSettings::resolve(
                 nervix_consensus::RaftRetentionBounds {
                     snapshot_entry_threshold: Some(REGISTRY_SNAPSHOT_ENTRIES),
@@ -1607,7 +1668,7 @@ impl Fixture {
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(0))
                 .map_err(|report| io::Error::other(report.into_error()))?;
         }
-        if check == Check::BranchFollowing {
+        if matches!(check, Check::BranchFollowing | Check::DelayedAnswer) {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
                 nervix_models::DataPlaneSettingOverrides {
                     branch_expiration_scan: Some(FOLLOWING_SCAN),
@@ -1833,6 +1894,10 @@ async fn exercise(
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
+        Check::DelayedAnswer => {
+            let sessions = [&first, &second, &third];
+            return delayed_answer::delayed_answer_plan(trace, sessions, &faults, &leader).await;
+        }
         Check::SlowLink => {
             return slow_link_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
@@ -1927,6 +1992,9 @@ async fn exercise(
         Check::Registry(fault) => {
             return registry_admission_plan(trace, faults, pauses, leader, fault).await;
         }
+        Check::PasswordRotation => {
+            return password_rotation_plan(trace, faults, pauses, leader).await;
+        }
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
                 .await;
@@ -1975,6 +2043,22 @@ async fn exercise(
     first.set_domain(Some(domain())).await;
     command(&first, "BEGIN;").await?;
     command(&first, GRAPH).await?;
+    if check == Check::BackupOwnerDeparture {
+        // The section-opening hold can pause either the ingestor's lifecycle or the
+        // deduplicator's state. Both sections must come from the server the test crashes.
+        let capture_owner = NODES
+            .into_iter()
+            .find(|name| *name != initial_leader)
+            .assured("the backup has a remote section owner to choose");
+        command(
+            &first,
+            &format!(
+                "CREATE PLACEMENT capture_owner FOR ingest, dedupe PREFER NODES WHERE node.name = \
+                 '{capture_owner}';"
+            ),
+        )
+        .await?;
+    }
     command(&first, "COMMIT;").await?;
     command(&first, "START;").await?;
     command(&first, &format!("UNCORDON NODE {initial_leader};")).await?;
@@ -2010,6 +2094,12 @@ async fn exercise(
         _ => {}
     }
     if check == Check::BackupOwnerDeparture {
+        let ingestor = command(&first, "DESCRIBE INGESTOR ingest;").await?;
+        assert_eq!(
+            described_owner(&ingestor.message),
+            Some(owner.as_str()),
+            "the ingestor and deduplicator must stage their sections on the same server"
+        );
         assert_ne!(owner, leader, "the section must come from another node");
         return backup_owner_departure(
             first,
@@ -2995,6 +3085,119 @@ fn begin_read(
     }))
 }
 
+async fn password_rotation_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    use futures_util::FutureExt as _;
+
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|host| *host != leader_host);
+    let isolated_host = followers.next().assured("three voters leave two followers");
+    let majority_host = followers
+        .next()
+        .assured("the other follower stays on the majority side");
+    let isolated_name = isolated_host
+        .parse()
+        .assured("the fixture names its follower");
+    let majority_name = majority_host
+        .parse()
+        .assured("the fixture names its remaining voter");
+    let administrator = ready(leader_host).await?;
+    command(
+        &administrator,
+        "CREATE USER operator WITH PASSWORD 'password-before-change';",
+    )
+    .await?;
+    let origin = format!("http://{isolated_host}:{SESSION_PORT}");
+    let sign_in =
+        || ConnectOptions::default().with_basic_auth("operator", "password-before-change");
+    let held = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let isolated = controls.consensus_observer(&isolated_name);
+    let cutoff = isolated.raft_log_retention().last_log_index;
+    request(&faults, Fault::Partition(isolated_host)).await?;
+    command(
+        &administrator,
+        "ALTER USER operator SET PASSWORD 'password-between-changes';",
+    )
+    .await?;
+    controls.request_leadership_transfer(leader.clone(), majority_name);
+    let successor = observe_leader(&administrator, Some(&leader)).await?;
+    command(
+        &administrator,
+        "ALTER USER operator SET PASSWORD 'password-before-change';",
+    )
+    .await?;
+    trace.record(
+        "observer",
+        "the quorum changed the credential twice while the follower stayed isolated",
+    );
+
+    let retention = controls.consensus_observer(&successor);
+    timeout(READY, async {
+        let mut round = 0_u64;
+        while retention.raft_log_retention().purged_index <= cutoff {
+            consume_budget().await;
+            round = round
+                .checked_add(1)
+                .assured("the test runs within its simulation budget");
+            command(
+                &administrator,
+                &format!("SET LABELS ON USER operator {{ 'note' = 'round-{round}' }};"),
+            )
+            .await?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the majority never compacted the isolated follower's missing log")
+    })??;
+
+    let mut ending = std::pin::pin!(async {
+        loop {
+            consume_budget().await;
+            if let Err(report) = held.next_server_event().await {
+                return report;
+            }
+        }
+    });
+    assert!(
+        ending.as_mut().now_or_never().is_none(),
+        "the isolated follower has applied neither password change"
+    );
+    request(&faults, Fault::Repair(isolated_host)).await?;
+    let outcome = timeout(READY, ending).await.map_err(|_| {
+        io::Error::other("the isolated follower never revoked the session it authenticated")
+    })?;
+    assert!(
+        matches!(
+            outcome.current_context(),
+            ClientError::AuthenticationRevoked
+        ),
+        "{outcome:#}"
+    );
+    assert!(
+        isolated.raft_log_retention().snapshot_index > cutoff,
+        "the follower skipped the missing log and installed the snapshot"
+    );
+
+    let fresh = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    command(&fresh, "SHOW CLUSTER STATUS;").await?;
+    trace.record(
+        "observer",
+        "the follower ended the earlier sign-in and accepted a fresh sign-in with the repeated \
+         password",
+    );
+    Ok(())
+}
+
 async fn registry_admission_plan(
     trace: SemanticTrace,
     faults: mpsc::Sender<FaultRequest>,
@@ -3785,19 +3988,23 @@ async fn resource_fault_plan(
     Ok(())
 }
 
-/// How often each node's parametrizer partitions scan for expired branches in the branch following
-/// check, so the partition removes an idle branch soon after its TTL.
+/// How often each node's parametrizer partitions scan for expired branches in the checks of a
+/// branch's removal, so the partition removes an idle branch soon after its TTL.
 const FOLLOWING_SCAN: Duration = Duration::from_millis(100);
 /// The parametrizer's TTL in `FOLLOWING_GRAPH`: long enough for the observer to hold the link
-/// before the partition removes the branch.
+/// before the branch is idle for that long.
 const FOLLOWING_TTL: Duration = Duration::from_secs(5);
-/// How long after the TTL the observer gives the partition to remove the branch.
+/// How long the observer watches for a removal that must not come, after the TTL and again after
+/// the partition's decision.
 const FOLLOWING_MARGIN: Duration = Duration::from_secs(3);
+/// The tenants that fill `FOLLOWING_GRAPH`'s limit of four branches beside an older one.
+const FOLLOWING_NEWER_TENANTS: [&str; 3] = ["beta", "gamma", "delta"];
 
 /// A parametrizer partition prefers the node that owns most of the relay partitions carrying its
 /// keys. Two relays required on the partition's node draw it there, and the materialized relay is
 /// required on another node, so that relay follows the partition's decisions across the link the
-/// check holds. `{owner}` and `{follower}` are the two nodes that do not lead.
+/// check holds. `anchor_in` and its relay run beside the partition, so what enters there needs
+/// nothing of that link. `{owner}` and `{follower}` are the two nodes that do not lead.
 const FOLLOWING_GRAPH: &str = "
     CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
     CREATE SCHEMA tenant_branch ( tenant STRING );
@@ -3811,16 +4018,23 @@ const FOLLOWING_GRAPH: &str = "
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO tenant_state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+    CREATE CLIENT PRODUCER INGESTOR anchor_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO owner_anchor INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
     CREATE PLACEMENT state_on_follower FOR tenant_state
         REQUIRE NODES WHERE node.name = '{follower}';
-    CREATE PLACEMENT anchors_on_owner FOR owner_anchor, second_owner_anchor
+    CREATE PLACEMENT anchors_on_owner FOR anchor_in, owner_anchor, second_owner_anchor
         REQUIRE NODES WHERE node.name = '{owner}';
 ";
 
-/// The partition on one node removes an idle branch by its TTL while every message between that
-/// node and the node of its materialized relay is held. The relay's node keeps the branch and its
-/// row until the removal reaches it, because it decides nothing about a branch itself, and deletes
-/// the row once the held messages arrive.
+/// A partition has as many branches as its limit allows when every message between its node and the
+/// node of its materialized relay is held. It cannot hear what that node still has of an idle
+/// branch, so it keeps the branch past its TTL. Its limit it applies alone: one more branch pushes
+/// the oldest one out. The relay's node keeps that branch and its row until the removal reaches it,
+/// because it decides nothing about a branch itself, and deletes the row once the held messages
+/// arrive.
 async fn branch_following_plan(
     trace: SemanticTrace,
     sessions: [&Client; 3],
@@ -3857,21 +4071,49 @@ async fn branch_following_plan(
     command(leader_session, "COMMIT;").await?;
     command(leader_session, "START;").await?;
     publish_tenant(leader_session, "acme", 1).await?;
+    for tenant in FOLLOWING_NEWER_TENANTS {
+        consume_budget().await;
+        publish_tenant_to(owner_session, "anchor_in", tenant, 1).await?;
+    }
     request(faults, Fault::Hold(owner, follower)).await?;
     let held_at = Instant::now();
     trace.record(
         "observer",
         format!(
-            "acme's row was acknowledged; every message between {owner} and {follower} is held"
+            "acme's row and three newer branches' were acknowledged; every message between \
+             {owner} and {follower} is held"
         ),
     );
     wait_for_tenant_row(follower_session, follower, "acme", true).await?;
-    wait_for_existence(owner_session, "owner_anchor", "acme", "not exists").await?;
+    sleep_until(held_at + FOLLOWING_TTL + FOLLOWING_MARGIN).await;
+    let described = command(
+        owner_session,
+        "DESCRIBE RELAY owner_anchor WHERE (tenant = 'acme');",
+    )
+    .await?;
+    if branch_existence(&described.message) != Some("exists") {
+        return Err(io::Error::other(format!(
+            "the partition on {owner} ended acme without hearing what {follower} has of it: '{}'",
+            described.message
+        )));
+    }
     trace.record(
         "observer",
-        format!("the partition on {owner} removed acme after its TTL"),
+        format!("the partition on {owner}, which cannot hear {follower}, kept acme past its TTL"),
     );
-    sleep_until(held_at + FOLLOWING_TTL + FOLLOWING_MARGIN).await;
+    // The partition tells every follower of a new branch before it answers for it, so this
+    // producer hears of its row only after the release.
+    let producer = owner_session.clone();
+    let placing = AbortOnDropHandle::new(spawn(async move {
+        publish_tenant_to(&producer, "anchor_in", "epsilon", 1).await
+    }));
+    wait_for_existence(owner_session, "owner_anchor", "acme", "not exists").await?;
+    let removed_at = Instant::now();
+    trace.record(
+        "observer",
+        format!("the partition on {owner} removed acme by its limit"),
+    );
+    sleep_until(removed_at + FOLLOWING_MARGIN).await;
     if !tenant_row_held(follower_session, follower, "acme").await? {
         return Err(io::Error::other(format!(
             "{follower} deleted acme's row before the partition's removal could reach it"
@@ -3899,6 +4141,10 @@ async fn branch_following_plan(
         "observer",
         format!("{follower} deleted acme's row once the held removal arrived"),
     );
+    timeout(READY, placing)
+        .await
+        .map_err(|_| io::Error::other("the branch that pushed acme out was never answered for"))?
+        .map_err(io::Error::other)??;
     Ok(())
 }
 
@@ -5531,6 +5777,16 @@ async fn one_way_loss_plan(
                 &format!("RELOCATE EMITTER output ONTO NODE {receiver} IGNORE PREFERENCES;"),
             )
             .await?;
+            let owner = format!("owner={sender}");
+            let replica = format!("replicas={receiver}");
+            wait_for_status_line(
+                sender_session,
+                "ingestor",
+                "ingest",
+                "on the sender with a replica on the emitter's server",
+                |fields| fields.contains(&owner.as_str()) && fields.contains(&replica.as_str()),
+            )
+            .await?;
             pauses.pause_remote_relay_admission(DOMAIN);
             trace.record(
                 "observer",
@@ -5585,7 +5841,13 @@ async fn one_way_loss_plan(
         "observer",
         format!("{bystander} committed {committed} statements, each within its bound"),
     );
-    drop(sending);
+    // Finish delivery cleanup while the simulated hosts can still run it.
+    sending.abort();
+    match sending.await {
+        Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
+    }
+    request(&faults, Fault::Repair(receiver)).await?;
+    command(bystander_session, "STOP;").await?;
     Ok(())
 }
 

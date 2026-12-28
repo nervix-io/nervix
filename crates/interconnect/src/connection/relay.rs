@@ -1191,7 +1191,8 @@ impl TransportState {
         drop(metadata_memory);
         let capacity = self.executor.data_limits().data.as_u64();
         let in_parts = self.relay_parts_memory.held_bytes();
-        if delivery_charge.has_too_many_rows(capacity, in_parts) {
+        let held_bytes = self.executor.data_memory().total_bytes;
+        if delivery_charge.has_too_many_rows(capacity, in_parts, held_bytes) {
             // Waiting brings no room for all of these rows, so the grant does not wait. The delivery
             // leaves no attempt here, so the batch's first part takes its position.
             debug!(
@@ -1204,6 +1205,7 @@ impl TransportState {
                 bytes = delivery_charge.bytes(),
                 capacity,
                 in_parts,
+                held_bytes,
                 "relay grant refused: the delivery has too many rows for this node's Data limit"
             );
             return self
@@ -1711,6 +1713,7 @@ mod interrupted_body_tests {
             domain: DomainName::parse("interrupted").expect("valid domain"),
             relay: RelayName::parse("records").expect("valid relay"),
             unit: nervix_models::Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: Executor::default()
                 .try_charge_owned(DataKind::Arriving, vec![7; 8])
