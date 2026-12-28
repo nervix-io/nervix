@@ -9107,9 +9107,9 @@ A few soak entries need explanation:
 - **`missed-rows`.** The chaos reproduction of [State Tables
   11](https://app.clickup.com/t/1k5v1m79buk), so a `DELETE` that passes over the rows of a branch that
   moved, and still says that it is done, cannot return unnoticed. It joins shard 16, the lightest,
-  with 15 minutes. On a developer worker, a run against the image of the base revision took under ten
-  minutes, six of them for the verifier self-check that a suite runs once for every entry. The first
-  runs on the CI worker against the image of the fix measure it again.
+  with 15 minutes. On a developer worker, a run took four to five minutes, and the verifier self-check
+  that a suite runs once for every entry took six to eight more. The first runs on the CI worker
+  against the image of the fix measure it again.
 - **`restarted-replica`.** The chaos reproduction of [Tell a replica about new copies again once it can
   take them](https://app.clickup.com/t/1k5v1m79adn), so a replica that restarts between its two answers
   and then keeps an outdated copy for good cannot return unnoticed. It joins shard 14, one of the
