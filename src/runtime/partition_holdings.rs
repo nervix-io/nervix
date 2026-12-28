@@ -995,7 +995,7 @@ impl HoldingsTracker {
     /// Input can also have confirmed the key here already. A forget that arrives long after its
     /// claim, because its first request failed or a backup held it back, then no longer means what
     /// the unit holds: an older record brought the key back. The unit's own partition names the key
-    /// again; its table shows a branch it gave away as draining, or not at all. The branch that runs
+    /// again; its table shows a branch it gave away as released, or not at all. The branch that runs
     /// here also has to be the named one: a timer's record can have resumed the one the claimant
     /// took over. A row has no lifetime. A table this node does not know decides nothing, so the
     /// unit forgets nothing by it, and a claimant that asks for the state looks at the table itself.

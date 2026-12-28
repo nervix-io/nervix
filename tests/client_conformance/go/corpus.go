@@ -294,6 +294,13 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		}
 		lines = append(lines, inspected...)
 	}
+	if users := outcome.UserInspection(nil); users != nil {
+		inspected, err := userInspectionLines(users)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, inspected...)
+	}
 	if nodes := outcome.NodeInspection(nil); nodes != nil {
 		inspected, err := nodeInspectionLines(nodes)
 		if err != nil {
@@ -2809,4 +2816,101 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 		}
 	}
 	return lines, nil
+}
+
+func userInspectionLines(value *session.UserInspection) ([]string, error) {
+	switch value.BodyType() {
+	case session.UserInspectionBodyUserDirectoryPage:
+		page := new(session.UserDirectoryPage)
+		if err := union(value.Body, page); err != nil {
+			return nil, err
+		}
+		nextAfter := "none"
+		if cursor := page.NextAfter(); len(cursor) > 0 {
+			nextAfter = string(cursor)
+		}
+		lines := []string{fmt.Sprintf("USER_DIRECTORY revision=%d next_after=%s", page.Revision(), nextAfter)}
+		for index := 0; index < page.UsersLength(); index++ {
+			entry := new(session.UserDirectoryEntry)
+			if !page.Users(entry, index) || entry.Status() == nil {
+				return nil, errors.New("user directory entry lacks its status")
+			}
+			lines = append(lines, fmt.Sprintf("USER_ENTRY name=%s status=%s",
+				string(entry.Name()), session.EnumNamesUserAccessStatus[*entry.Status()]))
+		}
+		return lines, nil
+	case session.UserInspectionBodyCurrentUserInspection:
+		current := new(session.CurrentUserInspection)
+		if err := union(value.Body, current); err != nil {
+			return nil, err
+		}
+		return []string{fmt.Sprintf("USER_CURRENT current_user=%s", string(current.CurrentUser()))}, nil
+	case session.UserInspectionBodyUserDescription:
+		description := new(session.UserDescription)
+		if err := union(value.Body, description); err != nil {
+			return nil, err
+		}
+		if description.Status() == nil {
+			return nil, errors.New("user description lacks status")
+		}
+		policy := description.Policy(nil)
+		if policy == nil || policy.Limits(nil) == nil {
+			return nil, errors.New("user description lacks captured policy")
+		}
+		limits := policy.Limits(nil)
+		lines := []string{fmt.Sprintf("USER_DESCRIPTION name=%s status=%s revision=%d policy=%d limits=%d/%d/%d/%d",
+			string(description.Name()), session.EnumNamesUserAccessStatus[*description.Status()],
+			description.Revision(), policy.Revision(),
+			limits.Count(), limits.KeyBytes(), limits.ValueBytes(), limits.Bytes())}
+		for index := 0; index < description.LabelsLength(); index++ {
+			entry := new(session.LabelEntry)
+			if !description.Labels(entry, index) {
+				return nil, errors.New("user description lacks a label entry")
+			}
+			lines = append(lines, fmt.Sprintf("USER_LABEL key=%s value=%s", text(entry.Key()), text(entry.Value())))
+		}
+		return lines, nil
+	case session.UserInspectionBodyUserCreateDeclaration:
+		created := new(session.UserCreateDeclaration)
+		if err := union(value.Body, created); err != nil {
+			return nil, err
+		}
+		if created.Status() == nil {
+			return nil, errors.New("user create declaration lacks status")
+		}
+		policy := created.Policy(nil)
+		if policy == nil || policy.Limits(nil) == nil {
+			return nil, errors.New("user create declaration lacks captured policy")
+		}
+		limits := policy.Limits(nil)
+		lines := []string{fmt.Sprintf("USER_CREATE_DECLARATION name=%s status=%s revision=%d policy=%d limits=%d/%d/%d/%d declaration=%s",
+			string(created.Name()), session.EnumNamesUserAccessStatus[*created.Status()],
+			created.Revision(), policy.Revision(),
+			limits.Count(), limits.KeyBytes(), limits.ValueBytes(), limits.Bytes(),
+			text(created.Declaration()))}
+		for index := 0; index < created.LabelsLength(); index++ {
+			entry := new(session.LabelEntry)
+			if !created.Labels(entry, index) {
+				return nil, errors.New("user create declaration lacks a label entry")
+			}
+			lines = append(lines, fmt.Sprintf("USER_LABEL key=%s value=%s", text(entry.Key()), text(entry.Value())))
+		}
+		return lines, nil
+	case session.UserInspectionBodyUserInspectionRefused:
+		refused := new(session.UserInspectionRefused)
+		if err := union(value.Body, refused); err != nil {
+			return nil, err
+		}
+		if refused.Reason() == nil {
+			return nil, errors.New("user refusal lacks reason")
+		}
+		detail := "none"
+		if raw := refused.Detail(); raw != nil {
+			detail = text(raw)
+		}
+		return []string{fmt.Sprintf("USER_REFUSED reason=%s detail=%s",
+			session.EnumNamesUserInspectionRefusal[*refused.Reason()], detail)}, nil
+	default:
+		return nil, fmt.Errorf("undeclared user inspection body %d", value.BodyType())
+	}
 }

@@ -792,6 +792,7 @@ fn branch_ingesting_orders(
     let producer = relay_producer(runtime, services, &CancellationToken::new());
     BranchRuntime {
         key: None,
+        work: None,
         runtime: runtime.clone(),
         executor: runtime.executor().clone(),
         domain_clock: test_domain_clock(&ingested),

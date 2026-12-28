@@ -75,19 +75,19 @@ fn unacknowledged_record(value: i64) -> RelayRecordBatch {
 }
 
 /// Hands `record` to the consumers of `relay` on this node on a task of its own, as its delivery
-/// from another node does, and resolves the received share once they have it.
+/// from another node does. `dispatch_routed_message` answers the batch's own share once it has
+/// handed it on.
 fn deliver(
     relay: &Arc<RelayBoundaryServices>,
-    batch: RelayRecordBatch,
-    received: AckSet,
+    mut batch: RelayRecordBatch,
+    _received: AckSet,
 ) -> JoinHandle<bool> {
     let relay = relay.clone();
     nervix_primitives::task::spawn(async move {
-        let handed_on = relay.inject_remote_message(Unit::SINGLE, &batch).await;
-        if handed_on.is_ok() {
-            received.ack_success();
-        }
-        handed_on.is_ok()
+        relay
+            .inject_remote_message(Unit::SINGLE, &mut batch)
+            .await
+            .is_ok()
     })
 }
 

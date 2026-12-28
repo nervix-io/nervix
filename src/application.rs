@@ -203,6 +203,7 @@ mod ownership_hold;
 mod partition_transition;
 mod placement_groups;
 mod preflight;
+mod user_inspection;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };
