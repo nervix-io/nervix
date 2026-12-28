@@ -594,6 +594,7 @@ checks = [
   "runtime::partition_claims::shuttle_tests::shuttle_a_claimed_key_runs_its_input_once_in_arrival_order_after_its_state_installs",
   "runtime::partition_claims::shuttle_tests::shuttle_state_from_before_a_reset_never_goes_on_in_the_lifetime_the_reset_begins",
   "runtime::partition_holdings::shuttle_tests::shuttle_a_successor_unit_owner_keeps_its_holdings_when_its_predecessor_withdraws",
+  "runtime::processor_branch_restore::tests::claim_move::shuttle_checks::shuttle_a_claim_racing_a_planned_move_sends_the_due_result_once",
   "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_as_the_move_of_another_unit_replaces_its_unit_leaves_once",
   "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_at_rest_leaves_once_from_a_branch_removed_as_its_domain_runs_on",
   "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_during_a_cancelled_stop_leaves_once",
