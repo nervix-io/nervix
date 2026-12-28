@@ -39,7 +39,7 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -116,7 +116,7 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000, follow_redirects = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -207,7 +207,7 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000, follow_redirects = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -282,7 +282,7 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000, follow_redirects = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -353,7 +353,7 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000, follow_redirects = true
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -419,9 +419,9 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://receiver-{{test_id}}.invalid:{{http_receiver_port.api}}',
-        'timeout_ms' = 5000,
-        'proxy' = '{{http_proxy.edge}}'
+        endpoint = 'http://receiver-{{test_id}}.invalid:{{http_receiver_port.api}}',
+        timeout_ms = 5000,
+        proxy = '{{http_proxy.edge}}'
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -505,10 +505,10 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
-        'endpoint' = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
-        'timeout_ms' = 5000,
-        'proxy' = 'http://scenario:proxy-secret@127.0.0.1:{{http_proxy_port.edge}}',
-        'tls_ca_file' = '{{receiver_tls}}/ca.pem'
+        endpoint = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
+        timeout_ms = 5000,
+        proxy = 'http://scenario:proxy-secret@127.0.0.1:{{http_proxy_port.edge}}',
+        tls_ca_file = '{{receiver_tls}}/ca.pem'
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -590,11 +590,11 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
-        'endpoint' = 'https://127.0.0.1:{{http_receiver_port.secure}}',
-        'timeout_ms' = 5000,
-        'tls_ca_file' = '{{receiver_tls}}/ca.pem',
-        'tls_cert_file' = '{{receiver_tls}}/client.pem',
-        'tls_key_file' = '{{receiver_tls}}/client-key.pem'
+        endpoint = 'https://127.0.0.1:{{http_receiver_port.secure}}',
+        timeout_ms = 5000,
+        tls_ca_file = '{{receiver_tls}}/ca.pem',
+        tls_cert_file = '{{receiver_tls}}/client.pem',
+        tls_key_file = '{{receiver_tls}}/client-key.pem'
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -671,10 +671,10 @@ Feature: HTTP client transport contract
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
-        'endpoint' = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
-        'timeout_ms' = 5000,
-        'proxy' = 'http://127.0.0.1:{{http_proxy_port.edge}}',
-        'tls_ca_file' = '{{receiver_tls}}/ca.pem'
+        endpoint = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
+        timeout_ms = 5000,
+        proxy = 'http://127.0.0.1:{{http_proxy_port.edge}}',
+        tls_ca_file = '{{receiver_tls}}/ca.pem'
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -726,7 +726,7 @@ Feature: HTTP client transport contract
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -765,7 +765,7 @@ Feature: HTTP client transport contract
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
@@ -811,8 +811,8 @@ Feature: HTTP client transport contract
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}/private/{{test_id}}?token=secret-{{test_id}}',
-        'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/private/{{test_id}}?token=secret-{{test_id}}',
+        timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec

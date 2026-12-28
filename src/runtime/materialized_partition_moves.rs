@@ -1645,7 +1645,7 @@ impl Runtime {
             .hold_partition_takeover_if_armed(&subject.domain, &subject.entity)
             .await;
         let (released, start) = match self
-            .request_partition_release(subject, key, PartitionReleaseTime::WorkFinished)
+            .ask_for_state(subject, transition, key, PartitionReleaseTime::WorkFinished)
             .await?
         {
             PartitionClaimOutcome::NotHeld => return Ok(None),

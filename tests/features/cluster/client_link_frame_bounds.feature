@@ -29,7 +29,7 @@ Feature: Client link frames within both nodes' relay bounds
         TIMESTAMP NOW
         TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outbox
         TO sink_api
@@ -95,7 +95,7 @@ Feature: Client link frames within both nodes' relay bounds
         TIMESTAMP NOW
         TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outbox
         TO sink_api

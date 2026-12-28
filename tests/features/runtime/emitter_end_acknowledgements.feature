@@ -42,7 +42,7 @@ Feature: An emitter that ends answers only the messages it has not answered
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH EACH 10s MAX BATCH SIZE 1MiB;
       CREATE NATS CLIENT stopping_client CONFIG {
-        'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 65536
+        addr = '{{nats_controlled_addr}}', max_message_size = 65536
       };
       CREATE NATS STREAM EMITTER published FROM events
         TO stopping_client STREAM 'ended_{{test_id}}' SUBJECT 'ended_out_{{test_id}}'
@@ -50,7 +50,7 @@ Feature: An emitter that ends answers only the messages it has not answered
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT holder_api CONFIG {
-        'endpoint' = '{{http_receiver.holder}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.holder}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER copied FROM events
         TO holder_api

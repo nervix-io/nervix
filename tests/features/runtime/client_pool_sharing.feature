@@ -31,7 +31,7 @@ Feature: Shared database client pools
       CREATE POSTGRES CLIENT postgres_shared
         POOL SIZE MIN 1 MAX 2
         CONFIG {
-          'addr' = '{{postgres_addr}}&application_name=nervix_shared_{{test_id}}'
+          addr = '{{postgres_addr}}&application_name=nervix_shared_{{test_id}}'
         };
       CREATE POSTGRES TABLE EMITTER writer_one FROM notifications
         TO postgres_shared TABLE 'shared_pool_out_{{test_id}}'
@@ -81,7 +81,7 @@ Feature: Shared database client pools
       CREATE POSTGRES CLIENT postgres_contended
         POOL SIZE MIN 1 MAX 1
         CONFIG {
-          'addr' = '{{postgres_addr}}&application_name=nervix_contended_{{test_id}}'
+          addr = '{{postgres_addr}}&application_name=nervix_contended_{{test_id}}'
         };
       CREATE POSTGRES TABLE EMITTER writer_one FROM notifications
         TO postgres_contended TABLE 'contended_pool_out_{{test_id}}'
@@ -142,7 +142,7 @@ Feature: Shared database client pools
       CREATE POSTGRES CLIENT postgres_retired
         POOL SIZE MIN 1 MAX 2
         CONFIG {
-          'addr' = '{{postgres_addr}}&application_name=nervix_retired_{{test_id}}'
+          addr = '{{postgres_addr}}&application_name=nervix_retired_{{test_id}}'
         };
       CREATE POSTGRES TABLE EMITTER writer_one FROM notifications
         TO postgres_retired TABLE 'retired_pool_out_{{test_id}}'

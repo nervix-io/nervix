@@ -1002,7 +1002,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_model_roundtrip_canonical_plexus/corpus"
-domain_version = 111
+domain_version = 112
 features = []
 id = "plexus-model"
 invariant = "Canonical Plexus of a generated Model of every family reparses through the client and server grammars to the complete CREATE statement. Named deduplication keys preserve the schema reference, inheritance and exact ordered assignments."
@@ -1017,7 +1017,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/backup/__fuzz__/backup__tests__bolero_models_exported_through_an_archive_reparse_to_themselves/corpus"
-domain_version = 115
+domain_version = 116
 features = []
 id = "plexus-archive-model"
 invariant = "Complete cluster/domain archives preserve every ordered canonical Model document through export, production restore reads, semantic reparse and byte-exact re-export. Archive model declarations keep every named key schema and ordered construction."
@@ -1272,7 +1272,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 134
+domain_version = 135
 features = []
 id = "plexus-statement"
 invariant = "Canonical Plexus of every generated current statement form, session-only forms, state-table SHOW ... STATE <table> [WHERE ...] forms and the ordered SET list of UPDATE ... STATE included, reparses through the client and server grammars to the complete statement. Deduplicator CREATE and ALTER preserve the named key construction and operation order. Includes ALTER USER SET PASSWORD as a structured statement with its exact target and password."
@@ -1362,7 +1362,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 132
+domain_version = 133
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text, including cluster user password changes, is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -1377,7 +1377,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 130
+domain_version = 131
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -1392,7 +1392,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 129
+domain_version = 130
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
@@ -2112,7 +2112,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/models__bolero_models_and_statements_round_trip_through_their_archives/corpus"
-domain_version = 123
+domain_version = 124
 features = []
 id = "models-archived-models"
 invariant = "Every generated Model family and statement form keeps every field through its archive, including the ordered client settings blocks, the named key schema and ordered construction, the ordered assignments of UPDATE ... STATE and the target and password of ALTER USER SET PASSWORD. A stored Model widens to requested versions and pins back to itself."
@@ -6312,7 +6312,7 @@ test_target = "bin:nervix-web-console"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/web-console/src/create_dialog/__fuzz__/create_dialog__client_draft__tests__bolero_client_drafts_preserve_complete_models_and_connector_heads/corpus"
-domain_version = 36
+domain_version = 37
 features = []
 id = "console-client-drafts"
 invariant = "Every connector's client draft renders a composed Plexus client head whose complete actual and masked presentation Models reparse exactly, preserving ordered settings within each block, pool bounds, resource pins and signaling references."
@@ -6747,7 +6747,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/connector/__fuzz__/connector__config_schema__tests__bolero_schema_checked_client_entries_round_trip/corpus"
-domain_version = 36
+domain_version = 37
 features = []
 id = "client-config-schema"
 invariant = "Bounded client settings in their declared blocks, choosing zero or one key of a declared exclusion group, preserve complete values and accepted use projections through JSON and archive round trips. Per-block defaults preserve authored entries and are idempotent, as is public inspection."
@@ -8367,10 +8367,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/state_change/__fuzz__/state_change__wire_properties__bolero_state_change_messages_round_trip/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "interconnect-state-change"
-invariant = "Every message about a state change run retains its complete value through its declared class's production wire codec: the start with the run's identity, the unit, the change with an update's ordered assignments, its condition, revision, definition and partition epoch, and the branches to visit with each holder's start and visited keys (position, fingerprint, and outcome), both answers to it, the stop and the release, the question for the run's end, and an end of every kind with its counts, key position cursor and failed branches."
+invariant = "Every message about a state change run retains its complete value through its declared class's production wire codec: the start with the run's identity, the unit, the change with an update's ordered assignments, its condition, revision, definition and partition epoch, and the branches to visit with each holder's start and visited keys (position, fingerprint, and outcome) and the branch tables that their owners confirmed to the statement, both answers to it, the stop and the release, the question for the run's end, and an end of every kind with its counts, key position cursor, failed branches and confirmed tables."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-interconnect"
@@ -8382,7 +8382,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/state_change/__fuzz__/state_change__wire_properties__bolero_state_change_messages_refuse_damage_or_round_trip/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "interconnect-state-change-malformed"
 invariant = "Truncated, bit-flipped, overwritten and arbitrary bytes of every message about a state change run either fail with a typed decode report or re-encode and decode with complete equality; management and bulk reservations are released."
@@ -8397,10 +8397,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/state_change/__fuzz__/runtime__state_change__page__tests__bolero_properties__bolero_pages_cover_every_selected_branch_in_key_order_while_keys_move/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "state-change-pages"
-invariant = "Across a partition transition while keys move from a former partition's table to their own unit's table between pages, and across misplaced holdings, the pages of a change cover every branch selected by a seek range exactly once in key order with strictly advancing key-position cursors."
+invariant = "Across a partition transition while keys move from a former partition's table to their own unit's table between pages, also where the node hears that a key left before it hears where the key went, and across misplaced holdings, the pages of a change cover every branch selected by a seek range exactly once in key order with strictly advancing key-position cursors."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"

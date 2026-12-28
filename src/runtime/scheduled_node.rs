@@ -331,7 +331,7 @@ mod tests {
             commands,
             reads,
             restore,
-            change_turn: ChangeTurn::default(),
+            change_turn: ChangeTurn::of_new_task(),
             claim_turn: ClaimStepTurn::default(),
             course,
             tenure: watch::channel(UnitTenure::Stays).0,

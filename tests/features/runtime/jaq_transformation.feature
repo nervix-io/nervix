@@ -124,8 +124,8 @@ Feature: JAQ transformation
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -177,9 +177,9 @@ Feature: JAQ transformation
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{redis_addr}}',
-          'max_message_size' = '1048576',
-          'idle_timeout_ms' = '30000'
+          addr = '{{redis_addr}}',
+          max_message_size = '1048576',
+          idle_timeout_ms = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'notifications_{{test_id}}' MODE NO ACK
@@ -230,8 +230,8 @@ Feature: JAQ transformation
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-jaq-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-jaq-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -282,7 +282,7 @@ Feature: JAQ transformation
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_addr}}', max_message_size = 1048576
         };
         CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT 'notifications_{{test_id}}' QUEUE GROUP 'nats_notifications_group_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -332,11 +332,11 @@ Feature: JAQ transformation
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_ingest_addr}}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -388,10 +388,10 @@ Feature: JAQ transformation
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_sqs_notifications;
         CREATE SQS CLIENT sqs_main
         CONFIG {
-          'endpoint' = '{{sqs_endpoint}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'scenario-key',
-          'secret_access_key' = 'scenario-secret'
+          endpoint = '{{sqs_endpoint}}',
+          region = 'us-east-1',
+          access_key_id = 'scenario-key',
+          secret_access_key = 'scenario-secret'
         };
         CREATE SQS QUEUE INGESTOR sqs_notifications
         FROM sqs_main QUEUE 'notifications_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -492,9 +492,9 @@ Feature: JAQ transformation
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE HTTP CLIENT http_main
         CONFIG {
-          'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-          'timeout_ms' = 5000,
-          'idle_timeout_ms' = 5000
+          endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+          timeout_ms = 5000,
+          idle_timeout_ms = 5000
         };
         CREATE HTTP REQUEST INGESTOR http_notifications
         FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -541,7 +541,7 @@ Feature: JAQ transformation
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_ws_notifications;
         CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
-          'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+          endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
         };
         CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK
@@ -589,8 +589,8 @@ Feature: JAQ transformation
         CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
-          'addr' = '{{prometheus_addr}}',
-          'timeout_ms' = 5000
+          addr = '{{prometheus_addr}}',
+          timeout_ms = 5000
         };
         CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'label_replace(vector(42.5), "source", "local", "", "")' EVERY 1s

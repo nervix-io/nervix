@@ -730,8 +730,9 @@ with its digits. A receiver refuses a value that holds more digits than its decl
 
 The fingerprint also covers [state change runs](#state-change-runs): the change a run carries with
 its condition and the `SET` list of an update, the key-ordered range of branches it visits with
-branch-key positions, its end with its counts, failed branches and visited key positions, and the
-start of the holding unit that a claimed key's release names.
+branch-key positions, its end with its counts, failed branches and visited key positions, the branch
+tables that a run and its end say the statement had confirmed, with the name of the unit's task that
+this holds for, and the start of the holding unit that a claimed key's release names.
 
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
 retained in transactions, with their committed acceptance limits. It identifies the combined label,
@@ -2876,9 +2877,10 @@ unit](data-plane-concurrency.md#keys-whose-records-never-arrive). A node also as
 branch left its partition during a change of the partition count and [none of the node's tables shows
 where it went](data-plane-concurrency.md#partition-transitions-and-key-claims). While a unit needs
 the answer for branches that the node's table may lack, a page of a [state
-read](./state-inspection.md#when-the-schedule-changes-during-a-reply) or a [state
-change](./data-plane-concurrency.md#state-changes) that waits to list the partition's branches shares
-the same question.
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) that waits to list the
+partition's branches shares the same question. A [statement that changes
+state](./data-plane-concurrency.md#state-changes) asks this way too, once for each unit it goes over,
+whether or not anything on the node says that the table may be outdated.
 
 An owner tells its followers that a branch drains before it tells them that the branch left because
 a claimant took it over. The removal of a branch that did not drain before ends the branch. An owner
@@ -2906,9 +2908,8 @@ fails if the owner has moved past the revision it had announced. Each page uses 
 configured command payload limit; the other half covers the enclosing reply and its accounting. The
 owner serves these pages without taking its placement lock, so it can answer while waiting for the
 node to finish. A follower also reads them without any news. A page of a [state
-read](./state-inspection.md#when-the-schedule-changes-during-a-reply) and a [state
-change](./data-plane-concurrency.md#state-changes) ask for the table they wait for, because the
-owner of a quiet partition would send it only with its next scan or snapshot.
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) asks for the table it waits
+for, because the owner of a quiet partition would send it only with its next scan or snapshot.
 
 An entry point reports each accepted batch with its key, the incarnation of the branch it counted the
 batch in and the domain time of its acceptance. That is the only report that refreshes a branch. An
@@ -5291,6 +5292,13 @@ While a parametrizer moves between partition counts, a run visits one of two set
 - **The keys the current count places in the unit**, in one range of branch-key positions. The
   request carries the visits of that range that concern the unit, at most 1,024 keys within the
   visit byte bound, or the visits of a single key that more units held.
+
+A run over the keys of the unit's own partition [has the branch tables
+confirmed](./data-plane-concurrency.md#state-changes) that name them, and its end says so: whether
+the owner of the unit's partition confirmed its table or the owners of all partitions of the change
+did, and the name of the unit's task that asked them, a UUID that no other task has. The coordinator
+hands both on with the start of the next run in the same unit, whichever node runs it by then. That
+run goes by them if the same task still runs the unit, and has the tables confirmed anew otherwise.
 
 Cursors and visited-key positions carry branch-key positions between nodes as state-table reads do
 (sensitive key values remain sensitive and never appear in logs or errors), failed branches cross as

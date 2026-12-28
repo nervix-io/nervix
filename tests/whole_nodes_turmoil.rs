@@ -1024,6 +1024,12 @@ fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or
              wait to be changed, let them be changed, and repair the link",
         ),
         (
+            StateChangeFault::LostLists,
+            "break the link between the units' owner and the node that keeps their branch lists, \
+             ask the leader for the statement, look on while nobody can confirm the lists, and \
+             repair the link",
+        ),
+        (
             StateChangeFault::OwnerRestart,
             "crash the units' owner while both units wait to be changed, and start it again with \
              its own files",
