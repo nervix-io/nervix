@@ -1,18 +1,26 @@
-//! The services of parametrizer partitions that the runtime's unit tests install and control.
-//!
-//! Layer: test harness.
-//!
-//! - **Owns.** A follower's service with or without the table of the partition's owner, the owner's
-//!   own service, and the publications and placements a test makes through them.
-//! - **Depends on.** The production services of parametrizer partitions and their installation.
-//! - **Must not know.** Which test uses a partition, or what follows its table.
+//! Partition tables that a test controls, for the tests of the units that follow them.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+    nervix::layer(
+        harness,
+        reason = "test fixture construction remains outside product execution"
+    )
 )]
 
 use super::*;
+
+impl ServiceOrigin<'_> {
+    /// The origin of a partition's first service on the node of `runtime`.
+    pub(super) fn on(runtime: &Runtime, subject: &BranchPartitionSubject) -> Self {
+        Self {
+            freeze: OwnershipHandoffFreezeState::of_unit(runtime, partition_key(subject)),
+            parametrizer_changes: runtime
+                .parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
+            ..Self::default()
+        }
+    }
+}
 
 /// A partition table a test controls: the service this node keeps for one partition, either a
 /// follower's with the scheduled owner's complete table already in its view, or the owner's own.
@@ -42,7 +50,7 @@ impl TestBranchPartition {
                 .collect(),
         };
         assert!(
-            self.service.publish(&publication),
+            self.service.publish(&publication, &FormerViews::default()),
             "the test publication applies to the table it follows"
         );
     }
@@ -57,7 +65,15 @@ impl TestBranchPartition {
         let question = self.service.confirmation.begin_question();
         let owner = self.service.scheduled_owner.clone();
         self.service
-            .take_read_table(&test_table_view(owner, version, branches), question);
+            .take_read_table(owners_test_table(owner, version, branches), question);
+    }
+
+    /// The count that rows of `key`'s branch of `incarnation` get, when they reach this node before
+    /// any table that names the branch and its owner cannot be asked.
+    pub(in crate::runtime) fn count_ahead(&self, key: &BranchKey, incarnation: u64) -> BranchWork {
+        self.service
+            .count_ahead(key, incarnation, &FormerViews::default())
+            .expect("the node goes by the view of the test partition")
     }
 
     /// Places `key` in the partition this node owns, as its owner does for a first record of the
@@ -75,11 +91,25 @@ impl TestBranchPartition {
         let placed = owner.place(ordered, at);
         if let Some(publication) = &placed.publication {
             assert!(
-                self.service.publish_own(owner, publication),
-                "the view of a test partition misses no decision"
+                self.service.publish(publication, &FormerViews::default()),
+                "the owner's decision applies to the table it publishes"
             );
         }
         placed.incarnation
+    }
+}
+
+impl ParametrizerPartitionService {
+    /// Takes the owner's complete `table`, which this node began to read by itself after `question`
+    /// was asked, and heard nothing of the owner since.
+    pub(super) fn take_read_table(&self, table: OwnersTable, question: u64) {
+        let heard = self.view.load().heard;
+        let reading = self.follow_own_reading(heard, question, table, &FormerViews::default());
+        assert_eq!(
+            reading,
+            publication::OwnReading::Followed,
+            "the node goes by the view that takes the table"
+        );
     }
 }
 
@@ -93,28 +123,91 @@ pub(in crate::runtime) fn tenant_order() -> BranchKeyOrder {
     }])
 }
 
-pub(in crate::runtime) fn test_table_view(
+/// `owner`'s complete table of `branches`, at `version`.
+pub(super) fn owners_test_table(
     owner: ClusterNodeName,
     version: u64,
     branches: impl IntoIterator<Item = (BranchKey, u64)>,
-) -> BranchTableView {
-    BranchTableView::replace_from_wire(
-        tenant_order(),
+) -> OwnersTable {
+    OwnersTable {
         owner,
+        table: test_table(version, branches),
+    }
+}
+
+pub(super) fn test_table(
+    version: u64,
+    branches: impl IntoIterator<Item = (BranchKey, u64)>,
+) -> BranchTable {
+    BranchTable::from_wire(
+        tenant_order(),
         version,
         branches
             .into_iter()
             .map(|(key, incarnation)| BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
-                draining: false,
+                standing: BranchTableStanding::Living,
             })
             .collect(),
     )
     .expect("the test table holds valid keys")
 }
 
+/// The view of a node that follows `owner`'s table of `branches`, at `version`.
+pub(in crate::runtime) fn test_table_view(
+    owner: ClusterNodeName,
+    version: u64,
+    branches: impl IntoIterator<Item = (BranchKey, u64)>,
+) -> BranchTableView {
+    BranchTableView::following_test_table(&owners_test_table(owner, version, branches))
+}
+
+impl BranchTableView {
+    /// The view of a node that follows `owner`'s table of `entries`, at version 1.
+    pub(in crate::runtime) fn of_test_table(
+        owner: ClusterNodeName,
+        entries: Vec<BranchTableEntryWire>,
+    ) -> Self {
+        Self::of_ordered_test_table(tenant_order(), owner, entries)
+    }
+
+    /// The view of a node that follows `owner`'s table of `entries` under `order`, at version 1.
+    pub(in crate::runtime) fn of_ordered_test_table(
+        order: BranchKeyOrder,
+        owner: ClusterNodeName,
+        entries: Vec<BranchTableEntryWire>,
+    ) -> Self {
+        let table =
+            BranchTable::from_wire(order, 1, entries).expect("the test table holds valid keys");
+        Self::following_test_table(&OwnersTable { owner, table })
+    }
+
+    fn following_test_table(followed: &OwnersTable) -> Self {
+        let former = FormerViews::default();
+        let clock = DomainClockLifecycle::new(
+            DomainName::parse("default").expect("the test domain has a valid name"),
+        );
+        let counts = ViewCounts {
+            view: ViewGeneration(1),
+            clock: &clock,
+            former: &former,
+            unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
+        };
+        Self::empty(followed.table.branches.order().clone())
+            .following(followed, &counts)
+            .view
+    }
+}
+
 impl Runtime {
+    /// The clock of `domain`, or one that nobody installs when the test's runtime does not run the
+    /// domain.
+    fn test_partition_clock(&self, domain: &DomainName) -> DomainClockLifecycle {
+        self.domain_clock_lifecycle(domain)
+            .unwrap_or_else(|_| DomainClockLifecycle::new(domain.clone()))
+    }
+
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node, with
     /// the complete table of `owner` holding `branches` at version 1, for a follower test.
     pub(in crate::runtime) fn install_test_branch_partition(
@@ -196,17 +289,14 @@ impl Runtime {
         registry: Option<ParametrizerPartition>,
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
-        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
-        let changes = self.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
         let service = ParametrizerPartitionService::new(
-            subject,
+            subject.clone(),
             registry,
             owner,
-            RelayPartitioning::Whole,
             tenant_order(),
             self.next_branch_place_request(),
-            freeze,
-            changes,
+            self.test_partition_clock(&subject.domain),
+            ServiceOrigin::on(self, &subject),
         );
         self.install_partition_service(&service);
         TestBranchPartition { service }

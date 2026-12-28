@@ -470,20 +470,18 @@ fn user_key_order() -> BranchKeyOrder {
 }
 
 fn user_table_view(branches: impl IntoIterator<Item = (BranchKey, u64)>) -> BranchTableView {
-    BranchTableView::replace_from_wire(
+    BranchTableView::of_ordered_test_table(
         user_key_order(),
         named("node-1"),
-        1,
         branches
             .into_iter()
             .map(|(key, incarnation)| BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
-                draining: false,
+                standing: nervix_interconnect::BranchTableStanding::Living,
             })
             .collect(),
     )
-    .assured("the test table holds valid (tenant, user_id) keys")
 }
 
 #[nervix_primitives::test]

@@ -423,7 +423,7 @@ async fn the_whole_gossip_bound_reaches_the_peer_and_one_byte_more_stays_with_th
 
 /// The settings of the member `node_id` of the cluster `test`, reached on `interconnect`. It joins
 /// through `bootstrap` when that names a member.
-fn loopback_member_settings(
+pub(crate) fn loopback_member_settings(
     node_id: &ClusterNodeName,
     interconnect: &InterconnectTransport,
     bootstrap: Option<SocketAddr>,
