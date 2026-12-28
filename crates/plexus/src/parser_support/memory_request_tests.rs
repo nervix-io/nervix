@@ -184,11 +184,8 @@ fn a_kind_without_a_figure_for_one_copy_takes_no_request() {
             "CREATE PARAMETRIZER node SCHEMA tenant TTL 5m MAX BRANCHES 2000 EVICT LRU {clause};"
         )
     };
-    for statement in [
-        &inferencer as &dyn Fn(&str) -> String,
-        &hash_map,
-        &parametrizer,
-    ] {
+    let statements: [&dyn Fn(&str) -> String; 3] = [&inferencer, &hash_map, &parametrizer];
+    for statement in statements {
         assert!(created_model(&statement("")).is_some(), "{}", statement(""));
         let requesting = statement("MEMORY REQUEST 1MiB");
         assert!(refused(&requesting), "{requesting}");

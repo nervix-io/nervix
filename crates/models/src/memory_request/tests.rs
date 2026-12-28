@@ -1,5 +1,7 @@
 //! Tests of which Models take a memory request, and of what a request leaves alone.
 
+use std::collections::BTreeSet;
+
 use nonzero_ext::nonzero;
 use strum::IntoEnumIterator as _;
 
@@ -32,10 +34,10 @@ fn models_that_take_a_request() -> Vec<Model> {
 
 #[test]
 fn every_graph_node_that_holds_host_memory_alone_takes_a_request() {
-    let taking = models_that_take_a_request()
-        .iter()
-        .map(Model::kind)
-        .collect::<std::collections::HashSet<_>>();
+    let mut taking = BTreeSet::new();
+    for model in models_that_take_a_request() {
+        taking.insert(model.kind().as_str());
+    }
     // A parametrizer holds no records. An inferencer's models lie on the devices they run on. A
     // hash map is loaded whole on every server, and no ALTER changes one.
     let without = [
@@ -43,16 +45,10 @@ fn every_graph_node_that_holds_host_memory_alone_takes_a_request() {
         ModelKind::Inferencer,
         ModelKind::Lookup,
     ];
-    let expected = ModelKind::iter()
-        .filter(|kind| kind.is_schedulable() && !without.contains(kind))
-        .collect::<std::collections::HashSet<_>>();
-    assert_eq!(taking, expected);
     for kind in ModelKind::iter() {
-        assert_eq!(
-            kind.takes_memory_request(),
-            expected.contains(&kind),
-            "{kind:?}"
-        );
+        let expected = kind.is_schedulable() && !without.contains(&kind);
+        assert_eq!(taking.contains(kind.as_str()), expected, "{kind:?}");
+        assert_eq!(kind.takes_memory_request(), expected, "{kind:?}");
     }
 }
 
