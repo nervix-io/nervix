@@ -1033,8 +1033,13 @@ Nervix computes the complete target schedule before it engages a hold. It then f
 the affected subgraph boundary on every live node that runs part of it, stops new intake for each
 moved ingestor, and drains work already admitted to the moved unit. Ownership-handoff intake does
 not consult `ON QUIESCE`: an already admitted payload continues through its routes, while polling
-and endpoint admission stop. The drain includes relay rings, processor work, moved-ingestor ACK
-roots, emitter buffers and active publishing, and an Iceberg emitter's staged commit.
+and endpoint admission stop. An `ALTER` that changes an ingestor's `INSTANCES` layout is distinct
+from a node-to-node relocation: departing instances first drain under a departing-unit hold while
+the graph is still open (disabling quiesce buffering and unsubscribing cleanly from the broker),
+and the subsequent layout-change ownership freeze (`IngestorLayoutChange`) preserves surviving
+instances' declared `ON QUIESCE` mode while still freezing and projecting unit ownership state into
+the new layout. The drain includes relay rings, processor work, moved-ingestor ACK roots, emitter
+buffers and active publishing, and an Iceberg emitter's staged commit.
 
 A hold fences every relay the moved units take their work from, and every relay it moves, with one
 exception. A relay stays open when everything that writes into it moves too and its rows never leave
@@ -1328,7 +1333,10 @@ forms, and the plan output.
 `DRAIN NODE` cordons first, visits domains and schedule units in canonical order, and continues with
 independent units after one times out. Its result lists every successful move and failure. Any failed
 unit makes the command unsuccessful, while a later `DRAIN NODE` retries the units still owned by the
-cordoned node. Endpoint and Syslog listeners bind on every live node and are not schedule units.
+cordoned node. A drain moves the units the node runs, whether or not a hard colocation group joins
+them, and leaves the replicas the node holds. A node that is left with replicas alone is drained: with
+one state replica, for example, a moved unit keeps the drained node as its replica. Endpoint and
+Syslog listeners bind on every live node and are not schedule units.
 
 [Shutdown And Recovery](shutdown.md) is the complete account of stopping a node and recovering from
 a forced ending. This section states how a graceful shutdown uses the planned handoff above.

@@ -161,10 +161,24 @@ describe the committed acceptance policy captured with that view. `domain` is `N
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `None` when the outcome has no node inspection. The report outlives the outcome
 and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
-each live node's held memory and committed records.
+committed records with the memories of each server, and how much memory each live node's graphs hold
+and how much room is left, as the node read it when it was asked. [Node
+Inspection](client-session-protocol.md#node-inspection) describes the projection.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
+```
+
+### Inspect Cluster Users
+
+`outcome.user_inspection` holds a `UserInspection` for `SHOW USERS`, `SHOW CURRENT USER`,
+`DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`UserInspectionRefusal`). It returns
+`None` for unrelated commands. The object outlives the outcome and exposes `kind`, lossless `json`,
+ordered directory `users` and `next_after`, distinct `current_user` vs inspected `name`, `status`,
+exact `labels` with captured policy limits, password-redacted `declaration`, and refusal details.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:user_inspection}}
 ```
 
 ### Read The Cluster Status

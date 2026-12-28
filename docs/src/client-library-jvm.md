@@ -127,10 +127,26 @@ captured policy revision and acceptance limits. Revision values retain all 64 bi
 `outcome.nodeInspection()` returns an independently retained `NodeInspection` for either
 presentation of `SHOW NODES`. It returns `null` when the outcome has no node inspection.
 Read `names()` for the ordered matches and `json()` for the full membership, the verdict about a lost
-node, each live node's held memory and the committed record data. Close the handle when finished.
+node, the committed records with the memories of each server, and how much memory each live node's
+graphs hold and how much room is left, as the node read it when it was asked. [Node
+Inspection](client-session-protocol.md#node-inspection) describes the projection. Close the handle
+when finished.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
+```
+
+### Inspect Cluster Users
+
+`outcome.userInspection()` returns an independently retained `UserInspection` for `SHOW USERS`,
+`SHOW CURRENT USER`, `DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals
+(`UserInspectionRefusal`), or `null` for unrelated commands. Close the handle when finished. It
+exposes `kind()`, lossless `json()`, ordered directory `users()` and `nextAfter()`, distinct
+`currentUser()` vs inspected `name()`, `status()`, exact `labels()`, `policyRevision()`,
+password-redacted `declaration()`, and `refusal()` / `refusalDetail()`.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:user_inspection}}
 ```
 
 ### Read The Cluster Status

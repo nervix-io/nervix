@@ -219,7 +219,11 @@ record.
 
 Emitter planning reads the destination's own publishing enum. Broker, MQTT and SQS
 alternatives lower into typed vocabulary and parsed policy values. Request-only and unconfirmed-only
-entities need no mode-admission recheck. NATS SUBJECT lowers to a core-write leaf with no
+entities need no mode-admission recheck. An entity that declares no publishing modes because its
+write completes synchronously in process (`PROMETHEUS EXPOSITION`) lowers to
+`PrometheusEmitterPlan::Exposition` with `EmitterReopenPolicy::None` explicitly on its start plan
+(no client, no codec, and no hidden retry default), and the host accepts `EmitterReopenPolicy::None`
+only for such an entity. NATS SUBJECT lowers to a core-write leaf with no
 acknowledgement policy, while NATS STREAM lowers to a separate leaf carrying the named stream,
 literal publish subject and validated PubAck window. The runtime starts the matching connector
 implementation from that leaf; neither implementation selects a publishing mode from a Model.
@@ -1071,8 +1075,11 @@ artifact, so it is not an independently persisted or user-editable graph.
 
 The endpoint plan resolves the domain's VHOST, path and declared kind. A running domain publishes
 its Prometheus routes on every node through the same revision as its HTTP and WebSockets routes.
-Each Prometheus endpoint has its own measurement registry on that node. Domain stop and endpoint
-removal withdraw its routes through ordinary endpoint publication.
+Each Prometheus endpoint owns one lock-free `PrometheusExpositionRegistry` on that node, shared
+across the endpoint's hostnames; composition hands that registry to bound `PROMETHEUS EXPOSITION`
+emitters running on the node through `EmitterHost::exposition_registry`, while non-owner nodes keep
+an empty registry and serve an empty `200` exposition. Domain stop and endpoint removal withdraw
+its routes through ordinary endpoint publication.
 
 Installation publishes the bound error arms inside the domain routing snapshot. A failed record
 retains that snapshot while the arms of its route handle it. Entity state identity and

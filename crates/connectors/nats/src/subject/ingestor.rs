@@ -39,7 +39,7 @@
     )
 )]
 
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, time::Duration};
 
 use async_nats::{
     Client as NatsClient, ConnectError, Event as NatsEvent, Message as NatsMessage, Subscriber,
@@ -51,14 +51,17 @@ use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
     IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
     IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
-    IngestorResume,
+    IngestorResume, IngestorSuspendDrain,
 };
 use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, IngestorEntityCapabilities, NatsQueueGroupName,
     NatsSubjectName,
 };
-use nervix_primitives::sync::mpsc::{self, error::TrySendError};
+use nervix_primitives::{
+    sync::mpsc::{self, error::TrySendError},
+    time::{Instant, timeout_at},
+};
 use thiserror::Error;
 
 use crate::{
@@ -77,6 +80,18 @@ use crate::{
     )
 )]
 pub(crate) const PENDING_LOSS_SIGNALS: usize = 1;
+
+/// Fallback bound for draining a Core NATS subscription before suspending when the client has no
+/// configured request timeout.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "fallback bound when async_nats::Client::timeout() is unset so an unresponsive \
+                  broker never stalls suspension indefinitely"
+    )
+)]
+const DEFAULT_SUSPEND_DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
 /// How many messages each subscription of a NATS ingestor's connection holds before its instance
 /// reads them. The driver drops what arrives for a full subscription.
@@ -480,6 +495,51 @@ impl IngestorConnector for NatsSubjectIngestor {
 impl BrokerIngestorConnector for NatsSubjectIngestor {
     type Message = NatsSubjectIngestorMessage;
     type Position = ();
+
+    async fn drain_before_suspend(
+        &mut self,
+        _mode: IngestorSuspendDrain,
+    ) -> IngestorResult<Vec<Self::Message>> {
+        let Some(mut subscription) = self.subscription.take() else {
+            return Ok(Vec::new());
+        };
+        let budget = match subscription._client.timeout() {
+            Some(timeout) => timeout.min(DEFAULT_SUSPEND_DRAIN_BUDGET),
+            None => DEFAULT_SUSPEND_DRAIN_BUDGET,
+        };
+        let Some(deadline) = Instant::now().checked_add(budget) else {
+            return Ok(Vec::new());
+        };
+        let drain_request = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait for a NATS subscription UNSUB+PING drain before suspending",
+            timeout_at(deadline, subscription.subscriber.drain())
+        )
+        .await;
+        if !matches!(drain_request, Ok(Ok(()))) {
+            return Ok(Vec::new());
+        }
+        let mut drained = Vec::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let receipt = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds draining messages already pushed by the NATS server before UNSUB",
+                timeout_at(deadline, subscription.next_message())
+            )
+            .await;
+            match receipt {
+                Ok(NatsReceipt::Message(message)) => {
+                    drained.push(NatsSubjectIngestorMessage {
+                        headers: NatsMessageHeaders { message },
+                        position: (),
+                    });
+                }
+                Ok(NatsReceipt::Ended | NatsReceipt::Refused(_)) | Err(_) => break,
+            }
+        }
+        Ok(drained)
+    }
 
     async fn next_batch(
         &mut self,
@@ -1255,5 +1315,50 @@ mod tests {
         headers.visit(&mut |name, value| visited.push((name.to_string(), value.to_string())));
 
         assert_eq!(visited, written);
+    }
+
+    #[nervix_primitives::test]
+    async fn drain_before_suspend_delivers_messages_pushed_before_unsub() {
+        let server = ScriptedServer::start().await;
+        let addr = server.addr();
+        let (allow_drain, drain_allowed) = oneshot::channel::<()>();
+        let script = nervix_primitives::task::spawn(async move {
+            let mut connection = server.accept(1024 * 1024).await;
+            let subscription = connection.expect_subscription().await;
+            connection.answer_ping().await;
+            // Deliver two messages into the client buffer before drain sends UNSUB + PING.
+            connection.deliver(&subscription, b"first").await;
+            connection.deliver(&subscription, b"second").await;
+            allow_drain
+                .send(())
+                .expect("the test waits for both pre-unsub deliveries");
+            // Answer the PING sent by subscriber.drain() after UNSUB so the stream ends cleanly.
+            connection.expect_unsub_and_answer_ping(&subscription).await;
+        });
+        let plan = NatsSubjectIngestorPlan::new(
+            vec![entry("addr", &addr), entry("max_message_size", "1048576")],
+            "orders.created".parse().expect("valid subject"),
+            "workers".parse().expect("valid queue group"),
+        );
+        let host = host();
+        let mut ingestor = NatsSubjectIngestor::open(plan, &host, 0)
+            .await
+            .expect("ingestor opens");
+        assert!(matches!(
+            ingestor.resume(&host).await.expect("ingestor resumes"),
+            IngestorResume::Ready
+        ));
+        drain_allowed.await.expect("server delivered both messages");
+        let drained = timeout(
+            OBSERVATION_BOUND,
+            ingestor.drain_before_suspend(IngestorSuspendDrain::LeaveSubscription),
+        )
+        .await
+        .expect("drain completes within bound")
+        .expect("drain succeeds");
+        let payloads: Vec<&[u8]> = drained.iter().map(IngestorMessage::payload).collect();
+        assert_eq!(payloads, vec![b"first".as_slice(), b"second".as_slice()]);
+        assert!(ingestor.needs_resume());
+        script.await.expect("scripted server completes");
     }
 }

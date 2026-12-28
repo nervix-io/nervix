@@ -422,6 +422,11 @@ impl PartitionHoldingsRegistry {
                 counts: holdings.counts(),
             });
         }
+        answered.sort_unstable_by(|left, right| {
+            left.entity
+                .cmp(&right.entity)
+                .then_with(|| left.unit.cmp(&right.unit))
+        });
         answered
     }
 }
@@ -833,7 +838,7 @@ impl HoldingsTracker {
     /// Input can also have confirmed the key here already. A forget that arrives long after its
     /// claim, because its first request failed or a backup held it back, then no longer means what
     /// the unit holds: an older record brought the key back. The unit's own partition names the key
-    /// again; its table shows a branch it gave away as draining, or not at all. The branch that runs
+    /// again; its table shows a branch it gave away as released, or not at all. The branch that runs
     /// here also has to be the named one: a timer's record can have resumed the one the claimant
     /// took over. A row has no lifetime. A table this node does not know decides nothing, so the
     /// unit forgets nothing by it, and a claimant that asks for the state looks at the table itself.
@@ -1608,7 +1613,8 @@ mod tests {
 
     use super::{
         AskedProcessor, ClaimStepTurn, HolderStart, HolderStep, MisplacedKeys,
-        ProcessorNodeCommand, Runtime, UnitHoldings, UnitHoldingsPublication,
+        PartitionHoldingsRegistry, ProcessorNodeCommand, Runtime, UnitHoldings,
+        UnitHoldingsPublication,
     };
     use crate::{
         registry::PlannedClusterRevision,
@@ -1963,5 +1969,63 @@ mod tests {
             tracker.target_of(&settled_elsewhere),
             Some(KeyPartitionTarget::Unknown)
         );
+    }
+
+    #[test]
+    fn holdings_in_returns_units_in_canonical_order() {
+        let domain: DomainName = named("orders");
+        let parametrizer: ParametrizerName = named("by_tenant");
+        let epoch = PartitionEpochNumber::FIRST.next();
+        let make_unit = |entity: &str, partition: u32| {
+            DomainNodeUnitRef::new(
+                DomainNodeRef::node_in(
+                    domain.clone(),
+                    ModelKind::Deduplicator,
+                    named::<ModelName>(entity),
+                ),
+                Unit::partition(partition),
+            )
+        };
+        let inserted = [
+            make_unit("dedupe_b", 3),
+            make_unit("dedupe_a", 7),
+            make_unit("dedupe_b", 0),
+            make_unit("dedupe_a", 2),
+            make_unit("dedupe_a", 0),
+            make_unit("dedupe_b", 5),
+        ];
+        let mut expected = inserted
+            .iter()
+            .map(|unit| (unit.entity.node.clone(), unit.unit))
+            .collect::<Vec<_>>();
+        expected.sort();
+
+        for _ in 0..16 {
+            let holdings = PartitionHoldingsRegistry::default();
+            for unit in &inserted {
+                holdings.register(
+                    unit.clone(),
+                    UnitHoldings {
+                        parametrizer: parametrizer.clone(),
+                        epoch,
+                        start: HolderStart {
+                            lineage: CheckpointLineage::new(1),
+                            sequence: 1,
+                        },
+                        misplaced: MisplacedKeys::new(),
+                        claimed: 0,
+                        claiming: 0,
+                        waiting: 0,
+                        revision: 0,
+                    },
+                );
+            }
+            let actual = holdings
+                .holdings_in(&domain, &parametrizer, epoch)
+                .into_iter()
+                .map(|entry| (entry.entity, entry.unit))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
     }
 }

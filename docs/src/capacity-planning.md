@@ -331,9 +331,12 @@ options, and [Placement](placement.md#capacity-at-the-load-tier) defines their s
 The claim does not itself resize executor pools or memory budgets.
 
 - Branch `TTL` trades branch reuse against how long idle branch-local tasks, buffers, and state
-  remain live. Shorter TTL releases idle branches sooner. Idle time is measured from a branch's
-  last accepted input, and a physical maintenance scan releases expired branches, so peak branch
-  population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
+  remain live. Shorter TTL releases idle branches sooner. Idle time is measured from the moment a
+  branch has finished every record it accepted, and a physical maintenance scan releases expired
+  branches, so peak branch population reflects the time records spend in the graph, the TTL and that
+  scan latency. During an outage of a destination, every branch with an undelivered record on an
+  attached path stays, whatever its TTL: size `MAX BRANCHES` for the keys that can arrive during the
+  longest outage to ride out. See [TTL](relay.md#ttl).
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   Rows an emitter already holds are not branch-local work: they are delivered whatever happens to
@@ -471,6 +474,11 @@ defaults.
   export request storage and the deliveries client consumers have not settled.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
   command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
+- `nervix_physical_memory_room_bytes` is how much more of its server's RAM a node can take, under the
+  limit that leaves the least: Data, the RAM available on the server, or a container's memory limit.
+  Its `bound` label names that limit, and `coverage="partial"` says that another one could not be
+  read. `DESCRIBE CLUSTER` and `SHOW NODES` name the control group and every missing figure.
+  [How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the figures.
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
   show which graph steps retain state on each server. Use these when the `state` line grows.
   Private bytes identify the state structures and allocations each step owns. Shared bytes

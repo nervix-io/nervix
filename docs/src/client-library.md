@@ -769,13 +769,40 @@ C and C++ endpoint accessors, credit and ownership are described in the
 
 Read `CommandOutcome::node_inspection` after `SHOW NODES` to get the typed result in either
 presentation format. Each row includes a `ClusterNodeName`, the four membership flags, an optional
-`NodeLoss`, an optional `NodeHeldMemory` and an optional committed record. A `NodeLoss` says that the
-node's recorded run is lost: its incarnation, when the leader recorded that and the leader's term. A
-live node's `NodeHeldMemory` is what its graphs held when the answering node asked it, its total and
-a line per kind of holder, or why it gave no figures. The record preserves exact tags and the typed detections, including
-reasons when a value is undetected. A selector that matches no nodes returns an empty report. A
-selector error on an individual node leaves its diagnostic on the outcome. See
-[Selecting nodes](placement.md#selecting-nodes).
+`NodeLoss`, an optional `InspectedNodeMemory` and an optional committed record. A `NodeLoss` says that
+the node's recorded run is lost: its incarnation, when the leader recorded that and the leader's
+term.
+
+A live node's `InspectedNodeMemory` is the `NodeMemoryReading` its current run took when the answering
+node asked it, or why there is none. The reading names the run and the time it was taken, and holds
+what the node's graphs held, the limit on that, the RAM available on the server and the figures of
+each control group that limits the node. `NodeMemoryReading::room` gives how much more memory the
+node can take, the `MemoryRoomBound` that leaves the least and every figure that is missing from the
+comparison. A figure is `Measured::Value`, or `Measured::Unmeasured` with its reason, never a zero in
+place of one that could not be read. [How Much Room A Server
+Has](sizing.md#how-much-room-a-server-has) explains the figures.
+
+The record names the run it describes and preserves exact tags and the typed detections, including
+reasons when a value is undetected. `NodeInspectionRecord::physical_memory` lists the memories of the
+node's server once each, by the identities [Physical Memory](node-settings.md#physical-memory)
+defines. A selector that matches no nodes returns an empty report. A selector error on an individual
+node leaves its diagnostic on the outcome. See [Selecting nodes](placement.md#selecting-nodes).
+
+## Inspect Cluster Users
+
+Read `CommandOutcome::user_inspection` after `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`, or
+`SHOW CREATE USER` to consume the typed `UserInspection` in either presentation format:
+
+- `UserInspection::Directory(UserDirectoryPage)` holds the applied `revision()`, ordered
+  `users()` (`UserDirectoryEntry { name, status }`), and `next_after()` cursor for keyset paging.
+- `UserInspection::CurrentUser(CurrentUserInspection)` holds the authenticated session's own
+  `current_user`, kept distinct from any inspected target.
+- `UserInspection::Description(UserDescription)` holds the target's `name()`, `status()`,
+  `revision()`, exact `labels()`, and captured `policy()`.
+- `UserInspection::CreateDeclaration(UserCreateDeclaration)` adds the password-redacted
+  `declaration()` (`WITH PASSWORD <redacted>`) beside the account's `status()`.
+- `UserInspection::Refused(UserInspectionRefused)` reports `InvalidLimit`, `UserNotFound`, or
+  `ReplyTooLarge` on a `Failed` outcome without truncating single-user labels.
 
 ## Read The Cluster Status
 

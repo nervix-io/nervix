@@ -9003,12 +9003,14 @@ dependencies = [
  "nonzero_ext",
  "num-rational",
  "nvml-wrapper",
+ "nvml-wrapper-sys",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "ordered-float 5.5.1",
  "ort",
  "petgraph 0.8.3",
+ "procfs-core",
  "prometheus",
  "prost 0.14.6",
  "prost-reflect",
@@ -9125,12 +9127,15 @@ dependencies = [
  "arch-into",
  "base64 0.23.1",
  "blake3",
+ "bolero",
  "combine",
  "error-stack",
+ "flate2",
  "futures-util",
  "googleapis-tonic-google-cloud-bigquery-storage-v1",
  "googleapis-tonic-google-cloud-kms-v1",
  "hickory-proto 0.26.4",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -9157,6 +9162,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tonic-prost",
+ "url",
  "uuid",
 ]
 
@@ -10738,6 +10744,16 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "version_check",
+]
+
+[[package]]
+name = "procfs-core"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6401bf7b6af22f78b563665d15a22e9aef27775b79b149a66ca022468a4e405"
+dependencies = [
+ "bitflags 2.13.2",
+ "hex",
 ]
 
 [[package]]

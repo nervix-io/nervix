@@ -75,6 +75,7 @@ mod control_plane;
 mod interconnection;
 mod maintenance;
 mod node_loss;
+mod physical_memory;
 mod restore_staging;
 mod session;
 mod state_changes;
@@ -93,6 +94,7 @@ pub(crate) use maintenance::MaintenanceLoop;
 use maintenance::MaintenanceMetrics;
 use node_loss::NodeLossMetrics;
 pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
+pub(crate) use physical_memory::PhysicalMemorySeries;
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -119,6 +121,7 @@ const PLACEMENT_UNIT_LABELS: &[&str] = &["domain"];
 const BRANCH_EVICTIONS_TOTAL: &str = "branch_evictions_total";
 const WINDOW_STATE_RECOVERIES_TOTAL: &str = "window_state_recoveries_total";
 const WINDOW_LOST_BRANCHES_TOTAL: &str = "window_lost_branches_total";
+const WINDOW_DROPPED_ROWS_TOTAL: &str = "window_dropped_rows_total";
 const PARAMETRIZER_PARTITION_EPOCH: &str = "parametrizer_partition_epoch";
 const PARAMETRIZER_PARTITION_KEYS_PENDING: &str = "parametrizer_partition_keys_pending";
 const PARAMETRIZER_PARTITION_KEYS_CLAIMED_TOTAL: &str = "parametrizer_partition_keys_claimed_total";
@@ -212,6 +215,7 @@ const PROMETHEUS_LABELS: &[&str] = &[
     "instance",
 ];
 const BRANCH_PROMETHEUS_LABELS: &[&str] = &["domain", "parametrizer", "physical_node_id"];
+const WINDOW_PROMETHEUS_LABELS: &[&str] = &["domain", "window", "physical_node_id"];
 const ENTRYPOINT_BRANCH_PROMETHEUS_LABELS: &[&str] = &[
     "domain",
     "target_kind",
@@ -221,7 +225,6 @@ const ENTRYPOINT_BRANCH_PROMETHEUS_LABELS: &[&str] = &[
     "partition",
     "instance",
 ];
-const WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS: &[&str] = &["domain", "window", "physical_node_id"];
 const BRANCH_EVICTION_PROMETHEUS_LABELS: &[&str] =
     &["domain", "parametrizer", "physical_node_id", "reason"];
 const INGESTOR_QUIESCE_PROMETHEUS_LABELS: &[&str] = &[
@@ -2416,6 +2419,7 @@ struct PrometheusMetrics {
     branch_evictions_total: IntCounterVec,
     window_state_recoveries_total: IntCounterVec,
     window_lost_branches_total: IntCounterVec,
+    window_dropped_rows_total: IntCounterVec,
     parametrizer_partition_epoch: IntGaugeVec,
     parametrizer_partition_keys_pending: IntGaugeVec,
     parametrizer_partition_keys_claimed_total: IntCounterVec,
@@ -2715,7 +2719,7 @@ impl PrometheusMetrics {
                  it.",
             )
             .namespace("nervix"),
-            WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS,
+            WINDOW_PROMETHEUS_LABELS,
         )
         .assured(
             "the metric name, help text and label names are constants that satisfy Prometheus \
@@ -2729,7 +2733,21 @@ impl PrometheusMetrics {
                  copies held.",
             )
             .namespace("nervix"),
-            WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS,
+            WINDOW_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
+        let window_dropped_rows_total = IntCounterVec::new(
+            Opts::new(
+                WINDOW_DROPPED_ROWS_TOTAL,
+                "Total rows that rested in a window on this node when their branch was removed, \
+                 by its TTL or by the limit of branches. The window had confirmed them, and no \
+                 result will include them.",
+            )
+            .namespace("nervix"),
+            WINDOW_PROMETHEUS_LABELS,
         )
         .assured(
             "the metric name, help text and label names are constants that satisfy Prometheus \
@@ -3002,6 +3020,12 @@ impl PrometheusMetrics {
             );
         registry
             .register(Box::new(window_lost_branches_total.clone()))
+            .assured(
+                "this registry is built here and each metric is registered once under a distinct \
+                 name",
+            );
+        registry
+            .register(Box::new(window_dropped_rows_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -3318,6 +3342,7 @@ impl PrometheusMetrics {
             branch_evictions_total,
             window_state_recoveries_total,
             window_lost_branches_total,
+            window_dropped_rows_total,
             parametrizer_partition_epoch,
             parametrizer_partition_keys_pending,
             parametrizer_partition_keys_claimed_total,
@@ -3435,9 +3460,13 @@ impl PrometheusMetrics {
         }
     }
 
-    fn text(&self) -> String {
+    /// Every registered family, and `observed`: those built from what was read for this scrape
+    /// alone.
+    fn text(&self, observed: Vec<MetricFamily>) -> String {
         let encoder = TextEncoder::new();
         let mut metric_families = self.registry.gather();
+        metric_families.extend(observed);
+        metric_families.sort_by(|left, right| left.name().cmp(right.name()));
         for family in &mut metric_families {
             if family.get_field_type() != MetricType::HISTOGRAM
                 || family.name() == connector::PUBLISH_DURATION
@@ -5141,6 +5170,26 @@ impl RuntimeMetrics {
             .inc_by(branches.arch_into());
     }
 
+    /// Counts `rows` rows that rested in `window` on `physical_node_id` when their branch was
+    /// removed.
+    pub(crate) fn record_dropped_window_rows(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        physical_node_id: Option<&ClusterNodeName>,
+        rows: usize,
+    ) {
+        self.series
+            .prometheus
+            .window_dropped_rows_total
+            .with_label_values(&[
+                domain.as_str(),
+                window.as_str(),
+                physical_node_label(physical_node_id),
+            ])
+            .inc_by(rows.arch_into());
+    }
+
     pub(crate) fn register_parametrizer(
         &self,
         domain: &DomainName,
@@ -5674,7 +5723,12 @@ impl RuntimeMetrics {
     }
 
     pub fn prometheus_text(&self) -> String {
-        self.series.prometheus.text()
+        self.series.prometheus.text(Vec::new())
+    }
+
+    /// [`Self::prometheus_text`] with the memory this node read for the scrape it answers.
+    pub(crate) fn prometheus_text_with_memory(&self, memory: &PhysicalMemorySeries<'_>) -> String {
+        self.series.prometheus.text(memory.families())
     }
 
     /// Composition installs an independent observation collector on the node's shared registry.

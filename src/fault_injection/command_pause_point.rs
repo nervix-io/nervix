@@ -32,6 +32,8 @@ pub(super) enum CommandPausePoint {
         parametrizer: ParametrizerName,
         owner: ClusterNodeName,
     },
+    /// One node's answer to another node's question about its memory, once it took the reading.
+    NodeMemoryAnswer(ClusterNodeName),
     ExplicitCommitFailure {
         node: ClusterNodeName,
         transaction_id: String,

@@ -51,6 +51,7 @@ Usage:
   just chaos run cbor-decimal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run drained-expiry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3]
       [--fault cluster-restart|holder-crash|claimant-loss] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -59,6 +60,7 @@ Usage:
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run blocked-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -97,6 +99,7 @@ Usage:
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-records --image IMAGE [--kept-records-session persistent|clean]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run altered-instances --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-relays --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run many-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-links --image IMAGE --binding-image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -127,6 +130,7 @@ Run `just chaos run database-failure --help` for the symptoms an expected failur
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-intake --help` for the symptoms an expected failure can name.
+Run `just chaos run drained-expiry --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-poll --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
 Run `just chaos run credential-renewal --help` for the symptoms an expected failure can name.
@@ -189,7 +193,8 @@ cluster-restart  Every node SIGKILLed and started from its own volume
                  topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 capability-roll  Every node gracefully restarted in turn, leader first, with a lower interconnect
                  relay receive bound, so for a while its peers honour different claims of one
-                 negotiated bound, judged by an exact ledger (three-node)
+                 negotiated bound, judged by an exact ledger. The memory every node shows of
+                 every other is judged against the kernel's figures of its container (three-node)
 parameter-return  A follower stopped while ALTER CLUSTER SET commits a parameter change, refused when
                   it names the parameter as its own setting, then returning to run the committed
                   record it takes from the live cluster, never its stale log (three-node)
@@ -318,6 +323,12 @@ window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka so
 returning-branch  A window branch that returns after its key's former branch ended, and a crash of
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
+drained-expiry  Branches whose TTL passes several times while they still hold records of burst loads
+                from an acknowledged and an unacknowledged Kafka source: in buffers, in a
+                collector, in a reorderer, on REQUIRED WAIT and at emitters whose destination is
+                down. Judged strictly: every record exactly once, no negative acknowledgement, no
+                error event, and every branch expires one TTL after its last record was answered,
+                never earlier (three-node)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
               node, after which the last of three starts late, or of the former partitions' node
               alone, before the partitions' next regular save, or the loss of a new partition's
@@ -343,6 +354,9 @@ restarted-replica  A replica that starts without a link to the leader, tells the
 blocked-replica  A materialized relay with two replicas whose link to one replica is cut while the
                  other replica still reaches both, followed by new rows and SIGKILL of the owner,
                  judged strictly on the newest row recalled after failover (three-node)
+stopped-owner  A graceful stop of the node that runs a window and a placement group, whose copies
+               another node keeps, while readings go on arriving, judged by what the node reported
+               of its moves and by an exact result ledger (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -490,6 +504,9 @@ kept-connections  WebSocket and HTTP clients that send through every node while 
 kept-records  Alterations of an ingestor that reads an MQTT broker, while one node answers late and a
               time limit ends each pause before the ingestor's next copy runs, judged strictly:
               every record the broker took delivered exactly once and in order (three-node)
+altered-instances  Alterations that change INSTANCES up and down on a clean-session QoS 0 MQTT
+                   ingestor with ON QUIESCE BUFFER under steady load, judged strictly: every record
+                   the broker took delivered exactly once (three-node)
 crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
                 acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
                 every record exactly once and no negative acknowledgement (three-node)
@@ -557,7 +574,7 @@ case "${command_name}" in
             backup)
                 exec "${script_dir}/run-backup.sh" "$@"
                 ;;
-            kept-connections | kept-records | node-file-failure)
+            kept-connections | kept-records | altered-instances | node-file-failure)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             stale-follower | former-owner-restart | cluster-restart)
@@ -569,10 +586,10 @@ case "${command_name}" in
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            restarted-replica | blocked-replica)
+            restarted-replica | blocked-replica | stopped-owner)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            hostname-handover)
+            hostname-handover | drained-expiry)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \

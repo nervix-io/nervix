@@ -170,6 +170,7 @@ fn wire_outcome(
         inspection: None,
         entity_labels: None,
         node_inspection: None,
+        user_inspection: None,
         state: None,
         resource: None,
         backup: None,

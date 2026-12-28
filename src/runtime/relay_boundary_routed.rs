@@ -71,6 +71,7 @@ pub(in crate::runtime) fn routed_payload(delivery: RoutedDelivery<'_>) -> RelayP
         domain: delivery.domain.clone(),
         relay: delivery.consumer.relay.clone(),
         unit: delivery.unit,
+        branch: payload_branch(delivery.batch),
         key: BranchKey::to_remote_key(&delivery.batch.key),
         batch_ipc: delivery.batch_ipc,
         metadata: delivery
@@ -80,6 +81,33 @@ pub(in crate::runtime) fn routed_payload(delivery: RoutedDelivery<'_>) -> RelayP
             .to_remote(),
         acks: delivery.acks,
         admission: None,
+    }
+}
+
+/// The branch of `batch`'s rows, for the node they are sent to.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "every relay payload names the branch its rows are counted in"
+    )
+)]
+pub(in crate::runtime) fn payload_branch(batch: &RelayRecordBatch) -> Option<RelayPayloadBranch> {
+    Some(RelayPayloadBranch {
+        incarnation: batch.acks.branch()?.incarnation(),
+        origin: match batch.acks.origin() {
+            WorkOrigin::Accepted => RelayRowsOrigin::Accepted,
+            WorkOrigin::Generated => RelayRowsOrigin::Generated,
+        },
+    })
+}
+
+impl From<RelayRowsOrigin> for WorkOrigin {
+    fn from(origin: RelayRowsOrigin) -> Self {
+        match origin {
+            RelayRowsOrigin::Accepted => Self::Accepted,
+            RelayRowsOrigin::Generated => Self::Generated,
+        }
     }
 }
 
@@ -207,12 +235,13 @@ impl RelayBoundaryServices {
     pub(in crate::runtime) async fn dispatch_routed_message_with_turns(
         &self,
         unit: Unit,
-        batch: &RelayRecordBatch,
+        batch: &mut RelayRecordBatch,
         turns: Option<RoutedDeliveryTurns>,
     ) -> RelayDispatchResult {
         // A batch routed for a relay a drop removed here counts as done, as everything the
         // relay's dropped consumers held does.
         if self.is_dropped() {
+            batch.ack_success();
             return Ok(());
         }
         // A delivery into a single partition is refused while a swap here holds that partition's
@@ -230,19 +259,18 @@ impl RelayBoundaryServices {
         } else {
             None
         };
-        let (subscription_turn, attached_turn, detached_turn) = match turns {
-            Some(turns) => (
-                Some(turns.subscriptions),
-                Some(turns.attached),
-                Some(turns.detached),
-            ),
-            None => (None, None, None),
-        };
-        if let Some(turn) = subscription_turn {
-            self.fanout_local_subscriptions_with_turn(batch, turn).await;
-        } else {
-            self.fanout_local_subscriptions(batch).await;
-        }
+        self.hand_routed_to_this_node(unit, batch, turns).await
+    }
+
+    /// Hands a routed `batch` to this node's runtime consumers for `unit`, waiting on the routed
+    /// gate while a swap replaces them.
+    pub(super) async fn dispatch_routed_runtime_consumers(
+        &self,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+        attached_turn: Option<RelayTurn<RelayRecordBatch>>,
+        detached_turn: Option<RelayTurn<RelayRecordBatch>>,
+    ) -> RelayDispatchResult {
         match self.unit_runtime_consumers.get(&unit) {
             Some(of_unit) => {
                 let audiences = &of_unit.audiences;

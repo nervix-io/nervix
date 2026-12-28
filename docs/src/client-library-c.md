@@ -129,12 +129,26 @@ captured with the same read. C++ uses the same handle with its usual RAII owner.
 
 `nx_outcome_node_inspection` retains the typed result of `SHOW NODES` for either presentation
 format. The count and indexed name accessors read the ordered matches. The JSON accessor exposes
-the membership flags, the verdict about a lost node, each live node's held memory and the committed records. The accessors borrow UTF-8 bytes for the lifetime
-of the node inspection handle. Release it with `nx_node_inspection_free`. C++ can own the same
-handle with a typed deleter.
+the membership flags, the verdict about a lost node, the committed records with the memories of each
+server, and how much memory each live node's graphs hold and how much room is left, as the node read
+it when it was asked. [Node Inspection](client-session-protocol.md#node-inspection) describes the
+projection. The accessors borrow UTF-8 bytes for the lifetime of the node inspection handle. Release
+it with `nx_node_inspection_free`. C++ can own the same handle with a typed deleter.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:node_inspection}}
+```
+
+### Inspect Cluster Users
+
+`nx_outcome_user_inspection` retains an `nx_user_inspection` for `SHOW USERS`, `SHOW CURRENT USER`,
+`DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`InvalidLimit`, `UserNotFound`,
+`ReplyTooLarge`). Release it with `nx_user_inspection_free`. Every text and JSON accessor borrows
+UTF-8 bytes from the handle, keeping `nx_user_inspection_current_user` distinct from an inspected
+target's `nx_user_inspection_name` and exposing exact labels and the redacted creation declaration.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:user_inspection}}
 ```
 
 ### Read The Cluster Status

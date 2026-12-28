@@ -100,11 +100,8 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) executions: DashMap<DomainName, DomainExecution, RandomState>,
     /// One table view for each scheduled parametrizer partition on this node, with the registry
     /// present only for a partition this node owns.
-    pub(in crate::runtime) parametrizer_partitions: DashMap<
-        DomainNodeUnitRef,
-        Arc<parametrizer_partition::ParametrizerPartitionService>,
-        RandomState,
-    >,
+    pub(in crate::runtime) parametrizer_partitions:
+        parametrizer_partition::InstalledPartitions<DomainNodeUnitRef>,
     /// One parametrizer-wide branch-removal and partition-replacement signal per parametrizer on
     /// this node, shared across every partition service of that parametrizer and every entry-point
     /// route that follows it.
@@ -115,11 +112,11 @@ pub(in crate::runtime) struct RuntimeInner {
     >,
     /// A prepared revision keeps the previous epoch's service available until the cluster
     /// activates the revision. Old source tasks can still route records during that interval.
-    pub(in crate::runtime) previous_parametrizer_partitions: DashMap<
-        (DomainNodeUnitRef, nervix_models::PartitionEpochNumber),
-        Arc<parametrizer_partition::ParametrizerPartitionService>,
-        RandomState,
-    >,
+    pub(in crate::runtime) previous_parametrizer_partitions:
+        parametrizer_partition::InstalledPartitions<(
+            DomainNodeUnitRef,
+            nervix_models::PartitionEpochNumber,
+        )>,
     /// Unplaced or unacknowledged route input carried across an in-place swap of an ingestor or
     /// reingestor unit, keyed by the route itself rather than by branch.
     pub(in crate::runtime) carried_route_items: DashMap<

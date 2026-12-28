@@ -512,6 +512,14 @@ test-node-record *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/node_record.feature {{ quote(args) }}
 
+# The memory every server names and the room it shows: Data, available RAM or a control-group limit
+# as the tightest bound, a figure no source serves, and cards told apart by their identifiers.
+test-memory-room *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_room.feature {{ quote(args) }}
+
 # The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
 # a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
 # no library while the node runs an inferencer.
@@ -2666,7 +2674,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/authentication,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/authentication,cluster/user_directory,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -4519,9 +4527,10 @@ coverage-emitter-flush output="target/emitter-flush.lcov": build-web-console
 bench-relay-interaction *args: build-web-console
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
 
-# Measure what a processor branch task spends on each batch it handles, through a junction, a
-# reorderer that releases what it holds every millisecond, and a correlator whose right batches
-# match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
+# Measure what a processor branch task spends on each batch it handles, through a junction, the same
+# junction with every batch counted in its branch, a reorderer that releases what it holds every
+# millisecond, and a correlator whose right batches match its left ones, at 1, 16 and 256 rows. Extra
+# arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
 
@@ -6198,6 +6207,11 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
+# Run the drained-expiry option checks, its payload generator and its branch-lifetime verdict without
+# the other external harness checks.
+test-chaos-drained-expiry:
+    exec bash scripts/chaos/tests/drained-expiry-self-test.sh
+
 # Run the moved-branch option checks, its record generator, its placement, the node it loses for good
 # and the replica that takes over, its expected results, the readings it names as lost, the moves it
 # waits for, the branches it names as having come back, the losses it counts and its strict verdict
@@ -6255,6 +6269,12 @@ test-chaos-restarted-replica:
 # harness checks.
 test-chaos-blocked-replica:
     exec bash scripts/chaos/tests/blocked-replica-self-test.sh
+
+# Run the stopped-owner option checks, its deployment, its record generator, the parts it gives the
+# nodes, the statements that place its graph, the reading of the stopped node's report, its expected
+# results and its strict verdict without the other external harness checks.
+test-chaos-stopped-owner:
+    exec bash scripts/chaos/tests/stopped-owner-self-test.sh
 
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict

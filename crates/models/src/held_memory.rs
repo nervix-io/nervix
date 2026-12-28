@@ -2,8 +2,7 @@
 //! holder.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** The closed set of holder kinds, a node's report of what its graphs hold, and what an
-//!   inspection shows of a node whose report it could not obtain.
+//! - **Owns.** The closed set of holder kinds and a node's report of what its graphs hold.
 //! - **Depends on.** Serialization primitives.
 //! - **Must not know.** How a node counts its bytes, which holder holds what, or how a report
 //!   travels between nodes.
@@ -182,30 +181,6 @@ impl fmt::Display for HeldMemoryReport {
     }
 }
 
-/// What an inspection shows of a live node's held memory.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum NodeHeldMemory {
-    /// The figures the node reported when the node that answered asked it.
-    Reported(HeldMemoryReport),
-    /// The node that answered asked and obtained no figures: the node left, or its answer failed.
-    Unavailable {
-        /// Why, as the node that answered describes it.
-        reason: String,
-    },
-}
-
-/// Renders the figures as [`HeldMemoryReport`] does, or `not available: <reason>`.
-impl fmt::Display for NodeHeldMemory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Reported(report) => report.fmt(f),
-            Self::Unavailable { reason } => write!(f, "not available: {reason}"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,12 +212,5 @@ mod tests {
              generators=7 state=8 sessions=9 runs=10 guests=11 branches=12"
         );
         assert_eq!(report.bytes_of(HeldMemoryHolder::Deliveries), Some(5));
-        assert_eq!(
-            NodeHeldMemory::Unavailable {
-                reason: "the node left".to_string()
-            }
-            .to_string(),
-            "not available: the node left"
-        );
     }
 }

@@ -421,7 +421,7 @@ reason = "Test participants exercise this owner concurrently outside a node exec
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Ingestor quiesce and retained-payload Shuttle checks."
-path = "src/runtime/ingestor_quiesce.rs"
+path = "src/runtime/ingestor_quiesce_shuttle_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
