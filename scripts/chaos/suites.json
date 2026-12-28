@@ -1219,7 +1219,7 @@
         },
         {
           "id": "missed-rows",
-          "shard": 10,
+          "shard": 16,
           "budget_minutes": 15,
           "note": "the chaos reproduction of a statement that deleted a relay's rows by a list of branches that lacked one that had moved; budget estimated before the first CI measurement",
           "run": ["missed-rows"]
