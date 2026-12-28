@@ -477,10 +477,18 @@ impl Ledger {
             given_up: Vec::new(),
         };
         let holds_wait = self.settle_holds(&mut decided);
-        if !holds_wait {
-            self.settle_files(&mut decided);
+        if holds_wait {
+            self.settle_claims(&mut decided);
+            return decided;
         }
-        self.settle_claims(&mut decided);
+        loop {
+            self.settle_files(&mut decided);
+            let before_claims = decided.granted.len();
+            self.settle_claims(&mut decided);
+            if decided.granted.len() == before_claims {
+                break;
+            }
+        }
         decided
     }
 

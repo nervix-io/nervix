@@ -191,6 +191,24 @@ fn a_new_claim_leaves_room_for_a_file_that_waited_longer() {
 }
 
 #[test]
+fn granting_an_earlier_claim_lets_a_smaller_file_pass_a_blocked_file_in_one_settle() {
+    let mut ledger = area(36);
+    let busy = file(&mut ledger, 15);
+    granted(&ledger.settle(), &[busy]);
+
+    let first = file(&mut ledger, 24);
+    let promise = claim(&mut ledger, 23);
+    let large = file(&mut ledger, 31);
+    let small = file(&mut ledger, 3);
+    granted(&ledger.settle(), &[]);
+
+    ledger.end(busy);
+    granted(&ledger.settle(), &[first, promise, small]);
+    assert!(ledger.waits(large));
+    assert_eq!(ledger.settle(), Decided::default());
+}
+
+#[test]
 fn a_claim_larger_than_the_area_is_refused_and_so_is_a_file_larger_than_its_claim() {
     let mut ledger = area(4);
     let refusal = ledger
