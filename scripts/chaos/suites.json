@@ -447,6 +447,13 @@
           "run": ["kept-records", "--kept-records-session", "clean"]
         },
         {
+          "id": "altered-instances",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "An MQTT load with no subscriber backlog while ALTER changes INSTANCES up and down under ON QUIESCE BUFFER",
+          "run": ["altered-instances"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,

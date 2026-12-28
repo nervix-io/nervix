@@ -141,7 +141,7 @@ pub use ingestor::{
     IngestorPollBody, IngestorPollMessage, IngestorReadBudget, IngestorReadCancellation,
     IngestorReadHold, IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome,
     IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
-    IngestorSuspendCause, PacedIngestorConnector, RefusedPollAnswer,
+    IngestorSuspendCause, IngestorSuspendDrain, PacedIngestorConnector, RefusedPollAnswer,
 };
 pub use nervix_connector_declarations::{
     ClientConfigKey, ClientConfigReader, ClientConfigSchema, ConnectorDeclarations,
