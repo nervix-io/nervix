@@ -3676,6 +3676,45 @@ it ends; `NERVIX_TESTCONTAINERS_MODE=reusable`, which `just test-scenarios-reuse
 for the next run instead. Scenarios still provision the topics, queues, tables, and other entities
 they use explicitly.
 
+### BigQuery
+
+`just test-environment --test bigquery_contract` runs the local BigQuery contract. It starts the
+containers on demand. Run the same command with `NERVIX_TESTCONTAINERS_MODE=reusable` to exercise
+reattachment to the same two containers. The [fixture image pins](https://github.com/nervix-io/nervix/blob/main/docker/bigquery/images.json)
+select BigQuery emulator 0.8.1 and its nginx proxy by digest. The proxy presents the test authority's
+certificate on two dynamic loopback ports. The private emulator serves REST on 9050 and Storage
+Write gRPC on 9060. The proxy wraps both in TLS. The harness publishes the
+verified origins after an authenticated datasets read and a completed `SELECT 1` within the shared
+startup budget. Each attempt gets a unique US dataset in `nervix-test`. Its scope owns provisioning
+and cleanup, including a failed setup or a cancelled test. A retry uses a fresh dataset. Setup,
+Storage Write requests and SQL observation use independent clients and synthetic credentials.
+
+The contract submits scalar-bound GoogleSQL jobs and follows a returned page token without
+interpreting it. It checks four ordered matches over two pages, including a missing device, and
+grouped counts. It also checks exact numeric, binary, timestamp and nested values. The emulator
+requires `GetWriteStream` to initialize a newly provisioned table's `_default` stream. That lookup
+returns the generated stream's name. The fixture retains that observation and sends each append to
+the requested `_default` resource. The repeated two-row append yields four rows. The second case
+sends the writer descriptor once across two requests and checks the exact stored rows by SQL.
+
+The contract records emulator-specific behavior. The pinned image reports an offset of two for
+each two-row append without a request offset and returns a null member inside a present empty record
+on the tested protobuf path. The SQL cases separately verify absent, empty and nonempty lists. A
+failed job's successful HTTP submission returns a terminal error. The image's subsequent job read
+reports `DONE` with that error omitted. For a `NUMERIC` column, the write case sends maximum `U64`
+as decimal text and checks all digits on readback.
+
+The separate TLS script peers check the request method, destination, synthetic authorization, and
+JSON or protobuf input. Their scripts can control when to release a response or close a connection.
+Use them for outcomes such as token renewal, permission and billing refusals, missing pages, a
+terminal job error, row errors, a schema update, and a write whose reply was lost after acceptance.
+The emulator exercises local data and transport behavior. IAM enforcement, billing, workload
+identity and production performance require their own evidence. The
+[packaged-image fixture](./cluster-chaos.md#bigquery-fixture) uses the same image pins and proxy
+configuration.
+
+### Broker and store fixtures
+
 The RabbitMQ fixture publishes its management HTTP port beside the AMQP endpoints. Its AMQP TLS
 listener requires a client certificate the scenario certificate authority issued, so an `amqps`
 client that presents none is refused by the broker. The scenario server certificate also carries
