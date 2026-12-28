@@ -107,6 +107,14 @@ impl<E: Clone> LinkedBranches<E> {
         self.sorted.values()
     }
 
+    /// The first decided branch after `place`: what its key sorts by, and the key.
+    pub(super) fn following(
+        &self,
+        place: &impl Comparable<BranchSortKey>,
+    ) -> Option<(&BranchSortKey, &BranchKey)> {
+        self.sorted.get_next(place)
+    }
+
     /// Adds the decided branch of `key`, replacing any earlier key with an equal identity so the
     /// listed external origin updates too. Returns what the table kept for that key until now.
     pub(super) fn insert(&mut self, key: OrderedBranchKey, entry: E) -> Option<E> {
