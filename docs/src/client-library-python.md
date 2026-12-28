@@ -169,6 +169,18 @@ Inspection](client-session-protocol.md#node-inspection) describes the projection
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
 ```
 
+### Inspect Cluster Users
+
+`outcome.user_inspection` holds a `UserInspection` for `SHOW USERS`, `SHOW CURRENT USER`,
+`DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`UserInspectionRefusal`). It returns
+`None` for unrelated commands. The object outlives the outcome and exposes `kind`, lossless `json`,
+ordered directory `users` and `next_after`, distinct `current_user` vs inspected `name`, `status`,
+exact `labels` with captured policy limits, password-redacted `declaration`, and refusal details.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:user_inspection}}
+```
+
 ### Read The Cluster Status
 
 `outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `None`
@@ -675,6 +687,8 @@ for the statements.
 ```
 
 ## Errors
+
+`AuthenticationRevokedError` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
 
 Every failure raises one subclass of `ClientError`, named after its `kind`, a `FailureKind`. Branch on
 the class or the kind, never on the message, which is the whole chain of the failure's report (N-3).

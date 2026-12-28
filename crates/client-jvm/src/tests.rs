@@ -232,6 +232,7 @@ fn vm() -> &'static JavaVM {
                 crate::events::METHODS,
                 crate::inspection::METHODS,
                 crate::entity_labels::METHODS,
+                crate::user_inspection::METHODS,
                 crate::inspection::UNIT_METHODS,
                 crate::inspection::SECTION_METHODS,
                 crate::inspection::TABLE_METHODS,

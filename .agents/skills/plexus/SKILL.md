@@ -318,7 +318,11 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   ordering, and offsets.
 - Isolation: decide which routes are unparametrized and which use a parametrizer. For each
   parametrizer, use the Parametrization chapter to choose the key fields, TTL, branch limit and
-  partition policy. `MAX BRANCHES` is the total its partitions share, at least the partition count,
+  partition policy. A branch's `TTL` counts from the moment nothing of it is in motion any more, so
+  a destination that is down, a `REQUIRED WAIT` or an open correlation keeps a branch and its state
+  beyond it, while generator output and unread subscriptions do not; read
+  [TTL](../../../docs/src/relay.md#ttl) and allow for such branches in `MAX BRANCHES`.
+  `MAX BRANCHES` is the total its partitions share, at least the partition count,
   and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. Read
   [Partitioned Branches](../../../docs/src/partitioned-branches.md) for the partition model: the
   three declarations, the execution units each graph node runs as, which hops keep a record on one
@@ -512,7 +516,7 @@ belongs to one already-existing domain: `BEGIN` binds it to the selected domain 
 statement must select that same domain. Transactions and commit progress are replicated and
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
-`CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
+`CREATE DOMAIN`, `CREATE USER`, `ALTER USER … SET PASSWORD`, other read-only statements, subscriptions, `USE`,
 `ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, `UPDATE ... STATE`, resource uploads,
 backups, restores, and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
@@ -985,7 +989,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   branches. Keep collection separate per source relay and branch, and remember that one
   node-wide materialized dependency or message-error relay must be exact-branch compatible with
   every source. An emitter is not a part of any branch: a branch's removal, by TTL or by the limit,
-  never discards rows it holds, so a long flush interval costs latency, not rows. Check
+  never discards rows it holds, so a long flush interval costs latency, not rows. Rows of accepted
+  input that an attached emitter still holds keep their branch from expiring. Check
   [branch semantics](../../../docs/src/emitters.md#branch-semantics) when combining inputs, long
   flush intervals or required materialized-state waits.
 - Give every emitter an explicit transport-supported `MODE` as the final emitter subclause before
@@ -1459,11 +1464,16 @@ instead of inventing syntax.
 For password creation policy, read [Node Settings → Password Creation Policy](../../../docs/src/node-settings.md#password-creation-policy)
 and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#password-credentials).
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
-Give `CREATE USER` and `--initial-user-password` a password of at least 15 characters and at most 128
+Give `CREATE USER`, `ALTER USER … SET PASSWORD` and `--initial-user-password` a password of at least 15 characters and at most 128
 bytes, the [password profile](../../../docs/src/cryptography.md#the-password-profile); Nervix refuses any other.
 Prefer interactive entry over TLS rather than shell arguments, source files, or `?auth=` browser URLs;
 `nervix-cli` and the web console omit password-bearing commands from REPL history and redact passwords in
 diagnostics, previews, and autocomplete.
+Inspect committed cluster accounts without selecting a domain using `SHOW USERS [LIMIT <n> [AFTER <name>]]`,
+`SHOW CURRENT USER`, `DESCRIBE USER <name>`, and `SHOW CREATE USER <name>` (all accepting optional
+`FORMAT TEXT | JSON`, defaulting to `TEXT`; see [Plexus Overview](../../../docs/src/plexus-overview.md)).
+`SHOW CREATE USER` prints an unquoted `<redacted>` password marker that must be replaced with a valid
+password before executing.
 
 For node CPU semaphore permits, memory ceilings, native runtime threads and derived
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)

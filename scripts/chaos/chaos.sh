@@ -51,6 +51,7 @@ Usage:
   just chaos run cbor-decimal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run drained-expiry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3]
       [--fault cluster-restart|holder-crash|claimant-loss] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -98,6 +99,7 @@ Usage:
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-records --image IMAGE [--kept-records-session persistent|clean]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run altered-instances --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-relays --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run many-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-links --image IMAGE --binding-image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -128,6 +130,7 @@ Run `just chaos run database-failure --help` for the symptoms an expected failur
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-intake --help` for the symptoms an expected failure can name.
+Run `just chaos run drained-expiry --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-poll --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
 Run `just chaos run credential-renewal --help` for the symptoms an expected failure can name.
@@ -202,6 +205,7 @@ prerequisite-refusal  A follower restarted with a Raft heartbeat outside the com
                       refused at join with the prerequisite and both values while the other nodes
                       keep serving, then restored (three-node)
 credential-renewal  SIGHUP file reloads under load: unchanged files, interconnect credentials renewed
+password-rotation   An election and account password replacement under continuous traffic
                     in place from the run's authority, held until the signal and then presented to
                     new handshakes, and a key that does not match its certificate, refused while the
                     node keeps its files, then corrected; judged strictly: no restart, leadership or
@@ -320,6 +324,12 @@ window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka so
 returning-branch  A window branch that returns after its key's former branch ended, and a crash of
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
+drained-expiry  Branches whose TTL passes several times while they still hold records of burst loads
+                from an acknowledged and an unacknowledged Kafka source: in buffers, in a
+                collector, in a reorderer, on REQUIRED WAIT and at emitters whose destination is
+                down. Judged strictly: every record exactly once, no negative acknowledgement, no
+                error event, and every branch expires one TTL after its last record was answered,
+                never earlier (three-node)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
               node, after which the last of three starts late, or of the former partitions' node
               alone, before the partitions' next regular save, or the loss of a new partition's
@@ -495,6 +505,9 @@ kept-connections  WebSocket and HTTP clients that send through every node while 
 kept-records  Alterations of an ingestor that reads an MQTT broker, while one node answers late and a
               time limit ends each pause before the ingestor's next copy runs, judged strictly:
               every record the broker took delivered exactly once and in order (three-node)
+altered-instances  Alterations that change INSTANCES up and down on a clean-session QoS 0 MQTT
+                   ingestor with ON QUIESCE BUFFER under steady load, judged strictly: every record
+                   the broker took delivered exactly once (three-node)
 crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
                 acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
                 every record exactly once and no negative acknowledgement (three-node)
@@ -562,7 +575,7 @@ case "${command_name}" in
             backup)
                 exec "${script_dir}/run-backup.sh" "$@"
                 ;;
-            kept-connections | kept-records | node-file-failure)
+            kept-connections | kept-records | altered-instances | node-file-failure)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             stale-follower | former-owner-restart | cluster-restart)
@@ -577,10 +590,10 @@ case "${command_name}" in
             restarted-replica | blocked-replica | stopped-owner)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            hostname-handover)
+            hostname-handover | drained-expiry)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
+            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | password-rotation \
                 | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;

@@ -139,6 +139,18 @@ it with `nx_node_inspection_free`. C++ can own the same handle with a typed dele
 {{#include ../../tests/client_conformance/c/suite/contract.h:node_inspection}}
 ```
 
+### Inspect Cluster Users
+
+`nx_outcome_user_inspection` retains an `nx_user_inspection` for `SHOW USERS`, `SHOW CURRENT USER`,
+`DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`InvalidLimit`, `UserNotFound`,
+`ReplyTooLarge`). Release it with `nx_user_inspection_free`. Every text and JSON accessor borrows
+UTF-8 bytes from the handle, keeping `nx_user_inspection_current_user` distinct from an inspected
+target's `nx_user_inspection_name` and exposing exact labels and the redacted creation declaration.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:user_inspection}}
+```
+
 ### Read The Cluster Status
 
 `nx_outcome_cluster_status` retains an `nx_cluster_status` after `SHOW CLUSTER STATUS`; every other
@@ -624,6 +636,8 @@ its outcome is known; recovery streams the same archive again (B-10).
 ```
 
 ## Errors
+
+`NX_ERROR_AUTHENTICATION_REVOKED` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `NX_DISPOSITION_USER_NOT_FOUND`, `NX_DISPOSITION_PASSWORD_TOO_SHORT` and `NX_DISPOSITION_PASSWORD_TOO_LONG` describe definitive password-change refusals.
 
 A fallible call returns NULL on success or an owned `nx_error *`. Read `nx_error_kind_of` and
 `nx_error_message`, then release it with `nx_error_free`. Out-parameters are written only on

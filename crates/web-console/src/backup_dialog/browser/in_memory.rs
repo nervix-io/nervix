@@ -163,6 +163,7 @@ impl Browser for InMemoryBrowser {
         self.observed.borrow_mut().opened.push(url.to_string());
         let mut script = self.scripts.borrow_mut().pop_front()?;
         let opening = nervix_client_wire::SessionOpened {
+            credential_revision: nervix_models::CredentialRevision::at_revision(1),
             limits: nervix_client_wire::SessionLimits::DEFAULT,
             pacing: self.pacing,
         }

@@ -71,8 +71,43 @@ The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `lo
 or CBOR `array` is bare; the codec's `ENCODE <field> AS ...` rule on a list field governs its
 innermost elements.
 
-A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
-most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+A `CREATE USER` or `ALTER USER … SET PASSWORD` password needs at least 15 characters, each Unicode
+code point counted once, and at most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+Submit a password change on its own, outside a domain transaction. Any signed-in user can change
+their own password or reset one for another existing account. The account keeps its labels and work.
+Each server ends the account's earlier sessions when it applies the change, so a person or program
+using the account signs in again. Repeating the same password still ends earlier sessions.
+
+To inspect committed cluster accounts without exposing password material, Plexus provides four
+cluster-scoped read statements that work without `USE`, including beside an attached transaction:
+
+```plexus,ignore
+SHOW USERS [LIMIT <n> [AFTER <name>]] [FORMAT TEXT | JSON];
+SHOW CURRENT USER [FORMAT TEXT | JSON];
+DESCRIBE USER <name> [FORMAT TEXT | JSON];
+SHOW CREATE USER <name> [FORMAT TEXT | JSON];
+```
+
+- `SHOW USERS` returns one keyset-paged slice of the committed user directory at one applied
+  revision, ordered by canonical lower-case login name, with each account's effective access status
+  (`enabled`). When omitted, `LIMIT` defaults to the session collection limit; a positive `LIMIT`
+  above that bound is refused. `AFTER <name>` starts strictly after the canonical name. When more
+  entries remain or the session byte bound is reached, the page returns `next_after` to resume the
+  walk.
+- `SHOW CURRENT USER` returns the authenticated login name of the current session, kept distinct
+  from any account name being inspected.
+- `DESCRIBE USER <name>` returns the account's canonical name, effective access status, applied
+  revision, and complete labels under the captured committed label policy. A missing account is
+  refused distinctly from an existing account with no labels; an oversized single-user reply is
+  refused whole rather than truncated.
+- `SHOW CREATE USER <name>` renders the typed public `CREATE USER` declaration with exact labels
+  and the unquoted password placeholder `<redacted>` beside the account's access status. `<redacted>`
+  is not a valid password literal, so a copied template must be given a new password before it can
+  execute.
+- Completion derives existing user names from the same committed directory for `DESCRIBE USER`,
+  `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`, and `SHOW LABELS ON USER`.
+- Every read defaults to `FORMAT TEXT` and never exposes password hashes, salts, PBKDF2 iteration
+  counts, or authentication history.
 
 The `<cbor_type>` in a declared CBOR wire schema is one of `integer`, `float`, `boolean`, `text`,
 `bytes`, or `array`. `DATETIME` uses `text` with an `RFC3339` codec rule, and `BYTES` uses native
@@ -81,6 +116,7 @@ unit rule.
 
 ```plexus,ignore
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
+ALTER USER <name> SET PASSWORD '<new password>';
 
 CREATE [IF NOT EXISTS] SCHEMA <name> (<field> <type> [OPTIONAL], ...);
 CREATE [IF NOT EXISTS] WIRE JSON SCHEMA <name> MODE STRICT|LOOSE (<field> <json_type> [OPTIONAL], ...);
@@ -428,7 +464,8 @@ Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STA
 STATE` can wait too, but it has no id: it ends with Ctrl-C in the command line client, with the session
 that sent it, or after the `CANCEL AFTER <duration>` it was written with ([Ending A Change
 Early](state-inspection.md#ending-a-change-early)).
-`SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
+`SHOW TRANSACTIONS;`, `DESCRIBE TRANSACTION`, `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`,
+and `SHOW CREATE USER` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
 to inspect live transactions and retained outcomes. See
 [Control Plane](control-plane.md#replicated-plexus-transactions) for attach,

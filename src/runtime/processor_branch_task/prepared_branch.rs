@@ -247,6 +247,12 @@ impl PreparedProcessorBranch {
             .runtime_handle
             .unit_quiesce_counters(&context.domain, branch.owner.clone());
         let awaited_listing = branch.awaited_listing(&processor);
+        // A branch can come back with a result that is due already. It counts as work in motion
+        // before the unit says that its branches are back.
+        if let Ok(snapshot) = branch.domain_clock.snapshot() {
+            let rests = UnitCourse::current(&context.course) == UnitCourse::Rests;
+            branch.count_owed_results(snapshot.now(), rests);
+        }
         let identity = ProcessorBranchRunIdentity {
             processor,
             incarnation,

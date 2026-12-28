@@ -29,10 +29,10 @@ use nervix_models::{
     RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
     RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
     RelocationPreferenceStrategy, RelocationSelection, ResetWasmState, ResolveOperation, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, ShowClusterStatus, ShowCreate,
-    ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState,
-    ShowRelayMaterializedState, ShowTransactions, ShowUdfs, ShowWasmProcessorState,
-    SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SetUserPassword, ShowClusterStatus,
+    ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements,
+    ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
+    ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
     StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
     SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
     TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WasmStateInspectionFormat,
@@ -114,6 +114,7 @@ pub enum StatementVariant {
     CreateDomain,
 
     CreateUser,
+    SetUserPassword,
     CreateResource,
     RebindResource,
     ResetWasmState,
@@ -194,6 +195,10 @@ pub enum StatementVariant {
     AlterClient,
     RotateContinuationSecret,
     ChangeState,
+    ShowUsers,
+    ShowCurrentUser,
+    DescribeUser,
+    ShowCreateUser,
 }
 
 impl StatementVariant {
@@ -203,9 +208,14 @@ impl StatementVariant {
         match statement {
             Statement::MutateEntityLabels(_) => Self::MutateEntityLabels,
             Statement::ShowLabels(_) => Self::ShowLabels,
+            Statement::ShowUsers(_) => Self::ShowUsers,
+            Statement::ShowCurrentUser(_) => Self::ShowCurrentUser,
+            Statement::DescribeUser(_) => Self::DescribeUser,
+            Statement::ShowCreateUser(_) => Self::ShowCreateUser,
             Statement::AlterCluster(_) => Self::AlterCluster,
             Statement::CreateDomain(_) => Self::CreateDomain,
             Statement::CreateUser(_) => Self::CreateUser,
+            Statement::SetUserPassword(_) => Self::SetUserPassword,
             Statement::CreateResource(_) => Self::CreateResource,
             Statement::RebindResource(_) => Self::RebindResource,
             Statement::ResetWasmState(_) => Self::ResetWasmState,
@@ -465,6 +475,10 @@ impl Arbitrary<'_> {
                     if_not_exists,
                 ))
             }
+            StatementVariant::SetUserPassword => Statement::SetUserPassword(SetUserPassword {
+                name: self.name(),
+                password: self.string(),
+            }),
             StatementVariant::CreateResource => {
                 let if_not_exists = self.entropy.flag();
                 Statement::CreateResource(CreateStatement::new(
@@ -878,6 +892,37 @@ impl Arbitrary<'_> {
                 entity: self.entity_label_target(),
                 format: self.inspection_format(),
             }),
+            StatementVariant::ShowUsers => {
+                let page = if self.entropy.flag() {
+                    let limit = std::num::NonZeroU64::new(self.entropy.between(1..=256))
+                        .assured("bounded positive limit is non-zero");
+                    let after = self.entropy.flag().then(|| self.name());
+                    Some(nervix_models::UserDirectoryPageRequest { limit, after })
+                } else {
+                    None
+                };
+                Statement::ShowUsers(nervix_models::ShowUsers {
+                    page,
+                    format: self.inspection_format(),
+                })
+            }
+            StatementVariant::ShowCurrentUser => {
+                Statement::ShowCurrentUser(nervix_models::ShowCurrentUser {
+                    format: self.inspection_format(),
+                })
+            }
+            StatementVariant::DescribeUser => {
+                Statement::DescribeUser(nervix_models::DescribeUser {
+                    name: self.name(),
+                    format: self.inspection_format(),
+                })
+            }
+            StatementVariant::ShowCreateUser => {
+                Statement::ShowCreateUser(nervix_models::ShowCreateUser {
+                    name: self.name(),
+                    format: self.inspection_format(),
+                })
+            }
             StatementVariant::ShowCreate => {
                 let kind = self.model_kind();
                 Statement::ShowCreate(ShowCreate {

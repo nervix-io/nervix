@@ -47,6 +47,7 @@ tests = [
 ignored = ["failing_check_after_the_simulation", "process_dependent_trace"]
 name = "interconnect-simulation"
 tests = [
+  "a_completed_run_ends_a_hosts_software_on_its_host",
   "bounded_cpu_job_runs_on_the_simulated_scheduler",
   "diverged_and_panicked_runs_leave_records",
   "injected_failure_is_recorded_and_replayed_in_a_fresh_process",
@@ -152,6 +153,7 @@ tests = [
   "whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link",
   "whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached",
   "whole_nodes_end_a_pending_backup_section_when_its_owner_leaves",
+  "whole_nodes_end_a_superseded_sign_in_when_the_isolated_node_installs_a_snapshot",
   "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
   "whole_nodes_finish_an_ingestors_move_once_the_node_holding_its_row_is_reachable_again",
   "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
@@ -162,6 +164,7 @@ tests = [
   "whole_nodes_ignore_a_partitioned_former_owners_higher_checkpoint",
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
   "whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives",
+  "whole_nodes_keep_a_branch_until_the_answer_it_waits_for_arrives_from_another_node",
   "whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover",
   "whole_nodes_keep_the_records_a_correlator_holds_across_a_partition_and_failover",
   "whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost",

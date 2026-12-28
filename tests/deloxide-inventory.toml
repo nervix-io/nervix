@@ -1003,6 +1003,7 @@ tags = [
   "@endpoint_pause_websocket",
   "@restore_installation",
   "@password_credentials",
+  "@password_rotation",
   "@client_ingestor_alter_drain",
   "@syslog_suspend_handoff",
   "@syslog_listener_rebind",
@@ -5451,6 +5452,36 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The listed workloads reach the lock of a branch's count of its work in motion whenever a parametrized record enters its branch, changes hands and is finished. Nothing is acquired under it. The partition owner's rounds of questions, its async owner lock and the wake-ups are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/branch_work.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed workloads reach the view-update lock whenever a node's view of a partition begins, takes in a decision or a whole table, or ends, and when a node looks for the draining branches it finished. Only the lock of one branch's count is acquired under it, always in that order. No registered workload undoes a failed schedule change, so none reaches the lock where a view that was given up is followed again; the tests of counted_ahead_tests run that path outside the lane. The partition owner's async owner lock and the immutable publication of the view are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/parametrizer_partition/counted_view.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed three-node workloads reach the tracked maintenance-handle lock when a node that follows a partition starts to report the draining branches it finished. The owner's rounds of questions and its async owner lock are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/parametrizer_partition/expiry.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
 gap = "The listed schedule-transition workloads reach the tracked maintenance-handle lock when an existing partition service is replaced. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
 path = "src/runtime/parametrizer_partition/install.rs"
 workloads = [
@@ -7807,6 +7838,55 @@ invocation = "stress-restore-scenarios"
 scenario = "A committed password policy creates credentials that survive restart and restore"
 selections = ["deloxide-stress-restore"]
 
+[[owner]]
+path = "crates/consensus/src/credential_sessions.rs"
+workloads = [
+  "scenario.password-rotation",
+  "scenario.password-replacement-restore",
+  "stress.password-rotation",
+  "stress.password-replacement-restore",
+]
+
+[[workload]]
+coverage = "Sign-in and repeated replacements reach the applied-state and credential locks with idle and backpressured sessions on one and three nodes. The workloads also lose and recover a self-change reply. Async session notifications are outside Deloxide."
+examples = 2
+feature = "tests/features/cluster/password_rotation.feature"
+id = "scenario.password-rotation"
+invariant = "The committed password ends its earlier sessions and a replay cannot undo a later change."
+invocation = "scenarios"
+scenario = "A password change signs the account out everywhere and a retry cannot undo a later change"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: sign-in and repeated replacements reach the tracked active credential locks and the session's in-flight cancellation path."
+examples = 2
+feature = "tests/features/cluster/password_rotation.feature"
+id = "stress.password-rotation"
+invariant = "The committed password ends its earlier sessions and a replay cannot undo a later change."
+invocation = "stress-scenarios"
+scenario = "A password change signs the account out everywhere and a retry cannot undo a later change"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Backup capture, restore installation and the credential publication reach the tracked storage and active credential locks with open sessions on one and three nodes."
+examples = 2
+feature = "tests/features/cluster/password_rotation.feature"
+id = "scenario.password-replacement-restore"
+invariant = "A skipped user keeps its session and replacing a user ends only the sessions that used its previous password."
+invocation = "scenarios"
+scenario = "Replacing a restored password ends the matching sessions"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: restoring user credentials and recovering a usable cluster reach the tracked backup, restore and active credential locks."
+examples = 2
+feature = "tests/features/cluster/password_rotation.feature"
+id = "stress.password-replacement-restore"
+invariant = "A skipped user keeps its session and replacing a user ends only the sessions that used its previous password."
+invocation = "stress-restore-scenarios"
+scenario = "Replacing a restored password ends the matching sessions"
+selections = ["deloxide-stress-restore"]
+
 [[invocation]]
 bound_seconds = 120
 evidence = true
@@ -8535,6 +8615,11 @@ invocation = "entity-label-publication"
 scenario = "A cluster backup restores user labels with the same sign-in"
 selections = ["deloxide", "deloxide-order"]
 
+
+[[owner]]
+gap = "Each projection takes a single read guard on the applied consensus StateMachineData publication and releases it before returning, with no nested lock acquisition or wait. No Deloxide lane workload claims this immutable read path; read-versus-commit publication ordering is covered by the registered Shuttle check user_directory::tests::shuttle_user_directory_and_description_reads_hold_one_revision_against_label_commit and the public Cluster Users scenarios."
+path = "crates/consensus/src/user_directory.rs"
+workloads = []
 
 [[owner]]
 path = "crates/consensus/src/entity_labels.rs"

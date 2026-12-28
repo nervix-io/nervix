@@ -382,7 +382,7 @@ impl Client {
                 let mut request = Request::new(
                     nervix_primitives::stream::wrappers::ReceiverStream::new(outbound),
                 );
-                self.inner.connector.authorize(&mut request);
+                self.inner.connector.authorize(&mut request)?;
                 crate::session_open::open::<BackupDownloadRequestFrame, BackupDownloadFrame>(
                     &mut channel,
                     request,
@@ -395,7 +395,10 @@ impl Client {
         .await;
         match opened {
             Ok(Ok(opened)) => Ok(opened.frames),
-            Ok(Err(status)) => Err(BackupDownloadError::transport(status)),
+            Ok(Err(status)) => {
+                self.inner.connector.authentication.refused(&status);
+                Err(BackupDownloadError::transport(status))
+            }
             Err(_) => Err(Report::new(BackupDownloadError::Stalled)),
         }
     }
@@ -416,7 +419,10 @@ impl Client {
         .await;
         let frame = match received {
             Err(_) => return Err(Report::new(BackupDownloadError::Stalled)),
-            Ok(Err(status)) => return Err(BackupDownloadError::transport(status)),
+            Ok(Err(status)) => {
+                self.inner.connector.authentication.refused(&status);
+                return Err(BackupDownloadError::transport(status));
+            }
             Ok(Ok(None)) => return Err(Report::new(BackupDownloadError::Interrupted)),
             Ok(Ok(Some(frame))) => frame,
         };

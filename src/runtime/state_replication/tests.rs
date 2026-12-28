@@ -2203,18 +2203,13 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
         &local,
     );
     assert_eq!(placement.checkpoint_lineage.current(), former);
-    let histories = runtime
-        .inner
-        .checkpoint_lineages
-        .get(&unit)
-        .expect("the node keeps the histories of a unit it lost");
     assert_eq!(
-        histories.of(UnitHistory::CommittedOwner).current(),
+        runtime.owner_lineage_of_unit(&unit),
         current,
         "whatever this node keeps for the new owner is in the new owner's history"
     );
     assert_eq!(
-        histories.of(UnitHistory::LocalRun).current(),
+        runtime.run_lineage_of_unit(&unit),
         former,
         "whatever the replaced run still forms or looks up is in its own history"
     );

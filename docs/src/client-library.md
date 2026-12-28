@@ -571,6 +571,12 @@ C and C++ clock accessors and ownership are described in the
 
 ## Events Across Reconnects
 
+An authenticated client keeps the credential identity it signed in with. If that credential is
+replaced, `ClientError::AuthenticationRevoked` ends automatic reconnection and handle restoration.
+Open a new `Client` with the current password. When an already sent command loses its reply, the
+client keeps its execution reference in `UncertainCommand`, so the same account can learn the
+outcome from a new session. Uploads similarly retain their upload identity.
+
 `next_subscription()`, `next_domain_clock_event()`, and `next_server_event()` read streams that
 belong to the client rather than to one session, so a reader keeps calling them across reconnects:
 
@@ -787,6 +793,22 @@ reasons when a value is undetected. `NodeInspectionRecord::physical_memory` list
 node's server once each, by the identities [Physical Memory](node-settings.md#physical-memory)
 defines. A selector that matches no nodes returns an empty report. A selector error on an individual
 node leaves its diagnostic on the outcome. See [Selecting nodes](placement.md#selecting-nodes).
+
+## Inspect Cluster Users
+
+Read `CommandOutcome::user_inspection` after `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`, or
+`SHOW CREATE USER` to consume the typed `UserInspection` in either presentation format:
+
+- `UserInspection::Directory(UserDirectoryPage)` holds the applied `revision()`, ordered
+  `users()` (`UserDirectoryEntry { name, status }`), and `next_after()` cursor for keyset paging.
+- `UserInspection::CurrentUser(CurrentUserInspection)` holds the authenticated session's own
+  `current_user`, kept distinct from any inspected target.
+- `UserInspection::Description(UserDescription)` holds the target's `name()`, `status()`,
+  `revision()`, exact `labels()`, and captured `policy()`.
+- `UserInspection::CreateDeclaration(UserCreateDeclaration)` adds the password-redacted
+  `declaration()` (`WITH PASSWORD <redacted>`) beside the account's `status()`.
+- `UserInspection::Refused(UserInspectionRefused)` reports `InvalidLimit`, `UserNotFound`, or
+  `ReplyTooLarge` on a `Failed` outcome without truncating single-user labels.
 
 ## Read The Cluster Status
 

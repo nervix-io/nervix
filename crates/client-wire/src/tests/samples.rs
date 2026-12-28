@@ -349,6 +349,7 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
     CommandOutcome {
         entity_labels: None,
         node_inspection: None,
+        user_inspection: None,
         execution_reference: reference("0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44"),
         origin: OutcomeOrigin::Recovered,
         disposition,
@@ -394,7 +395,7 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
 }
 
 pub(crate) fn command_dispositions() -> Vec<CommandDisposition> {
-    vec![
+    let mut dispositions = vec![
         CommandDisposition::Completed {
             already_existed: false,
         },
@@ -402,6 +403,7 @@ pub(crate) fn command_dispositions() -> Vec<CommandDisposition> {
             already_existed: true,
         },
         CommandDisposition::Failed,
+        CommandDisposition::UserNotFound(name("operator")),
         CommandDisposition::NotLeader(LeaderRedirect {
             leader: Some(leader()),
         }),
@@ -431,7 +433,14 @@ pub(crate) fn command_dispositions() -> Vec<CommandDisposition> {
             expected: preview(2),
             current: preview(0),
         },
-    ]
+    ];
+    dispositions.extend(
+        crate::command::ALL_PASSWORD_PROFILE_REFUSALS
+            .iter()
+            .copied()
+            .map(CommandDisposition::PasswordProfileRefused),
+    );
+    dispositions
 }
 
 pub(crate) fn transaction_states() -> Vec<TransactionLifecycle> {

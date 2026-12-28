@@ -124,7 +124,10 @@ impl RestoreAttemptHistory {
         }
         match &attempt.result {
             Err(AttemptFailure::Read(_)) => *self = Self::Uncertain,
-            Err(AttemptFailure::Transport(status)) if upload_status_is_retryable(status) => {
+            Err(AttemptFailure::Transport(status))
+                if upload_status_is_retryable(status)
+                    || nervix_client_wire::grpc::authentication::is_revoked(status) =>
+            {
                 *self = Self::Uncertain;
             }
             _ => {}
@@ -327,6 +330,11 @@ impl Client {
             )
             .await;
             history.observe_attempt(&sent);
+            if let Err(AttemptFailure::Transport(status)) = &sent.result
+                && self.inner.connector.authentication.refused(status)
+            {
+                return Err(Report::new(ClientError::AuthenticationRevoked));
+            }
             let response = match sent.result {
                 Ok(response) => response,
                 Err(AttemptFailure::BoundsChanged(limits)) => {
@@ -586,7 +594,9 @@ impl RestoreStreamAttempt {
                 .take_while(RestoreQueuedFrame::can_handover)
                 .map(RestoreQueuedFrame::into_frame),
         );
-        connector.authorize(&mut request);
+        connector
+            .authorize(&mut request)
+            .map_err(|status| AttemptFailure::Transport(Box::new(status)))?;
         let opening = async {
             crate::session_open::ready(&mut channel)
                 .await
