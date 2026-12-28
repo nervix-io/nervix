@@ -93,6 +93,38 @@ pub struct IncomingByteStream {
     /// What a chunk carried past the bytes [`IncomingByteStream::read_into`] last copied, and how
     /// far into it the stream has been read.
     pending: Option<(Bytes, usize)>,
+    /// How much of the receive window the chunk [`IncomingByteStream::next_received`] last handed
+    /// out still takes.
+    handed_out: usize,
+}
+
+/// One chunk of a stream that still lies in the stream's receive window, which already pays for
+/// it. [`IncomingByteStream::next_received`] hands it out.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the reader of a stream takes each chunk where the receive window holds it"
+    )
+)]
+#[derive(Debug)]
+pub struct ReceivedChunk(Bytes);
+
+impl ReceivedChunk {
+    /// What the chunk holds behind its first `taken` bytes, for a reader that took those, such as a
+    /// header, on its own; `None` when the chunk is shorter.
+    pub fn behind(&self, taken: usize) -> Option<Self> {
+        if taken > self.0.len() {
+            return None;
+        }
+        Some(Self(self.0.slice(taken..)))
+    }
+}
+
+impl AsRef<[u8]> for ReceivedChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 pub(crate) struct OutboundByteStreamRequest {
@@ -112,13 +144,7 @@ impl IncomingByteStream {
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<ChargedBytes>, Report<RequestError>> {
-        if self.pending.is_some() {
-            return Err(Report::new(RequestError::Stream {
-                node: self.node.clone(),
-                request: self.request,
-                reason: "a stream read in exact lengths was read by chunk".to_string(),
-            }));
-        }
+        self.read_by_chunk()?;
         let Some(chunk) = self.next_data().await? else {
             return Ok(None);
         };
@@ -148,6 +174,37 @@ impl IncomingByteStream {
             chunk_bytes,
         );
         Ok(Some(ChargedBytes::from_owned(bytes, reservation)))
+    }
+
+    /// The next chunk of the stream as it lies in the receive window, taking no memory for it, so a
+    /// reader that passes the bytes on, as to a file, never waits for memory while its sender waits
+    /// for it. The window takes nothing in the chunk's place until the next read, which tells it
+    /// that the reader is done with the chunk; `None` once the stream ended.
+    pub async fn next_received(&mut self) -> Result<Option<ReceivedChunk>, Report<RequestError>> {
+        self.read_by_chunk()?;
+        let Some(chunk) = self.next_data().await? else {
+            return Ok(None);
+        };
+        self.handed_out = chunk.len();
+        self.lease.state.observations.bulk_transferred(
+            self.class,
+            TransferDirection::Received,
+            u64::try_from(chunk.len())
+                .verified("the chunk's length was measured when it was received"),
+        );
+        Ok(Some(ReceivedChunk(chunk)))
+    }
+
+    /// Refuses to go on by chunk behind a read that ended inside one.
+    fn read_by_chunk(&self) -> Result<(), Report<RequestError>> {
+        if self.pending.is_none() {
+            return Ok(());
+        }
+        Err(Report::new(RequestError::Stream {
+            node: self.node.clone(),
+            request: self.request,
+            reason: "a stream read in exact lengths was read by chunk".to_string(),
+        }))
     }
 
     /// Copies exactly `length` bytes of the stream into `buffer`, whose room the caller already
@@ -241,8 +298,13 @@ impl IncomingByteStream {
     }
 
     /// The next chunk the stream received, checked against its bounds and counted, with its
-    /// receive-window capacity not yet given back; `None` once the stream ended.
+    /// receive-window capacity not yet given back; `None` once the stream ended. A chunk handed out
+    /// before it gives its part of the window back.
     async fn next_data(&mut self) -> Result<Option<Bytes>, Report<RequestError>> {
+        let handed_out = std::mem::take(&mut self.handed_out);
+        if handed_out > 0 {
+            self.release(handed_out)?;
+        }
         if self.finished {
             return Ok(None);
         }
@@ -466,6 +528,7 @@ impl TransportState {
             received: 0,
             finished: false,
             pending: None,
+            handed_out: 0,
         })
     }
 }

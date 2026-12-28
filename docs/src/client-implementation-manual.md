@@ -1097,7 +1097,9 @@ succeed and never on a guess.
   reply cannot establish that the restore changed nothing. A client MUST stream the whole archive
   again, from its first byte, under the same reference to learn it, and MUST NOT create a new
   reference for it. It MUST NOT bound a call by the command's request deadline, and SHOULD bound
-  each frame, and the wait for the reply once the last frame was sent, instead. Once an attempt has
+  each frame, and the wait for the reply once the last frame was sent, instead. A leader whose
+  staging area is full reads no chunk until it has room for the archive, which a client sees as a
+  frame, or a reply, that does not arrive in time. Once an attempt has
   sent the whole archive without learning the outcome, or a reply has answered `OutcomeUnknown`,
   only a `CommandOutcome` that gives the restore's outcome under its reference settles it. A later
   attempt the client cannot complete, such as one whose archive it can no longer read, a reply it

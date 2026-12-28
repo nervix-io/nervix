@@ -46,7 +46,7 @@ use tracing::warn;
 
 use super::{
     authentication::{AuthenticationPacing, AuthenticationSalts},
-    backup::{CaptureSectionKey, CapturedSectionStage, ServerRetainedBackups},
+    backup::{ServerRetainedBackups, captures::CoordinatedCaptures},
     client_consumers::ClientConsumerRouter,
     client_producers::ClientProducerRouter,
     client_traffic::ClientTraffic,
@@ -288,18 +288,12 @@ pub(in crate::application) struct SessionServiceInner {
     /// The archives this node's backups assembled, until a download collects each or its retry
     /// validity ends.
     pub(in crate::application) retained_backups: ServerRetainedBackups,
-    /// Node-local staged state sections awaiting the coordinator's bulk fetch.
-    pub(in crate::application) captured_backup_sections:
-        DashMap<CaptureSectionKey, CapturedSectionStage, RandomState>,
-    /// Changes after every staged section or upload, so archive retention re-arms its earliest
-    /// expiry and the coordinator runs it waits for.
+    /// What this node keeps for the coordinators of backups: its shares of their cuts, and the
+    /// staging room it promised them.
+    pub(in crate::application) coordinated_captures: CoordinatedCaptures,
+    /// Changes after every capture, promised room or upload, so archive retention re-arms its
+    /// earliest expiry and the coordinator runs it waits for.
     pub(in crate::application) backup_stage_additions: watch::Sender<u64>,
-    /// Quota-charged, partially received guest saves awaiting a verified restore install.
-    pub(in crate::application) restored_state_uploads: DashMap<
-        nervix_models::CoordinationIdentity,
-        crate::application::backup::interconnect::RestoreUploadEntry,
-        RandomState,
-    >,
     /// The verified archives this node's restores read, until each restore finishes or its retry
     /// validity ends.
     pub(in crate::application) restore_archives: ServerRestoreArchives,

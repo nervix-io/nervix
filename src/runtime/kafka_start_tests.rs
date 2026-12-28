@@ -917,13 +917,14 @@ async fn a_seed_this_node_keeps_is_adopted_with_room_for_its_capture_alone() {
         .read()
         .capture_after(None)
         .assured("an unfiltered capture always retains the table");
-    let (encoded, scratch) = captured
+    let bounds = captured
         .bounds()
         .assured("the small table's encoding is bounded");
-    let capture = encoded
+    let capture = bounds
+        .encoded
         .checked_mul(3)
         .assured("the small table's encoding fits 64 bits")
-        .checked_add(scratch)
+        .checked_add(bounds.scratch)
         .assured("the small table's capture fits 64 bits");
     drop(captured);
     let executor = fixture.runtime.inner.executor.clone();

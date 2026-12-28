@@ -1,9 +1,9 @@
 //! The memory a restore holds, and the room its conversions take.
 //!
 //! Layer: test harness.
-//! - **Owns.** A restore's archive whose deduplicator keyspace converts while the memory classes it
-//!   uses are full, beside an operation that waits for a whole class and beside another restore, and
-//!   an archive one class could never hold.
+//! - **Owns.** An archive of a deduplicator keyspace and its upload, that keyspace converted while the
+//!   memory classes it uses are full, beside an operation that waits for a whole class and beside
+//!   another restore, and an archive one class could never hold.
 //! - **Depends on.** The restore's own preparation and conversion entry points and the executor's
 //!   memory classes.
 //! - **Must not know.** Sessions, consensus steps or how a checkpoint is installed.
@@ -15,26 +15,32 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    num::NonZeroU64,
     time::Duration,
 };
 
+use arch_into::ArchInto as _;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+use bytes::Bytes;
 use error_stack::Report;
+use futures_util::stream;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::{
-    ArchiveLayout, ArchiveRecord as _, ArchiveScope, BackupManifest, DeduplicatorStateDescriptor,
-    DescribedRuntimeState, DomainCapture, DomainRecord, RaftLogPosition, SectionContent,
-    SectionDigester, SectionEntry, SectionPath,
+    ArchiveLayout, ArchiveRecord as _, ArchiveScope, BackupManifest, BranchLifecycleEntry,
+    BranchLifecycleRecord, DeduplicatorStateDescriptor, DescribedRuntimeState, DomainCapture,
+    DomainRecord, RaftLogPosition, SectionContent, SectionDigester, SectionEntry, SectionPath,
 };
 use nervix_execution::{
     ChargedBytes, ExecutionConfig, Executor, MemoryBudgets, MemoryClass, Reservation,
 };
 use nervix_models::{
-    BackupCut, BackupResources, BranchKeyFields, DomainName, DomainPace, DomainStartPoint,
-    DomainStatus, EntityLabelLimits, EntityLabelPolicy, EntityLabels, ModelKind, ModelName,
-    NodeRef, ResourceUploads, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
-    SchemaFingerprint, Timestamp, Unit, UserName,
+    ArchiveDigest, BackupCut, BackupResources, BranchKeyFields, CommandExecutionReference,
+    DomainName, DomainPace, DomainStartPoint, DomainStatus, EntityLabelLimits, EntityLabelPolicy,
+    EntityLabels, ModelKind, ModelName, NodeRef, ResourceUploads, Restore, RestoreArchive,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SchemaFingerprint, Timestamp, Unit,
+    UserName,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc},
@@ -44,20 +50,22 @@ use nervix_recovery::Discarded as _;
 use ubyte::ByteUnit;
 
 use super::{
-    branch_state::{
-        BranchStateRestoreError, RestoreAdmissionPolicy, prepare_deduplicator_checkpoint,
-    },
+    RestoreRequest,
+    archives::{RestoreStreamPart, StagingOutcome, stage_restore_archive},
+    branch_state::{BranchStateRestoreError, KeyspaceConversion},
+    conversions::check,
+    installation::read_sent_chunk,
     prepare::{PlannedRestore, RestoreRefusal, VerifiedArchive, create_statements},
-    steps::read_sent_chunk,
+    staging_room::{RestoreRoom, StagedRestoreArchive},
 };
 use crate::{
     application::{
         session_service::SessionServiceImpl,
-        test_fixtures::{TestService, build_test_service_with_executor},
+        test_fixtures::{TestService, build_test_service_with_executor, test_execution_reference},
         transaction::restored::RestoredDomainInputs,
     },
     registry::{PlannedTransactionStepKind, RestorePlan},
-    runtime::{Runtime, StagedArtifact},
+    runtime::Runtime,
     runtime_schema::RuntimeRecordBatch,
 };
 
@@ -71,7 +79,7 @@ const MODELS: &str = "CREATE SCHEMA payment ( transaction_id STRING, amount I64 
                       FROM payments DEDUPLICATE ON SCHEMA payment INHERIT ALL MAX TIME 30m \
                       UNPARAMETRIZED TO unique_payments INHERIT ALL FLUSH IMMEDIATE;\n";
 
-fn domain() -> DomainName {
+pub(super) fn domain() -> DomainName {
     DomainName::parse("prod").assured("the test domain is a valid literal name")
 }
 
@@ -80,7 +88,7 @@ fn deduplicator() -> ModelName {
 }
 
 /// The archived key columns of the deduplicator and the time each key was seen.
-fn key_schema() -> StdArc<ArrowSchema> {
+pub(super) fn key_schema() -> StdArc<ArrowSchema> {
     StdArc::new(ArrowSchema::new(vec![
         Field::new("transaction_id", DataType::Utf8, false),
         Field::new("amount", DataType::Int64, false),
@@ -94,10 +102,10 @@ fn key_schema() -> StdArc<ArrowSchema> {
 
 /// What one archive holds of its deduplicator's keyspace.
 #[derive(Debug, Clone, Copy)]
-struct Keyspace {
-    groups: u32,
-    keys_per_group: u32,
-    text_bytes: usize,
+pub(super) struct Keyspace {
+    pub(super) groups: u32,
+    pub(super) keys_per_group: u32,
+    pub(super) text_bytes: usize,
 }
 
 impl Keyspace {
@@ -107,8 +115,8 @@ impl Keyspace {
             .assured("the test keyspace is small")
     }
 
-    /// The keys of `group` as the Arrow section an archive holds them in.
-    async fn section(self, group: u32) -> Vec<u8> {
+    /// The keys of `group` and when each was seen, in the columns an archive holds them in.
+    pub(super) fn batch(self, group: u32) -> RecordBatch {
         let mut texts = Vec::new();
         let mut amounts = Vec::new();
         let mut seen = Vec::new();
@@ -122,14 +130,19 @@ impl Keyspace {
             amounts.push(i64::from(row));
             seen.push(1_790_000_000_000_000_000_i64 + i64::from(row));
         }
-        let schema = key_schema();
         let columns: Vec<ArrayRef> = vec![
             StdArc::new(StringArray::from(texts)),
             StdArc::new(Int64Array::from(amounts)),
             StdArc::new(TimestampNanosecondArray::from(seen).with_timezone("+00:00")),
         ];
-        let batch = RecordBatch::try_new(StdArc::clone(&schema), columns)
-            .assured("the test key columns have the key schema");
+        RecordBatch::try_new(key_schema(), columns)
+            .assured("the test key columns have the key schema")
+    }
+
+    /// The keys of `group` as the Arrow section an archive holds them in.
+    async fn section(self, group: u32) -> Vec<u8> {
+        let schema = key_schema();
+        let batch = self.batch(group);
         let encoded = RuntimeRecordBatch::encode_arrow_snapshot_projection(
             &Executor::default(),
             crate::runtime_schema::SectionEncoding {
@@ -169,7 +182,7 @@ fn section(path: SectionPath, content: SectionContent, bytes: Vec<u8>) -> TestSe
 
 /// An archive of one stopped domain whose deduplicator, of the shape `schema` names, holds
 /// `keyspace`.
-async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Vec<u8> {
+pub(super) async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Vec<u8> {
     let domain = domain();
     let entity = deduplicator();
     let record = DomainRecord {
@@ -195,6 +208,20 @@ async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Vec<u8> {
         keys: keyspace.keys(),
         groups: keyspace.groups,
     };
+    // A backup takes a deduplicator's keys only together with the lifecycle that names their branch.
+    let lifecycle = BranchLifecycleRecord {
+        domain: domain.clone(),
+        owner_kind: ModelKind::Deduplicator,
+        entity: entity.clone(),
+        unit: Unit::SINGLE,
+        schema,
+        revision: 5,
+        branches: vec![BranchLifecycleEntry {
+            key: BranchKeyFields::Unparametrized,
+            last_ingestion: Timestamp::from_unix_nanos(1_790_000_000_000_000_000),
+            incarnation: 1,
+        }],
+    };
     let mut sections = vec![
         section(
             SectionPath::domain_record(&domain),
@@ -205,6 +232,11 @@ async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Vec<u8> {
             SectionPath::domain_models(&domain),
             SectionContent::Plexus,
             MODELS.as_bytes().to_vec(),
+        ),
+        section(
+            SectionPath::branch_lifecycle(&domain, ModelKind::Deduplicator, &entity, Unit::SINGLE),
+            SectionContent::Record(BranchLifecycleRecord::KIND),
+            lifecycle.encode().assured("the branch lifecycle encodes"),
         ),
         section(
             SectionPath::deduplicator_descriptor(&domain, &entity, Unit::SINGLE, None),
@@ -260,7 +292,7 @@ async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Vec<u8> {
 }
 
 /// The restore of the archived domain, with its state and left stopped.
-fn restore() -> Restore {
+pub(super) fn restore() -> Restore {
     Restore {
         scope: RestoreScope::Domain {
             domain: domain(),
@@ -273,8 +305,118 @@ fn restore() -> Restore {
     }
 }
 
-fn user() -> UserName {
+pub(super) fn user() -> UserName {
     UserName::parse("alice").assured("the test user is a valid literal name")
+}
+
+/// The restore of the archive `bytes` that `reference` names, as the start of its stream asks for it.
+pub(super) fn request_of(
+    reference: CommandExecutionReference,
+    restore: Restore,
+    bytes: &[u8],
+) -> RestoreRequest {
+    RestoreRequest {
+        reference,
+        restore,
+        archive: RestoreArchive {
+            total_bytes: NonZeroU64::new(bytes.len().arch_into())
+                .assured("a test archive has bytes"),
+            digest: ArchiveDigest::from_bytes(*SectionDigester::digest_of(bytes).as_bytes()),
+        },
+    }
+}
+
+/// `bytes` in the chunks a client streams them in.
+pub(super) fn parts_of(bytes: &[u8]) -> Vec<Result<RestoreStreamPart, Infallible>> {
+    let mut parts = Vec::new();
+    for chunk in bytes.chunks(64 * 1024) {
+        let chunk = Bytes::copy_from_slice(chunk);
+        parts.push(Ok(RestoreStreamPart::Chunk(chunk)));
+    }
+    parts
+}
+
+/// `bytes` staged on the node of `service` as a restore stages its archive, together with the room
+/// the restore converts state in.
+async fn uploaded(service: &SessionServiceImpl, bytes: &[u8]) -> Arc<StagedRestoreArchive> {
+    let request = request_of(test_execution_reference(), restore(), bytes);
+    let RestoreRoom::Held(room) = service.claim_restore_room(&request).await else {
+        panic!("the staging area has room for the test archive");
+    };
+    let parts = stream::iter(parts_of(bytes));
+    let StagingOutcome::Staged(archive) = stage_restore_archive(room, request.archive, parts).await
+    else {
+        panic!("the declared archive is staged");
+    };
+    Arc::new(archive)
+}
+
+/// The restore of `archive` planned against the empty cluster of `service`.
+async fn planned(service: &SessionServiceImpl, archive: &VerifiedArchive) -> RestorePlan {
+    service
+        .plan_restore(&restore(), archive, &BTreeSet::new())
+        .await
+        .assured("the restore of the archive plans")
+}
+
+/// The shape the models of `archive` give its deduplicator on the node of `service`.
+async fn restored_shape(
+    service: &SessionServiceImpl,
+    archive: &VerifiedArchive,
+) -> SchemaFingerprint {
+    let plan = planned(service, archive).await;
+    let domain = plan
+        .domains
+        .get(&domain())
+        .assured("the restore recreates the archived domain");
+    let run = service
+        .plan_restored_model_run(
+            RestoredDomainInputs {
+                state: &domain.state,
+                resources: &BTreeMap::new(),
+                completed: ResourceUploads::default(),
+                partitions: domain.partitions.as_ref(),
+            },
+            &create_statements(domain),
+        )
+        .await
+        .assured("the archived models form a valid configuration");
+    let reference = NodeRef::new(ModelKind::Deduplicator, deduplicator());
+    for step in run.steps().iter().rev() {
+        let PlannedTransactionStepKind::Models { plan } = &step.kind else {
+            continue;
+        };
+        let Some(schedule) = &plan.schedule else {
+            continue;
+        };
+        let placed = schedule
+            .node(&reference)
+            .assured("the archived models declare the deduplicator");
+        return placed.node.schema_fingerprint;
+    }
+    panic!("the model run schedules its models");
+}
+
+/// An archive of `keyspace` whose deduplicator has the shape the restored models give it on the node
+/// of `service`, so a restore there installs the keyspace.
+pub(super) async fn installable_archive(
+    service: &SessionServiceImpl,
+    keyspace: Keyspace,
+) -> Vec<u8> {
+    let unmatched = SchemaFingerprint::from_digest([3; 32]);
+    let small = Keyspace {
+        groups: 1,
+        keys_per_group: 1,
+        text_bytes: 8,
+    };
+    let template = uploaded(service, &archive(small, unmatched).await).await;
+    let template = service
+        .verify_restore_archive(template)
+        .await
+        .assured("the template archive verifies");
+    let schema = restored_shape(service, &template).await;
+    drop(template);
+    archive(keyspace, schema).await
 }
 
 /// A node whose restore metadata class holds `restore_metadata`, with everything else as a node has
@@ -307,97 +449,15 @@ impl Node {
         &self.service.inner.runtime
     }
 
-    async fn staged(&self, bytes: Vec<u8>) -> Arc<StagedArtifact> {
-        let length = u64::try_from(bytes.len()).assured("a test archive's length fits 64 bits");
-        let mut writer = self
-            .runtime()
-            .stage_artifact(length)
-            .await
-            .assured("the staging quota holds the test archive");
-        for chunk in bytes.chunks(64 * 1024) {
-            let charge = self
-                .executor
-                .charge_owned(MemoryClass::Bulk, chunk.to_vec())
-                .await
-                .assured("a chunk is admitted");
-            writer
-                .write_chunk(charge)
-                .await
-                .assured("a chunk is staged");
-        }
-        let artifact = writer
-            .finish_artifact()
-            .await
-            .assured("the staged archive is complete");
-        Arc::new(artifact)
-    }
-
     /// The archive of `keyspace` as a restore of this node verified it: the archived deduplicator
     /// has the shape the restored models give it here.
     async fn verified(&self, keyspace: Keyspace) -> VerifiedArchive {
-        let unmatched = SchemaFingerprint::from_digest([3; 32]);
-        let small = Keyspace {
-            groups: 1,
-            keys_per_group: 1,
-            text_bytes: 8,
-        };
-        let template = self.staged(archive(small, unmatched).await).await;
-        let template = self
-            .service
-            .verify_restore_archive(template)
-            .await
-            .assured("the template archive verifies");
-        let schema = self.restored_shape(&template).await;
-        drop(template);
-        let artifact = self.staged(archive(keyspace, schema).await).await;
+        let bytes = installable_archive(&self.service, keyspace).await;
+        let staged = uploaded(&self.service, &bytes).await;
         self.service
-            .verify_restore_archive(artifact)
+            .verify_restore_archive(staged)
             .await
             .assured("the test archive verifies")
-    }
-
-    /// The shape the models of `archive` give its deduplicator on this node.
-    async fn restored_shape(&self, archive: &VerifiedArchive) -> SchemaFingerprint {
-        let plan = self.planned(archive).await;
-        let domain = plan
-            .domains
-            .get(&domain())
-            .assured("the restore recreates the archived domain");
-        let run = self
-            .service
-            .plan_restored_model_run(
-                RestoredDomainInputs {
-                    state: &domain.state,
-                    resources: &BTreeMap::new(),
-                    completed: ResourceUploads::default(),
-                    partitions: domain.partitions.as_ref(),
-                },
-                &create_statements(domain),
-            )
-            .await
-            .assured("the archived models form a valid configuration");
-        let reference = NodeRef::new(ModelKind::Deduplicator, deduplicator());
-        for step in run.steps().iter().rev() {
-            let PlannedTransactionStepKind::Models { plan } = &step.kind else {
-                continue;
-            };
-            let Some(schedule) = &plan.schedule else {
-                continue;
-            };
-            let placed = schedule
-                .node(&reference)
-                .assured("the archived models declare the deduplicator");
-            return placed.node.schema_fingerprint;
-        }
-        panic!("the model run schedules its models");
-    }
-
-    /// The restore of `archive` planned against this node's empty cluster.
-    async fn planned(&self, archive: &VerifiedArchive) -> RestorePlan {
-        self.service
-            .plan_restore(&restore(), archive, &BTreeSet::new())
-            .await
-            .assured("the restore of the archive plans")
     }
 
     /// Plans the whole restore of `archive`, its conversions included.
@@ -415,10 +475,6 @@ impl Node {
         self.executor
             .try_reserve(class, self.executor.memory(class).available_bytes())
             .assured("the free bytes of a class are granted at once")
-    }
-
-    fn policy(&self) -> RestoreAdmissionPolicy {
-        RestoreAdmissionPolicy::new(&self.service.inner.operational.control_plane)
     }
 
     /// What is held of restore metadata now.
@@ -458,7 +514,7 @@ fn archived_keyspace(
 
 /// Eight keys of half a mebibyte each, so a conversion takes a few mebibytes more than its archive's
 /// description holds.
-const LARGE_KEYS: Keyspace = Keyspace {
+pub(super) const LARGE_KEYS: Keyspace = Keyspace {
     groups: 4,
     keys_per_group: 2,
     text_bytes: 512 * 1024,
@@ -473,24 +529,24 @@ async fn a_keyspace_converts_within_the_restore_metadata_its_restore_holds() {
     let held = node.hold_the_rest_of(MemoryClass::RestoreMetadata);
 
     // Beside the description alone the conversion finds no room, and says so at once.
-    let plan = node.planned(&archive).await;
+    let plan = planned(&node.service, &archive).await;
     let (descriptor, groups) = archived_keyspace(&archive);
     let room = archive.conversion_room(node.executor.clone(), plan.domains.values());
-    let failure = timeout(
-        PROGRESS,
-        prepare_deduplicator_checkpoint(
-            node.runtime(),
-            &archive,
-            &room,
-            descriptor,
-            groups,
-            &key_schema(),
-            node.policy(),
-        ),
-    )
-    .await
-    .expect("a conversion never waits for room beside its archive's description")
-    .expect_err("a full class has no room for the keys");
+    let key_schema = key_schema();
+    let conversion = KeyspaceConversion {
+        archive: &archive,
+        room: &room,
+        descriptor,
+        groups,
+        key_schema: &key_schema,
+    };
+    let installation = archive.installation_room(&node.executor);
+    let converted = timeout(PROGRESS, installation.convert(&conversion))
+        .await
+        .expect("a conversion never waits for room beside its archive's description");
+    let Err(failure) = converted else {
+        panic!("a full class has no room for the keys");
+    };
     let missing = BranchStateRestoreError::missing_room(&failure)
         .expect("the conversion asks its restore for room");
     drop((room, plan, held));
@@ -502,30 +558,28 @@ async fn a_keyspace_converts_within_the_restore_metadata_its_restore_holds() {
         .await
         .assured("an untouched class grants the description and the room");
     let held = node.hold_the_rest_of(MemoryClass::RestoreMetadata);
-    let plan = node.planned(&reopened.archive).await;
+    let plan = planned(&node.service, &reopened.archive).await;
     let (descriptor, groups) = archived_keyspace(&reopened.archive);
     let room = reopened
         .archive
         .conversion_room(reopened.conversions, plan.domains.values());
-    let checkpoint = timeout(
-        PROGRESS,
-        prepare_deduplicator_checkpoint(
-            node.runtime(),
-            &reopened.archive,
-            &room,
-            descriptor,
-            groups,
-            &key_schema(),
-            node.policy(),
-        ),
-    )
-    .await
-    .expect("the conversion draws its keys from what the restore holds")
-    .assured("the archived keyspace converts");
+    let conversion = KeyspaceConversion {
+        archive: &reopened.archive,
+        room: &room,
+        descriptor,
+        groups,
+        key_schema: &key_schema,
+    };
+    let installation = reopened.archive.installation_room(&node.executor);
+    let checkpoint = timeout(PROGRESS, installation.convert(&conversion))
+        .await
+        .expect("the conversion draws its keys from what the restore holds")
+        .assured("the archived keyspace converts")
+        .assured("the archived keyspace has keys");
 
     assert!(checkpoint.length() > 0);
-    drop((held, checkpoint, room));
-    drop((plan, reopened.archive));
+    drop(checkpoint);
+    drop((held, room, plan, reopened.archive));
     assert_eq!(
         node.held_restore_metadata(),
         0,
@@ -660,7 +714,7 @@ async fn a_keyspace_its_class_could_never_hold_beside_the_description_is_refused
 async fn a_group_with_more_keys_than_its_descriptor_lists_is_refused_before_they_are_admitted() {
     let node = Node::new(ByteUnit::Mebibyte(64)).await;
     let archive = node.verified(LARGE_KEYS).await;
-    let plan = node.planned(&archive).await;
+    let plan = planned(&node.service, &archive).await;
     let (archived, groups) = archived_keyspace(&archive);
     let one_listed = DeduplicatorStateDescriptor {
         keys: 1,
@@ -669,17 +723,16 @@ async fn a_group_with_more_keys_than_its_descriptor_lists_is_refused_before_they
     let room = archive.conversion_room(node.executor.clone(), plan.domains.values());
     let held = node.hold_the_rest_of(MemoryClass::RestoreMetadata);
 
+    let conversion = KeyspaceConversion {
+        archive: &archive,
+        room: &room,
+        descriptor: &one_listed,
+        groups,
+        key_schema: &key_schema(),
+    };
     let failure = timeout(
         PROGRESS,
-        prepare_deduplicator_checkpoint(
-            node.runtime(),
-            &archive,
-            &room,
-            &one_listed,
-            groups,
-            &key_schema(),
-            node.policy(),
-        ),
+        check(node.runtime().snapshot_staging(), &conversion),
     )
     .await
     .expect("the group is refused rather than its keys waited for")
@@ -754,9 +807,9 @@ async fn a_chunk_sent_to_another_node_holds_no_bulk_memory_while_its_request_is_
     let chunk_length = usize::try_from(chunk).assured("a bulk chunk fits the address space");
     let mut written = vec![3_u8; chunk_length];
     written.extend(vec![5_u8; chunk_length]);
-    let artifact = node.staged(written).await;
+    let staged = uploaded(&node.service, &written).await;
 
-    let Ok(payload) = read_sent_chunk(artifact, chunk, chunk).await else {
+    let Ok(payload) = read_sent_chunk(staged.file().clone(), chunk, chunk).await else {
         panic!("the staged chunk reads");
     };
 

@@ -28,6 +28,16 @@ name = "nervix-relay-channel"
 
 [[package]]
 checks = [
+  "room::shuttle_checks::shuttle_a_claim_called_in_beside_borrowers_holds_its_room_without_waiting",
+  "room::shuttle_checks::shuttle_a_copy_kept_while_someone_waits_gives_its_room_to_them",
+  "room::shuttle_checks::shuttle_a_withdrawn_wait_racing_its_grant_leaves_the_room_to_the_next",
+  "room::shuttle_checks::shuttle_copies_given_up_from_two_sides_are_all_dropped",
+  "room::shuttle_checks::shuttle_promises_are_held_once_their_borrower_ends_and_a_new_one_once_they_end",
+]
+name = "nervix-staging-room"
+
+[[package]]
+checks = [
   "cpu_semaphore::shuttle_checks::shuttle_a_job_that_finds_every_permit_held_waits_until_one_frees",
   "cpu_semaphore::shuttle_checks::shuttle_a_running_job_observes_cancellation_and_keeps_its_charge_and_permit_until_exit",
   "cpu_semaphore::shuttle_checks::shuttle_a_waiting_job_takes_the_freed_permit_ahead_of_a_later_job",

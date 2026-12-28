@@ -114,6 +114,7 @@ The registered families cover the decisions listed below.
 | Keys that move during a state change | `nervix-branches` | `moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state` | Bounded sequences of up to three visits of one key, with every `u32` partition number and every pair of `u64` numbers that orders a unit's starts | [State changes](./data-plane-concurrency.md#state-changes) |
 | Order of installed revisions | `nervix-revision-installation` | `revision-installation-admission`, `revision-installation-switch` | Bounded sequences of up to four passes over full-width `u64` revisions, each completing its revision, leaving hostnames of it waiting or failing, and every asked `u64` revision | [Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains) |
 | Parts of a relay batch | `nervix-relay-slicing` | `relay-part-fit`, `relay-part-cut`, `relay-part-admission`, `relay-part-bounds`, `relay-part-records` | Full width: one step from every position in a batch of every `usize` length that has rows left, with every `u64` size and every pair of receive bounds; and for `relay-part-records` every `u64` room, every `NonZeroU64` size of a row's record and every `u64` size beside the records | [Remote Relay Delivery](./interconnect.md#remote-relay-delivery) |
+| Staging room | `nervix-staging-room` | `staging-room-empty-area`, `staging-room-file-fit`, `staging-room-promise`, `staging-room-certain-file`, `staging-room-kept-copies` | Full width: every positive `u64` area with every amount held, promised, kept and leaving that the ledger can reach, and every `u64` size | [Staging room](./data-plane-concurrency.md#staging-room) |
 | Rate-limit read split | `nervix-rate-limit` | `rate-limit-split-read` | Bounded sequences: every verdict sequence of length 0 to 6 over accepted, `PAUSE`, `SKIP` and never-admissible verdicts | [Read budgets, returning excess reads, and rate-limit holds](./connector-contract.md#read-budgets-returning-excess-reads-and-rate-limit-holds) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
@@ -208,7 +209,12 @@ once and in order. A second decision of this family says how many rows a node ca
 receiver has answered them, each with a record in the node's relay memory. One row too many is a
 delivery whose memory the node never has, which loses the rows of a source that cannot send again,
 and too few cut a batch into parts it does not need. Its proof holds the answer to 128-bit sums for
-every size: the records of the rows fit to the last byte, and those of one row more do not.
+every size: the records of the rows fit to the last byte, and those of one row more do not. The
+staging room rule decides whether a file fits on the disk space a node may use for staged files,
+whether a backup or a restore can be promised its room, and which kept copies have to go. One block
+too many writes beyond the space the operator gave, or promises room that never comes; one too few
+leaves a backup waiting beside room that is free. The proofs hold every answer to sums computed as
+`u128`, and show that no promise takes the room that a file already waiting is certain to get.
 
 ### Where Another Method Owns The Claim
 

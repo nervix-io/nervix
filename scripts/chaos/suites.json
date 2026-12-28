@@ -1232,6 +1232,20 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "full-staging-1",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "one node restarts in order while a materialized relay's saves wait for room in its snapshot staging area",
+          "run": ["full-staging", "--nodes", "1"]
+        },
+        {
+          "id": "full-staging-3",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "lookups of another node and an orderly restart while a materialized relay's saves wait for room in its node's snapshot staging area",
+          "run": ["full-staging", "--nodes", "3"]
+        },
+        {
           "id": "moved-branch-holder-crash",
           "shard": 4,
           "budget_minutes": 15,
