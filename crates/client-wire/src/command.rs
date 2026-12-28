@@ -359,6 +359,9 @@ pub struct CommandOutcome {
     pub state_change: Option<Box<StateChangeReport>>,
     /// What `SHOW CLUSTER STATUS` says of the node that answered it.
     pub cluster_status: Option<Box<nervix_models::ClusterStatus>>,
+    /// Typed cluster user directory, current login, single-user description, redacted creation
+    /// declaration or refusal.
+    pub user_inspection: Option<Box<nervix_models::UserInspection>>,
 }
 
 impl CommandOutcome {
@@ -438,6 +441,7 @@ impl CommandOutcome {
                 stop_report: reports.stop_report,
                 state_change: reports.state_change,
                 cluster_status: reads.cluster_status,
+                user_inspection: reads.user_inspection,
             },
         ))
     }
@@ -516,6 +520,7 @@ impl CommandOutcome {
             stop_report: reports.stop_report,
             state_change: reports.state_change,
             cluster_status: reads.cluster_status,
+            user_inspection: reads.user_inspection,
         })
     }
 }

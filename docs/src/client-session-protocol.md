@@ -3227,6 +3227,31 @@ empty successful result still carries its envelope. A selector that fails while 
 node's record excludes that node and includes its diagnostic with the successful outcome.
 Large replies use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 
+## Cluster User Inspection
+
+Single-statement `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER` and `SHOW CREATE USER` commands
+return one typed `CommandOutcome.user_inspection` (`UserInspection` wrapping a required
+`UserInspectionBody` union) independently of the requested `FORMAT TEXT` or `FORMAT JSON` message:
+
+- `UserDirectoryPage`: the applied `revision`, strictly ascending `users` (`UserDirectoryEntry` with
+  canonical `name` and required `UserAccessStatus`, currently `Enabled`), and optional `next_after`
+  matching the last entry of a non-empty page when more entries remain.
+- `CurrentUserInspection`: the authenticated session's own canonical `current_user`, kept distinct
+  from any inspected target name.
+- `UserDescription`: canonical `name`, required `status`, applied `revision`, strictly ordered
+  exact `labels` (`[LabelEntry]`), and captured committed `policy` (`EntityLabelPolicy`).
+- `UserCreateDeclaration`: the same fields as `UserDescription` plus the redacted canonical
+  `declaration` (`CREATE USER <name> WITH PASSWORD <redacted> ...;`). Decoders validate that
+  `labels` satisfy `policy` and that `declaration` matches the exact redacted rendering of `name`
+  and `labels`.
+- `UserInspectionRefused`: returned on a `Failed` outcome with required `reason`
+  (`InvalidLimit`, `UserNotFound`, or `ReplyTooLarge`) and optional `detail`.
+
+No user-inspection table carries password hashes, salts, PBKDF2 iteration counts, or authentication
+history. A `SHOW USERS` page stops before the session collection and byte bounds and returns
+`next_after` when work remains; a single-user `DESCRIBE USER` or `SHOW CREATE USER` is kept whole
+or refused with `ReplyTooLarge`.
+
 ## Cluster Status
 
 A `SHOW CLUSTER STATUS` command returns `CommandOutcome.cluster_status`, which says what the status
