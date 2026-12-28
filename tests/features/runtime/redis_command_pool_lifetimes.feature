@@ -27,7 +27,7 @@ Feature: Redis command pool lifetimes
         FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         addr = '{{redis_counted}}',
-        '<key>' = '1000'
+        <key> = '1000'
       };
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
         TO redis_main CHANNEL 'pool_lifetime_{{test_id}}'

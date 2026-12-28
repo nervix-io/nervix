@@ -26,7 +26,7 @@ Feature: Postgres connection pool keys
         FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         addr = '{{postgres_addr}}&application_name=nervix_lifetime_{{test_id}}',
-        '<key>' = '1000'
+        <key> = '1000'
       };
       CREATE POSTGRES TABLE EMITTER outgoing FROM notifications
         TO db TABLE 'pool_lifetime_{{test_id}}'

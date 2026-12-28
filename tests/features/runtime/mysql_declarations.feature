@@ -112,7 +112,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
     When these Plexus statements fail with "<reason>"
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
-        CONFIG { addr = 'mysql://127.0.0.1:3306/nervix', '<key>' = '<value>' };
+        CONFIG { addr = 'mysql://127.0.0.1:3306/nervix', <key> = '<value>' };
       """
 
     Examples:

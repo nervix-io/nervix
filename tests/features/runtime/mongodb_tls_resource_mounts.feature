@@ -70,11 +70,11 @@ Feature: MongoDB TLS resource mounts
       """
     Then the last command output contains
       """
-      'tls_cert_file'
+      tls_cert_file
       """
     And the last command output contains
       """
-      'tls_key_file'
+      tls_key_file
       """
     And within "10s" repeatedly publishing MQTT message to topic "mongodb_tls_notifications_in_{{test_id}}" yields a relay subscription payload
       """

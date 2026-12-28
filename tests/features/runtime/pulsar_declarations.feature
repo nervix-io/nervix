@@ -208,7 +208,7 @@ Feature: Pulsar topic declarations
     When these Plexus commands fail
       """
       CREATE PULSAR CLIENT refused CONFIG {
-        addr = 'pulsar://127.0.0.1:6650', '<key>' = '<value>',
+        addr = 'pulsar://127.0.0.1:6650', <key> = '<value>',
         max_message_size = 1048576
       };
       """
@@ -235,7 +235,7 @@ Feature: Pulsar topic declarations
     When these Plexus commands fail with "client config key '<present>' requires '<missing>'"
       """
       CREATE PULSAR CLIENT refused CONFIG {
-        addr = 'pulsar+ssl://127.0.0.1:6651', '<present>' = '/mounted/identity.pem',
+        addr = 'pulsar+ssl://127.0.0.1:6651', <present> = '/mounted/identity.pem',
         max_message_size = 1048576
       };
       """

@@ -195,7 +195,7 @@ Feature: MySQL client pool keys
     When these Plexus statements fail with "<key>"
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        addr = 'mysql://127.0.0.1/nervix', '<key>' = '<value>'
+        addr = 'mysql://127.0.0.1/nervix', <key> = '<value>'
       };
       """
 

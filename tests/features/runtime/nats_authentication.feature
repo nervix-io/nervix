@@ -31,7 +31,7 @@ Feature: NATS client authentication and permissions
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY delivered SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT authenticated MOUNT nats_identity VERSION 1 CONFIG {
-        addr = '{{nats_<method>_addr}}', '<key>' = '<value>', max_message_size = 1048576
+        addr = '{{nats_<method>_addr}}', <key> = '<value>', max_message_size = 1048576
       };
       CREATE NATS SUBJECT INGESTOR intake
         FROM authenticated SUBJECT 'auth_in_{{test_id}}' QUEUE GROUP 'input' INSTANCES 1
@@ -58,7 +58,7 @@ Feature: NATS client authentication and permissions
       """
     Then the last command output contains
       """
-      '<key>' = '********'
+      <key> = '********'
       """
 
     Examples:
@@ -307,7 +307,7 @@ Feature: NATS client authentication and permissions
     When these Plexus commands fail
       """
       CREATE NATS CLIENT ambiguous CONFIG {
-        addr = 'nats://127.0.0.1:1', max_message_size = 1048576, '<first>' = 'first', '<second>' = 'second'
+        addr = 'nats://127.0.0.1:1', max_message_size = 1048576, <first> = 'first', <second> = 'second'
       };
       """
     Then the last command error contains
