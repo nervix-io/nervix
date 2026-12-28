@@ -123,7 +123,7 @@ impl Followed {
             .assured("the model's owners decide a handful of times");
         table.branch = match decision {
             BranchDecisionKind::Create | BranchDecisionKind::Keep => OwnedBranch::Living,
-            BranchDecisionKind::Drain => OwnedBranch::Leaving,
+            BranchDecisionKind::Release | BranchDecisionKind::Drain => OwnedBranch::Leaving,
             BranchDecisionKind::Record => table.branch,
             BranchDecisionKind::Remove => OwnedBranch::Absent,
         };
@@ -301,7 +301,7 @@ impl FollowingNode {
     /// former one forgets it. The node gets of each decision what `news` picks.
     async fn move_branch(&self, news: fn() -> News) {
         self.former
-            .decide(&self.runtime, BranchDecisionKind::Drain, news())
+            .decide(&self.runtime, BranchDecisionKind::Release, news())
             .await;
         self.next
             .decide(&self.runtime, BranchDecisionKind::Create, news())

@@ -18,7 +18,7 @@
 use std::pin::{Pin, pin};
 
 use futures_util::{FutureExt as _, future::join};
-use nervix_interconnect::BranchTableEntryWire;
+use nervix_interconnect::{BranchTableEntryWire, BranchTableStanding};
 use nervix_models::{ParametrizerPartitionEpoch, ResolvedParametrizerPartitions, ScheduledDomain};
 use nervix_primitives::{
     sync::{
@@ -30,8 +30,10 @@ use nervix_primitives::{
 
 use super::{
     super::{
+        counted_view::FormerViews,
         follower_tests::{HANG_GUARD, NO_MAINTENANCE_TICK, OwnerAndFollower, by_tenant},
-        tenant_order, test_table_view,
+        tenant_order,
+        test_fixtures::owners_test_table,
         transition_tests::{
             TestNode, changed_epoch, direct, elsewhere, first_epoch, local, scheduled,
             with_partition_on,
@@ -62,7 +64,7 @@ impl TestBranchPartition {
         version: u64,
         branches: impl IntoIterator<Item = (BranchKey, u64)>,
     ) {
-        let table = test_table_view(self.service.scheduled_owner.clone(), version, branches);
+        let table = owners_test_table(self.service.scheduled_owner.clone(), version, branches);
         self.receive_table(&table).await;
     }
 
@@ -77,31 +79,31 @@ impl TestBranchPartition {
         let leaving = BranchTableEntryWire {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
-            draining: true,
+            standing: BranchTableStanding::Released,
             wasm: BranchWasmStates::none(),
         };
-        let table = BranchTableView::replace_from_wire(
-            tenant_order(),
-            self.service.scheduled_owner.clone(),
-            version,
-            vec![leaving],
-        )
-        .assured("the key of a test branch is valid");
+        let table = OwnersTable {
+            owner: self.service.scheduled_owner.clone(),
+            table: BranchTable::from_wire(tenant_order(), version, vec![leaving])
+                .assured("the key of a test branch is valid"),
+        };
         self.receive_table(&table).await;
     }
 
-    async fn receive_table(&self, table: &BranchTableView) {
+    async fn receive_table(&self, table: &OwnersTable) {
         let owner = self.service.scheduled_owner.clone();
         let news = BranchPublicationRequest::ReplaceTable {
             subject: self.service.subject.clone(),
-            version: table.version,
+            version: table.table.version,
         };
         let held = self
             .service
-            .take_news(&owner, &news, |_version| async { Ok(table.clone()) })
+            .take_news(&owner, &news, FormerViews::default, |_version| async {
+                Ok(table.clone())
+            })
             .await
             .assured("a follower takes the table of the partition's scheduled owner");
-        assert_eq!(held.version, Some(table.version));
+        assert_eq!(held.version, Some(table.table.version));
     }
 
     /// Waits until this node asked the owner about its table and has yet to get the answer.

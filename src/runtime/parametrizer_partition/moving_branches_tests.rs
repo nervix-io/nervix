@@ -229,8 +229,8 @@ impl FollowingNode {
     /// The former partition gives the key away, and its owner tells this node.
     async fn hear_that_the_former_partition_forgot_it(&self) {
         let former = self.change.former;
-        self.hear(former, BranchDecisionKind::Drain).await;
-        assert_eq!(self.look(), Some(true), "a draining branch still exists");
+        self.hear(former, BranchDecisionKind::Release).await;
+        assert_eq!(self.look(), Some(true), "a released branch still exists");
         self.hear(former, BranchDecisionKind::Remove).await;
     }
 
@@ -848,23 +848,29 @@ enum Leaving {
 
 impl Leaving {
     /// Has `owner` end its branch of `key`. Returns what the nodes that follow the partition hear.
-    fn leave(self, owner: &mut ParametrizerPartition, key: &BranchKey) -> BranchTablePublication {
-        let told = match self {
-            Self::Forgotten => owner.forget(key),
+    fn leave(
+        self,
+        owner: &mut ParametrizerPartition,
+        key: &BranchKey,
+    ) -> Vec<BranchTablePublication> {
+        let told: Vec<_> = match self {
+            Self::Forgotten => owner.forget(key).into_iter().collect(),
             Self::MakesRoom => {
                 owner.limit = Some(nonzero!(1usize));
-                owner.trim_to_limit(None)
+                owner.trim_to_limit(None).into_iter().collect()
             }
             Self::Idle => {
                 assert!(
                     owner.expire(lifetimes_after(at(1), 2)).is_none(),
                     "a record of the key can still be on its way to the next partition"
                 );
-                owner.expire(lifetimes_after(at(1), 3))
+                let (draining, removed) = owner.expire_publications(lifetimes_after(at(1), 3));
+                draining.into_iter().chain(removed).collect()
             }
         };
         assert!(!owner.registry.contains_key(key), "{self:?}");
-        told.expect("a branch left the partition")
+        assert!(!told.is_empty(), "a branch left the partition");
+        told
     }
 }
 
@@ -907,13 +913,21 @@ async fn a_restarted_owner_says_of_a_branch_it_may_have_given_away_that_it_may_g
             let told = node
                 .owner(PARTITION, |owner| {
                     let told = leaving.leave(owner, &moving.key);
-                    assert!(service.publish_own(owner, &told));
+                    for publication in &told {
+                        assert!(service.publish(publication, &FormerViews::default()));
+                    }
                     told
                 })
                 .await;
-            let followed = following
-                .apply(&told)
-                .expect("the owner's decision leads on from the table before it");
+            let mut followed = BranchTableView::clone(&following);
+            let former = FormerViews::default();
+            let counts = service.counts(&former);
+            for publication in &told {
+                followed = followed
+                    .apply(publication, &counts)
+                    .expect("the owner's decision leads on from the table before it")
+                    .view;
+            }
             let own = service.view.load_full();
             let may_go_on = match leaving {
                 Leaving::Forgotten => true,

@@ -34,7 +34,9 @@ impl ParametrizerPartitionService {
         if !belongs {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
-        if owner.table.is_draining(key) {
+        if !owner.is_living(key) {
+            // A draining branch takes nothing new. Its key's next record waits until the branch is
+            // removed, and one released to another partition until that partition placed it.
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         }
         // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
@@ -177,18 +179,20 @@ impl Runtime {
                         Some(BranchEvictionReason::Lru),
                     ),
                     BranchDecisionKind::Keep
+                    | BranchDecisionKind::Release
                     | BranchDecisionKind::Drain
                     | BranchDecisionKind::Record => {}
                 }
             }
         }
         if placed.publication.is_some() || !service.table_is_current(owner, self) {
+            let former = self.former_views(service);
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "each branch-table revision is sent once to this partition's followers after its \
                  placement decision, and a follower that missed one gets the complete table \
                  before the owner answers another place",
-                service.publish_table(owner, placed.publication.as_ref(), self),
+                service.publish_table(owner, placed.publication.as_ref(), &former, self),
             )
             .await?;
         }
@@ -206,7 +210,6 @@ impl Runtime {
             subject,
             key,
             incarnation,
-            source,
             accepted_at,
         } = request
         else {
@@ -236,25 +239,23 @@ impl Runtime {
         };
         let owner = &mut *installed;
         let _backup_publication = self.backup_publication(&subject.domain);
-        if source != BranchActivitySource::GeneratorOutput {
-            let (reported, publication) = owner.report(&key, incarnation, accepted_at);
-            if !reported {
-                return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-            }
-            if publication.is_some() || !service.table_is_current(owner, self) {
-                nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "an inherited key's new origin is sent once to this partition's followers, \
-                     and a follower that missed a branch-table revision gets the complete table \
-                     before the owner answers another activity report",
-                    service.publish_table(owner, publication.as_ref(), self),
-                )
-                .await?;
-            }
+        let (reported, publication) = owner.report(&key, incarnation, accepted_at);
+        if !reported {
+            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+        }
+        if publication.is_some() || !service.table_is_current(owner, self) {
+            let former = self.former_views(&service);
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "an inherited key's new origin is sent once to this partition's followers, and a \
+                 follower that missed a branch-table revision gets the complete table before the \
+                 owner answers another activity report",
+                service.publish_table(owner, publication.as_ref(), &former, self),
+            )
+            .await?;
         }
         drop(installed);
         if let Some(successor) = successor
-            && source != BranchActivitySource::GeneratorOutput
             && let Some(mut next_owner) = self.installed_partition_owner(&successor).await
         {
             let _ = next_owner.report(&key, incarnation, accepted_at);
@@ -401,11 +402,12 @@ impl Runtime {
             if saved == RegistrySave::Superseded {
                 return Err(RemoteOperationFailure::not_ready(subject_failure(&subject)));
             }
+            let former = self.former_views(&service);
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a changed WASM guest-state record reaches this node's view and the partition's \
                  followers before the change is answered",
-                service.publish_table(owner, Some(&publication), self),
+                service.publish_table(owner, Some(&publication), &former, self),
             )
             .await?;
         }
@@ -439,11 +441,12 @@ impl Runtime {
             return Err(rejected());
         }
         let _backup_publication = self.backup_publication(&subject.domain);
+        let former = self.former_views(&service);
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "a follower asks once for each time its node restored branches, and gets the complete \
              table only if it missed a branch-table revision",
-            service.confirm_table(owner, follower, held, self),
+            service.confirm_table(owner, follower, held, &former, self),
         )
         .await?;
         Ok(BranchOwnershipAnswer::TableConfirmed)
@@ -476,29 +479,17 @@ impl Runtime {
             report @ BranchOwnershipRequest::Report { .. } => {
                 self.answer_activity_report(report).await
             }
-            BranchOwnershipRequest::Progress {
+            BranchOwnershipRequest::ReadWork {
                 subject,
-                key,
-                incarnation: _,
-                part: _,
-                pending_work: _,
-            } => {
-                let service = self
-                    .branch_partition_service(&subject)
-                    .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
-                if !self.serves_branch_partition(&subject)
-                    || nervix_primitives::expect_lint!(
-                        nervix::sync_acquisition,
-                        "one short owner lock checks whether a progress report targets an \
-                         installed partition",
-                        service.owner.lock().await,
-                    )
-                    .is_none()
-                    || BranchKey::from_remote_key(key).ok().flatten().is_none()
-                {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-                }
-                Ok(BranchOwnershipAnswer::Reported)
+                row_holders,
+                standing,
+                branches,
+            } => self.answer_branch_work(peer, &subject, &row_holders, standing, branches),
+            BranchOwnershipRequest::Finished { subject, branches } => {
+                self.hear_finished_branches(&subject, branches)
+            }
+            BranchOwnershipRequest::Ending { subject, branches } => {
+                self.hear_ending_branches(&subject, branches)
             }
             record @ (BranchOwnershipRequest::BeginWasmGeneration { .. }
             | BranchOwnershipRequest::AdmitWasmRecovery { .. }
@@ -545,16 +536,15 @@ impl Runtime {
         {
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         }
+        // The owner's own view holds its complete table. Beside it, the view can count a branch the
+        // table does not name, which is no answer.
+        let branches = view.len();
         let start = usize::try_from(offset)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
-        // The view also holds removed branches whose parts are still stopping on this node. A
-        // page lists only the owner's decisions, which a version fixes; those entries can leave
-        // without a new version, so they are skipped rather than counted.
-        let decided = view.branches.len();
-        if start > decided {
+        if start > branches {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
-        let total = u64::try_from(decided)
+        let total = u64::try_from(branches)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
         // Derive the page budget from the configured command limit. The other half leaves room
         // for the enclosing interconnect response and its accounting. Bound the initial slice by
@@ -565,7 +555,7 @@ impl Runtime {
             / std::mem::size_of::<BranchTableEntryWire>();
         let mut entries = view.wire_entries_within_budget(
             start,
-            (decided - start).min(max_entries.max(1)),
+            (branches - start).min(max_entries.max(1)),
             limit,
         );
         loop {

@@ -103,7 +103,7 @@ pub(super) fn processor_reset_targets(
     let Some(view) = published_view else {
         return Ok(targets);
     };
-    for (branch, _) in view.branches.iter() {
+    for (branch, _) in view.decided() {
         if !scope.contains(Some(&branch.fingerprint())) {
             continue;
         }
@@ -132,7 +132,7 @@ fn begins_from_view(
         Some(transition) => transition.may_lie_elsewhere(key),
         None => false,
     };
-    !entry.draining && !elsewhere
+    entry.is_living() && !elsewhere
 }
 
 /// Starts each of `branches`, which a reset stopped, with the lifetime it handed over, in place of

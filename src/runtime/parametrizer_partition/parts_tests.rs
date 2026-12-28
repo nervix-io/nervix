@@ -69,7 +69,7 @@ impl Followed {
 }
 
 fn part() -> NodePart {
-    NodePart::Generator(GeneratorBranchTaskState::new(1))
+    NodePart::Generator(GeneratorBranchTaskState::new(None, 1))
 }
 
 fn tenant(name: &str) -> BranchKey {
@@ -253,25 +253,27 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
         replaced.subject.clone(),
         None,
         named("node-2"),
-        RelayPartitioning::Whole,
         tenant_order(),
         2,
-        replaced.freeze.clone(),
-        Some(&*replaced),
-        replaced.parametrizer_changes.clone(),
+        unit.runtime.test_partition_clock(&unit.domain),
+        ServiceOrigin {
+            replaced: Some(&*replaced),
+            freeze: replaced.freeze.clone(),
+            parametrizer_changes: replaced.parametrizer_changes.clone(),
+            ..ServiceOrigin::default()
+        },
     );
     unit.follower
         .view()
         .assured("the first service is followed");
-    unit.runtime
-        .install_partition_service(&next, Some(&*replaced));
+    unit.runtime.install_partition_service(&next);
 
     nervix_primitives::time::timeout(std::time::Duration::from_secs(30), unit.follower.changed())
         .await
         .assured("the replaced service wakes its follower at once");
     assert!(unit.parts(&acme).is_some_and(|parts| parts.same(&held)));
 
-    let table = test_table_view(named("node-2"), 1, [(acme.clone(), 3)]);
+    let table = test_fixtures::owners_test_table(named("node-2"), 1, [(acme.clone(), 3)]);
     let held_table = next
         .take_news(
             &named("node-2"),
@@ -279,6 +281,7 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
                 subject: next.subject.clone(),
                 version: 1,
             },
+            FormerViews::default,
             |_| std::future::ready(Ok(table.clone())),
         )
         .await

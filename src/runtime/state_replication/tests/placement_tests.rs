@@ -288,7 +288,10 @@ fn handoff_and_recovery_place_a_reset_wasm_branch_in_the_newer_known_generation(
             wasm: partition_gen2,
         }],
     };
-    assert!(partition.service.publish(&publication));
+    assert!(partition.service.publish(
+        &publication,
+        &crate::runtime::parametrizer_partition::FormerViews::default()
+    ));
 
     let stale_lifecycle_entry = BranchSnapshotEntry {
         key: Some(acme.clone()),

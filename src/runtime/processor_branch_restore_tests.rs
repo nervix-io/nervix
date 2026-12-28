@@ -2548,6 +2548,12 @@ mod unit_reads;
 )]
 #[path = "processor_unit_steps_loop_tests.rs"]
 mod unit_steps;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_window_branch_end_tests.rs"]
+mod window_branch_end;
 
 #[cfg_attr(
     nervix_lint,

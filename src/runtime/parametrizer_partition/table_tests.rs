@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
+use nervix_branches::NodeWork;
 use nervix_models::{
     ExternalPartition, InheritedPartitionOrigin, ParametrizerPartitionEpoch, ParseAsType,
     RemoteBranchKey, RemoteRuntimeField, RemoteRuntimeValue, SchemaField,
@@ -25,8 +26,9 @@ use nervix_models::{
 use nonzero_ext::nonzero;
 
 use super::{
-    linked_branches::LinkedBranches,
-    tests::{at, subject},
+    expiry::AskedBranch,
+    linked_branches::{LinkedBranches, LinkedViewBranches},
+    tests::{at, clock_at, subject},
     transition_tests::{begin_transition, changed_epoch, first_epoch, inherited},
     *,
 };
@@ -135,21 +137,73 @@ struct Shown {
     /// Which partition of the topic its last record came from, and when.
     origin: Option<InheritedPartitionOrigin>,
     incarnation: u64,
-    draining: bool,
+    standing: BranchTableStanding,
 }
 
-/// The branches of `table` in the order it holds them.
-fn shown(table: &LinkedBranches) -> Vec<Shown> {
+/// The branches of an owner's `table` in the order it holds them.
+fn shown_table(table: &LinkedBranches<BranchTableEntry>) -> Vec<Shown> {
     let mut branches = Vec::new();
     for (key, entry) in table.checked() {
         branches.push(Shown {
             customer: Customer::of(key),
             origin: key.inherited_origin(),
             incarnation: entry.incarnation,
-            draining: entry.draining,
+            standing: entry.standing,
         });
     }
     branches
+}
+
+/// The decided branches of a view's `table` in the order it holds them.
+fn shown_view(table: &LinkedViewBranches) -> Vec<Shown> {
+    let mut branches = Vec::new();
+    for (key, entry) in table.checked() {
+        let entry = entry
+            .decision()
+            .assured("every key in the view's order is decided");
+        branches.push(Shown {
+            customer: Customer::of(key),
+            origin: key.inherited_origin(),
+            incarnation: entry.incarnation,
+            standing: entry.standing,
+        });
+    }
+    branches
+}
+
+fn view_of(table: &BranchTable, owner: ClusterNodeName) -> BranchTableView {
+    let former = FormerViews::default();
+    let clock = clock_at(at(0));
+    let counts = ViewCounts {
+        view: ViewGeneration(1),
+        clock: &clock,
+        former: &former,
+        unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
+    };
+    BranchTableView::empty(table.branches.order().clone())
+        .following(
+            &OwnersTable {
+                owner,
+                table: table.clone(),
+            },
+            &counts,
+        )
+        .view
+}
+
+fn apply_change(
+    view: &BranchTableView,
+    change: &BranchTablePublication,
+) -> Option<BranchTableView> {
+    let former = FormerViews::default();
+    let clock = clock_at(at(0));
+    let counts = ViewCounts {
+        view: ViewGeneration(1),
+        clock: &clock,
+        former: &former,
+        unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
+    };
+    Some(view.apply(change, &counts)?.view)
 }
 
 /// `change` as the node it is sent to gets it.
@@ -223,6 +277,8 @@ struct Partition {
     follower: BranchTableView,
     /// The customers whose branches another partition took over, and this one has yet to forget.
     given: BTreeSet<Customer>,
+    /// The customers whose branches are draining for expiry in this partition.
+    draining: BTreeSet<Customer>,
     /// The customers whose branches this partition took over, and [`FORMER`] has yet to forget.
     taken: BTreeSet<Customer>,
     now: i64,
@@ -244,13 +300,14 @@ impl Partition {
             order(),
             nervix_models::CheckpointLineage::new(1).into(),
         );
-        let follower = BranchTableView::of_table(&owner.table, owning());
+        let follower = view_of(&owner.table, owning());
         let mut partition = Self {
             _node: node,
             owner,
             epoch: changed_epoch(inherited(2), inherited(4)),
             follower,
             given: BTreeSet::new(),
+            draining: BTreeSet::new(),
             taken: BTreeSet::new(),
             now: 0,
         };
@@ -284,6 +341,7 @@ impl Partition {
                 let customer = Customer::numbered(customer);
                 let (_, change) = self.owner.release(&self.key(customer), NEXT);
                 if change.is_some() {
+                    self.draining.remove(&customer);
                     self.given.insert(customer);
                 }
                 change
@@ -324,7 +382,42 @@ impl Partition {
             }
             Step::Expire => {
                 self.now += i64::from(TTL);
-                self.owner.expire(at(self.now))
+                let draining = self.owner.draining_branches();
+                if !draining.is_empty() {
+                    let done = NodeWork {
+                        draining: true,
+                        ..NodeWork::UNKNOWN
+                    };
+                    let settled = self
+                        .owner
+                        .settle_draining_branches(draining.into_iter().map(|branch| {
+                            (
+                                AskedBranch {
+                                    branch: branch.clone(),
+                                    answers: vec![done],
+                                },
+                                AskedBranch {
+                                    branch,
+                                    answers: vec![done],
+                                },
+                            )
+                        }));
+                    self.publish(settled.removal);
+                }
+                let quiet = self
+                    .owner
+                    .quiet_branches(at(self.now))
+                    .into_iter()
+                    .map(|branch| AskedBranch {
+                        branch,
+                        answers: vec![NodeWork::UNKNOWN],
+                    })
+                    .collect();
+                let (drained, change) = self.owner.drain_idle_branches(at(self.now), quiet);
+                for asked in drained {
+                    self.draining.insert(Customer::of(&asked.branch.key));
+                }
+                change
             }
         };
         self.publish(change);
@@ -341,8 +434,8 @@ impl Partition {
         partition: u32,
         asks: bool,
     ) -> Option<BranchTablePublication> {
-        if self.given.contains(&customer) {
-            // The entry point holds the record until the branch is forgotten here.
+        if self.given.contains(&customer) || self.draining.contains(&customer) {
+            // The entry point holds the record until a released or draining branch leaves here.
             return None;
         }
         // The topic's partitions 1, 5 and 9 lie in this partition once the topic has four.
@@ -362,9 +455,15 @@ impl Partition {
     /// Sends the owner's `change` to the node that follows it, and compares what everybody holds.
     fn publish(&mut self, change: Option<BranchTablePublication>) {
         if let Some(change) = change {
-            self.follower = self
-                .follower
-                .apply(&sent_change(&change))
+            for item in &change.changes {
+                if item.kind == BranchDecisionKind::Remove
+                    && let Ok(Some(key)) = BranchKey::from_remote_key(item.key.clone())
+                {
+                    let customer = Customer::of(&key);
+                    self.draining.remove(&customer);
+                }
+            }
+            self.follower = apply_change(&self.follower, &sent_change(&change))
                 .assured("the follower took every change before this one");
         }
         self.assert_only_claims_keep_branches_beyond_the_share();
@@ -394,13 +493,20 @@ impl Partition {
         let mut registered = BTreeMap::new();
         for branch in self.owner.registry.snapshot_entries() {
             let customer = Customer::of(&branch.key);
+            let standing = if self.given.contains(&customer) {
+                BranchTableStanding::Released
+            } else if self.draining.contains(&customer) {
+                BranchTableStanding::Draining
+            } else {
+                BranchTableStanding::Living
+            };
             registered.insert(
                 customer,
                 Shown {
                     customer,
                     origin: branch.key.inherited_origin(),
                     incarnation: branch.incarnation,
-                    draining: self.given.contains(&customer),
+                    standing,
                 },
             );
         }
@@ -409,20 +515,24 @@ impl Partition {
             let entry = table.entry(&key).map(|entry| entry.incarnation);
             let held = registered.get(&customer).map(|held| held.incarnation);
             assert_eq!(entry, held, "the incarnation of {customer:?}");
-            assert_eq!(table.is_draining(&key), self.given.contains(&customer));
+            assert_eq!(table.is_released(&key), self.given.contains(&customer));
             let owed = table.owed_forget(&key).is_some();
             assert_eq!(owed, self.taken.contains(&customer));
         }
 
         let registered = registered.into_values().collect::<Vec<_>>();
-        assert_eq!(shown(&table.branches), registered, "the owner's table");
+        assert_eq!(
+            shown_table(&table.branches),
+            registered,
+            "the owner's table"
+        );
         assert_eq!(self.follower.version, table.version);
         assert_eq!(
-            shown(&self.follower.branches),
+            shown_view(&self.follower.branches),
             registered,
             "the table of the node that took every change"
         );
-        let own = BranchTableView::of_table(table, owning());
+        let own = view_of(table, owning());
         let mut entries = Vec::new();
         while entries.len() < own.branches.len() {
             let page = own.wire_entries(entries.len(), 3);
@@ -430,12 +540,13 @@ impl Partition {
             entries.extend(sent_entries(page));
         }
         assert!(own.wire_entries(entries.len(), 3).is_empty());
-        let read = BranchTableView::replace_from_wire(order(), owning(), table.version, entries)
+        let read_table = BranchTable::from_wire(order(), table.version, entries)
             .assured("the owner's table holds keys of its own schema");
+        let read = view_of(&read_table, owning());
         assert_eq!(read.version, table.version);
         assert_eq!(read.owner, Some(owning()));
         assert_eq!(
-            shown(&read.branches),
+            shown_view(&read.branches),
             registered,
             "the table of a node that reads all of it"
         );
@@ -460,7 +571,16 @@ fn bolero_every_table_holds_the_registrys_branches_in_the_order_of_their_keys() 
 }
 
 /// The canonical texts of the keys of `table`, in the order it holds them.
-fn listed(table: &LinkedBranches) -> Vec<String> {
+fn listed<E: Clone>(table: &LinkedBranches<E>) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (key, _) in table.checked() {
+        keys.push(key.as_str().to_owned());
+    }
+    keys
+}
+
+/// The canonical texts of the decided keys of a view's `table`, in the order it holds them.
+fn listed_view(table: &LinkedViewBranches) -> Vec<String> {
     let mut keys = Vec::new();
     for (key, _) in table.checked() {
         keys.push(key.as_str().to_owned());
@@ -481,7 +601,7 @@ fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
         tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
-    let mut follower = BranchTableView::of_table(&owner.table, owning());
+    let mut follower = view_of(&owner.table, owning());
     let assert_ordered = |owner: &ParametrizerPartition, follower: &BranchTableView| {
         let mut registered = Vec::new();
         for branch in owner.registry.snapshot_entries() {
@@ -490,7 +610,7 @@ fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
         }
         registered.sort_unstable();
         assert_eq!(listed(&owner.table.branches), registered);
-        assert_eq!(listed(&follower.branches), registered);
+        assert_eq!(listed_view(&follower.branches), registered);
         registered.len()
     };
     let mut now = 0;
@@ -507,19 +627,47 @@ fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
                 .assured("a tenant is a key of the declared schema");
             now += 1;
             if let Some(change) = owner.place(key, at(now)).publication {
-                follower = follower
-                    .apply(&change)
+                follower = apply_change(&follower, &change)
                     .assured("the follower took every change before this one");
             }
         }
         assert_eq!(assert_ordered(&owner, &follower), BRANCHES);
     }
-    let change = owner
-        .expire(at(now + 200))
-        .assured("the branches of the first records are past their time");
-    let follower = follower
-        .apply(&change)
+    let quiet = owner
+        .quiet_branches(at(now + 200))
+        .into_iter()
+        .map(|branch| AskedBranch {
+            branch,
+            answers: vec![NodeWork::UNKNOWN],
+        })
+        .collect();
+    let (draining, drained_change) = owner.drain_idle_branches(at(now + 200), quiet);
+    let drained_change =
+        drained_change.assured("the branches of the first records are past their time");
+    follower = apply_change(&follower, &drained_change)
         .assured("the follower took every change before this one");
+    let done = NodeWork {
+        draining: true,
+        ..NodeWork::UNKNOWN
+    };
+    let settled = owner.settle_draining_branches(draining.into_iter().map(|asked| {
+        let branch = asked.branch;
+        (
+            AskedBranch {
+                branch: branch.clone(),
+                answers: vec![done],
+            },
+            AskedBranch {
+                branch,
+                answers: vec![done],
+            },
+        )
+    }));
+    let removal = settled
+        .removal
+        .assured("the draining branches finish and leave");
+    let follower =
+        apply_change(&follower, &removal).assured("the follower took every change before this one");
     let left = assert_ordered(&owner, &follower);
     assert!((1..BRANCHES).contains(&left), "{left} branches are left");
 }
@@ -574,17 +722,17 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
     let entry = |key: RemoteBranchKey| BranchTableEntryWire {
         key,
         incarnation: 7,
-        draining: false,
+        standing: BranchTableStanding::Living,
         wasm: BranchWasmStates::none(),
     };
     let sent = |key: &BranchKey| entry(BranchKey::to_remote_key(&Some(key.clone())));
-    let of_entries =
-        |entries| BranchTableView::replace_from_wire(order(), owning(), 1, sent_entries(entries));
+    let of_entries = |entries| BranchTable::from_wire(order(), 1, sent_entries(entries));
+    let table = of_entries(vec![sent(&first)]).assured("the key is a customer's");
     bolero::check!()
         .with_iterations(512)
         .with_max_len(512)
         .for_each(|bytes: &[u8]| {
-            let view = of_entries(vec![sent(&first)]).assured("the key is a customer's");
+            let view = view_of(&table, owning());
             let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
             let key = peer_key(&mut arbitrary);
             let read = BranchKey::from_remote_key(key.clone()).ok().flatten();
@@ -596,6 +744,7 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
                 BranchDecisionKind::Create,
                 BranchDecisionKind::Keep,
                 BranchDecisionKind::Drain,
+                BranchDecisionKind::Release,
                 BranchDecisionKind::Record,
                 BranchDecisionKind::Remove,
             ] {
@@ -614,13 +763,14 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
                         change(key.clone(), kind),
                     ],
                 };
-                let taken = view.apply(&sent_change(&publication));
+                let taken = apply_change(&view, &sent_change(&publication));
                 // A decision about a branch that goes on needs that branch.
                 let holds = |key: &BranchKey| *key == first || *key == last;
                 let applies = match kind {
                     BranchDecisionKind::Create | BranchDecisionKind::Remove => declared.is_some(),
                     BranchDecisionKind::Keep
                     | BranchDecisionKind::Drain
+                    | BranchDecisionKind::Release
                     | BranchDecisionKind::Record => declared.as_ref().is_some_and(holds),
                 };
                 assert_eq!(taken.is_some(), applies, "{kind:?} of {key:?}");
@@ -646,12 +796,11 @@ fn wire_entries_within_budget_pages_large_keys_without_overbuilding() {
         entries.push(BranchTableEntryWire {
             key: BranchKey::to_remote_key(&Some(key)),
             incarnation: index + 1,
-            draining: false,
+            standing: BranchTableStanding::Living,
             wasm: nervix_models::BranchWasmStates::none(),
         });
     }
-    let view = BranchTableView::replace_from_wire(order(), owning(), 1, entries.clone())
-        .assured("large test keys conform to the schema");
+    let view = BranchTableView::of_ordered_test_table(order(), owning(), entries.clone());
 
     let mut gathered = Vec::new();
     let mut pages = 0_usize;

@@ -102,12 +102,12 @@ fn shuttle_a_routed_batch_is_counted_before_its_admission_is_reported() {
                 let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
-                batch.acks = vec![root];
+                batch.acks = vec![root].into();
                 let (admitted_tx, admitted_rx) = oneshot::channel();
                 let (release_tx, release_rx) = oneshot::channel();
                 let receiving = services.clone();
                 let routing = nervix_primitives::task::spawn(async move {
-                    let dispatch = receiving.inject_remote_message(Unit::SINGLE, &batch);
+                    let dispatch = receiving.inject_remote_message(Unit::SINGLE, &mut batch);
                     admitted_tx.send(()).expect("the drain observes admission");
                     release_rx
                         .await
@@ -115,7 +115,6 @@ fn shuttle_a_routed_batch_is_counted_before_its_admission_is_reported() {
                     dispatch
                         .await
                         .expect("the attached consumer accepts the batch");
-                    batch.ack_success();
                 });
 
                 admitted_rx.await.expect("the receiver reports admission");
@@ -139,8 +138,8 @@ fn shuttle_a_routed_batch_is_counted_before_its_admission_is_reported() {
                 assert_eq!(completion.await, AckOutcome::Ack);
                 services.remove_local_runtime_consumer(AckMode::Attached);
 
-                let batch = quiesce_test_batch();
-                let cancelled = services.inject_remote_message(Unit::SINGLE, &batch);
+                let mut batch = quiesce_test_batch();
+                let cancelled = services.inject_remote_message(Unit::SINGLE, &mut batch);
                 assert_eq!(services.fanout.transit().held(), 1);
                 drop(cancelled);
                 assert_eq!(services.fanout.transit().held(), 0);
@@ -262,7 +261,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                     first
                 );
                 let (root, first_completion) = AckSet::root();
-                before.acks = vec![root];
+                before.acks = vec![root].into();
                 let first_services = services.clone();
                 let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
                 let owner = nervix_primitives::task::spawn(async move {
@@ -321,7 +320,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                     second
                 );
                 let (root, completion) = AckSet::root();
-                after.acks = vec![root];
+                after.acks = vec![root].into();
                 services
                     .fanout_owner_batch(
                         &domain("default"),
@@ -440,7 +439,7 @@ fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves
                     let mut batch = quiesce_test_batch();
                     batch.key = key.clone();
                     let (root, completion) = AckSet::root();
-                    batch.acks = vec![root];
+                    batch.acks = vec![root].into();
                     completions.push((*unit, completion));
                     batches.push((*unit, batch));
                 }
@@ -576,7 +575,7 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                 let gate = services.fanout.dispatch_gate();
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
-                batch.acks = vec![root];
+                batch.acks = vec![root].into();
                 let owner_services = services.clone();
                 let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
                 let owner = nervix_primitives::task::spawn(async move {
@@ -639,7 +638,7 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
 
                 let (retry_root, retry_completion) = AckSet::root();
                 let mut retry = quiesce_test_batch();
-                retry.acks = vec![retry_root];
+                retry.acks = vec![retry_root].into();
                 services
                     .fanout_owner_batch(
                         &domain("default"),
@@ -676,23 +675,21 @@ fn shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_d
                 let mut sibling = services.add_local_runtime_consumer(AckMode::Attached);
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
-                batch.acks = vec![root];
+                batch.acks = vec![root].into();
                 let routing_services = services.clone();
                 let routing = nervix_primitives::task::spawn(async move {
-                    let routed = routing_services
-                        .inject_remote_message(Unit::SINGLE, &batch)
-                        .await;
-                    // The dispatcher resolves the share it routed the batch with once the batch
-                    // reached this node's consumers, as remote dispatch does.
-                    if routed.is_ok() {
-                        batch.ack_success();
-                    }
+                    routing_services
+                        .inject_remote_message(Unit::SINGLE, &mut batch)
+                        .await
+                        .is_ok()
                 });
                 let joining_services = services.clone();
                 let joining = nervix_primitives::task::spawn(async move {
                     joining_services.add_local_runtime_consumer(AckMode::Attached)
                 });
-                routing
+                // The joining consumer is counted before it can take a batch, and a batch routed in
+                // between is refused.
+                let taken = routing
                     .await
                     .assured("the routing side only routes one batch");
                 let mut joined = joining
@@ -712,12 +709,12 @@ fn shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_d
                     RelayTryRecv::Empty | RelayTryRecv::Closed => false,
                 };
                 let outcome = completion.wait().await;
-                if joined_received {
+                if joined_received || !taken {
                     assert_ne!(
                         outcome,
                         AckOutcome::Ack,
-                        "the source was acknowledged although a consumer that received the batch \
-                         failed it"
+                        "the source was acknowledged although the batch was refused, or a \
+                         consumer that received it failed it"
                     );
                 }
             });
@@ -754,11 +751,11 @@ fn shuttle_routed_batches_racing_the_replacement_of_their_reader_reach_one_of_th
                     let (root, completion) = AckSet::root();
                     completions.push(completion);
                     let mut batch = quiesce_test_batch();
-                    batch.acks = vec![root];
+                    batch.acks = vec![root].into();
                     let receiving = services.clone();
                     deliveries.push(nervix_primitives::task::spawn(async move {
                         let handed_on = receiving
-                            .inject_remote_message(Unit::SINGLE, &batch)
+                            .inject_remote_message(Unit::SINGLE, &mut batch)
                             .await
                             .is_ok();
                         // The receiver's own share, which it resolves once the consumers here have
@@ -938,7 +935,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                         let mut batch = quiesce_test_batch();
                         batch.key = string_branch_key("tenant", "acme");
                         let (root, completion) = AckSet::root();
-                        batch.acks = vec![root];
+                        batch.acks = vec![root].into();
                         let unit = partitioning
                             .unit_of(&batch.key)
                             .assured("the concrete key names its relay unit");
@@ -1050,7 +1047,7 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                     let (root, completion) = AckSet::root();
                     completions.push(completion);
                     let mut batch = quiesce_test_batch();
-                    batch.acks = vec![root];
+                    batch.acks = vec![root].into();
                     let producing = services.clone();
                     producers.push(nervix_primitives::task::spawn(async move {
                         let admitted = producing.enqueue_owner_batch(&batch, Unit::SINGLE).await;
@@ -1165,7 +1162,7 @@ fn shuttle_an_owner_a_swap_ends_under_its_hold_hands_on_every_batch_it_accepted(
                     let (root, completion) = AckSet::root();
                     completions.push(completion);
                     let mut batch = quiesce_test_batch();
-                    batch.acks = vec![root];
+                    batch.acks = vec![root].into();
                     services
                         .enqueue_owner_batch(&batch, Unit::SINGLE)
                         .await
@@ -1306,7 +1303,7 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
 
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
-                batch.acks = vec![root];
+                batch.acks = vec![root].into();
                 let receiving = services.clone();
                 let (reported, report) = oneshot::channel();
                 let delivery = nervix_primitives::task::spawn(async move {
@@ -1361,7 +1358,7 @@ fn shuttle_unplaced_and_replaced_consumer_races_owner_fanout() {
                 let mut old_consumer = services.add_local_runtime_consumer(AckMode::Attached);
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
-                batch.acks = vec![root];
+                batch.acks = vec![root].into();
                 let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
 
                 let handing_on = services.clone();

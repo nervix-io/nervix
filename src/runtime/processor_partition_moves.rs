@@ -51,12 +51,12 @@ use nervix_recovery::NoReceiver as _;
 use tracing::{debug, error, warn};
 
 use super::{
-    BranchKey, BranchLifecycle as _, BranchScope, BranchTemplate, ClaimedCopy, DomainClock,
-    ListedBranch, OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
+    BranchKey, BranchScope, BranchTemplate, ClaimedCopy, DomainClock, ListedBranch,
+    OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
     ProcessorNodeCommand, ProcessorParts, ProcessorRuntimeContext, RetainedStateOpening, Runtime,
     RuntimeState, RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
     branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
-    branch_lru_state::BranchLruSnapshotError,
+    branch_lru_state::{BranchLifecycle as _, BranchLruSnapshotError},
     branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
     claimed_key_forgets::ClaimedKeyForgets,

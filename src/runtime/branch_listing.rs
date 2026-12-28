@@ -523,7 +523,8 @@ impl<'a> UnitBranchLists<'a> {
         }
         // While an activation starts this unit, the node still routes by the previous revision. A
         // key of the unit's own partition is compared with the table of the epoch the unit runs in
-        // all the same.
+        // all the same. A draining branch is still its partition's: it keeps its part here until
+        // everything it has in motion is finished and the partition removes it.
         let listed = match self.transition {
             Some(transition) if own_key => {
                 self.runtime
@@ -531,7 +532,7 @@ impl<'a> UnitBranchLists<'a> {
             }
             Some(_) | None => {
                 self.runtime
-                    .entrypoint_branch_incarnation(self.domain, self.parametrizer, branch)
+                    .kept_branch_incarnation(self.domain, self.parametrizer, branch)
             }
         };
         let Ok(listed) = listed else {
@@ -540,6 +541,9 @@ impl<'a> UnitBranchLists<'a> {
         if listed == Some(incarnation) {
             return ListedLifetime::Named;
         }
+        // The owner can move the lifetime to another partition before that partition's processor
+        // claims the state. The lifetime goes on while any published owner view still holds it,
+        // that of the partition which gave it away included. An eviction has no such owner.
         let Some(transition) = self.transition else {
             return ListedLifetime::Unnamed;
         };

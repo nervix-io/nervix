@@ -103,9 +103,7 @@ impl RunningNode {
             .inner
             .parametrizer_partitions
             .get(&DomainNodeUnitRef::new(parametrizer, RETURNED))
-            .assured("the fixture's schedule installs every partition of its parametrizer")
-            .value()
-            .clone();
+            .assured("the fixture's schedule installs every partition of its parametrizer");
         TestBranchPartition { service }
     }
 
@@ -221,7 +219,6 @@ fn a_change_of_the_count_waits_for_no_owner_it_replaces() {
             .await
             .expect("nothing keeps the window from starting here");
         owner.until_asked_about_its_table().await;
-        owner.take_activity();
         let taken_in = node_1.send(known.clone()).await;
         let outcome = timeout(PATIENCE, taken_in.wait())
             .await

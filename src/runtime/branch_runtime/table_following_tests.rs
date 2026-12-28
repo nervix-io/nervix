@@ -655,15 +655,23 @@ async fn parametrizer_branch_changes_delivers_incremental_removals_and_rescan_on
     let feed = ParametrizerBranchChanges::new();
     let mut receiver = feed.subscribe();
 
-    // Non-removal changes do not wake subscribers.
-    assert!(!feed.announce_publication_removals(&[BranchDecisionChange {
-        key: BranchKey::to_remote_key(&Some(acme())),
-        incarnation: 1,
-        kind: BranchDecisionKind::Create,
-        wasm: nervix_models::BranchWasmStates::none(),
-    }]));
+    // Non-removal changes (including TTL drains) do not wake subscribers.
+    assert!(!feed.announce_publication_removals(&[
+        BranchDecisionChange {
+            key: BranchKey::to_remote_key(&Some(acme())),
+            incarnation: 1,
+            kind: BranchDecisionKind::Create,
+            wasm: nervix_models::BranchWasmStates::none(),
+        },
+        BranchDecisionChange {
+            key: BranchKey::to_remote_key(&Some(beta())),
+            incarnation: 2,
+            kind: BranchDecisionKind::Drain,
+            wasm: nervix_models::BranchWasmStates::none(),
+        },
+    ]));
 
-    // Individual removals arrive incrementally in order.
+    // Individual removals and releases arrive incrementally in order.
     assert!(feed.announce_publication_removals(&[
         BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(acme())),
@@ -674,7 +682,7 @@ async fn parametrizer_branch_changes_delivers_incremental_removals_and_rescan_on
         BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(beta())),
             incarnation: 2,
-            kind: BranchDecisionKind::Drain,
+            kind: BranchDecisionKind::Release,
             wasm: nervix_models::BranchWasmStates::none(),
         },
     ]));

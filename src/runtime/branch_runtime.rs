@@ -130,6 +130,9 @@ pub(super) enum BranchEntrypointError {
 )]
 pub(super) struct BranchRuntime {
     pub(super) key: Option<BranchKey>,
+    /// What the branch has in motion on this node, resolved when the branch was built. `None` for
+    /// execution no parametrizer partition decides about.
+    pub(super) work: Option<BranchWork>,
     pub(super) runtime: Runtime,
     /// The executor the branch's work runs through: the node's, within its unit's quiesce scope,
     /// so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
@@ -309,7 +312,7 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
 struct BranchDispatchCompletion {
     key: Option<BranchKey>,
     admission: BranchAdmission,
-    acks: Vec<AckSet>,
+    acks: RowAcks,
     /// What the dispatch task returned, or its cancellation. Its panic ends the process.
     result: Result<Option<Timestamp>, nervix_primitives::task::Cancelled>,
 }
@@ -634,9 +637,20 @@ impl BranchRuntime {
         for relay in self.relays.values_mut() {
             relay.retire();
         }
+        // A branch that only moved to another partition took the rows of its windows along.
+        let removed = self.work.as_ref().is_some_and(BranchWork::is_removed);
         let executor = self.runtime.executor();
         for (name, processor) in &mut self.processors {
             processor.drop_collected_inputs("processor branch was evicted");
+            let resting = processor.resting_window_rows();
+            if removed && resting > 0 {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a branch counts the rows of its windows once, when it is removed",
+                    self.runtime
+                        .observe_dropped_window_rows(&self.domain, name, resting)
+                );
+            }
             if let Err(error) = processor.remove_window_state(executor) {
                 warn!(
                     domain = self.domain.as_str(),
@@ -1397,6 +1411,13 @@ impl BranchRuntime {
             .min()
     }
 
+    /// Has the branch count what it owes as work in motion (`RelayProcessorNode::count_owed_results`).
+    pub(super) fn count_owed_results(&mut self, now: Timestamp, waits: bool) {
+        for processor in self.processors.values_mut() {
+            processor.count_owed_results(now, waits);
+        }
+    }
+
     pub(super) fn buffer_deadlines(&self) -> Vec<BranchBufferDeadline> {
         self.processors
             .values()
@@ -1420,15 +1441,25 @@ impl BranchRuntime {
 mod carried_route;
 mod entrypoint;
 mod held_memory;
+mod lru_snapshot;
 mod owner_question;
 mod table_following;
 
 pub(in crate::runtime) use carried_route::{CarriedRouteItem, CarriedRouteKey};
 use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
+use lru_snapshot::checkpoint_branch_lru_snapshot;
+pub(super) use lru_snapshot::{
+    branch_lru_placement, branch_lru_snapshot, handoff_branch_lru_snapshot,
+    persist_branch_lru_snapshot, publish_branch_lru_snapshot, restore_branch_lru_snapshot,
+};
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
 use table_following::{EntrypointBranchMetricGuard, wait_for_entrypoint_branch_table_change};
 
 impl BranchExecutionRuntime {
+    /// Learns the branch that takes a batch which waited here, and counts `acks`, its rows, in it.
+    ///
+    /// The route counted the rows in their branch, whose lifetime takes them, draining or not. If
+    /// that branch was removed meanwhile, they go on in the one that lives now, or in a new one.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1444,27 +1475,39 @@ impl BranchExecutionRuntime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
         accepted_at: Timestamp,
+        acks: &mut RowAcks,
     ) -> RouteBranch {
-        if let Ok(Some(incarnation)) =
+        if let Some(hold) = acks.work()
+            && !hold.branch().is_removed()
+        {
+            return RouteBranch::Held(hold.clone());
+        }
+        let counted =
             context
                 .runtime_handle
-                .entrypoint_branch_incarnation(context.domain, parametrizer, key)
-        {
-            return RouteBranch::Held(incarnation);
+                .count_entrypoint_input(context.domain, parametrizer, key);
+        let branch = match counted {
+            Ok(Some(hold)) => RouteBranch::Held(hold),
+            Ok(None) | Err(_) => {
+                // A schedule can replace the owner after the route accepted this batch but before
+                // its branch lane dispatches it. Ask the current owner to place the key.
+                OwnerQuestion {
+                    runtime_handle: context.runtime_handle,
+                    domain: context.domain,
+                    ingestor: context.ingestor,
+                    parametrizer,
+                    key,
+                    accepted_at,
+                    ending: context.ending,
+                }
+                .place()
+                .await
+            }
+        };
+        if let RouteBranch::Held(hold) = &branch {
+            acks.count_in(hold.clone());
         }
-        // A schedule can replace the owner after the route accepted this batch but before its
-        // branch lane dispatches it. Ask the current owner to place the key.
-        OwnerQuestion {
-            runtime_handle: context.runtime_handle,
-            domain: context.domain,
-            ingestor: context.ingestor,
-            parametrizer,
-            key,
-            accepted_at,
-            ending: context.ending,
-        }
-        .place()
-        .await
+        branch
     }
 
     #[cfg_attr(
@@ -1559,15 +1602,21 @@ impl BranchExecutionRuntime {
         };
 
         let mut inputs = inputs.into_iter();
-        while let Some(message) = inputs.next() {
+        while let Some(mut message) = inputs.next() {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
             let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
                 (Some(parametrizer), Some(branch_key)) => {
-                    match Self::dispatch_branch(context, parametrizer, branch_key, accepted_at)
-                        .await
+                    match Self::dispatch_branch(
+                        context,
+                        parametrizer,
+                        branch_key,
+                        accepted_at,
+                        &mut message.batch.acks,
+                    )
+                    .await
                     {
-                        RouteBranch::Held(incarnation) => Some(incarnation),
+                        RouteBranch::Held(hold) => Some(hold.branch().incarnation()),
                         RouteBranch::Unnamed(error) => {
                             refuse_unnamed_batch(domain, ingestor, &message.batch, &error);
                             lanes.release(message.admission);
@@ -2655,260 +2704,6 @@ pub(super) async fn shutdown_all_entrypoint_branches(
             "stopped branch runtime"
         );
     }
-}
-
-/// Where the run of a unit on this node keeps its lifecycle: under the identity the committed
-/// schedule publishes for the unit, in the history that run forms its state in.
-pub(super) fn branch_lru_placement(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-    runtime.run_state_placement_for_unit(
-        domain,
-        RuntimeStateKind::BranchLru,
-        template.owner.node.kind,
-        &template.owner.node.identifier,
-        template.owner.unit,
-        None,
-    )
-}
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "this operation installs, snapshots or retires retained execution state at an \
-                  explicit lifetime boundary"
-    )
-)]
-pub(super) async fn restore_branch_lru_snapshot(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &mut EntrypointBranches,
-) -> error_stack::Result<u64, BranchLruSnapshotError> {
-    /// One branch the lifecycle names, built and not installed yet.
-    struct RestoredBranch {
-        lifetime: BranchSnapshotEntry<Option<BranchKey>>,
-        state: BranchLaneRuntime,
-    }
-
-    let placement = branch_lru_placement(runtime, domain, template)
-        .change_context(BranchLruSnapshotError::Unplaced)?;
-    let lifecycle = runtime
-        .restorable_branch_lru_snapshot(&placement)
-        .change_context(BranchLruSnapshotError::Read)?;
-    let Some(lifecycle) = lifecycle else {
-        return Ok(0);
-    };
-    // Every branch is built before any is installed, and the lifecycle is released only once all
-    // of them are, so a failed restore leaves both as they were.
-    let lifetimes = lifecycle.branches()?;
-    let mut restored = Vec::with_capacity(lifetimes.len());
-    for (entry, lifetime) in lifetimes.into_iter().enumerate() {
-        nervix_primitives::task::consume_budget().await;
-        if let (Some(parametrizer), Some(branch_key)) =
-            (template.parametrizer.as_ref(), lifetime.key.as_ref())
-            && runtime
-                .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-                .is_ok_and(|owner| owner != Some(lifetime.incarnation))
-        {
-            continue;
-        }
-        let state = template
-            .instantiate(
-                runtime,
-                domain,
-                lifetime.key.clone(),
-                lifetime.incarnation,
-                BranchWasmGeneration::Recorded,
-                &RetainedStateOpening::OnNodeExecutor,
-            )
-            .await
-            .change_context(BranchLruSnapshotError::Restore { entry })?;
-        restored.push(RestoredBranch { lifetime, state });
-    }
-    for branch in restored {
-        let lifetime = branch.lifetime;
-        if template.parametrizer.is_none() {
-            runtime.observe_branch_created(domain, None, &lifetime.key);
-        }
-        instances.insert_restored(
-            lifetime.key,
-            lifetime.last_ingestion,
-            lifetime.incarnation,
-            branch.state,
-        );
-    }
-    let lsm = lifecycle.lsm();
-    instances.set_version(lsm);
-    runtime.release_restored_branch_lru_snapshot(lifecycle);
-    Ok(lsm)
-}
-
-/// Persist the branch lifecycle checkpoint `instances` form now and hand it to the ownership
-/// handoff that asked for it.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "this operation installs, snapshots or retires retained execution state at an \
-                  explicit lifetime boundary"
-    )
-)]
-fn checkpoint_branch_lru_snapshot<V: ListedBranch>(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
-) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
-    let placement = branch_lru_placement(runtime, domain, template).change_context_lazy(|| {
-        OwnershipHandoffError::StatePlacement {
-            kind: template.owner.node.kind,
-            identifier: ModelName::from(&template.owner.node.identifier),
-        }
-    })?;
-    let _publication = runtime.backup_publication(domain);
-    let mut snapshot = branch_lru_snapshot(template, instances)
-        .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
-    snapshot.lineage = placement.checkpoint_lineage.current();
-    runtime
-        .persist_branch_lru_snapshot(placement, snapshot.clone())
-        .change_context(OwnershipHandoffError::Persistence)?;
-    Ok(snapshot)
-}
-
-/// The branch lifecycle an entity snapshots: its revision, the branches it names, and the
-/// partition transition with claimed copies it records for those branches.
-pub(super) trait BranchLifecycle {
-    fn version(&self) -> u64;
-
-    /// Every branch the entity holds, least recently active first.
-    fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<Option<BranchKey>>>;
-
-    /// The partition transition `epoch` beside the claimed copy of each branch in the order
-    /// [`Self::snapshot_entries`] returns them.
-    fn stored_transition(&self, epoch: nervix_models::PartitionEpochNumber) -> StoredTransition;
-}
-
-impl<V: ListedBranch> BranchLifecycle for BranchRegistry<Option<BranchKey>, V> {
-    fn version(&self) -> u64 {
-        self.version()
-    }
-
-    fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
-        self.snapshot_entries()
-    }
-
-    fn stored_transition(&self, epoch: nervix_models::PartitionEpochNumber) -> StoredTransition {
-        StoredTransition::naming(epoch, self)
-    }
-}
-
-/// Stores the branch lifecycle of a unit where it changed since `last_persisted_lsm`, for the
-/// unit's next start to restore. A released ingestor has no next start: it only answers its hostname
-/// until the next owner does, so it stores nothing.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "this operation installs, snapshots or retires retained execution state at an \
-                  explicit lifetime boundary"
-    )
-)]
-pub(super) fn persist_branch_lru_snapshot(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &impl BranchLifecycle,
-    last_persisted_lsm: &mut u64,
-) -> error_stack::Result<(), BranchLruSnapshotError> {
-    let lsm = instances.version();
-    if lsm <= *last_persisted_lsm || runtime.is_released_ingestor(domain, &template.owner.node) {
-        return Ok(());
-    }
-    let placement = branch_lru_placement(runtime, domain, template)
-        .change_context(BranchLruSnapshotError::Unplaced)?;
-    let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(template, instances)?;
-    runtime.persist_branch_lru_snapshot(placement, snapshot)?;
-    *last_persisted_lsm = lsm;
-    Ok(())
-}
-
-/// Keeps the outgoing lifecycle of `template`'s unit available for rollback and makes it readable
-/// by the successor. A unit still restoring already has its lifecycle at the previous identity.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "an outgoing processor keeps the lifecycle for rollback and for its successor"
-    )
-)]
-pub(super) fn handoff_branch_lru_snapshot(
-    runtime: &Runtime,
-    template: &BranchTemplate,
-    previous: RuntimeStatePlacement,
-    replacement: RuntimeStatePlacement,
-    live_branches: Option<&impl BranchLifecycle>,
-) -> error_stack::Result<(), BranchLruSnapshotError> {
-    let Some(instances) = live_branches else {
-        return runtime
-            .copy_branch_lru_snapshot(&previous, replacement)
-            .change_context(BranchLruSnapshotError::Handoff);
-    };
-    if instances.version() == 0 {
-        return Ok(());
-    }
-    let _publication = runtime.backup_publication(&previous.domain);
-    let snapshot = branch_lru_snapshot(template, instances)?;
-    runtime.persist_branch_lru_snapshot(previous, snapshot.clone())?;
-    runtime.persist_branch_lru_snapshot(replacement, snapshot)
-}
-
-/// The lifecycle that `instances` form in the unit that runs `template`.
-///
-/// Every copy of one revision of it has to be the same. A replica takes no second copy of a
-/// revision it has, and a recovery that finds two copies of one revision that differ trusts neither
-/// of them and goes on without any branch. So whatever changes something that the lifecycle says
-/// also gives it its next revision: a branch that comes, goes or is active does, and so does a
-/// partition transition that begins or ends, because the lifecycle names it.
-pub(super) fn branch_lru_snapshot(
-    template: &BranchTemplate,
-    instances: &impl BranchLifecycle,
-) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
-    let transition = template.stored_transition(instances);
-    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries(), transition)?;
-    Ok(PersistedRuntimeStateEntry {
-        lineage: nervix_models::CheckpointLineage::new(0),
-        lsm: instances.version(),
-        payload,
-    })
-}
-
-/// Offer the branch lifecycle of `instances` to the node's replicas at once, without writing it to
-/// storage: the periodic lifecycle snapshot persists it.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "a branch that appears offers the entity's lifecycle to its replicas once, as \
-                  one branch lifetime begins"
-    )
-)]
-pub(super) fn publish_branch_lru_snapshot(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &impl BranchLifecycle,
-) -> error_stack::Result<(), BranchLruSnapshotError> {
-    let placement = branch_lru_placement(runtime, domain, template)
-        .change_context(BranchLruSnapshotError::Unplaced)?;
-    let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(template, instances)?;
-    runtime.publish_branch_lru_snapshot(placement, snapshot);
-    Ok(())
 }
 
 #[cfg_attr(

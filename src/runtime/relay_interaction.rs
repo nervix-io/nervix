@@ -39,7 +39,7 @@ use ahash::{HashSet, HashSetExt};
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
-use nervix_models::{DiscardedWorkKind, RelayName, Unit};
+use nervix_models::{AckMode, DiscardedWorkKind, RelayName, Unit};
 use nervix_primitives::sync::{Arc, CancellationToken, mpsc, watch};
 use thiserror::Error;
 
@@ -188,6 +188,8 @@ pub(super) struct RelayInteractionInput {
     relay_unit: Option<Unit>,
     receiver: RelayRuntimeFanIn,
     collection_mode: RelayInputCollectionMode,
+    /// Whether the branch of a batch is done with it once the interaction has it.
+    leaves_branch: bool,
 }
 
 impl RelayInteractionInput {
@@ -197,6 +199,7 @@ impl RelayInteractionInput {
             relay_unit: None,
             receiver,
             collection_mode: RelayInputCollectionMode::Immediate,
+            leaves_branch: false,
         }
     }
 
@@ -204,6 +207,14 @@ impl RelayInteractionInput {
     /// that relay's other units.
     pub(super) fn of_relay_unit(mut self, unit: Unit) -> Self {
         self.relay_unit = Some(unit);
+        self
+    }
+
+    /// The reader stands outside the branches it reads, as an emitter and a reingestor do, and
+    /// answers its input as `mode` says. A branch waits for the answer of an attached reader. A
+    /// detached one gives none, so the branch is done with a batch once this reader has it.
+    pub(super) fn outside_branches(mut self, mode: AckMode) -> Self {
+        self.leaves_branch = mode == AckMode::Detached;
         self
     }
 
@@ -225,6 +236,7 @@ impl RelayInteractionInput {
                 domain_clock,
                 held,
             },
+            leaves_branch: false,
         }
     }
 }
@@ -642,6 +654,7 @@ struct RelayInteractionSource {
     relay: RelayName,
     receiver: RelayRuntimeFanIn,
     collection: RelayInputCollection,
+    leaves_branch: bool,
     closed: bool,
 }
 
@@ -693,6 +706,7 @@ impl RelayInteractionInputs {
                     input.collection_mode,
                     quiesce_counters.clone(),
                 ),
+                leaves_branch: input.leaves_branch,
                 closed: false,
             });
         }
@@ -804,10 +818,14 @@ impl RelayInteractionInputs {
     fn accept(
         &mut self,
         source: usize,
-        batch: RelayRecordBatch,
+        mut batch: RelayRecordBatch,
     ) -> Result<Option<(RelayName, RelayRecordBatch)>, RelayInteractionFailure> {
-        let relay = self.sources[source].relay.clone();
-        let collected = match self.sources[source].collection.push(batch) {
+        let source = &mut self.sources[source];
+        let relay = source.relay.clone();
+        if source.leaves_branch {
+            batch.acks.leave_branch();
+        }
+        let collected = match source.collection.push(batch) {
             Ok(collected) => collected,
             Err(failure) => return Err(failure.into_interaction_failure(&relay)),
         };

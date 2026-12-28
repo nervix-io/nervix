@@ -115,21 +115,22 @@ impl GrownTopic {
         let install = |mut owner: ParametrizerPartition| {
             begin_transition(&runtime, &mut owner, from, to);
             let subject = owner.subject.clone();
-            let freeze = OwnershipHandoffFreezeState::of_unit(&runtime, partition_key(&subject));
-            let changes =
-                runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
+            let clock = runtime
+                .domain_clock_lifecycle(&subject.domain)
+                .assured("this node has the domain");
             let service = ParametrizerPartitionService::new(
-                subject,
+                subject.clone(),
                 Some(owner),
                 named(NODE),
-                RelayPartitioning::of_partitions(to),
                 tenant_order(),
                 runtime.next_branch_place_request(),
-                freeze,
-                None,
-                changes,
+                clock,
+                ServiceOrigin {
+                    partitioning: RelayPartitioning::of_partitions(to),
+                    ..ServiceOrigin::on(&runtime, &subject)
+                },
             );
-            runtime.install_partition_service(&service, None);
+            runtime.install_partition_service(&service);
             service
         };
         // Whoever looks for an inherited key asks every partition, so the first one runs too.
@@ -225,7 +226,7 @@ impl GrownTopic {
     async fn goes_on_with(&self, service: &ParametrizerPartitionService) -> Option<u64> {
         let guard = service.owner.lock().await;
         let owner = guard.as_ref().assured(OWNED);
-        if owner.table.is_draining(&self.older) {
+        if owner.table.is_released(&self.older) {
             return None;
         }
         owner.registry.incarnation_of(&self.older)

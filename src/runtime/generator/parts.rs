@@ -13,9 +13,11 @@
 )]
 
 use imbl::ordmap::DiffItem;
+use nervix_interconnect::BranchTableStanding;
 
 use super::*;
 use crate::runtime::{
+    branch_work::BranchWork,
     materialized_read::MaterializedGenerationRead,
     parametrizer_partition::{BranchParts, BranchTableView, FollowedPartition, NodePart},
 };
@@ -152,13 +154,25 @@ impl GeneratorParts {
                 } => (entry.key(), entry),
                 DiffItem::Remove(..) => continue,
             };
-            if entry.is_decided() {
+            if let Some(decision) = entry.decision() {
                 end_earlier_parts(&self.node, entry.parts());
-                entry.parts().with_part_or_install(
-                    &self.node,
-                    || NodePart::Generator(GeneratorBranchTaskState::new(self.routes)),
-                    |_| (),
-                );
+                if decision.standing == BranchTableStanding::Living {
+                    let work = view.work(key, decision.incarnation).cloned();
+                    entry.parts().with_part_or_install(
+                        &self.node,
+                        || {
+                            NodePart::Generator(GeneratorBranchTaskState::new(
+                                work.clone(),
+                                self.routes,
+                            ))
+                        },
+                        |part| {
+                            if part.generator().work.is_none() {
+                                part.generator().work = work.clone();
+                            }
+                        },
+                    );
+                }
             } else if !holds_rows(&self.node, entry.parts())
                 && !held_by_another_partition(&self.runtime, &self.domain, parametrizer, key)
             {
@@ -177,13 +191,19 @@ impl GeneratorParts {
     ) {
         for record in records.by_ref() {
             nervix_primitives::task::consume_budget().await;
-            let Some(parts) = self.sampled(record.branch, events).await else {
+            let Some((parts, work)) = self.sampled(record.branch, events).await else {
                 continue;
             };
             parts.with_part_or_install(
                 &self.node,
-                || NodePart::Generator(GeneratorBranchTaskState::new(self.routes)),
-                |part| part.generator().offer_source(record.row),
+                || NodePart::Generator(GeneratorBranchTaskState::new(work.clone(), self.routes)),
+                |part| {
+                    let generator = part.generator();
+                    if generator.work.is_none() {
+                        generator.work = work.clone();
+                    }
+                    generator.offer_source(record.row);
+                },
             );
         }
         self.follow().await;
@@ -196,7 +216,7 @@ impl GeneratorParts {
         &mut self,
         key: Option<BranchKey>,
         events: &RuntimeEvents,
-    ) -> Option<BranchParts> {
+    ) -> Option<(BranchParts, Option<BranchWork>)> {
         let HeldGeneratorParts::Parametrized {
             parametrizer,
             partition,
@@ -206,14 +226,18 @@ impl GeneratorParts {
             let HeldGeneratorParts::Unparametrized(parts) = &self.held else {
                 return None;
             };
-            return Some(parts.clone());
+            return Some((parts.clone(), None));
         };
         let key = key?;
         let mut current = || {
             let view = partition.view()?;
             match view.entry(&key) {
-                Some(entry) if entry.draining => None,
-                Some(_) => view.parts(&key),
+                Some(entry) if !entry.is_living() => None,
+                Some(entry) => {
+                    let parts = view.parts(&key)?;
+                    let work = view.work(&key, entry.incarnation).cloned();
+                    Some((parts, work))
+                }
                 // The branch moved to another partition before its materialized row did. This unit
                 // keeps generating from the row it still reads, also when it has just started and
                 // holds nothing of the branch yet.
@@ -222,15 +246,27 @@ impl GeneratorParts {
                     parametrizer,
                     &key,
                 ) {
-                    Ok(Some(incarnation)) => partition.hold(&key, incarnation),
+                    Ok(Some(incarnation)) => {
+                        let parts = partition.hold(&key, incarnation)?;
+                        let work =
+                            self.runtime
+                                .living_branch_work(&self.domain, parametrizer, &key);
+                        Some((parts, work))
+                    }
                     Ok(None) => None,
                     // A table this node cannot read never ends what the unit holds.
-                    Err(_) => view.parts(&key),
+                    Err(_) => {
+                        let parts = view.parts(&key)?;
+                        let work =
+                            self.runtime
+                                .living_branch_work(&self.domain, parametrizer, &key);
+                        Some((parts, work))
+                    }
                 },
             }
         };
-        if let Some(parts) = current() {
-            return Some(parts);
+        if let Some(found) = current() {
+            return Some(found);
         }
         if let Err(error) = self
             .runtime
@@ -267,6 +303,20 @@ impl GeneratorParts {
         }
         end_parts(&self.node, &branch.parts);
         partition.release_removed(key);
+    }
+
+    /// End the part of a branch whose partition is draining or removed it, once any buffered rows
+    /// have been flushed or discarded.
+    pub(super) fn end_ending(&self, branch: &GeneratorBranch) {
+        let (HeldGeneratorParts::Parametrized { partition, .. }, Some(key)) =
+            (&self.held, branch.key.as_ref())
+        else {
+            return;
+        };
+        end_parts(&self.node, &branch.parts);
+        if !branch.decided {
+            partition.release_removed(key);
+        }
     }
 }
 
