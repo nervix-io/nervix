@@ -212,16 +212,29 @@ STEPS
     missed_move_new_node=node-2
     missed_move_window_node=node-3
     ledger="${tmp_dir}/cuts.txt"
+    # The last entry of the former node's log, which it applies at once.
+    log_end="${tmp_dir}/log-end.txt"
+    # A run that fails ends the label's statement, as the controller's cleanup does.
     recovery_fail() {
         printf '%s %s\n' "$1" "$2" >"${tmp_dir}/failure.txt"
+        if [[ -n "${missed_rows_label_pid}" ]]; then
+            kill "${missed_rows_label_pid}" 2>/dev/null || true
+            wait "${missed_rows_label_pid}" 2>/dev/null || true
+        fi
         exit 1
     }
     branch_saves_phase() {
         printf 'phase %s\n' "$1" >>"${ledger}"
     }
+    # The label's statement runs beside the steps, so its entry may come a moment later. Every other wait
+    # reads once.
     wait_for() {
         shift 2
-        "$@"
+        until "$@"; do
+            [[ "$1" == missed_rows_label_committed ]] || return 1
+            kill -0 "${missed_rows_label_pid}" 2>/dev/null || return 1
+            sleep 0.02
+        done
     }
     node_fault_begin() {
         return 0
@@ -237,14 +250,20 @@ STEPS
     missed_move_heal() {
         printf 'heal %s %s %s\n' "$1" "${2##*/}" "$3" >>"${ledger}"
         [[ "$1" != node-1 ]] || counts=("${counts_back[@]}")
+        [[ "$1" != node-1 ]] || : >"${tmp_dir}/healed"
     }
-    # A node's status leaves the CLI on that node.
+    # A node's status leaves the CLI on that node. How often it is read for the label's entry differs.
     partition_node_status() {
         cli_host="$1"
-        printf 'status %s\n' "$1" >>"${ledger}"
+        local label
+        label="$(basename "$2" .txt)"
+        [[ "${label}" == after-label ]] || printf 'status %s %s\n' "$1" "${label}" >>"${ledger}"
+        [[ "${label}" != "${unreadable}" ]] || return 1
         local -n warnings="warnings_${1#nervix-}"
         printf 'raft.current_leader: %s\nraft.lost_nodes: %s\n' "${leader}" "${lost}" >"$2"
-        jq -n '{warnings: $ARGS.positional}' --args "${warnings[@]}" >"${2%.txt}.json"
+        jq -n --argjson end "$(<"${log_end}")" \
+            '{last_log_index: $end, last_applied: $end, warnings: $ARGS.positional}' \
+            --args "${warnings[@]}" >"${2%.txt}.json"
     }
     node_metrics() {
         printf 'metrics %s\n' "$1" >>"${ledger}"
@@ -258,12 +277,25 @@ METRICS
     branch_saves_produce() {
         printf 'produce %s\n' "$1" >>"${ledger}"
     }
+    # The label is committed at once, and its statement answers a moment after the node with the rows is
+    # back.
     cli_command() {
         printf '%s %s\n' "${cli_host}" "$1" >>"${ledger}"
-        [[ "${label_answer}" == accepted ]]
+        [[ "${label_answer}" != refused ]] || return 1
+        printf '%s\n' "$(($(<"${log_end}") + 1))" >"${log_end}.new"
+        mv "${log_end}.new" "${log_end}"
+        local waited
+        for ((waited = 0; waited < 500; waited++)); do
+            [[ ! -e "${tmp_dir}/healed" ]] || break
+            sleep 0.02
+        done
+        sleep 0.1
+        [[ -e "${tmp_dir}/healed" && "${label_answer}" == accepted ]]
     }
     partition_moves_describe() {
         printf 'describe %s\n' "${1##*/}" >>"${ledger}"
+        [[ "${1##*/}" != moved || -s "${case_dir}/away/label.exit" ]] \
+            || printf 'before the answer to the label\n' >>"${ledger}"
         described "${counts[@]}" >"$1.json"
     }
     epoch_ms() {
@@ -278,7 +310,8 @@ METRICS
 
     # A run as planned. A case changes one of its observations by the assignments EDIT.
     planned() {
-        rm -rf "${tmp_dir}/cuts-case" "${ledger}"
+        rm -rf "${tmp_dir}/cuts-case" "${ledger}" "${tmp_dir}/healed"
+        printf '120\n' >"${log_end}"
         case_dir="${tmp_dir}/cuts-case"
         cli_host=nervix-1
         # shellcheck disable=SC2034
@@ -286,6 +319,7 @@ METRICS
         leader=node-1
         lost='(none)'
         label_answer=accepted
+        unreadable=''
         source_count=7
         source_count_alone=8
         counts=('0 0 0 1 4' '0 0 0 1 3')
@@ -303,18 +337,19 @@ METRICS
     diff - "${ledger}" <<'STEPS' || fail 'the node with the rows is not cut off and let back in order'
 phase apart
 cut node-2 new-node-link 1
-status nervix-2
+status nervix-2 apart
 phase late
 metrics nervix-1
 produce late
 describe late
 phase alone
 cut node-1 former-node-link 2
+status nervix-1 before-label
 nervix-1 SET LABELS ON DOMAIN chaos_baseline { 'missed_rows' = 'alone' };
 metrics nervix-1
 phase back
 heal node-1 former-node-link 2
-status nervix-1
+status nervix-1 back
 describe moved
 cli nervix-1
 phase return
@@ -347,8 +382,11 @@ STEPS
         'injection node-2 did not answer the source for the late branch' 'source_count_alone=7'
     ends_with 'the former node does not reach the node with the rows again' 'product node-1 did not reach node-3 again' \
         "warnings_1=(\"raft member 'node-3' is not currently visible in gossip\")"
+    ends_with 'the log of the former node cannot be read' 'observation the status of node-1 could not be read' \
+        'unreadable=before-label'
     ends_with 'the cluster commits nothing while the node with the rows is alone' \
-        'product the label was refused while node-3 was alone' 'label_answer=refused'
+        'product node-1 did not commit the label' 'label_answer=refused'
+    ends_with 'the label is not set in the end' 'product the label was not set' 'label_answer=failed'
     ends_with 'the node with the rows returns as the leader' 'injection node-1 no longer leads the cluster' \
         'leader=node-3'
     ends_with 'the cluster has no leader when the node with the rows returns' \

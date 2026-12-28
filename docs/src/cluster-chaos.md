@@ -5194,7 +5194,7 @@ partition its producer chose:
    the window node for present, so it wants to tell it as well before it answers the source.
 5. The window node is cut off from the former node too. Now nobody hears of it. The new node goes on
    without it and answers, and the source hands the reading over, as its metrics have to show. The run
-   sets a label on the baseline domain meanwhile.
+   sets a label on the baseline domain meanwhile, and goes on as soon as the leader has committed it.
 6. This second cut ends within the minute, and the former node still leads the cluster. The reading
    arrives, and the row of the late branch moves to partition 4.
 7. `SHOW` runs, and then the `DELETE` starts. The cut to the new node holds until the `DELETE` has
@@ -5203,10 +5203,13 @@ partition its producer chose:
    the rows that are left.
 
 The label keeps the lead where it is. A node that returns with everything the leader has committed can
-win an election before the leader's next heartbeat reaches it. The window node would then lead the
-cluster, and would take the new node for lost, which it cannot reach yet. The label is one committed
-entry that the window node lacks when it returns, so it cannot win. It belongs to no schedule and leaves
-every list as it is.
+win an election before the leader's next heartbeat reaches it, a known defect ([Consensus: a restarted
+voter whose log is current deposes a healthy leader](https://app.clickup.com/t/86bd6rtt4)). The window
+node would then lead the cluster, and would take the new node for lost, which it cannot reach yet. The
+label is one committed entry that the window node lacks when it returns, so it cannot win. It belongs to
+no schedule and leaves every list as it is. Its statement answers only once the window node has applied
+the label too, so the run reads that answer after the return. The run can do without the label once that
+defect is repaired.
 
 The run fails as an injection failure when it would show nothing: when a list or a row lies on another
 node than planned, when another node took the lead or the cluster took a node for lost, when `DESCRIBE

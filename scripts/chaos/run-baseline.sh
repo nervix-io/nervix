@@ -2384,6 +2384,10 @@ finish() {
         kill "${moved_rows_drain_pid}" 2>/dev/null
         wait "${moved_rows_drain_pid}" 2>/dev/null
     fi
+    if [[ -n "${missed_rows_label_pid:-}" ]]; then
+        kill "${missed_rows_label_pid}" 2>/dev/null
+        wait "${missed_rows_label_pid}" 2>/dev/null
+    fi
     if [[ -n "${missed_rows_delete_pid:-}" ]]; then
         kill "${missed_rows_delete_pid}" 2>/dev/null
         wait "${missed_rows_delete_pid}" 2>/dev/null

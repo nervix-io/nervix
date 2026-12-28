@@ -74,6 +74,9 @@ missed_rows_delete_bound=300
 missed_rows_delete_pid=''
 # The readings the source had handed over before the late one.
 missed_rows_handed=''
+missed_rows_label_pid=''
+# The last entry in the former node's log before the label.
+missed_rows_log_before=''
 
 # True once the source has confirmed everything it read. It takes the place of the one
 # missed-inherited-move-scenario.sh knows for a graph with an output. Appends each observation to
@@ -221,15 +224,53 @@ missed_rows_late() {
         || recovery_fail product 'the new list did not take the late branch over; see missed-rows/late.txt'
 }
 
+# Prints FIELD of the former node's own status, which OUTPUT keeps.
+missed_rows_former_status() {
+    local output="$1"
+    local field="$2"
+    partition_node_status "$(branch_saves_host "${missed_move_former_node}")" "${output}.txt" || return 1
+    jq -r --arg field "${field}" '.[$field]' "${output}.json"
+}
+
+# True once the former node has applied an entry that was not in its log before the label. OUTPUT keeps
+# its status.
+missed_rows_label_committed() {
+    local applied
+    applied="$(missed_rows_former_status "$1" last_applied)" || return 1
+    [[ "${applied}" =~ ^[0-9]+$ ]] && ((applied > missed_rows_log_before))
+}
+
 # Commits an entry that the window node lacks when it returns. A node that returns with everything the
 # leader has committed can win an election before the leader's next heartbeat reaches it. The window node
 # would then lead the cluster and take the new node for lost, which it cannot reach yet. A node that lacks
-# an entry cannot win. The label belongs to another domain and to no schedule.
+# an entry cannot win. The label belongs to another domain and to no schedule. Its statement answers only
+# once the window node has applied the label too, so it runs beside the next steps.
 missed_rows_leave_behind() {
     local case_dir="$1"
-    cli_command "SET LABELS ON DOMAIN chaos_baseline { 'missed_rows' = 'alone' };" \
-        >"${case_dir}/away/label.txt" 2>&1 \
-        || recovery_fail product "the label was refused while ${missed_move_window_node} was alone; see missed-rows/away/label.txt"
+    missed_rows_log_before="$(missed_rows_former_status "${case_dir}/away/before-label" last_log_index)" \
+        || missed_rows_log_before=''
+    [[ "${missed_rows_log_before}" =~ ^[0-9]+$ ]] \
+        || recovery_fail observation "the status of ${missed_move_former_node} could not be read; see missed-rows/away/before-label.txt"
+    (
+        trap - EXIT INT TERM HUP
+        local status=0
+        cli_command "SET LABELS ON DOMAIN chaos_baseline { 'missed_rows' = 'alone' };" \
+            >"${case_dir}/away/label.txt" 2>&1 || status=$?
+        printf '%s\n' "${status}" >"${case_dir}/away/label.exit"
+    ) &
+    missed_rows_label_pid=$!
+    wait_for "an entry ${missed_move_window_node} lacks" "${missed_rows_alone_bound}" \
+        missed_rows_label_committed "${case_dir}/away/after-label" \
+        || recovery_fail product "${missed_move_former_node} did not commit the label; see missed-rows/away/label.txt"
+}
+
+# Waits for the answer to the label, now that the window node can apply it.
+missed_rows_await_label() {
+    local case_dir="$1"
+    wait "${missed_rows_label_pid}" || true
+    missed_rows_label_pid=''
+    [[ "$(cat "${case_dir}/away/label.exit" 2>/dev/null)" == 0 ]] \
+        || recovery_fail product 'the label was not set; see missed-rows/away/label.txt'
 }
 
 # Cuts the window node off from the former node too, until the source has handed the late reading over,
@@ -253,6 +294,7 @@ missed_rows_alone() {
         || recovery_fail injection "${missed_move_former_node} no longer leads the cluster; see missed-rows/away/back.txt"
     grep -Fxq 'raft.lost_nodes: (none)' "${case_dir}/away/back.txt" \
         || recovery_fail injection 'the cluster took a node for lost; see missed-rows/away/back.txt'
+    missed_rows_await_label "${case_dir}"
     wait_for 'the late reading at its row' "${branch_saves_settle_bound}" \
         branch_saves_settled "${case_dir}" late \
         || recovery_fail product 'the late reading did not settle; see missed-rows/settle.ndjson'
