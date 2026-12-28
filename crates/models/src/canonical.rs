@@ -2588,7 +2588,7 @@ impl crate::ProcessorKey {
 impl crate::CorrelationKey {
     /// The key on one line, as `CORRELATE BY` writes it after its keywords.
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let name = NamePosition::Bare.spell(self.schema.as_str());
+        let name = self.schema.as_str();
         let left = route_construction_to_plexus(&self.left.construction())?;
         let right = route_construction_to_plexus(&self.right.construction())?;
         Ok(format!("SCHEMA {name} LEFT {left} RIGHT {right}"))
@@ -2603,10 +2603,7 @@ impl crate::CorrelationKey {
             sides.push(Clause::line(format!("{side} {construction}")));
         }
         Ok(Clause::group(
-            format!(
-                "CORRELATE BY SCHEMA {}",
-                NamePosition::Bare.spell(self.schema.as_str())
-            ),
+            format!("CORRELATE BY SCHEMA {}", self.schema.as_str()),
             sides,
         ))
     }
@@ -2707,7 +2704,7 @@ impl CreateReorderer {
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
             "BY SCHEMA {}",
-            NamePosition::Bare.spell(self.order_by.schema.as_str())
+            self.order_by.schema.as_str()
         )));
         clauses.extend(route_construction_clauses(&self.order_by.construction())?);
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
