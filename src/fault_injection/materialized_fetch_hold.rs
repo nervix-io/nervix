@@ -70,6 +70,13 @@ impl FaultInjection {
             bound = "one keyed read; its guard ends before the test-controlled wait"
         )
     )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the snapshot receiver signals one restore maintenance sweep before the test \
+                      waits for that sweep to finish"
+        )
+    )]
     pub(crate) async fn hold_materialized_snapshot_fetch_if_armed(
         &self,
         node_id: &ClusterNodeName,
