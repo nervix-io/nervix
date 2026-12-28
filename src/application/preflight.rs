@@ -310,19 +310,7 @@ impl Preflight<'_> {
             .consensus_operations
             .validate_execution(executor.limits())
             .change_context(PreflightError::ConsensusCapacity)?;
-        let peer_receive = self
-            .settings
-            .peer_receive
-            .resolve(executor.limits())
-            .change_context(PreflightError::PeerReceiveLimits)?;
-        peer_receive
-            .validate_bulk_transfer_allowance(
-                executor.data_limits().transfer_extra,
-                executor.limits().bulk_chunk_bytes,
-                u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
-                    .assured("the persisted state chunk size fits u64"),
-            )
-            .change_context(PreflightError::PeerReceiveLimits)?;
+        let peer_receive = self.resolve_peer_receive(&executor)?;
         let client_links = ClientLinkBounds::new(
             executor.limits().relay_encoded_bytes,
             *peer_receive.relay_batch_bytes.value(),
@@ -457,6 +445,27 @@ impl Preflight<'_> {
             memory_pressure,
             restore_staging_max_bytes,
         })
+    }
+
+    /// Resolve advertised receive sizes and verify that one state copy can run at the Data limit.
+    fn resolve_peer_receive(
+        &self,
+        executor: &Executor,
+    ) -> Result<nervix_interconnect::PeerReceiveSettings, Report<PreflightError>> {
+        let peer_receive = self
+            .settings
+            .peer_receive
+            .resolve(executor.limits())
+            .change_context(PreflightError::PeerReceiveLimits)?;
+        peer_receive
+            .validate_bulk_transfer_allowance(
+                executor.data_limits().transfer_extra,
+                executor.limits().bulk_chunk_bytes,
+                u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
+                    .assured("the persisted state chunk size fits u64"),
+            )
+            .change_context(PreflightError::PeerReceiveLimits)?;
+        Ok(peer_receive)
     }
 }
 
