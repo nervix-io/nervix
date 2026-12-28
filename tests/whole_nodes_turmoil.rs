@@ -5,6 +5,8 @@
 //! - **Depends on.** The complete server composition, native client, and the Turmoil scenario driver.
 //! - **Must not know.** The internal representation of the stores the restarted node reopens.
 
+#[path = "whole_nodes_turmoil/blocked_replica.rs"]
+mod blocked_replica;
 #[path = "whole_nodes_turmoil/broken_transfer.rs"]
 mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
@@ -642,6 +644,24 @@ fn whole_nodes_offer_copies_again_to_a_replica_that_was_ready_while_its_owner_wa
 }
 
 #[test]
+fn whole_nodes_offer_copies_to_a_healthy_replica_while_another_replica_is_cut_off() {
+    Scenario {
+        name: "an owner keeps offering copies to a healthy replica while another replica is cut \
+               off",
+        fault_plan: "run a materialized relay on one follower with two replicas, cut only the \
+                     link between the owner and the other follower while the leader reaches both \
+                     so membership keeps every node live, write newer rows, crash the owner, and \
+                     require the healthy replica to take over with every newest row",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BlockedReplica)
+    });
+}
+
+#[test]
 fn whole_nodes_ask_again_for_a_copy_whose_link_breaks_on_the_way() {
     Scenario {
         name: "a replica whose copy breaks off asks for it again without a new offer",
@@ -1119,6 +1139,7 @@ enum Check {
     ReplicaFreshness,
     ReturnedOwner,
     ReadyReplica,
+    BlockedReplica,
     BrokenTransfer(BrokenTransfer),
     RestartedOwnerHistory,
     FormerOwnerHistory,
@@ -1478,6 +1499,7 @@ impl Fixture {
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
             | Check::ReadyReplica
+            | Check::BlockedReplica
             | Check::BrokenTransfer(_)
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
@@ -1620,6 +1642,17 @@ impl Fixture {
                     wasm_epoch_tick_interval: Some(Duration::from_secs(3600)),
                     ..Default::default()
                 },
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::BlockedReplica {
+            // Two replicas on three nodes with 1s snapshots: cutting one owner<->replica link must
+            // never stall offers to the other healthy replica.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(2))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
+                Some(Duration::from_secs(1)),
+                None,
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
@@ -1782,6 +1815,15 @@ async fn exercise(
                 [&first, &second, &third],
                 &faults,
                 &pauses,
+                &leader,
+            )
+            .await;
+        }
+        Check::BlockedReplica => {
+            return blocked_replica::blocked_replica_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
                 &leader,
             )
             .await;
