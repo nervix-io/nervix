@@ -168,6 +168,7 @@ tests = [
   "whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover",
   "whole_nodes_keep_the_records_a_correlator_holds_across_a_partition_and_failover",
   "whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost",
+  "whole_nodes_never_report_a_sync_level_that_was_not_reached",
   "whole_nodes_never_show_a_memory_reading_for_another_run_of_its_node",
   "whole_nodes_offer_copies_again_to_a_replica_that_was_ready_while_its_owner_was_away",
   "whole_nodes_offer_copies_to_a_healthy_replica_while_another_replica_is_cut_off",
@@ -184,5 +185,6 @@ tests = [
   "whole_nodes_retry_a_topology_publication_once_a_node_answers_or_returns",
   "whole_nodes_run_the_graph_through_client_sessions",
   "whole_nodes_send_a_moves_requests_again_when_their_link_returns_and_end_them_with_membership",
+  "whole_nodes_sync_a_domain_across_broken_links_to_its_owner_and_replica",
   "whole_nodes_trust_a_leader_that_reloaded_renewed_credentials",
 ]

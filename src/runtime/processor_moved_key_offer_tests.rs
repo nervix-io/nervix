@@ -423,7 +423,7 @@ async fn a_unit_that_moved_during_a_transition_tells_its_replicas_of_the_list_it
 }
 
 /// Only a unit that other units may have had forget keys can have stored a list its replicas were
-/// not told of. Any other one goes on without another write of a list that has not changed.
+/// not told of. Any other one tells them of the list it restored at once.
 #[nervix_primitives::test]
 async fn only_a_unit_that_may_have_given_keys_away_tells_its_restored_list_again() {
     let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);

@@ -318,6 +318,7 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         template: &template,
         domain_clock: &domain_clock,
         course: &course_that_runs_on(),
+        saves: &UnitSaves::default(),
         stop: &stop,
         tenure: &staying_unit(),
     };
@@ -425,6 +426,7 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         template: &template,
         domain_clock: &domain_clock,
         course: &course,
+        saves: &UnitSaves::default(),
         stop: &stop,
         tenure: &staying_unit(),
     };
@@ -1692,6 +1694,7 @@ mod shuttle_checks {
                     template: &template,
                     domain_clock: &domain_clock,
                     course: &course_that_runs_on(),
+                    saves: &UnitSaves::default(),
                     stop: &stop,
                     tenure: &staying_unit(),
                 };
@@ -1828,6 +1831,7 @@ mod shuttle_checks {
                 template: &template,
                 domain_clock: &domain_clock,
                 course: &course_that_runs_on(),
+                saves: &UnitSaves::default(),
                 stop: &stop,
                 tenure: &staying_unit(),
             },

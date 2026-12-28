@@ -408,7 +408,7 @@ Feature: Real process crash recovery
       {"user_id":{{load_id}},"tenant":"alpha"}
       {"user_id":{{load_id}},"tenant":"beta"}
       """
-    Then the server process load admits at least 50 payloads
+    Then the HTTP load admits at least 50 payloads
     And the Postgres table eventually contains a row
       """
       {"postgres_user_id":10000,"postgres_action":"alpha"}

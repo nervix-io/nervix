@@ -22,7 +22,7 @@ fn ruby_boundary_preserves_kinds_values_views_and_interruptible_waits() {
     let ruby = unsafe { magnus::embed::init() };
     crate::register(&ruby).assured("the native binding registers in a fresh interpreter");
     inspection::check(&ruby).assured("inspection views preserve their metadata and native owners");
-    command_reports::check(&ruby).assured("both reports keep every fact in their Ruby views");
+    command_reports::check(&ruby).assured("every report keeps its facts in its Ruby views");
     state_change::check(&ruby).assured("a state change report keeps every fact in its Ruby views");
     cluster_status::check(&ruby).assured("a cluster status keeps every fact in its Ruby view");
     notices::check(&ruby).assured("notices read their level, kind, text and reported error");

@@ -45,12 +45,15 @@ impl OperationWait {
 }
 
 fn waiting_line(waiting: &WaitingOperation, id: &CommandExecutionReference) -> String {
-    format!(
-        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off, ENFORCE '{id}' forces it \
-         through",
+    let mut line = format!(
+        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off",
         waiting.kind.statement(),
         waiting.since.as_datetime().to_rfc3339()
-    )
+    );
+    if waiting.kind.can_be_enforced() {
+        line.push_str(&format!(", ENFORCE '{id}' forces it through"));
+    }
+    line
 }
 
 #[cfg(test)]
@@ -96,6 +99,23 @@ mod tests {
             waiting_line(&waiting, &id),
             "STOP waits since 2023-11-14T22:13:20+00:00 under id 'stop-1': CANCEL 'stop-1' calls \
              it off, ENFORCE 'stop-1' forces it through"
+        );
+    }
+
+    #[test]
+    fn the_waiting_line_of_a_sync_offers_no_enforcement() {
+        let waiting = WaitingOperation {
+            kind: WaitingOperationKind::Sync,
+            ..reported(Some("sync-1"))
+        };
+        let id = waiting
+            .id
+            .clone()
+            .expect("the reported operation has an id");
+        assert_eq!(
+            waiting_line(&waiting, &id),
+            "SYNC waits since 2023-11-14T22:13:20+00:00 under id 'sync-1': CANCEL 'sync-1' calls \
+             it off"
         );
     }
 }
