@@ -570,7 +570,10 @@ impl ParametrizerPartition {
         }
         let current_units = transition.unit.current.units();
         let mut gave = false;
-        for (key, entry) in former.table.branches.iter() {
+        for key in former.table.branches.keys() {
+            let Some(entry) = former.table.branches.get(key) else {
+                continue;
+            };
             let given = former
                 .given(key)
                 .filter(|given| current_units.contains(&given.claimant));

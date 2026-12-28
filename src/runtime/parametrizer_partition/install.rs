@@ -269,7 +269,7 @@ impl Runtime {
         domain: &DomainName,
         expected: &[DomainNodeUnitRef],
     ) {
-        let stale = self
+        let mut stale = self
             .inner
             .parametrizer_partitions
             .iter()
@@ -278,6 +278,7 @@ impl Runtime {
             })
             .map(|service| service.key().clone())
             .collect::<Vec<_>>();
+        stale.sort_unstable();
         for key in stale {
             self.set_partition_service_aside(&key);
         }

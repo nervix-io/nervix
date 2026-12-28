@@ -226,8 +226,11 @@ impl Runtime {
         turn: &MutexGuard<'_, ()>,
         table: &BranchTable,
     ) {
-        for (key, entry) in table.branches.iter() {
+        for key in table.branches.keys() {
             nervix_primitives::task::consume_budget().await;
+            let Some(entry) = table.branches.get(key) else {
+                continue;
+            };
             let Some(owed) = &entry.pending_forget else {
                 continue;
             };

@@ -73,12 +73,15 @@ impl Runtime {
         &self,
         domain: &DomainName,
     ) -> Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)> {
-        self.inner
+        let mut services = self
+            .inner
             .parametrizer_partitions
             .iter()
             .filter(|service| &service.key().entity.domain == domain)
             .map(|service| (service.key().clone(), service.value().clone()))
-            .collect()
+            .collect::<Vec<_>>();
+        services.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        services
     }
 
     #[cfg_attr(
@@ -97,7 +100,7 @@ impl Runtime {
         // each reads its branches through its service. A service the swap kept therefore stays as
         // it is, one it replaced is replaced again in one step, and one it staged as the previous
         // epoch's is back in its place before it leaves the staged ones. So none is ever missing.
-        let added = {
+        let mut added = {
             let restored = previous.iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
             self.inner
                 .parametrizer_partitions
@@ -108,6 +111,7 @@ impl Runtime {
                 .map(|service| service.key().clone())
                 .collect::<Vec<_>>()
         };
+        added.sort_unstable();
         for key in added {
             nervix_primitives::task::consume_budget().await;
             self.retire_parametrizer_partition_service(&key, false)
