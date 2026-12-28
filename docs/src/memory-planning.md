@@ -276,7 +276,9 @@ transaction can show another room, and another server for a new unit.
 memory plan:
   deduplicator first_seen: planned 4000MiB, by MEMORY REQUEST 2MiB for each branch of by_tenant
     …
-  server node-1: planned 4000MiB
+  relay first_notifications: planned 2MiB, the most it can hold
+    …
+  server node-1: planned 4002MiB
 memory now:
   live branches of by_tenant: 12, MAX BRANCHES 2000
   server node-1: all domains hold 12MiB, room 1012MiB limited by data

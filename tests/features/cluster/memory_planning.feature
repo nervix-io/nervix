@@ -598,6 +598,10 @@ Feature: Nervix plans memory for every graph node before it runs
       COMMIT;
       """
     Then client "operator" transaction state is "COMMITTED"
+    And the last command output contains
+      """
+      junction possible: 2000MiB, the most it can hold; node-3 has room for it
+      """
     And within "30s" node "node-1" eventually reports scheduled "junction" "possible" owner "node-1"
 
   # Each server has room for one of the relays. The first three each take a server of their own, and

@@ -887,6 +887,60 @@ fn a_partition_that_is_going_away_keeps_the_share_it_had_until_its_keys_have_lef
 }
 
 #[test]
+fn a_sum_beyond_64_bits_is_planned_as_at_least_the_largest_number() {
+    let planned = |request: &str| {
+        let memory = memory(&first_seen("MAX BRANCHES 18446744073709551615", request));
+        plan(&memory, ModelKind::Deduplicator, "first_seen").planned()
+    };
+    assert_eq!(
+        planned("MEMORY REQUEST 1B"),
+        PlannedMemory::Exactly(u64::MAX)
+    );
+    assert_eq!(
+        planned("MEMORY REQUEST 2B"),
+        PlannedMemory::AtLeast(u64::MAX)
+    );
+
+    // The first partition has the odd branch, which alone takes its sum over the limit.
+    let divided = memory(&first_seen(
+        "PARTITIONS 2 MAX BRANCHES 18446744073709551615",
+        "MEMORY REQUEST 2B",
+    ));
+    let divided = plan(&divided, ModelKind::Deduplicator, "first_seen");
+    assert_eq!(
+        divided.planned_for(Unit::partition(0)),
+        Some(PlannedMemory::AtLeast(u64::MAX))
+    );
+    assert_eq!(
+        divided.planned_for(Unit::partition(1)),
+        Some(PlannedMemory::Exactly(u64::MAX - 1))
+    );
+    assert_eq!(divided.planned(), PlannedMemory::AtLeast(u64::MAX));
+}
+
+#[test]
+fn a_reference_the_schedule_does_not_hold_is_refused_by_name() {
+    for (missing, refusal) in [
+        (
+            node(ModelKind::Relay, "fresh"),
+            "DEDUPLICATOR 'first_seen' names RELAY 'fresh', which is not in its graph",
+        ),
+        (
+            node(ModelKind::Parametrizer, "by_tenant"),
+            "DEDUPLICATOR 'first_seen' names PARAMETRIZER 'by_tenant', which is not in its graph",
+        ),
+    ] {
+        let mut incomplete = scheduled(&shop_graph(&first_seen("MAX BRANCHES 8", "")), None);
+        incomplete
+            .take_node(&missing)
+            .unwrap_or_else(|| panic!("the schedule holds {missing:?}"));
+        let refused = GraphMemory::of_schedule(&incomplete)
+            .expect_err("a node of the schedule names what is gone");
+        assert_eq!(refused.to_string(), refusal);
+    }
+}
+
+#[test]
 fn a_size_that_cannot_be_read_is_refused_by_name() {
     let (domain, models) = example_graph_models("memory planning", &format!("{SHOP}{FOLLOWED}"));
     let mut index = ModelIndex::default();

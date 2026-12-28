@@ -1083,6 +1083,10 @@ impl ActiveGraph {
                 let position = assignments.len();
                 let member = NodeUnitRef::new(key.clone(), unit);
                 let group_index = unit_groups.by_member.get(&member).copied();
+                let together = match group_index {
+                    Some(group) => unit_groups.groups[group].as_slice(),
+                    None => std::slice::from_ref(&member),
+                };
                 let cached = group_index
                     .and_then(|group| group_assignments.get(&group))
                     .cloned();
@@ -1131,64 +1135,14 @@ impl ActiveGraph {
                         #[cfg(not(feature = "testing"))]
                         planner.for_group(&unit_groups.groups[group], &index_by_key)
                     } else if units.len() > 1 {
-                        let (unit_affinity, placement_order) = if node.kind == ModelKind::Emitter {
-                            (
-                                served_partition_affinity(
-                                    &self.graph,
-                                    index,
-                                    unit,
-                                    &assigned_by_unit,
-                                ),
-                                placement_unit_affinity_scores(
-                                    &member,
-                                    &placement.pairs,
-                                    &self.placement.topology,
-                                    &assigned_by_unit,
-                                ),
-                            )
-                        } else if let Model::Parametrizer(parametrizer) = node.config.as_ref() {
-                            (
-                                parametrizer_partition_affinity(
-                                    &self.graph,
-                                    &parametrizer.name,
-                                    unit,
-                                    &assigned_by_unit,
-                                ),
-                                placement_unit_affinity_scores(
-                                    &member,
-                                    &placement.pairs,
-                                    &self.placement.topology,
-                                    &assigned_by_unit,
-                                ),
-                            )
-                        } else if matches!(unit.kind(), nervix_models::UnitKind::Partition(_)) {
-                            let mut affinity = HashMap::new();
-                            partition_locality_affinity(
-                                &self.graph,
-                                index,
-                                unit,
-                                &assigned_by_unit,
-                                &mut HashSet::new(),
-                                &mut affinity,
-                            );
-                            let order = placement_unit_affinity_scores(
-                                &member,
-                                &placement.pairs,
-                                &self.placement.topology,
-                                &assigned_by_unit,
-                            );
-                            (affinity, order)
-                        } else {
-                            (
-                                HashMap::new(),
-                                placement_unit_affinity_scores(
-                                    &member,
-                                    &placement.pairs,
-                                    &self.placement.topology,
-                                    &assigned_by_unit,
-                                ),
-                            )
-                        };
+                        let unit_affinity =
+                            self.unit_affinity(index, &node, unit, &assigned_by_unit);
+                        let placement_order = placement_unit_affinity_scores(
+                            &member,
+                            &placement.pairs,
+                            &self.placement.topology,
+                            &assigned_by_unit,
+                        );
                         #[cfg(feature = "testing")]
                         if let Some(random) = &random_assignment_planner {
                             random.unit_assignment(&key, position)
@@ -1220,10 +1174,6 @@ impl ActiveGraph {
                         && let Some(memory) = &mut surroundings.memory
                         && let Some(owner) = nodes.first()
                     {
-                        let together = match group_index {
-                            Some(group) => unit_groups.groups[group].as_slice(),
-                            None => std::slice::from_ref(&member),
-                        };
                         memory.place(together, owner);
                     }
                     if let Some(group) = group_index {
@@ -1235,15 +1185,9 @@ impl ActiveGraph {
                 // record satisfies keeps its last assignment, which the data plane treats as an
                 // unavailable owner, and is reported waiting until a node qualifies. A unit nothing
                 // constrains keeps today's empty assignment.
-                let constrained = match group_index {
-                    Some(group) => node_rules
-                        .admitted_by_all(
-                            node_matches,
-                            unit_groups.groups[group].iter().map(|member| &member.node),
-                        )
-                        .is_some(),
-                    None => node_rules.admitted(node_matches, &key).is_some(),
-                };
+                let constrained = node_rules
+                    .admitted_by_all(node_matches, together.iter().map(|member| &member.node))
+                    .is_some();
                 let nodes = match (stays_on, &surroundings) {
                     (Some(owner), Some(surroundings)) => {
                         surroundings
@@ -1282,6 +1226,42 @@ impl ActiveGraph {
             nodes: scheduled_nodes,
             owners: assigned_by_unit,
         }
+    }
+
+    /// How much of what `unit`, one of several units of the node at `index`, works with each cluster
+    /// node has: the partitions an emitter instance serves, the relay partitions that carry a
+    /// parametrizer partition's keys, or the same partition of what a node reads. A unit of any
+    /// other kind is close to none.
+    fn unit_affinity(
+        &self,
+        index: NodeIndex,
+        node: &ActiveNode,
+        unit: Unit,
+        assigned: &HashMap<NodeUnitRef, ClusterNodeName>,
+    ) -> HashMap<ClusterNodeName, usize> {
+        if node.kind == ModelKind::Emitter {
+            return served_partition_affinity(&self.graph, index, unit, assigned);
+        }
+        if let Model::Parametrizer(parametrizer) = node.config.as_ref() {
+            return parametrizer_partition_affinity(
+                &self.graph,
+                &parametrizer.name,
+                unit,
+                assigned,
+            );
+        }
+        let mut affinity = HashMap::new();
+        if let nervix_models::UnitKind::Partition(_) = unit.kind() {
+            partition_locality_affinity(
+                &self.graph,
+                index,
+                unit,
+                assigned,
+                &mut HashSet::new(),
+                &mut affinity,
+            );
+        }
+        affinity
     }
 }
 
