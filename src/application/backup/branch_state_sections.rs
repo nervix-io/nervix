@@ -2,8 +2,9 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Converting each active branch's keyspace or window into its archive descriptor and
-//!   bounded Arrow groups under the shapes its models give it, staging each section before
-//!   converting the next, and dispatching inferencer tensors to their dedicated archive owner.
+//!   bounded Arrow groups under the shapes its models give it, writing each section into the node's
+//!   share before converting the next, and dispatching inferencer tensors to their dedicated archive
+//!   owner.
 //! - **Depends on.** Captured runtime branch states, the decision layer's archive shapes, the
 //!   bounded executor and archive-owned contracts.
 //! - **Must not know.** Native checkpoint encodings, consensus activation or client framing.
@@ -28,30 +29,27 @@ use nervix_interconnect::{RemoteOperationFailure, StateSchema};
 use nervix_models::{DomainName, ScheduledDomain, SchemaFingerprint};
 
 use super::{
-    CaptureSectionKey, CapturedSection,
+    captured_sections::SectionCapture,
     interconnect::{CaptureDomainStateRequest, failed, failure_context},
     state_sections::primary_node,
 };
 use crate::{
     application::session_service::SessionServiceImpl,
     registry::BranchStateSchemas,
-    runtime::{
-        CapturedBranchState, CapturedBranchStateKind, StagedArtifact, WindowAccumulatorState,
-        WindowCopy,
-    },
+    runtime::{CapturedBranchState, CapturedBranchStateKind, WindowAccumulatorState, WindowCopy},
 };
 
 impl SessionServiceImpl {
     pub(super) async fn stage_branch_state_sections(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         captured: Vec<CapturedBranchState>,
         scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
-        let mut staged = Vec::new();
+    ) -> Result<(), Report<RemoteOperationFailure>> {
         if captured.is_empty() {
-            return Ok(staged);
+            return Ok(());
         }
         // The schemas come from the Models of the same configuration capture the cut placed its
         // units by.
@@ -75,35 +73,41 @@ impl SessionServiceImpl {
                 continue;
             }
             let schema = node.schema_fingerprint;
-            let sections = match captured.state {
+            match captured.state {
                 CapturedBranchStateKind::Inferencer(_)
                 | CapturedBranchStateKind::StoredInferencer(_) => {
-                    self.stage_inferencer_sections(executor, captured, node, scheduled, request)
-                        .await?
+                    self.stage_inferencer_sections(
+                        executor, capture, captured, node, scheduled, request,
+                    )
+                    .await?;
                 }
                 CapturedBranchStateKind::Deduplicator(_)
                 | CapturedBranchStateKind::StoredDeduplicator(_) => {
-                    self.stage_deduplicator_sections(executor, captured, schema, &schemas, request)
-                        .await?
+                    self.stage_deduplicator_sections(
+                        executor, capture, captured, schema, &schemas, request,
+                    )
+                    .await?;
                 }
                 CapturedBranchStateKind::Window(_) | CapturedBranchStateKind::StoredWindow(_) => {
-                    self.stage_window_sections(executor, captured, schema, &schemas, request)
-                        .await?
+                    self.stage_window_sections(
+                        executor, capture, captured, schema, &schemas, request,
+                    )
+                    .await?;
                 }
-            };
-            staged.extend(sections);
+            }
         }
-        Ok(staged)
+        Ok(())
     }
 
     async fn stage_deduplicator_sections(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         captured: CapturedBranchState,
         schema: SchemaFingerprint,
         schemas: &BranchStateSchemas,
         request: &CaptureDomainStateRequest,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
+    ) -> Result<(), Report<RemoteOperationFailure>> {
         let domain = &request.domain;
         let entity = captured.placement.identifier.clone();
         let Some(key_schema) = schemas.deduplicator(&entity) else {
@@ -114,22 +118,27 @@ impl SessionServiceImpl {
         };
         let keyspace = match captured.state {
             CapturedBranchStateKind::Deduplicator(keyspace) => keyspace,
-            CapturedBranchStateKind::StoredDeduplicator(checkpoint) => checkpoint
-                .open_keyspace(&self.inner.runtime, executor, key_schema)
-                .await
-                .map_err(|error| {
-                    error.change_context(failure_context(
-                        domain,
-                        &format!("stored keyspace of '{entity}' could not be read"),
-                    ))
-                })?,
-            _ => return Ok(Vec::new()),
+            CapturedBranchStateKind::StoredDeduplicator(checkpoint) => {
+                let Some(room) = capture.checkpoint_room(checkpoint.stored_bytes())? else {
+                    return Ok(());
+                };
+                checkpoint
+                    .open_keyspace(room, executor, key_schema)
+                    .await
+                    .map_err(|error| {
+                        error.change_context(failure_context(
+                            domain,
+                            &format!("stored keyspace of '{entity}' could not be read"),
+                        ))
+                    })?
+            }
+            _ => return Ok(()),
         };
         let branch = captured.branch_fingerprint;
         let incarnation = keyspace.incarnation();
         // A branch that never published a key has no lifetime to name and restores empty.
         if branch.is_some() && incarnation.is_none() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let groups = keyspace
             .groups(key_schema, BRANCH_STATE_GROUP_BYTES / 2)
@@ -152,19 +161,19 @@ impl SessionServiceImpl {
         let bytes = descriptor.encode().change_context_lazy(|| {
             failure_context(domain, "backup state section operation failed")
         })?;
-        let mut staged = vec![CapturedSection {
-            key: capture_key(
-                request,
+        capture
+            .record(
+                executor,
                 SectionPath::deduplicator_descriptor(
                     domain,
                     &entity,
                     captured.placement.unit,
                     branch.as_ref(),
                 ),
-            ),
-            content: SectionContent::Record(DeduplicatorStateDescriptor::KIND),
-            artifact: self.stage_captured_section(executor, bytes, domain).await?,
-        }];
+                DeduplicatorStateDescriptor::KIND,
+                bytes,
+            )
+            .await?;
         for (index, group) in groups.into_iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
             let index = u32::try_from(index).verified("the group count was checked above");
@@ -174,9 +183,9 @@ impl SessionServiceImpl {
                 .change_context_lazy(|| {
                     failure_context(domain, "backup state section operation failed")
                 })?;
-            staged.push(CapturedSection {
-                key: capture_key(
-                    request,
+            check_group_bound(&keys, domain)?;
+            capture
+                .bytes(
                     SectionPath::deduplicator_keys(
                         domain,
                         &entity,
@@ -184,22 +193,23 @@ impl SessionServiceImpl {
                         branch.as_ref(),
                         index,
                     ),
-                ),
-                content: SectionContent::DeduplicatorKeys,
-                artifact: self.stage_branch_state_group(keys, domain).await?,
-            });
+                    SectionContent::DeduplicatorKeys,
+                    keys,
+                )
+                .await?;
         }
-        Ok(staged)
+        Ok(())
     }
 
     async fn stage_window_sections(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         captured: CapturedBranchState,
         schema: SchemaFingerprint,
         schemas: &BranchStateSchemas,
         request: &CaptureDomainStateRequest,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
+    ) -> Result<(), Report<RemoteOperationFailure>> {
         let domain = &request.domain;
         let entity = captured.placement.identifier.clone();
         let Some(window_schemas) = schemas.window(&entity) else {
@@ -210,25 +220,30 @@ impl SessionServiceImpl {
         };
         let window = match captured.state {
             CapturedBranchStateKind::Window(window) => window.open(),
-            CapturedBranchStateKind::StoredWindow(checkpoint) => checkpoint
-                .open_window(
-                    &self.inner.runtime,
-                    executor,
-                    &window_schemas.input,
-                    &window_schemas.arguments,
-                )
-                .await
-                .map_err(|error| {
-                    error.change_context(failure_context(
-                        domain,
-                        &format!("stored window of '{entity}' could not be read"),
-                    ))
-                })?,
-            _ => return Ok(Vec::new()),
+            CapturedBranchStateKind::StoredWindow(checkpoint) => {
+                let Some(room) = capture.checkpoint_room(checkpoint.stored_bytes())? else {
+                    return Ok(());
+                };
+                checkpoint
+                    .open_window(
+                        room,
+                        executor,
+                        &window_schemas.input,
+                        &window_schemas.arguments,
+                    )
+                    .await
+                    .map_err(|error| {
+                        error.change_context(failure_context(
+                            domain,
+                            &format!("stored window of '{entity}' could not be read"),
+                        ))
+                    })?
+            }
+            _ => return Ok(()),
         };
         // A window without a branch lifetime has never retained a row; it restores empty.
         let Some(window) = window else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let accumulators = window.accumulators().change_context_lazy(|| {
             failure_context(domain, "backup state section operation failed")
@@ -260,19 +275,19 @@ impl SessionServiceImpl {
         let bytes = descriptor.encode().change_context_lazy(|| {
             failure_context(domain, "backup state section operation failed")
         })?;
-        let mut staged = vec![CapturedSection {
-            key: capture_key(
-                request,
+        capture
+            .record(
+                executor,
                 SectionPath::window_descriptor(
                     domain,
                     &entity,
                     captured.placement.unit,
                     branch.as_ref(),
                 ),
-            ),
-            content: SectionContent::Record(WindowStateDescriptor::KIND),
-            artifact: self.stage_captured_section(executor, bytes, domain).await?,
-        }];
+                WindowStateDescriptor::KIND,
+                bytes,
+            )
+            .await?;
         for (index, group) in groups.into_iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
             let index = u32::try_from(index).verified("the group count was checked above");
@@ -282,9 +297,9 @@ impl SessionServiceImpl {
                 .change_context_lazy(|| {
                     failure_context(domain, "backup state section operation failed")
                 })?;
-            staged.push(CapturedSection {
-                key: capture_key(
-                    request,
+            check_group_bound(&input, domain)?;
+            capture
+                .bytes(
                     SectionPath::window_input_rows(
                         domain,
                         &entity,
@@ -292,19 +307,19 @@ impl SessionServiceImpl {
                         branch.as_ref(),
                         index,
                     ),
-                ),
-                content: SectionContent::WindowInputRows,
-                artifact: self.stage_branch_state_group(input, domain).await?,
-            });
+                    SectionContent::WindowInputRows,
+                    input,
+                )
+                .await?;
             let arguments = window
                 .encode_argument_group(executor, &group)
                 .await
                 .change_context_lazy(|| {
                     failure_context(domain, "backup state section operation failed")
                 })?;
-            staged.push(CapturedSection {
-                key: capture_key(
-                    request,
+            check_group_bound(&arguments, domain)?;
+            capture
+                .bytes(
                     SectionPath::window_argument_columns(
                         domain,
                         &entity,
@@ -312,50 +327,28 @@ impl SessionServiceImpl {
                         branch.as_ref(),
                         index,
                     ),
-                ),
-                content: SectionContent::WindowArgumentColumns,
-                artifact: self.stage_branch_state_group(arguments, domain).await?,
-            });
+                    SectionContent::WindowArgumentColumns,
+                    arguments,
+                )
+                .await?;
         }
-        Ok(staged)
-    }
-
-    /// Stages one encoded Arrow group, refusing one the archive's group bound would refuse.
-    async fn stage_branch_state_group(
-        &self,
-        bytes: ChargedBytes,
-        domain: &DomainName,
-    ) -> Result<StagedArtifact, Report<RemoteOperationFailure>> {
-        let length = u64::try_from(bytes.len()).verified("an encoded group fits 64 bits");
-        if length > BRANCH_STATE_GROUP_BYTES {
-            return Err(failed(
-                domain,
-                "a deduplicator or window Arrow group exceeds its archive limit",
-            ));
-        }
-        let mut writer = self
-            .inner
-            .runtime
-            .try_stage_artifact(length)
-            .await
-            .change_context_lazy(|| {
-                failure_context(domain, "backup state section operation failed")
-            })?;
-        writer.write_chunk(bytes).await.change_context_lazy(|| {
-            failure_context(domain, "backup state section operation failed")
-        })?;
-        writer.finish_artifact().await.change_context_lazy(|| {
-            failure_context(domain, "backup state section operation failed")
-        })
+        Ok(())
     }
 }
 
-fn capture_key(request: &CaptureDomainStateRequest, path: SectionPath) -> CaptureSectionKey {
-    CaptureSectionKey {
-        coordination: request.coordination.clone(),
-        domain: request.domain.clone(),
-        path: path.to_string(),
+/// Refuses an encoded Arrow group the archive's group bound would refuse.
+fn check_group_bound(
+    group: &ChargedBytes,
+    domain: &DomainName,
+) -> Result<(), Report<RemoteOperationFailure>> {
+    let length = u64::try_from(group.len()).verified("an encoded group fits 64 bits");
+    if length > BRANCH_STATE_GROUP_BYTES {
+        return Err(failed(
+            domain,
+            "a deduplicator or window Arrow group exceeds its archive limit",
+        ));
     }
+    Ok(())
 }
 
 /// A typed runtime branch key as the archive's independent field values.

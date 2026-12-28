@@ -31,7 +31,7 @@ use crate::{application::session_service::SessionServiceImpl, metrics::Maintenan
 pub(in crate::application) enum StagingRound {
     /// The round ran, or failed and was reported; only a new input runs another.
     Done,
-    /// The bulk memory class had no room for the working set, so the round was skipped.
+    /// The bulk memory class had no room for the working set, so nothing was done.
     NoMemory,
 }
 
@@ -39,8 +39,8 @@ pub(in crate::application) enum StagingRound {
 ///
 /// A round runs when committed restore retention changes, when this node's store stages or
 /// publishes restored state, releases the last hold on a chunk set or purges its header, and once
-/// at startup for what a previous run left. A round skipped because bulk memory had no room owes
-/// the declared memory retry, since nothing announces that room returned.
+/// at startup for what a previous run left. What a round could not do because bulk memory had no
+/// room owes the declared memory retry, since nothing announces that room returned.
 pub(in crate::application) async fn run_restore_staging_maintenance(
     service: SessionServiceImpl,
     shutdown: CancellationToken,
@@ -64,22 +64,21 @@ pub(in crate::application) async fn run_restore_staging_maintenance(
         sweep_owed |= work.sweep;
         released.extend(work.released);
         service.report_replaced_restore_chunks();
-        let round = if sweep_owed {
-            // A full sweep covers every released chunk set too.
-            service.sweep_restore_checkpoint_staging().await
-        } else if !released.is_empty() {
-            service.reclaim_released_copies(&released).await
-        } else {
-            StagingRound::Done
-        };
-        let memory_retry_owed = match round {
-            StagingRound::Done => {
-                sweep_owed = false;
-                released.clear();
-                false
+        let mut memory_retry_owed = false;
+        // The released chunk sets go first: a sweep keeps every generation a restore still
+        // installs, with what an ended upload left in it, and it measures what remains.
+        if !released.is_empty() {
+            match service.reclaim_released_copies(&released).await {
+                StagingRound::Done => released.clear(),
+                StagingRound::NoMemory => memory_retry_owed = true,
             }
-            StagingRound::NoMemory => true,
-        };
+        }
+        if sweep_owed && !memory_retry_owed {
+            match service.sweep_restore_checkpoint_staging().await {
+                StagingRound::Done => sweep_owed = false,
+                StagingRound::NoMemory => memory_retry_owed = true,
+            }
+        }
         nervix_primitives::select! {
             _ = shutdown.cancelled() => break,
             changed = retention.changed() => {

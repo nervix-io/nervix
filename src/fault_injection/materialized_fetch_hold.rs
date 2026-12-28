@@ -44,9 +44,9 @@ impl FaultInjection {
             .await;
     }
 
-    /// Holds the next materialized snapshot fetch `node_id` makes once its first received chunk is
-    /// charged to the node's bulk memory, until the node's restore checkpoint maintenance next asks
-    /// bulk memory for its working set. Fetches after the held one are not held.
+    /// Holds the next materialized snapshot fetch `node_id` makes once its first chunk arrived in
+    /// its stream's receive window, until the node's restore checkpoint maintenance next asks bulk
+    /// memory for its working set. Fetches after the held one are not held.
     pub fn hold_materialized_snapshot_fetch_on(&self, node_id: ClusterNodeName) {
         self.inner
             .materialized_snapshot_fetch_holds

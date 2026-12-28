@@ -35,10 +35,6 @@ pub struct OperationalArgs {
     pub control_plane_transaction_recovery_concurrency: Option<NonZeroU64>,
     #[arg(value_name = super::value_kind::COUNT, long = ResourceReplicationConcurrency::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_CONCURRENCY", help = capability_help(NodeOperationalCapabilities::default().control_plane.resource_replication_concurrency().to_string(), ResourceReplicationConcurrency::DERIVATION))]
     pub control_plane_resource_replication_concurrency: Option<NonZeroU64>,
-    #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionWait::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_WAIT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_wait()).to_string(), RestoreAdmissionWait::DERIVATION))]
-    pub control_plane_restore_admission_wait: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_retry_interval()).to_string(), RestoreAdmissionRetryInterval::DERIVATION))]
-    pub control_plane_restore_admission_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = ModelInspectionTimeout::NAME, env = "NERVIX_CONTROL_PLANE_MODEL_INSPECTION_TIMEOUT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.model_inspection_timeout()).to_string(), ModelInspectionTimeout::DERIVATION))]
     pub control_plane_model_inspection_timeout: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = LeaderKafkaPartitionWatchInterval::NAME, env = "NERVIX_CONTROL_PLANE_KAFKA_PARTITION_WATCH_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.kafka_partition_watch_interval()).to_string(), LeaderKafkaPartitionWatchInterval::DERIVATION))]
@@ -131,12 +127,6 @@ impl OperationalArgs {
                     .control_plane_transaction_recovery_concurrency,
                 resource_replication_concurrency: self
                     .control_plane_resource_replication_concurrency,
-                restore_admission_wait: self
-                    .control_plane_restore_admission_wait
-                    .map(|value| value.0),
-                restore_admission_retry_interval: self
-                    .control_plane_restore_admission_retry_interval
-                    .map(|value| value.0),
                 model_inspection_timeout: self
                     .control_plane_model_inspection_timeout
                     .map(|value| value.0),
@@ -205,12 +195,6 @@ impl OperationalArgs {
             control_plane_resource_replication_concurrency: Some(
                 settings.control_plane.resource_replication_concurrency(),
             ),
-            control_plane_restore_admission_wait: Some(HumanDuration(
-                settings.control_plane.restore_admission_wait(),
-            )),
-            control_plane_restore_admission_retry_interval: Some(HumanDuration(
-                settings.control_plane.restore_admission_retry_interval(),
-            )),
             control_plane_model_inspection_timeout: Some(HumanDuration(
                 settings.control_plane.model_inspection_timeout(),
             )),
@@ -287,14 +271,6 @@ impl OperationalArgs {
         command_line.optional(
             ResourceReplicationConcurrency::NAME,
             self.control_plane_resource_replication_concurrency,
-        );
-        command_line.optional(
-            RestoreAdmissionWait::NAME,
-            self.control_plane_restore_admission_wait,
-        );
-        command_line.optional(
-            RestoreAdmissionRetryInterval::NAME,
-            self.control_plane_restore_admission_retry_interval,
         );
         command_line.optional(
             ModelInspectionTimeout::NAME,

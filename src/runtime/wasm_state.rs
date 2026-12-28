@@ -210,7 +210,7 @@ impl BranchSnapshotCodec for WasmSnapshotCodec {
     async fn persist_after(
         state: &ReplicatedBranchState<Self>,
         _after_lsm: u64,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         _executor: &Executor,
         _staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {
@@ -671,7 +671,7 @@ mod tests {
             .assured("a runtime opens an empty state store")
     }
 
-    fn store(runtime: &Runtime) -> &RuntimeStateStore {
+    fn store(runtime: &Runtime) -> &Arc<RuntimeStateStore> {
         runtime
             .inner
             .state_store

@@ -246,8 +246,6 @@ capability_group! {
         restore_staging_memory_retry_interval: RestoreStagingMemoryRetryInterval => ("control-plane-restore-staging-memory-retry-interval", Duration, Duration::from_secs(1)),
         transaction_recovery_concurrency: TransactionRecoveryConcurrency => ("control-plane-transaction-recovery-concurrency", Count, 8),
         resource_replication_concurrency: ResourceReplicationConcurrency => ("control-plane-resource-replication-concurrency", Count, 4),
-        restore_admission_wait: RestoreAdmissionWait => ("control-plane-restore-admission-wait", Duration, Duration::from_secs(30)),
-        restore_admission_retry_interval: RestoreAdmissionRetryInterval => ("control-plane-restore-admission-retry-interval", Duration, Duration::from_millis(50)),
         model_inspection_timeout: ModelInspectionTimeout => ("control-plane-model-inspection-timeout", Duration, Duration::from_secs(30)),
         kafka_partition_watch_interval: LeaderKafkaPartitionWatchInterval => ("control-plane-kafka-partition-watch-interval", Duration, Duration::from_secs(1)),
         storage_keys_max_document_bytes: StorageKeysMaxDocumentBytes => ("storage-keys-max-document-bytes", Count, 16 * 1024 * 1024),

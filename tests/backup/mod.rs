@@ -1100,21 +1100,32 @@ async fn backup_command_outcome(
 
 #[when(expr = "the session backs up the cluster on node {string} without downloading its archive")]
 async fn when_session_backs_up_the_cluster(world: &mut ScenarioWorld, node: String) {
-    let node = expand_placeholders(world, &node);
+    back_up_without_downloading(world, &node, "BACKUP CLUSTER TO 'unused.nvxb';").await;
+}
+
+/// The archive holds the cluster's models and resources, and no owner is asked for state.
+#[when(
+    expr = "the session backs up the cluster's configuration on node {string} without downloading \
+            its archive"
+)]
+async fn when_session_backs_up_the_configuration(world: &mut ScenarioWorld, node: String) {
+    let statement = "BACKUP CLUSTER TO 'unused.nvxb' WITHOUT STATE;";
+    back_up_without_downloading(world, &node, statement).await;
+}
+
+/// Runs the backup `statement` names through a session on `node`, and leaves its archive with the
+/// node that assembled it.
+async fn back_up_without_downloading(world: &mut ScenarioWorld, node: &str, statement: &str) {
+    let node = expand_placeholders(world, node);
     let mut session = world
         .cluster()
         .open_session(&node, &world.domain)
         .await
         .expect("the scenario's session opens");
     let reference = fresh_execution_reference();
-    let outcome = backup_command_outcome(
-        world,
-        &mut session,
-        "BACKUP CLUSTER TO 'unused.nvxb';",
-        &reference,
-    )
-    .await
-    .expect("the backup is answered");
+    let outcome = backup_command_outcome(world, &mut session, statement, &reference)
+        .await
+        .expect("the backup is answered");
     let summary = outcome
         .backup
         .as_deref()

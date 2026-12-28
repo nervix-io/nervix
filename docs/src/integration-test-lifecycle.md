@@ -843,7 +843,7 @@ phase accounts for every retention example within the selection's workload budge
 
 The [diagnostic lane](#diagnostic-lane) also selects the ordinary `@restore_installation`,
 `@client_ingestor_alter_drain`, `@memory_pressure_pause`, `@client_io_03_consumer_restore`,
-`@client_io_03_generation`, `@udf_column_builder`, `@vhost_tls_rebinding` and
+`@client_io_03_generation`, `@udf_column_builder`, `@vhost_tls_rebinding`, `@staging_room` and
 `@inferencer_branch_batches` scenarios and the local `@deadlock_reports`
 inspection/export/triage workflow. They exercise
 the blocking applied-state guard through interrupted checkpoint staging, complete publication and
@@ -851,7 +851,8 @@ runtime handle clearing, including a delayed coordinator after leadership transf
 successor's START, the memory-pressure pause of starting and running ingestors, Rust client
 consumers restored after a cluster restart and closed by a domain stop, a Roto function's column
 builder, the HTTPS listener's TLS configuration as a VHOST's bundle is rebound under HTTPS
-ingestion, and a batched inferencer's ONNX session across interleaved branches. The report tool is
+ingestion, the staging area's locks as backups, restores and a node's last saves meet a full area,
+and a batched inferencer's ONNX session across interleaved branches. The report tool is
 an ordinary local executable, even when the scenario process
 selects order analysis. Potential findings remain recorded without ending the process; any
 unreviewed workload finding prevents diagnostic qualification. Real server children and the
