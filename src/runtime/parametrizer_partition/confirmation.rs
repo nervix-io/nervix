@@ -487,10 +487,10 @@ impl ParametrizerPartitionService {
     async fn until_settled(&self) -> StdArc<BranchTableView> {
         // Joined before the table is judged, so nothing that settles it meanwhile goes unnoticed.
         let mut changes = self.changes();
-        let mut searches = match self.confirmation.doubts() {
-            Some(doubts) => Some(doubts.settled.subscribe()),
-            None => None,
-        };
+        let mut searches = self
+            .confirmation
+            .doubts()
+            .map(|doubts| doubts.settled.subscribe());
         loop {
             nervix_primitives::task::consume_budget().await;
             if let Some(table) = self.settled_view() {

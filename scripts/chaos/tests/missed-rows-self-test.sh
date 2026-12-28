@@ -243,7 +243,7 @@ STEPS
         cli_host="$1"
         printf 'status %s\n' "$1" >>"${ledger}"
         local -n warnings="warnings_${1#nervix-}"
-        printf 'raft.lost_nodes: %s\n' "${lost}" >"$2"
+        printf 'raft.current_leader: %s\nraft.lost_nodes: %s\n' "${leader}" "${lost}" >"$2"
         jq -n '{warnings: $ARGS.positional}' --args "${warnings[@]}" >"${2%.txt}.json"
     }
     node_metrics() {
@@ -257,6 +257,10 @@ METRICS
     }
     branch_saves_produce() {
         printf 'produce %s\n' "$1" >>"${ledger}"
+    }
+    cli_command() {
+        printf '%s %s\n' "${cli_host}" "$1" >>"${ledger}"
+        [[ "${label_answer}" == accepted ]]
     }
     partition_moves_describe() {
         printf 'describe %s\n' "${1##*/}" >>"${ledger}"
@@ -279,7 +283,9 @@ METRICS
         cli_host=nervix-1
         # shellcheck disable=SC2034
         warnings_1=() warnings_2=("raft member 'node-3' is marked unavailable by application health")
+        leader=node-1
         lost='(none)'
+        label_answer=accepted
         source_count=7
         source_count_alone=8
         counts=('0 0 0 1 4' '0 0 0 1 3')
@@ -304,6 +310,7 @@ produce late
 describe late
 phase alone
 cut node-1 former-node-link 2
+nervix-1 SET LABELS ON DOMAIN chaos_baseline { 'missed_rows' = 'alone' };
 metrics nervix-1
 phase back
 heal node-1 former-node-link 2
@@ -340,7 +347,13 @@ STEPS
         'injection node-2 did not answer the source for the late branch' 'source_count_alone=7'
     ends_with 'the former node does not reach the node with the rows again' 'product node-1 did not reach node-3 again' \
         "warnings_1=(\"raft member 'node-3' is not currently visible in gossip\")"
-    ends_with 'the cluster takes the node with the rows for lost' 'injection the cluster took node-3 for lost' \
+    ends_with 'the cluster commits nothing while the node with the rows is alone' \
+        'product the label was refused while node-3 was alone' 'label_answer=refused'
+    ends_with 'the node with the rows returns as the leader' 'injection node-1 no longer leads the cluster' \
+        'leader=node-3'
+    ends_with 'the cluster has no leader when the node with the rows returns' \
+        'injection node-1 no longer leads the cluster' "leader='(none)'"
+    ends_with 'the cluster takes the node with the rows for lost' 'injection the cluster took a node for lost' \
         "lost='node-3 incarnation=1 since=2026-12-27T00:00:00Z leader_term=1'"
     ends_with 'the late reading is not stored' 'product the late reading did not settle' 'committed=7'
     ends_with 'the former list forgets the branch' 'injection the late branch or its row is not where the statements have to find it' \

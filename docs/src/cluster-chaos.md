@@ -5193,18 +5193,25 @@ partition its producer chose:
    and the former node tells the window node that the branch left partition 3. The new node still takes
    the window node for present, so it wants to tell it as well before it answers the source.
 5. The window node is cut off from the former node too. Now nobody hears of it. The new node goes on
-   without it and answers, and the source hands the reading over, as its metrics have to show.
-6. This second cut ends within the minute. The reading arrives, and the row of the late branch moves to
-   partition 4.
+   without it and answers, and the source hands the reading over, as its metrics have to show. The run
+   sets a label on the baseline domain meanwhile.
+6. This second cut ends within the minute, and the former node still leads the cluster. The reading
+   arrives, and the row of the late branch moves to partition 4.
 7. `SHOW` runs, and then the `DELETE` starts. The cut to the new node holds until the `DELETE` has
    reached the window node.
 8. That cut ends too. The run waits for the `DELETE` and for the end of the partition change, and reads
    the rows that are left.
 
+The label keeps the lead where it is. A node that returns with everything the leader has committed can
+win an election before the leader's next heartbeat reaches it. The window node would then lead the
+cluster, and would take the new node for lost, which it cannot reach yet. The label is one committed
+entry that the window node lacks when it returns, so it cannot win. It belongs to no schedule and leaves
+every list as it is.
+
 The run fails as an injection failure when it would show nothing: when a list or a row lies on another
-node than planned, when the cluster took the window node for lost, when `DESCRIBE PARAMETRIZER` shows
-before the statements that partition 3 no longer names the late branch or that its row has not moved, or
-when the cut to the new node ended too early.
+node than planned, when another node took the lead or the cluster took a node for lost, when `DESCRIBE
+PARAMETRIZER` shows before the statements that partition 3 no longer names the late branch or that its
+row has not moved, or when the cut to the new node ended too early.
 
 **On the base revision.** While the statements run, the row of the late branch lies in partition 4, and
 the window node's copy of that list does not name the branch. The list of partition 3 still says that
@@ -5228,8 +5235,8 @@ The verdict (`verify-missed-rows.jq`) names
 
 `missed-rows/` holds the parts of the nodes, the accepted records, both answers of `SHOW` with the rows
 read from them, the report of the `DELETE` and whether it had answered while the cut held, the
-parametrizer's description at each step, and `away/` with the evidence of both cuts, the metrics of the
-source around the late reading, and what the others said about the window node.
+parametrizer's description at each step, and `away/` with the evidence of both cuts, the answer to the
+label, the metrics of the source around the late reading, and what the others said about the window node.
 `just test-chaos-missed-rows` checks the option rules, the record generator, the placement, the order of
 the cuts and of the statements, which runs count as injection failures, the answers and the verdict
 without a container.

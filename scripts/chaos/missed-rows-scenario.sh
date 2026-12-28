@@ -27,9 +27,11 @@
 #               the former node tells the window node that the branch left partition 3. The new node still
 #               takes the window node for present, so it wants to tell it before it answers the source
 #   alone       the window node is cut off from the former node too. Now nobody hears of it, the new
-#               node goes on without it, and the source hands the reading over
+#               node goes on without it, and the source hands the reading over. The cluster commits a
+#               label meanwhile, which the window node lacks when it returns
 #   back        the window node reaches the former node again, before the cluster takes it for lost. The
-#               reading arrives, and the row of the branch moves to partition 4
+#               former node still leads the cluster. The reading arrives, and the row of the branch moves
+#               to partition 4
 #   statements  SHOW has to answer with the row of every branch. Then the DELETE of all rows starts
 #   return      the window node reaches the new node too
 #
@@ -39,10 +41,11 @@
 # It keeps that until the state replica of the new list names the branch, and this replica lies on the
 # window node. So the window node knows of the move, and has no reason to take its copies for outdated.
 #
-# A run in which the list of partition 3 forgot the branch, in which the cluster took the window node
-# for lost, or in which the new node may have told the window node its list before the DELETE got there
-# shows nothing. The verdict is strict: SHOW answers with exactly the last reading of every branch, the
-# DELETE counts exactly these rows, none is left at the end, and the partition change finishes.
+# A run in which the list of partition 3 forgot the branch, in which another node took the lead or the
+# cluster took a node for lost, or in which the new node may have told the window node its list before the
+# DELETE got there shows nothing. The verdict is strict: SHOW answers with exactly the last reading of
+# every branch, the DELETE counts exactly these rows, none is left at the end, and the partition change
+# finishes.
 
 # shellcheck source=missed-inherited-move-scenario.sh
 source "${script_dir}/missed-inherited-move-scenario.sh"
@@ -218,6 +221,17 @@ missed_rows_late() {
         || recovery_fail product 'the new list did not take the late branch over; see missed-rows/late.txt'
 }
 
+# Commits an entry that the window node lacks when it returns. A node that returns with everything the
+# leader has committed can win an election before the leader's next heartbeat reaches it. The window node
+# would then lead the cluster and take the new node for lost, which it cannot reach yet. A node that lacks
+# an entry cannot win. The label belongs to another domain and to no schedule.
+missed_rows_leave_behind() {
+    local case_dir="$1"
+    cli_command "SET LABELS ON DOMAIN chaos_baseline { 'missed_rows' = 'alone' };" \
+        >"${case_dir}/away/label.txt" 2>&1 \
+        || recovery_fail product "the label was refused while ${missed_move_window_node} was alone; see missed-rows/away/label.txt"
+}
+
 # Cuts the window node off from the former node too, until the source has handed the late reading over,
 # and waits until the reading has reached its row.
 missed_rows_alone() {
@@ -225,6 +239,7 @@ missed_rows_alone() {
     local former_link="${case_dir}/away/former-node-link"
     branch_saves_phase alone
     missed_move_cut "${missed_move_former_node}" "${former_link}" 2
+    missed_rows_leave_behind "${case_dir}"
     wait_for "${missed_move_new_node} to go on without ${missed_move_window_node}" "${missed_rows_alone_bound}" \
         missed_rows_late_handed_over "${case_dir}/away/after-late" \
         || recovery_fail injection "${missed_move_new_node} did not answer the source for the late branch; see missed-rows/away/after-late"
@@ -234,8 +249,10 @@ missed_rows_alone() {
     wait_for "${missed_move_former_node} to reach ${missed_move_window_node} again" "${missed_move_reached_bound}" \
         missed_move_reached "${case_dir}/away/back" \
         || recovery_fail product "${missed_move_former_node} did not reach ${missed_move_window_node} again; see missed-rows/away/back.txt"
+    grep -Fxq "raft.current_leader: ${missed_move_former_node}" "${case_dir}/away/back.txt" \
+        || recovery_fail injection "${missed_move_former_node} no longer leads the cluster; see missed-rows/away/back.txt"
     grep -Fxq 'raft.lost_nodes: (none)' "${case_dir}/away/back.txt" \
-        || recovery_fail injection "the cluster took ${missed_move_window_node} for lost; see missed-rows/away/back.txt"
+        || recovery_fail injection 'the cluster took a node for lost; see missed-rows/away/back.txt'
     wait_for 'the late reading at its row' "${branch_saves_settle_bound}" \
         branch_saves_settled "${case_dir}" late \
         || recovery_fail product 'the late reading did not settle; see missed-rows/settle.ndjson'

@@ -1,6 +1,7 @@
 //! The whole-node checks of a statement that deletes state rows while the node that runs the units
-//! it changes is cut off from the node that asked, starts again, or gives the units away, and of one
-//! that is called off while that node cannot be reached.
+//! it changes is cut off from the node that asked or from the one that keeps their branch lists,
+//! starts again, or gives the units away, and of one that is called off while that node cannot be
+//! reached.
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
