@@ -185,21 +185,32 @@ impl SwapStops<'_> {
 }
 
 impl Runtime {
-    /// Arms deferred lost-owner handoff on every relay unit that a forced recovery takes away from
-    /// a remote owner, before the swap stops any source or engages any stage hold.
-    ///
-    /// Producers flushing their last rows (or staying graph nodes blocked behind an upstream relay)
-    /// then hand unadmitted rows for the departed owner over to the relay's services on this node
-    /// and unblock at once, rather than stalling the swap for `ENTITY_GATE_DEADLINE` or
-    /// `REMOTE_RELAY_TOTAL_TIMEOUT`. Once the swap publishes the replacement owner routes and drops
-    /// these guards, the relay's drainer delivers those rows in per-branch FIFO order to the new
-    /// owner.
-    pub(super) fn begin_lost_owner_handoffs(
+    /// Arms deferred swap handoffs before the swap stops any source or engages any stage hold:
+    /// - Lost-owner handoff on every relay unit a forced recovery takes away from a remote owner,
+    ///   so producers flushing their last rows hand off immediately instead of stalling on a dead
+    ///   peer.
+    /// - Planned-move handoff on every relay unit held closed by a matching pre-commit
+    ///   `OwnershipHandoff` gate that a stopping part on this node (or a staying node downstream
+    ///   of one) can write into, so a stopping reorderer, correlator, or error arm whose held row
+    ///   falls due hands it off immediately instead of deadlocking on the move's own gate or
+    ///   contacting a former relay owner that already moved.
+    pub(super) fn begin_swap_handoffs(
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
         stops: SwapStops<'_>,
-    ) -> Vec<LostOwnerHandoffGuard> {
+    ) -> Vec<SwapHandoffGuard> {
+        let mut guards = self.begin_lost_owner_handoffs(domain, revision, stops);
+        guards.extend(self.begin_planned_move_handoffs(domain, revision, stops));
+        guards
+    }
+
+    fn begin_lost_owner_handoffs(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+    ) -> Vec<SwapHandoffGuard> {
         let Some(local_node_id) = stops.local_node_id else {
             return Vec::new();
         };
@@ -248,6 +259,52 @@ impl Runtime {
                     &moved_remote,
                 ));
             }
+        }
+        guards
+    }
+
+    fn begin_planned_move_handoffs(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+    ) -> Vec<SwapHandoffGuard> {
+        let held = self.planned_move_held_relay_units(domain, &stops.change.reassignments);
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return Vec::new();
+        };
+        // A relay in stage 0 of the decided stop order has no stopping processor, emitter,
+        // reingestor, or downstream staying node writing into it; only sources stopped before
+        // holds can write there. Leaving stage-0 relays unarmed when no source stops on this node
+        // keeps non-stopping upstream sources paused at the planned move's gate.
+        let has_stopping_sources = stops
+            .entities
+            .iter()
+            .any(|entity| entity.kind == ModelKind::Generator)
+            || !self
+                .ingestors_stopping_before_holds(domain, revision, stops)
+                .is_empty();
+        let mut skip_stage_zero = BTreeSet::new();
+        if !has_stopping_sources && let Some(stage) = stops.change.stop_order.stages().first() {
+            skip_stage_zero.extend(stage.holds.iter());
+        }
+        let mut guards = Vec::new();
+        for (relay, (units, hold_releases)) in held {
+            if skip_stage_zero.contains(&relay) {
+                continue;
+            }
+            let Some(services) = execution.relay_services.get(&relay) else {
+                continue;
+            };
+            let units = units.into_iter().collect::<Vec<_>>();
+            guards.push(RelayBoundaryServices::begin_planned_move_handoff(
+                services,
+                &units,
+                hold_releases,
+            ));
         }
         guards
     }

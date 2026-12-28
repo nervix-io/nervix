@@ -471,6 +471,11 @@ defaults.
   export request storage and the deliveries client consumers have not settled.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
   command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
+- `nervix_physical_memory_room_bytes` is how much more of its server's RAM a node can take, under the
+  limit that leaves the least: Data, the RAM available on the server, or a container's memory limit.
+  Its `bound` label names that limit, and `coverage="partial"` says that another one could not be
+  read. `DESCRIBE CLUSTER` and `SHOW NODES` name the control group and every missing figure.
+  [How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the figures.
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
   show which graph steps retain state on each server. Use these when the `state` line grows.
   Private bytes identify the state structures and allocations each step owns. Shared bytes

@@ -50,6 +50,7 @@ use testcontainers::{
 use thiserror::Error;
 
 pub mod azure_key_vault;
+pub mod bigquery;
 pub mod cloud_kms;
 pub mod collector_exports;
 pub mod collector_output;
@@ -406,6 +407,7 @@ pub struct DependencyEnvironment {
     /// The follower of the OpenTelemetry Collector's output, once the Collector started.
     otel_collector_output: Option<CollectorFollower>,
     postgres_clients: Option<PostgresClients>,
+    bigquery: Option<bigquery::Fixture>,
     endpoints: DependencyEndpoints,
     tls: Option<TlsMaterials>,
     tls_configuration_hash: Option<String>,
@@ -425,6 +427,7 @@ impl DependencyEnvironment {
             containers: Vec::new(),
             otel_collector_output: None,
             postgres_clients: None,
+            bigquery: None,
             endpoints: DependencyEndpoints::default(),
             tls: None,
             tls_configuration_hash: None,
@@ -1964,6 +1967,11 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
             follower.stop().await;
         }
         let mut failures = Vec::new();
+        if let Some(fixture) = self.bigquery.take()
+            && let Err(error) = fixture.finish().await
+        {
+            failures.push(Report::new(ContainerTeardownError::BigQueryDatasets).attach(error));
+        }
         for container in std::mem::take(&mut self.containers).into_iter().rev() {
             if self.mode.is_reusable() {
                 drop(container);
@@ -2471,6 +2479,7 @@ fn dependency_configuration_hash(role: &str) -> String {
     hasher.update(DEPENDENCY_CONFIGURATION_SOURCE);
     for file in DEPENDENCY_CONFIGURATION_FILES
         .iter()
+        .chain(bigquery::configuration_files(role))
         .chain(snowflake::configuration_files(role))
     {
         let file_len: u64 = file.len().arch_into();
@@ -2703,6 +2712,8 @@ async fn execute_in<I: Image>(
 /// one teardown can report both.
 #[derive(Debug, Error)]
 pub enum ContainerTeardownError {
+    #[error("failed to remove scoped BigQuery test data")]
+    BigQueryDatasets,
     #[error("failed to stop test container {container}")]
     Stop { container: String },
     #[error("failed to remove test container {container}")]

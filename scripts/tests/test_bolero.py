@@ -179,6 +179,9 @@ class InventoryTests(unittest.TestCase):
             "benchmark-metrics-report",
             "node-losses",
             "node-records",
+            "node-memory-room",
+            "control-group-figures",
+            "control-group-figures-malformed",
             "crypto-p256-keys",
             "crypto-p256-signatures",
             "tls-algorithm-selections",
@@ -275,6 +278,8 @@ class InventoryTests(unittest.TestCase):
             "plexus-expression",
             "plexus-model",
             "plexus-archive-model",
+            "plexus-user-password-redaction",
+            "plexus-user-password-malformed",
             "backup-record-manifest",
             "backup-partition-topology",
             "backup-runtime-state-records",
@@ -694,9 +699,9 @@ class InventoryTests(unittest.TestCase):
             "ingestor-describe-envelope",
             "inferencer-describe-envelope",
             "dns-operation-budget",
-            "held-memory-wire",
+            "node-memory-wire",
             "client-endpoints-awaited-wire",
-            "described-held-memory",
+            "described-node-memory",
             "prometheus-exposition-emitter",
             "prometheus-exposition-emitter-plan",
             "snowflake-identifier-encoding",
@@ -774,6 +779,7 @@ class InventoryTests(unittest.TestCase):
         for target in inventory.targets:
             self.assertTrue(target.source.is_file())
             self.assertTrue(target.corpus.is_dir())
+            self.assertGreater(bolero.checked_in_seed_count(target.corpus), 0)
             self.assertIn(
                 target.test_target,
                 {
@@ -790,7 +796,7 @@ class InventoryTests(unittest.TestCase):
         }
         for target, version in {
             "client-wire-entity-labels": 11,
-            "client-wire-node-inspection": 21,
+            "client-wire-node-inspection": 22,
             "client-wire-command-reports": 7,
             "client-wire-cluster-status": 2,
             "client-host-command-reports": 3,
@@ -802,13 +808,13 @@ class InventoryTests(unittest.TestCase):
             "entity-label-maps": 2,
             "entity-label-mutations": 2,
             "backup-branch-state-descriptors": 35,
-            "backup-materialized-columns": 8,
+            "backup-materialized-columns": 9,
             "backup-materialized-identities": 35,
             "backup-native-lifecycle": 10,
             "backup-runtime-state-records": 35,
             "backup-streamed-state-records": 33,
-            "consensus-raft-records-malformed": 154,
-            "partition-transition-wire": 11,
+            "consensus-raft-records-malformed": 155,
+            "partition-transition-wire": 12,
             "branch-ownership-wire": 6,
             "relay-wire-messages": 48,
             "relay-wire-messages-malformed": 48,
@@ -837,16 +843,16 @@ class InventoryTests(unittest.TestCase):
             "plexus-format-document": 130,
             "plexus-format-text": 129,
             "models-archived-models": 122,
-            "consensus-state-records": 175,
-            "consensus-state-corruption": 175,
-            "consensus-raft-records": 176,
+            "consensus-state-records": 176,
+            "consensus-state-corruption": 176,
+            "consensus-raft-records": 177,
             "domain-writes": 8,
             "client-config-schema": 36,
             "console-client-drafts": 36,
             "cluster-identity-record-rkyv": 6,
             "node-settings-command-line": 65,
             "node-losses": 5,
-            "node-records": 60,
+            "node-records": 61,
             "runtime-state-replication-wire": 48,
             "runtime-state-replication-malformed": 48,
             "client-consumer-stream-frames": 37,
@@ -972,6 +978,50 @@ class InventoryTests(unittest.TestCase):
             text.replace(source, 'source = "crates/plexus/src/missing.rs"', 1),
             "missing source",
         )
+
+    def test_missing_or_empty_corpus_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            source = root / "crates/demo/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("#[test] fn bolero_demo() {}\n")
+            manifest = root / "Cargo.toml"
+            manifest.write_text("[workspace]\n")
+            corpus_rel = "crates/demo/src/__fuzz__/tests__bolero_demo/corpus"
+            inventory = root / "inventory.toml"
+            inventory.write_text(
+                '[tool]\n'
+                'cargo_bolero = "0.13.4"\n'
+                'nightly = "nightly-2026-11-21"\n'
+                'sanitizer = "address"\n'
+                'pr_fuzz_seconds = 30\n'
+                'prepared_targets = ["demo-target"]\n\n'
+                '[[target]]\n'
+                'id = "demo-target"\n'
+                'package = "demo"\n'
+                'test_target = "lib"\n'
+                'test = "tests::bolero_demo"\n'
+                'source = "crates/demo/src/lib.rs"\n'
+                'features = []\n'
+                'domain_version = 1\n'
+                f'corpus = "{corpus_rel}"\n'
+                'random_iterations = 256\n'
+                'max_input_bytes = 256\n'
+                'case_timeout_seconds = 10\n'
+                'invariant = "demo invariant"\n'
+                'manifest = "Cargo.toml"\n'
+            )
+            with mock.patch.object(bolero, "ROOT", root):
+                with self.assertRaisesRegex(bolero.BoleroError, "missing corpus directory"):
+                    bolero.load_inventory(inventory)
+                corpus = root / corpus_rel
+                corpus.mkdir(parents=True)
+                (corpus / ".gitkeep").write_bytes(b"")
+                with self.assertRaisesRegex(bolero.BoleroError, "no checked-in seed files"):
+                    bolero.load_inventory(inventory)
+                (corpus / "boundary").write_bytes(b"\x00\xff")
+                loaded = bolero.load_inventory(inventory)
+                self.assertEqual(len(loaded.targets), 1)
 
     def test_inventory_sections_and_fields_are_closed(self) -> None:
         text = bolero.INVENTORY.read_text()

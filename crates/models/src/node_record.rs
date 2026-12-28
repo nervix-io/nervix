@@ -20,10 +20,13 @@ use rkyv::{
     Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,
     rancor::{Fallible, Source},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
-use crate::{ClusterNodeIdentity, NodeCapabilities, NodeCapabilityRecord};
+use crate::{
+    ClusterNodeIdentity, ClusterNodeIncarnation, GpuMemory, GpuUuid, InspectedNodeMemory,
+    NodeCapabilities, NodeCapabilityRecord, PhysicalMemory,
+};
 
 /// The longest a tag key may be, in bytes.
 #[cfg_attr(
@@ -68,7 +71,7 @@ pub const MAX_NODE_TAGS: usize = 64;
         fixed,
         reason = "the node record is one Raft command every node accepts under the 1 MiB \
                   largest-command floor; bounded property text and lists keep a record's \
-                  properties under 35 KB"
+                  properties under 100 KB"
     )
 )]
 pub const MAX_PROPERTY_TEXT_BYTES: usize = 255;
@@ -80,7 +83,7 @@ pub const MAX_PROPERTY_TEXT_BYTES: usize = 255;
         fixed,
         reason = "the node record is one Raft command every node accepts under the 1 MiB \
                   largest-command floor; bounded property text and lists keep a record's \
-                  properties under 35 KB"
+                  properties under 100 KB"
     )
 )]
 pub const MAX_PROPERTY_LIST_ITEMS: usize = 64;
@@ -592,7 +595,10 @@ impl<T> Detected<T> {
 )]
 pub struct GpuDevice {
     pub model: Detected<PropertyText>,
-    pub memory_bytes: Detected<NonZeroU64>,
+    /// The card itself, whatever its place in the device order.
+    pub uuid: Detected<GpuUuid>,
+    /// Whose memory the GPU's work uses.
+    pub memory: GpuMemory,
 }
 
 /// The GPUs NVML reports, in device order: from one to [`MAX_PROPERTY_LIST_ITEMS`].
@@ -674,16 +680,17 @@ impl GpuInventory {
         }
     }
 
-    /// `node.gpu.memory`: the memory of the smallest device whose memory NVML reported.
+    /// `node.gpu.memory`: the memory of the smallest device with memory of its own whose size NVML
+    /// reported.
     pub fn smallest_memory_bytes(&self) -> Option<NonZeroU64> {
         let mut smallest: Option<NonZeroU64> = None;
         for device in self.devices() {
-            let Some(memory) = device.memory_bytes.value() else {
+            let Some(memory) = device.memory.total_bytes() else {
                 continue;
             };
             smallest = match smallest {
-                Some(current) if current <= *memory => Some(current),
-                _ => Some(*memory),
+                Some(current) if current <= memory => Some(current),
+                _ => Some(memory),
             };
         }
         smallest
@@ -846,6 +853,14 @@ impl NodeRecord {
     pub const fn capabilities(&self) -> &NodeCapabilities {
         &self.claim.capabilities
     }
+
+    /// The physical memories of the server the run started on.
+    pub fn physical_memory(&self) -> Vec<PhysicalMemory> {
+        PhysicalMemory::of_server(
+            self.claim.capabilities.host_memory_bytes,
+            &self.properties.gpus,
+        )
+    }
 }
 
 /// A node record as consensus committed it.
@@ -859,25 +874,68 @@ pub struct CommittedNodeRecord {
 }
 
 /// The committed facts visible to `SHOW NODES`, excluding operational settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeInspectionRecord {
     pub revision: u64,
+    /// The run whose facts these are, which need not be the one the node runs as now.
+    pub incarnation: ClusterNodeIncarnation,
     pub cpu_count: Option<NonZeroU64>,
     pub memory_limit: Option<NonZeroU64>,
+    /// The RAM of the server, whatever limits the node's share of it.
+    pub host_memory: Option<NonZeroU64>,
     pub properties: NodeProperties,
     pub tags: NodeTags,
 }
 
+impl NodeInspectionRecord {
+    /// The physical memories of the server the run started on.
+    pub fn physical_memory(&self) -> Vec<PhysicalMemory> {
+        PhysicalMemory::of_server(self.host_memory, &self.properties.gpus)
+    }
+}
+
 impl From<CommittedNodeRecord> for NodeInspectionRecord {
     fn from(committed: CommittedNodeRecord) -> Self {
+        let incarnation = committed.record.identity().incarnation();
         let capabilities = committed.record.capabilities();
         Self {
             revision: committed.revision,
+            incarnation,
             cpu_count: capabilities.cpu_count,
             memory_limit: capabilities.memory_bytes,
+            host_memory: capabilities.host_memory_bytes,
             properties: committed.record.properties,
             tags: committed.record.tags,
         }
+    }
+}
+
+impl Serialize for NodeInspectionRecord {
+    /// The committed facts, with the server's physical memories they describe listed once each.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        struct Projection<'record> {
+            revision: u64,
+            incarnation: ClusterNodeIncarnation,
+            cpu_count: Option<NonZeroU64>,
+            memory_limit: Option<NonZeroU64>,
+            physical_memory: Vec<PhysicalMemory>,
+            properties: &'record NodeProperties,
+            tags: &'record NodeTags,
+        }
+        Projection {
+            revision: self.revision,
+            incarnation: self.incarnation,
+            cpu_count: self.cpu_count,
+            memory_limit: self.memory_limit,
+            physical_memory: self.physical_memory(),
+            properties: &self.properties,
+            tags: &self.tags,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -896,9 +954,9 @@ pub struct NodeInspectionRow {
     /// The recorded verdict that the node's recorded run is lost, absent while it is not.
     pub lost: Option<crate::NodeLoss>,
     pub record: Option<NodeInspectionRecord>,
-    /// What the node's graphs held when the node that answered asked it, or why it has no figures.
-    /// Absent for a node that was not live, which nobody asks.
-    pub held_memory: Option<crate::NodeHeldMemory>,
+    /// What the node's current run read of its memory when the node that answered asked it, or why
+    /// there is no reading. Absent for a node that was not live, which nobody asks.
+    pub memory: Option<InspectedNodeMemory>,
 }
 
 /// The typed result of a node selector preview, in canonical node-name order.

@@ -45,9 +45,9 @@ fn publish(publication: &SubscriptionInterestPublication, run: ClusterNodeIncarn
 
 /// Makes every offer of `announcer` to the replica, whose present run takes and confirms it.
 fn deliver(replication: &CheckpointReplication, mut announcer: Announcer) {
-    while let AnnouncerStep::Offer { revision, .. } = announcer.next(|| BTreeSet::from([replica()]))
-    {
+    while let AnnouncerStep::Offer { revision } = announcer.next(|| true) {
         replication.record(&replica(), revision);
+        announcer.delivered();
     }
 }
 
@@ -98,7 +98,8 @@ fn a_late_refusal_while_the_list_names(named: &'static [ClusterNodeIncarnation])
         restarting.await.assured(MODEL_TASK_JOINS);
         following.await.assured(MODEL_TASK_JOINS);
         let announcer = replication
-            .offer(1)
+            .offer(1, || BTreeSet::from([replica()]))
+            .pop()
             .assured("no announcer runs once the other tasks ended");
         deliver(&replication, announcer);
         assert_eq!(

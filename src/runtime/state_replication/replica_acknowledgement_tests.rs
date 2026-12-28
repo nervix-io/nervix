@@ -791,12 +791,14 @@ async fn a_prepared_branch_list_and_its_states_remain_one_confirmed_selection() 
             key: alpha.branch_key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1),
             incarnation: 1,
+            claimed_in: None,
         }];
         if include_beta {
             entries.push(BranchSnapshotEntry {
                 key: beta.branch_key.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(2),
                 incarnation: 1,
+                claimed_in: None,
             });
         }
         encode_branch_lru_snapshot(&entries, None).expect("the branch list encodes")
@@ -1063,6 +1065,7 @@ impl ReplicatedRelay {
                 _identity: None,
                 branch: None,
                 row,
+                standing: Default::default(),
             }],
         );
         self.copy
