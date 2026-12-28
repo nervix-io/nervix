@@ -187,6 +187,7 @@ fn foreign_execution_reply(request_id: RequestId) -> EncodedFrame<ServerFrame> {
             state_change: None,
             memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
         })),
     })
 }

@@ -42,6 +42,7 @@ fn outcome(warnings: Option<MemoryWarnings>) -> host::Outcome {
         state_change: None,
         memory_warnings: warnings.map(Box::new),
         cluster_status: None,
+        sync_report: None,
         user_inspection: None,
     })
 }

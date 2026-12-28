@@ -1,6 +1,7 @@
 //! The typed reports a command's outcome carries beside its text: what dropping entities discarded,
-//! how a stop ended and what it cut, what a statement changed in a state table, and what a changed
-//! graph is planned to hold that its servers may have no room for.
+//! how a stop ended and what it cut, what a statement changed in a state table, how a `SYNC` ended
+//! for every partition, and what a changed graph is planned to hold that its servers may have no
+//! room for.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Which reports an outcome carries, the FlatBuffers boundary of the drop and the stop
@@ -22,9 +23,10 @@ use flatbuffers::{ForwardsUOffset, Vector, WIPOffset};
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DiscardedWorkKind, DomainStopReport, DropReport,
     MemoryWarnings, NodeRef, NodeStopReport, StateChangeReport, StopCut, StopCutKind, StopCuts,
-    StopEnding, StopReport, StopRequestId,
+    StopEnding, StopReport, StopRequestId, SyncReport,
 };
 
+use self::sync_report::{decode_sync_report, encode_sync_report};
 use crate::{
     CommandOutcome,
     codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
@@ -33,6 +35,8 @@ use crate::{
     state_change::{decode_state_change, encode_state_change},
     wire,
 };
+
+pub(crate) mod sync_report;
 
 wire_enum!(ALL_DISCARDED_WORK_KINDS: DiscardedWorkKind => wire::DiscardedWorkKind {
     UndeliveredRecords,
@@ -65,6 +69,7 @@ pub(crate) struct EncodedCommandReports<'fbb> {
     pub(crate) drop_report: Option<WIPOffset<wire::DropReport<'fbb>>>,
     pub(crate) stop_report: Option<WIPOffset<wire::StopReport<'fbb>>>,
     pub(crate) state_change: Option<WIPOffset<wire::StateChangeReport<'fbb>>>,
+    pub(crate) sync_report: Option<WIPOffset<wire::SyncReport<'fbb>>>,
     pub(crate) memory_warnings: Option<WIPOffset<wire::MemoryWarnings<'fbb>>>,
 }
 
@@ -85,6 +90,10 @@ pub(crate) fn encode_command_reports<'fbb>(
         Some(report) => Some(encode_state_change(encoder, report)?),
         None => None,
     };
+    let sync_report = match &outcome.sync_report {
+        Some(report) => Some(encode_sync_report(encoder, report)?),
+        None => None,
+    };
     let memory_warnings = match &outcome.memory_warnings {
         Some(warnings) => Some(encode_warnings(encoder, warnings)?),
         None => None,
@@ -93,6 +102,7 @@ pub(crate) fn encode_command_reports<'fbb>(
         drop_report,
         stop_report,
         state_change,
+        sync_report,
         memory_warnings,
     })
 }
@@ -102,6 +112,7 @@ pub(crate) struct DecodedCommandReports {
     pub(crate) drop_report: Option<Box<DropReport>>,
     pub(crate) stop_report: Option<Box<StopReport>>,
     pub(crate) state_change: Option<Box<StateChangeReport>>,
+    pub(crate) sync_report: Option<Box<SyncReport>>,
     pub(crate) memory_warnings: Option<Box<MemoryWarnings>>,
 }
 
@@ -122,6 +133,10 @@ pub(crate) fn decode_command_reports(
         Some(report) => Some(Box::new(decode_state_change(decoder, report)?)),
         None => None,
     };
+    let sync_report = match outcome.sync_report() {
+        Some(report) => Some(Box::new(decode_sync_report(decoder, report)?)),
+        None => None,
+    };
     let memory_warnings = match outcome.memory_warnings() {
         Some(warnings) => Some(Box::new(decode_warnings(decoder, warnings)?)),
         None => None,
@@ -130,6 +145,7 @@ pub(crate) fn decode_command_reports(
         drop_report,
         stop_report,
         state_change,
+        sync_report,
         memory_warnings,
     })
 }

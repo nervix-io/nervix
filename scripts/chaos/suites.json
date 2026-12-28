@@ -1073,6 +1073,13 @@
           "run": ["rate-limit-skip"]
         },
         {
+          "id": "rate-limit-pause",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "a Kafka reader with counting and bytes PAUSE clauses through planned STOP/START, RELOCATE, ALTER and owner crash",
+          "run": ["rate-limit-pause"]
+        },
+        {
           "id": "stopped-poll-1",
           "shard": 6,
           "budget_minutes": 10,
@@ -1251,6 +1258,34 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
           "run": ["replaced-state"]
+        },
+        {
+          "id": "surviving-copy",
+          "shard": 10,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of Sync 01",
+          "run": ["surviving-copy", "--nodes", "3"]
+        },
+        {
+          "id": "missing-copy",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of the copies Sync 01 has the cluster make once a node can take them",
+          "run": ["missing-copy", "--nodes", "3"]
+        },
+        {
+          "id": "replaced-replica",
+          "shard": 15,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of the copies Sync 01 has a restarted owner give a new replica",
+          "run": ["replaced-replica", "--nodes", "3"]
+        },
+        {
+          "id": "equal-copies",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of equal copies Sync 01 lets a recovery use although one replica joined later",
+          "run": ["equal-copies", "--nodes", "3"]
         },
         {
           "id": "wasm-replica-loss",

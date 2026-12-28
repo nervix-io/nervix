@@ -791,6 +791,9 @@ impl IngestorEntityCapabilities {
                 capabilities.push(RuntimeCapability::EndpointPause(response));
             }
         }
+        if self.rate_limit.supports_return_in_some_mode() {
+            capabilities.push(RuntimeCapability::RateLimitReturn);
+        }
         capabilities.extend(RuntimeCapability::of_options(self.options));
         for field in self.metadata.fields() {
             capabilities.push(RuntimeCapability::Metadata {

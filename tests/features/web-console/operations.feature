@@ -73,3 +73,36 @@ Feature: The web console ends a waiting operation
       enforced the stop
       """
     And selector ".summary-row" contains "STOPPED"
+
+  # Three servers can keep two copies each, so a third copy waits for a server that is not there.
+  Scenario: The web console cancels a waiting SYNC and offers no way to force it
+    Given runtime replication is configured with replica count 3 and snapshot interval "10h"
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA payment ( tenant STRING, payment_id I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE CLIENT PRODUCER INGESTOR intake FROM SCHEMA payment
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When the web console is opened on the leader node
+    Then selector ".summary-row" contains "RUNNING"
+    When the web console submits "SYNC DURABLE TO ALL REPLICAS;" 1 times
+    Then selector ".terminal" contains "SYNC waits since"
+    And selector ".operation-wait" contains "SYNC waits"
+    And selector ".operation-enforce-button" does not exist
+    When selector ".operation-cancel-button" is clicked
+    Then selector ".terminal" contains "is called off, and what was saved stays saved"
+    And selector ".terminal" contains "was cancelled; 0 of 3 partitions had reached it, and what was saved stays saved"
+    And selector ".operation-wait" eventually disappears
+    When the web console submits "SYNC DURABLE TO OWNER;" 1 times
+    Then selector ".terminal" contains "DURABLE TO OWNER: 3 partitions reached it"
+    And selector ".summary-row" contains "RUNNING"

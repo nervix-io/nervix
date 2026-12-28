@@ -288,6 +288,7 @@ impl CommandReplyScript {
             state_change: None,
             memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
         }
     }
 }

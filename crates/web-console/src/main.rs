@@ -4018,12 +4018,15 @@ fn transaction_to_attach(status: Option<&TransactionStatus>) -> Option<String> {
 
 /// What the terminal shows when a command it sent begins to wait.
 fn waiting_line(waiting: &WaitingOperation, id: &CommandExecutionReference) -> String {
-    format!(
-        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off, ENFORCE '{id}' forces it \
-         through",
+    let mut line = format!(
+        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off",
         waiting.kind.statement(),
         waiting.since.as_datetime().to_rfc3339()
-    )
+    );
+    if waiting.kind.can_be_enforced() {
+        line.push_str(&format!(", ENFORCE '{id}' forces it through"));
+    }
+    line
 }
 
 /// Applies what the serving node says about the leader: that it leads itself, so it runs what the
@@ -5630,9 +5633,10 @@ fn notice_line(notice: ServerNotice) -> TermLine {
 }
 
 /// The controls that end the wait of one operation: the command each sends names the operation by
-/// its id.
+/// its id. An operation that cannot be enforced is only offered to be called off.
 fn resolution_controls(
     id: CommandExecutionReference,
+    kind: nervix_models::WaitingOperationKind,
     websocket_state: RwSignal<ConsoleConnectionState>,
     run_command: impl Fn(Option<String>) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
@@ -5654,6 +5658,14 @@ fn resolution_controls(
             </button>
         }
     };
+    let enforce = kind.can_be_enforced().then(|| {
+        resolve(
+            OperationResolution::Enforce,
+            "operation-enforce-button",
+            "Enforce",
+            "Force this operation through now; unfinished work is cut",
+        )
+    });
     view! {
         {resolve(
             OperationResolution::Cancel,
@@ -5661,12 +5673,7 @@ fn resolution_controls(
             "Cancel",
             "Call this operation off; nothing is cut",
         )}
-        {resolve(
-            OperationResolution::Enforce,
-            "operation-enforce-button",
-            "Enforce",
-            "Force this operation through now; unfinished work is cut",
-        )}
+        {enforce}
     }
 }
 
@@ -5687,7 +5694,9 @@ fn OperationControls(
                 let statement = waiting.kind.statement();
                 let controls = waiting
                     .id
-                    .map(|id| resolution_controls(id, websocket_state, run_command));
+                    .map(|id| {
+                        resolution_controls(id, waiting.kind, websocket_state, run_command)
+                    });
                 view! {
                     <span class="operation-wait" title=format!("{statement} waits since {since}")>
                         <span class="operation-wait-label">{format!("{statement} waits")}</span>
@@ -14760,6 +14769,14 @@ mod tests {
         assert!(line.contains(&format!("CANCEL '{}'", sent.execution_reference)));
         assert!(line.contains(&format!("ENFORCE '{}'", sent.execution_reference)));
         assert!(requests.newly_waiting(&own).is_empty(), "shown once");
+        let sync = WaitingOperation {
+            kind: nervix_models::WaitingOperationKind::Sync,
+            ..shown[0].clone()
+        };
+        let line = waiting_line(&sync, &sent.execution_reference);
+        assert!(line.starts_with("SYNC waits since"));
+        assert!(line.contains(&format!("CANCEL '{}'", sent.execution_reference)));
+        assert!(!line.contains("ENFORCE"), "a SYNC cannot be enforced");
     }
 
     #[test]
@@ -15083,6 +15100,7 @@ mod tests {
             state_change: None,
             memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
             user_inspection: None,
         }
     }

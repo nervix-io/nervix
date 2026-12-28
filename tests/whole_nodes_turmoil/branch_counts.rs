@@ -18,7 +18,7 @@ use meticulous::OptionExt as _;
 use super::{
     AbortOnDropHandle, Client, ClusterNodeName, Fault, FaultRequest, NODES, POLL, READY,
     SemanticTrace, command, consume_budget, domain, mpsc, publish_tenant_to, request, sleep, spawn,
-    timeout, wait_for_node_lost,
+    timeout,
 };
 
 /// A parametrizer of two partitions, in which the tenant eta falls into the first one and gamma
@@ -39,9 +39,10 @@ const GRAPH: &str = "
 const TENANTS: [&str; 3] = ["eta", "gamma", "acme"];
 const BRANCHES: u64 = 3;
 
-/// How long the link holds a question back: many times over what an answer takes on it, and too
-/// short for either node to take the other one for gone.
-const HELD: Duration = Duration::from_secs(3);
+/// How long the link holds a question back: many times over what an answer takes on it, and less than
+/// the 2.5 s for which a ping may go unanswered at the 10 s node unavailability timeout, so the
+/// connection outlasts it.
+const HELD: Duration = Duration::from_secs(2);
 
 /// What `DESCRIBE DOMAIN` says of the branches of `by_tenant`.
 #[derive(Debug, PartialEq, Eq)]
@@ -98,32 +99,27 @@ pub(super) async fn branch_count_plan(
         .position(|name| name == leader.as_str())
         .assured("the leader is one of the simulated nodes")];
 
-    // Only the owner takes a part of the graph, while the other nodes are cordoned.
+    // Only the owner takes a part of the graph. The other nodes stay cordoned, so the partitions
+    // remain the owner's while it is away.
     for node in [leader.as_str(), asked] {
+        consume_budget().await;
         command(leader_session, &format!("CORDON NODE {node};")).await?;
     }
     command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
-    for session in sessions {
+    for session in [leader_session, asked_session] {
+        consume_budget().await;
         session.set_domain(Some(domain())).await;
     }
     command(leader_session, "BEGIN;").await?;
     command(leader_session, GRAPH).await?;
     command(leader_session, "COMMIT;").await?;
     command(leader_session, "START;").await?;
-    for node in [leader.as_str(), asked] {
-        command(leader_session, &format!("UNCORDON NODE {node};")).await?;
-    }
     for tenant in TENANTS {
+        consume_budget().await;
         publish_tenant_to(leader_session, "tenant_in", tenant, 1).await?;
     }
-    // The stop saves the branches, so the owner finds all of them again after a crash. With the
-    // longer limit the cluster leaves the owner its partitions while it is away.
+    // The stop saves the branches, so the owner finds all of them again after a crash.
     command(leader_session, "STOP;").await?;
-    command(
-        leader_session,
-        "ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 2m;",
-    )
-    .await?;
     command(leader_session, "START;").await?;
     wait_for_every_branch(asked_session).await?;
     trace.record("observer", format!("{asked} counted every branch"));
@@ -174,16 +170,7 @@ pub(super) async fn branch_count_plan(
     );
 
     request(faults, Fault::Release(asked, owner)).await?;
-    wait_for_node_lost(asked_session, owner).await?;
-    assert_eq!(
-        live_branches(asked_session).await?,
-        LiveBranches::AtLeast {
-            counted: 0,
-            missing: vec![format!(
-                "2 partitions on {owner} not counted: the node is not live"
-            )],
-        }
-    );
+    wait_until_not_asked(asked_session, owner).await?;
     trace.record("observer", format!("{asked} asks no node that is gone"));
 
     request(faults, Fault::Restart(owner)).await?;
@@ -213,6 +200,34 @@ async fn answered(
 async fn live_branches(session: &Client) -> io::Result<LiveBranches> {
     let described = command(session, "DESCRIBE DOMAIN;").await?;
     LiveBranches::read(&described.message)
+}
+
+/// Waits until a count leaves both partitions of `owner` out because the cluster recorded its loss.
+/// Until then the owner is asked, and its answer never comes.
+async fn wait_until_not_asked(session: &Client, owner: &str) -> io::Result<()> {
+    let not_asked = LiveBranches::AtLeast {
+        counted: 0,
+        missing: vec![format!(
+            "2 partitions on {owner} not counted: the node is not live"
+        )],
+    };
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let described = live_branches(session).await?;
+            if described == not_asked {
+                return Ok(());
+            }
+            if let LiveBranches::All(branches) = described {
+                return Err(io::Error::other(format!(
+                    "{branches} branches were shown as all there are while {owner} was away"
+                )));
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{owner} was asked long after it was gone")))?
 }
 
 /// Waits until every partition is counted. A count may name partitions that nobody could count yet,

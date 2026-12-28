@@ -20,7 +20,7 @@ use nervix_client_wire::{
 use nervix_models::{
     BackupArchiveSummary, ClusterStatus, CommandExecutionReference, DropReport, MemoryWarnings,
     ResourceDescription, ResourceUploadIdentity, RestoreReport, StateChangeReport, StopReport,
-    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    SyncReport, TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
     TransactionStatus,
 };
 use url::Url;
@@ -82,6 +82,9 @@ pub struct CommandOutcome {
     /// What `SHOW CLUSTER STATUS` says of the node that answered it: the committed graphs it
     /// loaded, and why it could not load newer ones.
     pub cluster_status: Option<Box<ClusterStatus>>,
+    /// How far each partition a `SYNC` covered came, and which state has no saved form. Present
+    /// whether the statement completed, was cancelled or failed.
+    pub sync_report: Option<Box<SyncReport>>,
     /// Typed cluster user directory, current login, single-user description, redacted creation
     /// declaration or refusal.
     pub user_inspection: Option<Box<nervix_models::UserInspection>>,
@@ -145,6 +148,7 @@ impl CommandOutcome {
             state_change: None,
             memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
             user_inspection: None,
         }
     }
@@ -295,6 +299,7 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             state_change: outcome.state_change,
             memory_warnings: outcome.memory_warnings,
             cluster_status: outcome.cluster_status,
+            sync_report: outcome.sync_report,
             user_inspection: outcome.user_inspection,
         }
     }

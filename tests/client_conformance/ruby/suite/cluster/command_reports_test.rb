@@ -1,10 +1,10 @@
 # frozen_string_literal: true
 
 module RubySuite
-  # The typed reports of a DROP, a STOP and a change of state rows, and the memory warnings of a
-  # change: what a dropped entity discarded, how a stop ended and what it cut, what each partition
-  # changed, and what a change is planned to need that its servers lack. Each test creates its own
-  # graph.
+  # The typed reports of a DROP, a STOP, a change of state rows and a SYNC, and the memory warnings of
+  # a change: what a dropped entity discarded, how a stop ended and what it cut, what each partition
+  # changed, how far each partition of a domain came, and what a change is planned to need that its
+  # servers lack. Each test creates its own graph.
   class CommandReportsTest < ClusterTest
     def test_a_drop_report_says_what_the_dropped_entity_discarded
       rows_held_by_a_reorderer(session, cluster.domain) do |reorderer, ordered|
@@ -27,6 +27,7 @@ module RubySuite
       end
       assert_nil execute('SHOW NODES;').drop_report
       assert_nil execute('SHOW NODES;').stop_report
+      assert_nil execute('SHOW NODES;').sync_report
     end
 
     def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut
@@ -269,6 +270,69 @@ module RubySuite
       end
     end
 
+    def test_a_sync_report_says_how_far_each_partition_came
+      domain = "#{cluster.domain}_#{unique('sync')}"
+      emitter = unique('receipts')
+      completed("CREATE UNPACED DOMAIN #{domain};")
+      owner = cluster.connect(domain: domain)
+      begin
+        completed('START;', owner)
+        [
+          "CREATE SCHEMA row_#{emitter} ( id U32 );",
+          "CREATE RELAY rows_#{emitter} SCHEMA row_#{emitter} UNPARAMETRIZED;",
+          "CREATE CLIENT CONSUMER EMITTER #{emitter} FROM rows_#{emitter} TO SCHEMA row_#{emitter} " \
+          'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+          'INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;'
+        ].each { |statement| completed(statement, owner) }
+        rows_held_by_a_reorderer(owner, domain) do |reorderer, _ordered|
+          # ANCHOR: sync_report
+          outcome = execute('SYNC DURABLE TO OWNER;', owner)
+          assert_instance_of NX::Outcome, outcome
+          assert_equal NX::Disposition::COMPLETED, outcome.disposition, outcome.message
+          report = outcome.sync_report
+          assert_instance_of NX::SyncReport, report
+          assert_equal domain, report.domain
+          assert_equal NX::SyncLevel::DURABLE_TO_OWNER, report.level
+          assert_equal NX::SyncEnding::REACHED, report.ending
+          report.partitions.each do |partition|
+            assert_instance_of NX::PartitionSync, partition
+            assert_equal NX::PartitionSyncOutcome::REACHED, partition.outcome
+            refute_nil partition.owner
+          end
+          # What an emitter has not sent yet has no saved form, so no SYNC covers it.
+          assert_equal 1, report.unsaved.length
+          kept = report.unsaved.fetch(0)
+          assert_instance_of NX::UnsavedStates, kept
+          assert_equal ['EMITTER', emitter], [kept.entity_kind, kept.entity]
+          assert_equal [NX::OwnershipStateComponent::EMITTER_UNCOMMITTED_RECORDS], kept.states
+          # ANCHOR_END: sync_report
+          assert_nil report.level_replicas
+          assert_nil report.cancel_after_nanos
+          entities = report.partitions.map do |partition|
+            assert_instance_of NX::PartitionSync, partition
+            assert_equal NX::InspectionUnitKind::SINGLE, partition.unit_kind
+            assert_nil partition.unit_index
+            assert_equal 0, partition.asked
+            assert_nil partition.waiting_for
+            assert_nil partition.failure
+            [partition.entity_kind, partition.entity]
+          end
+          assert_equal [['EMITTER', emitter], ['INGESTOR', "readings_in_#{reorderer}"], ['REORDERER', reorderer]], entities
+          completed('ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;', owner)
+          begin
+            RubySuite.wait_until('no partition waited for more servers') do
+              every_partition_waits_for_more_servers?(owner)
+            end
+          ensure
+            completed('ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;', owner)
+          end
+          assert_nil completed('STOP;', owner).sync_report
+        end
+      ensure
+        owner.close
+      end
+    end
+
     private
 
     # What the ingestor of a Kafka topic and its relay are planned to need while no broker has said
@@ -348,6 +412,38 @@ module RubySuite
         writing.close(cancel: RubySuite.deadline)
       end
       deduplicator
+    end
+
+    # Asks for more replicas than the cluster has servers, which only the statement's own limit ends.
+    # A partition that was still saving then waited for that, so the caller asks again.
+    def every_partition_waits_for_more_servers?(owner)
+      # ANCHOR: sync_report_cancelled
+      outcome = execute('SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;', owner)
+      assert_equal NX::Disposition::FAILED, outcome.disposition
+      report = outcome.sync_report
+      assert_instance_of NX::SyncReport, report
+      assert_equal NX::SyncEnding::CANCELLED_BY_LIMIT, report.ending
+      waits = report.partitions.map do |partition|
+        assert_instance_of NX::PartitionSync, partition
+        assert_equal NX::PartitionSyncOutcome::CANCELLED, partition.outcome
+        assert_operator partition.confirmed, :<, partition.asked
+        partition.waiting_for
+      end
+      # ANCHOR_END: sync_report_cancelled
+      assert_equal NX::SyncLevel::IN_MEMORY_TO_REPLICAS, report.level
+      assert_equal 8, report.level_replicas
+      assert_equal 1_000_000_000, report.cancel_after_nanos
+      assert_equal 3, waits.length
+      waits.all? do |wait|
+        assert_instance_of NX::SyncWait, wait
+        next false unless wait.kind == NX::SyncWaitKind::SERVERS
+
+        # A server beside the owner keeps each copy, and the cluster has at most three.
+        assert_operator wait.assigned, :<, 3
+        assert_nil wait.states
+        assert_nil wait.nodes
+        true
+      end
     end
 
     # Two rows a reorderer holds back until its route's hourly flush, published through a client

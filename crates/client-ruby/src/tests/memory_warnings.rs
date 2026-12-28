@@ -57,6 +57,7 @@ fn view(warnings: MemoryWarnings) -> crate::memory_warnings::MemoryWarnings {
         state_change: None,
         memory_warnings: Some(Box::new(warnings)),
         cluster_status: None,
+        sync_report: None,
         user_inspection: None,
     });
     let warnings = outcome

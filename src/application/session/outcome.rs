@@ -55,6 +55,7 @@ pub(in crate::application) fn command_outcome(
         state_change,
         memory_warnings,
         cluster_status,
+        sync_report,
         user_inspection,
     } = result;
     let origin = match origin {
@@ -82,6 +83,7 @@ pub(in crate::application) fn command_outcome(
         state_change,
         memory_warnings,
         cluster_status,
+        sync_report,
         user_inspection: user_inspection.map(|rendered| Box::new(rendered.inspection)),
     }
 }

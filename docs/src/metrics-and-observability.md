@@ -334,19 +334,27 @@ for retention and admission semantics.
 
 ## Waiting Operations
 
-An operation an operator requested, such as a `STOP`, waits with no time limit of its own. Every node
-exposes the requests its applied state holds:
+A `STOP` or a `SYNC` that an operator requested waits with no time limit of its own. Every node
+exposes the `STOP` requests its applied state holds, and the leader also the `SYNC`s it runs, which
+no record shows:
 
 | Family | Kind and labels | Meaning |
 | --- | --- | --- |
-| `nervix_waiting_operations` | Gauge, `domain` and `kind` (`stop`) | Requests that still wait. |
+| `nervix_waiting_operations` | Gauge, `domain` and `kind` (`stop`, `sync`) | Requests that still wait. |
 | `nervix_waiting_operations_oldest_seconds` | Gauge, `domain` and `kind` | How long the oldest of them has waited, on the observing node's clock. |
 
-A domain without a waiting request has no series. The gauges describe replicated state, so use the
-leader's values rather than summing copies across nodes. Alert on the second when a forgotten wait
-should be noticed; no operation id, request or user appears in a label. `SHOW OPERATIONS` names the
-ids, and [Ending A Waiting Operation By
+A domain without a waiting request has no series. Every node counts the same `STOP` requests, and
+the leader alone counts a `SYNC`, so use the leader's values rather than summing copies across
+nodes. Alert on the second when a forgotten wait should be noticed; no operation id, request or user
+appears in a label. `SHOW OPERATIONS` names the ids, and [Ending A Waiting Operation By
 Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) ends them.
+
+The leader logs each `SYNC` it ran, at `info` as it ends: `a SYNC of a domain ended`, with the
+`domain`, the `operation` id, the `level`, the `outcome` (`reached`, `cancelled` or `failed`), the
+`cause` of a cancelled one, how many `partitions` it covered, how many of them had `reached` the
+level or were `cancelled` or `failed`, and in `unsaved_nodes` how many graph nodes keep a state that
+has no saved form. A save that fails is logged at `warn` by the server that could not write it, with
+its cause.
 
 ## Licensing Metrics
 
@@ -1172,21 +1180,22 @@ changes no delivery, retry or error policy.
 
 ### Ingestor Rate Limits
 
-An execution unit whose ingestor writes [`RATE LIMIT`](./ingestors.md#rate-limits) resolves five
+An execution unit whose ingestor writes [`RATE LIMIT`](./ingestors.md#rate-limits) resolves six
 families with the six identity labels of the read families when it starts, so each series exists at
-zero before the first hold or rejection, and withdraws them with the unit's other series. A unit
-whose ingestor writes no `RATE LIMIT` has none of them.
+zero before the first hold, return, or rejection, and withdraws them with the unit's other series. A
+unit whose ingestor writes no `RATE LIMIT` has none of them.
 
 | Family | Type | Meaning |
 | --- | --- | --- |
-| `nervix_ingestor_rate_limit_paused_total` | Counter | Every time the unit paused its source because a `RATE LIMIT … PAUSE` allowance had no room before a read. A pause counts as it starts, so a long one is visible while it lasts. |
+| `nervix_ingestor_rate_limit_paused_total` | Counter | Every time the unit paused its source because a `RATE LIMIT … PAUSE` allowance had no room, either before a read or after returning excess read messages. A pause counts as it starts, so a long one is visible while it lasts. |
+| `nervix_ingestor_rate_limit_returned_total` | Counter | Read messages returned unconsumed to the transport after a `RATE LIMIT … PAUSE` clause refused a message in the batch. |
 | `nervix_ingestor_rate_limit_throttled_total` | Counter | Already-read payloads and submitted client batches consumed as `THROTTLED` errors when a `RATE LIMIT … SKIP` allowance had no room. |
 | `nervix_ingestor_rate_limit_pause_seconds_total` | Counter | The seconds those pauses lasted on the node's physical clock, added as each ends, a pause that a quiesce change or a stop ended included. |
 | `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
 | `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads consumed because a clause's measure failed on them, reported the same way. |
 
 `DESCRIBE INGESTOR` writes each of the unit's clauses as a `rate limit:` line after its `mode:`
-line with its `PAUSE` or `SKIP` word, and, in its `source:` section, the five values under their
+line with its `PAUSE` or `SKIP` word, and, in its `source:` section, the six values under their
 family names, the pause seconds
 to the millisecond. Like the other ingestor families they are process-local: an allowance starts
 full in a unit's next task or on another node, and its counters start where that node's series

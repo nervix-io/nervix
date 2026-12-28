@@ -151,6 +151,24 @@ codes!(state_change_cancellation(host::StateChangeCancellation) {
 codes!(state_change_failure(host::StateChangeFailure) {
     ConditionFailed=1,RowsTooLarge=2,Interrupted=3,Refused=4,AssignmentFailed=5,
 });
+codes!(sync_level(host::SyncLevel) {
+    DurableToOwner=1,DurableToReplicas=2,DurableToAllReplicas=3,InMemoryToReplicas=4,
+    InMemoryToAllReplicas=5,
+});
+codes!(sync_ending(host::SyncEnding) {
+    Reached=1,CancelledByRequest=2,CancelledByLimit=3,CancelledByStop=4,CancelledByLeadershipLoss=5,
+    Failed=6,
+});
+codes!(partition_sync_outcome(host::PartitionSyncOutcome) {Reached=1,Cancelled=2,Failed=3});
+codes!(sync_wait_kind(host::SyncWaitKind) {
+    NoOwner=1,Owner=2,Save=3,Capacity=4,Servers=5,Replicas=6,
+});
+codes!(sync_failure(host::SyncFailure) {OwnerLost=1,SaveFailed=2});
+codes!(ownership_state_component(host::OwnershipStateComponent) {
+    BranchAggregated=1,BranchLifecycle=2,Deduplicator=3,KafkaOffsets=4,MaterializedRelay=5,
+    WasmProcessor=6,WindowProcessor=7,Inferencer=8,ReordererRows=9,CorrelatorRecords=10,
+    RequiredWaitMessages=11,EmitterUncommittedRecords=12,IcebergStagedRows=13,RateLimitAllowances=14,
+});
 codes!(plan_basis(host::PlanBasis) {Request=1,Maximum=2});
 codes!(memory_room_bound(host::MemoryRoomBound) {Data=1,AvailableRam=2,ControlGroup=3});
 codes!(event_kind(host::EventKind) {

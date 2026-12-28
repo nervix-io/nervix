@@ -1,5 +1,6 @@
 //! Layer: data plane.
-//! - **Owns.** Retained entity and partition dispatch gates, drain observation and branch freezes.
+//! - **Owns.** Retained entity and partition dispatch gates and drain observation. Its module
+//!   `freeze` owns the freezes of units.
 //! - **Depends on.** Typed execution revisions, relay boundaries and coordination identities.
 //! - **Must not know.** Plexus Models, consensus publication or placement decisions.
 
@@ -24,12 +25,16 @@ use crate::runtime_drain_count::DrainCount;
 
 mod drain;
 mod freeze;
+mod hand_over;
 mod move_relays;
 mod reset_gate;
 
 #[cfg(test)]
 use freeze::FrozenUnit;
-pub(in crate::runtime) use freeze::{OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch};
+pub(in crate::runtime) use freeze::{
+    OwnershipHandoffFreeze, OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch,
+};
+pub(in crate::runtime) use hand_over::HandOver;
 pub(in crate::runtime) use move_relays::NodeQuiesceInputs;
 use move_relays::{MoveRelays, QuiesceInputs};
 pub(in crate::runtime) use reset_gate::WasmStateResetGate;

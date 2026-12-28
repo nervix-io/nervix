@@ -1,8 +1,8 @@
-//! The typed drop and stop reports a command's outcome carries beside its message.
+//! The typed drop, stop and sync reports a command's outcome carries beside its message.
 //!
 //! Outside the layer order: a harness module.
-//! - **Owns.** Reading both reports from the last client outcome, and the lines a scenario lists
-//!   their facts as.
+//! - **Owns.** Reading each report from the last client outcome, and the lines a scenario lists its
+//!   facts as.
 //! - **Depends on.** The scenario world and the Rust client's typed outcome.
 //! - **Must not know.** How a node collects a report, or the text an answer renders it as.
 
@@ -20,7 +20,8 @@ use cucumber::{gherkin::Step, then};
 use meticulous::OptionExt as _;
 use nervix_client_core::{CommandOutcome, OutcomeOrigin};
 use nervix_models::{
-    DropReport, NodeRef, NodeStopReport, StopCutReason, StopEnding, StopReport, StopRequestId,
+    DropReport, NodeRef, NodeStopReport, PartitionSync, PartitionSyncOutcome, StopCutReason,
+    StopEnding, StopReport, StopRequestId, SyncCancellation, SyncEnding, SyncReport,
 };
 
 use crate::{ScenarioWorld, docstring, expand_placeholders};
@@ -47,6 +48,16 @@ fn last_stop_report(world: &ScenarioWorld) -> &StopReport {
     outcome.stop_report.as_deref().unwrap_or_else(|| {
         panic!(
             "the last command carried no stop report: {}",
+            outcome.message
+        )
+    })
+}
+
+fn last_sync_report(world: &ScenarioWorld) -> &SyncReport {
+    let outcome = last_outcome(world);
+    outcome.sync_report.as_deref().unwrap_or_else(|| {
+        panic!(
+            "the last command carried no sync report: {}",
             outcome.message
         )
     })
@@ -221,6 +232,161 @@ fn then_typed_stop_report_covers_every_node(world: &mut ScenarioWorld) {
         .into_iter()
         .collect::<BTreeSet<_>>();
     assert_eq!(reported, nodes);
+}
+
+/// How `ending` reads in a scenario: `reached`, `failed`, or `cancelled` with why.
+fn sync_ending_line(ending: SyncEnding) -> String {
+    let ending = match ending {
+        SyncEnding::Reached => "reached".to_string(),
+        SyncEnding::Failed => "failed".to_string(),
+        SyncEnding::Cancelled(SyncCancellation::Requested) => "cancelled on request".to_string(),
+        SyncEnding::Cancelled(SyncCancellation::Limit { after }) => {
+            format!("cancelled after {}", humantime::format_duration(after))
+        }
+        SyncEnding::Cancelled(SyncCancellation::DomainStopped) => {
+            "cancelled by the stop of the domain".to_string()
+        }
+        SyncEnding::Cancelled(SyncCancellation::LeadershipLost) => {
+            "cancelled by the loss of the leadership".to_string()
+        }
+    };
+    format!("ending: {ending}")
+}
+
+/// How one partition ended, without the server that ran it. How many replicas had a copy is up to
+/// their speed, so the text names only how many were asked for.
+fn partition_sync_text(partition: &PartitionSync) -> String {
+    let PartitionSync {
+        confirmed,
+        asked,
+        outcome,
+    } = partition;
+    match outcome {
+        PartitionSyncOutcome::Reached => {
+            assert!(
+                confirmed >= asked,
+                "a partition reached the level with {confirmed} of {asked} replicas"
+            );
+            format!("reached, {asked} asked")
+        }
+        PartitionSyncOutcome::Cancelled { waiting_for } => {
+            assert!(
+                *asked == 0 || confirmed < asked,
+                "a partition was cancelled with {confirmed} of {asked} replicas"
+            );
+            format!("cancelled, {asked} asked, waiting for {waiting_for}")
+        }
+        PartitionSyncOutcome::Failed { reason } => format!("failed, {reason}"),
+    }
+}
+
+/// One line for every unit of `report` and way it ended, with the number of servers that ran it
+/// when several did, as a graph node that listens on every server has.
+fn sync_partition_lines(outcome: &CommandOutcome, report: &SyncReport) -> Vec<String> {
+    let mut servers = BTreeMap::<String, u64>::new();
+    for (partition, sync) in &report.partitions {
+        let node = &partition.unit.node;
+        let text = format!("{} '{}'", node.kind.as_str(), node.identifier.as_str());
+        assert!(
+            outcome.message.contains(&text),
+            "the answer's text has no {text}: {}",
+            outcome.message
+        );
+        let ran = match &partition.owner {
+            Some(_) => "",
+            None => " without a server",
+        };
+        let line = format!(
+            "{}{}{ran}: {}",
+            entity_name(node),
+            partition.unit.unit.label_suffix(),
+            partition_sync_text(sync)
+        );
+        let count = servers.entry(line).or_default();
+        *count = count
+            .checked_add(1)
+            .assured("one scenario's cluster has far fewer than u64::MAX servers");
+    }
+    let mut lines = Vec::new();
+    for (line, count) in servers {
+        lines.push(match count {
+            1 => line,
+            several => format!("{line}, on {several} servers"),
+        });
+    }
+    lines
+}
+
+/// Compares the typed sync report of the last client outcome with these lines, in any order:
+///
+/// - `domain: <domain>`, `level: <level>` and `ending: <how it ended>`;
+/// - for every partition `<kind> <name>[ partition <n>| instance <n>]: <how it ended>`, with
+///   `, on <n> servers` for a graph node that several servers run;
+/// - for every graph node with a state no save covers `not saved: <kind> <name>: <state>, ...`.
+#[then("the typed sync report is")]
+fn then_typed_sync_report_is(world: &mut ScenarioWorld, #[step] step: &Step) {
+    let outcome = last_outcome(world);
+    let report = last_sync_report(world);
+    assert_eq!(
+        outcome.succeeded(),
+        report.ending.is_reached(),
+        "a SYNC succeeds exactly when every partition reached its level: {}",
+        outcome.message
+    );
+    let mut lines = vec![
+        format!("domain: {}", report.domain.as_str()),
+        format!("level: {}", report.level),
+        sync_ending_line(report.ending),
+    ];
+    lines.extend(sync_partition_lines(outcome, report));
+    for (node, states) in &report.unsaved {
+        let states = states.iter().map(AsRef::as_ref).collect::<Vec<&str>>();
+        lines.push(format!(
+            "not saved: {}: {}",
+            entity_name(node),
+            states.join(", ")
+        ));
+    }
+    lines.sort();
+    assert_eq!(lines, listed(world, step));
+}
+
+/// Checks only how the sync ended, for a scenario in which what each partition waited for depends
+/// on how far the event that ended it had come.
+#[then(expr = "the typed sync report says the sync was {string}")]
+fn then_typed_sync_report_says(world: &mut ScenarioWorld, ending: String) {
+    let report = last_sync_report(world);
+    assert_eq!(sync_ending_line(report.ending), format!("ending: {ending}"));
+}
+
+/// Checks that the typed sync report has the entity once, on the server that ran it last.
+#[then(expr = "the typed sync report has {word} {string} once, on node {string}")]
+fn then_typed_sync_report_has_entity_once_on_node(
+    world: &mut ScenarioWorld,
+    kind: String,
+    name: String,
+    node: String,
+) {
+    let name = expand_placeholders(world, &name);
+    let node = expand_placeholders(world, &node);
+    let mut owners = Vec::new();
+    for partition in last_sync_report(world).partitions.keys() {
+        let entity = &partition.unit.node;
+        if entity.kind.as_str() == kind && entity.identifier.as_str() == name {
+            owners.push(partition.owner.as_ref().map(|owner| owner.as_str()));
+        }
+    }
+    assert_eq!(owners, vec![Some(node.as_str())]);
+}
+
+#[then("the last command carries no sync report")]
+fn then_last_command_carries_no_sync_report(world: &mut ScenarioWorld) {
+    let outcome = last_outcome(world);
+    assert!(
+        outcome.sync_report.is_none(),
+        "the last command synced no domain: {:?}",
+        outcome.sync_report
+    );
 }
 
 #[then("the last command outcome is recovered from its earlier attempt")]

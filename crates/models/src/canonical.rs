@@ -1031,6 +1031,7 @@ impl Statement {
                 None => "STOP;".to_string(),
                 Some(limit) => format!("STOP {};", wait_limit_clause(limit)),
             }),
+            Self::SyncDomain(sync) => Ok(sync.to_canonical_plexus()),
             Self::ResolveOperation(resolve) => Ok(format!(
                 "{} {};",
                 resolve.resolution.keyword(),
@@ -2600,10 +2601,12 @@ impl crate::ProcessorKey {
 impl crate::CorrelationKey {
     /// The key on one line, as `CORRELATE BY` writes it after its keywords.
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let name = self.schema.as_str();
         let left = route_construction_to_plexus(&self.left.construction())?;
         let right = route_construction_to_plexus(&self.right.construction())?;
-        Ok(format!("SCHEMA {name} LEFT {left} RIGHT {right}"))
+        Ok(format!(
+            "SCHEMA {} LEFT {left} RIGHT {right}",
+            self.schema.as_str()
+        ))
     }
 
     /// The `CORRELATE BY` clause, with each side's construction on its own line.

@@ -4,8 +4,9 @@ use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
     BackupArchiveSummary, CommandExecutionReference, DropReport, MemoryWarnings,
-    ResourceDescription, RestoreReport, StateChangeReport, StopReport, TransactionInspection,
-    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
+    ResourceDescription, RestoreReport, StateChangeReport, StopReport, SyncReport,
+    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    TransactionStatus,
 };
 
 use crate::{
@@ -402,6 +403,9 @@ pub struct CommandOutcome {
     pub memory_warnings: Option<Box<MemoryWarnings>>,
     /// What `SHOW CLUSTER STATUS` says of the node that answered it.
     pub cluster_status: Option<Box<nervix_models::ClusterStatus>>,
+    /// How a SYNC that began ended, for each partition it covered, whether it reached its level,
+    /// was called off or failed.
+    pub sync_report: Option<Box<SyncReport>>,
     /// Typed cluster user directory, current login, single-user description, redacted creation
     /// declaration or refusal.
     pub user_inspection: Option<Box<nervix_models::UserInspection>>,
@@ -485,6 +489,7 @@ impl CommandOutcome {
                 state_change: reports.state_change,
                 memory_warnings: reports.memory_warnings,
                 cluster_status: reads.cluster_status,
+                sync_report: reports.sync_report,
                 user_inspection: reads.user_inspection,
             },
         ))
@@ -565,6 +570,7 @@ impl CommandOutcome {
             state_change: reports.state_change,
             memory_warnings: reports.memory_warnings,
             cluster_status: reads.cluster_status,
+            sync_report: reports.sync_report,
             user_inspection: reads.user_inspection,
         })
     }

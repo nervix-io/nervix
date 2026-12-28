@@ -255,11 +255,12 @@ impl DomainSchedulePlanningSnapshot {
                     self.executing && restored.is_none(),
                 );
                 if self.executing {
+                    let candidates = self.cluster_nodes.iter().cloned().collect();
                     let judgement = graph.judge_node_rules(
                         domain,
                         &schedule,
                         &self.records,
-                        &self.cluster_nodes.iter().cloned().collect(),
+                        &candidates,
                         crate::registry::ScheduleActivity::Executing,
                     )?;
                     if let Some(refusal) = judgement.new_breach(domain, &self.standing_rules) {

@@ -215,6 +215,7 @@ fn answer(frame: &VerifiedFrame<ClientFrame>) -> Option<Reply> {
             state_change: None,
             memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
             user_inspection: None,
         })),
         ClientRequest::InspectTransaction(_) => ReplyBody::Inspection(inspection()),

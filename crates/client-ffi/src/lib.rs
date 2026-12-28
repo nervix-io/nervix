@@ -167,10 +167,11 @@ pub use inspection::{
 pub use memory_warnings::*;
 pub use nervix_client_host::{
     ClusterStatus, DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection,
-    Inspection, MemoryRoomBound, MemoryWarnings, PartitionChangeOutcome, PlanBasis,
-    StateChangeCancellation, StateChangeFailure, StateChangeOperation, StateChangeReport,
-    StopCutKind, StopCutReason, StopEnding, StopReport, UserAccessStatus, UserInspection,
-    UserInspectionKind, UserInspectionRefusal,
+    Inspection, InspectionUnitKind, MemoryRoomBound, MemoryWarnings, OwnershipStateComponent,
+    PartitionChangeOutcome, PartitionSyncOutcome, PlanBasis, StateChangeCancellation,
+    StateChangeFailure, StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason,
+    StopEnding, StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWaitKind,
+    UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
 };
 pub use node_inspection::*;
 pub use state_change::*;

@@ -307,7 +307,7 @@ where
     S: IngestorEntityModel + Clone + 'src,
 {
     let refusal = match IngestorEntityCapabilities::of(S::KIND).rate_limit {
-        RateLimitDeclaration::PauseAndSkip
+        RateLimitDeclaration::PauseAndSkip { .. }
         | RateLimitDeclaration::PauseIn { .. }
         | RateLimitDeclaration::SkipOnly { .. } => {
             let set = kw(Identifier::Set)

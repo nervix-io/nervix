@@ -108,6 +108,7 @@ fn probe_encode(
         state_change: None,
         memory_warnings: None,
         cluster_status: None,
+        sync_report: None,
         user_inspection: Some(Box::new(inspection.clone())),
     };
     let reply = Reply {

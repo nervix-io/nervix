@@ -752,6 +752,7 @@ fn the_runtime_capabilities_of_a_pair_are_its_modes_options_metadata_batching_an
             "MODE NO ACK",
             "MODE ACK SEQUENTIAL",
             "MODE ACK PARALLEL",
+            "RATE LIMIT PAUSE RETURN",
             "OFFSET BY DOMAIN",
             "OFFSET BY CONSUMER GROUP START AT EARLIEST",
             "OFFSET BY CONSUMER GROUP START AT LATEST",
