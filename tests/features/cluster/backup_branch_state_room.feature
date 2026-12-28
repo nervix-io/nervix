@@ -1,10 +1,9 @@
 Feature: Deduplicator and window restore conversions held back by a full node
   A restoring node whose Bulk memory is full holds a deduplicator or window conversion back until
-  room frees, for longer than the node's restore admission wait, which bounds only a full
-  staging quota, and the restore completes instead of failing. A restore takes the memory of each
-  conversion from the share it holds, or gives back everything it holds of a class before it waits
-  for more of it, so a full class delays a restore and never stops it. A keyspace the class could
-  never hold is refused before anything changes.
+  room frees, however long that takes, and the restore completes instead of failing. A restore takes
+  the memory of each conversion from the share it holds, or gives back everything it holds of a
+  class before it waits for more of it, so a full class delays a restore and never stops it. A
+  keyspace the class could never hold is refused before anything changes.
 
   Background:
     Given these Plexus commands are saved as placeholder "branch_state_models"
@@ -59,10 +58,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       """
 
   Scenario Outline: A deduplicator keyspace converted while the restoring node's Bulk memory is full waits and resumes exactly on <cluster_size> nodes
-    Given restored-1 starts with control-plane-restore-admission-wait = 1s
-    And restored-2 starts with control-plane-restore-admission-wait = 1s
-    And restored-3 starts with control-plane-restore-admission-wait = 1s
-    And runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -105,8 +101,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
     When bulk memory on node "{{leader}}" keeps only "1" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
     Then within "30s" a charge waits for bulk memory on node "{{leader}}"
-    # The conversion waits for room for longer than the node's one-second restore admission wait,
-    # which bounds only a full staging quota: a full class holds it back and never ends it.
+    # A full class holds the conversion back for as long as it stays full, and never ends it.
     When physical time passes for "3s"
     And bulk memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
@@ -160,10 +155,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 3            | 1             | recovered      |
 
   Scenario Outline: A window converted while the restoring node's Bulk memory is full waits and resumes exactly on <cluster_size> nodes
-    Given restored-1 starts with control-plane-restore-admission-wait = 1s
-    And restored-2 starts with control-plane-restore-admission-wait = 1s
-    And restored-3 starts with control-plane-restore-admission-wait = 1s
-    And runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -209,8 +201,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
     When bulk memory on node "{{leader}}" keeps only "1" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
     Then within "30s" a charge waits for bulk memory on node "{{leader}}"
-    # The conversion waits for room for longer than the node's one-second restore admission wait,
-    # which bounds only a full staging quota: a full class holds it back and never ends it.
+    # A full class holds the conversion back for as long as it stays full, and never ends it.
     When physical time passes for "3s"
     And bulk memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded

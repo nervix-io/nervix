@@ -122,8 +122,6 @@ impl Entropy<'_> {
                 restore_staging_memory_retry_interval: Some(self.operational_duration()),
                 transaction_recovery_concurrency: Some(self.operational_count()),
                 resource_replication_concurrency: Some(self.operational_count()),
-                restore_admission_wait: Some(self.operational_duration()),
-                restore_admission_retry_interval: Some(self.operational_duration()),
                 model_inspection_timeout: Some(self.operational_duration()),
                 kafka_partition_watch_interval: Some(self.operational_duration()),
                 storage_keys_max_document_bytes: Some(self.operational_count()),

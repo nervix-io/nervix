@@ -728,9 +728,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_435fa901fc63f1bf_logs`,
-`raft_435fa901fc63f1bf_meta`, `raft_435fa901fc63f1bf_state` and
-`raft_435fa901fc63f1bf_snapshots`, named by the stored-shape marker `435fa901fc63f1bf` ([Keyspace
+owns exactly four current keyspaces: `raft_75068312433baec8_logs`,
+`raft_75068312433baec8_meta`, `raft_75068312433baec8_state` and
+`raft_75068312433baec8_snapshots`, named by the stored-shape marker `75068312433baec8` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -779,14 +779,16 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 121. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 122. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
 and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
-revision and effective targets of a completed drop step, the drop report and the stop report a
-command's stored result keeps, the endpoint pause response
+revision and effective targets of a completed drop step, the drop report, the stop report and the
+memory warnings a command's stored result keeps, the `MEMORY REQUEST` a graph node's Model can carry
+with the `ALTER` that sets or drops it, the memory planned for each step of a transaction report, the
+endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
 parameters, the durable restore installation gate and the committed schedule, in which a relay of a
 partitioned parametrizer is scheduled as one unit per partition.

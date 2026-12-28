@@ -2,10 +2,11 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Serving one restore stream: staging and verifying its archive, planning the restore
-//!   before anything changes, admitting it as a persistent command under its execution reference,
-//!   applying its steps in their fixed order with each step recorded in consensus, and the report
-//!   the restore answers with. A dry run stops after planning and records nothing.
+//! - **Owns.** Serving one restore stream: waiting for its staging room, staging and verifying its
+//!   archive, planning the restore before anything changes, admitting it as a persistent command
+//!   under its execution reference, applying its steps in their fixed order with each step recorded
+//!   in consensus, and the report the restore answers with. A dry run stops after planning and
+//!   records nothing.
 //! - **Depends on.** The archive format's reader, the language layer to parse each domain's
 //!   models, the decision layer's restore and transaction planners, consensus for admission and
 //!   step progress, resource imports, the direct model batch, and the staging area.
@@ -28,7 +29,9 @@
 
 mod archives;
 mod branch_state;
+mod conversions;
 mod inferencer;
+mod installation;
 mod materialized;
 #[cfg(all(test, feature = "testing"))]
 mod memory_tests;
@@ -38,6 +41,9 @@ mod prepare;
 mod runner;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
+mod staging_room;
+#[cfg(all(test, feature = "testing"))]
+mod staging_tests;
 mod steps;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,13 +68,15 @@ pub(in crate::application) use self::{
     prepare::VerifiedArchive,
 };
 use self::{
-    archives::{RetainedArchive, StagingOutcome},
+    archives::{RetainedArchive, StagingOutcome, stage_restore_archive},
     planned_memory::RestoredMemory,
     prepare::{PlannedRestore, RestoreRefusal},
     runner::{RestoreRunEnd, applied_steps, run_restore_steps},
+    staging_room::{RestoreRoom, StagedRestoreArchive},
     steps::{ServerRestoreSteps, StepResumption},
 };
 use super::{
+    backup::retained::RetainedArtifact,
     command_execution::{CommandAdmission, CommandExecutionOwnerGuard, PersistentCommandRequest},
     command_result::{
         CommandDiagnostic, CommandDisposition, CommandOrigin, CommandResponse, CommandResult,
@@ -81,14 +89,11 @@ use super::{
     session_service::SessionServiceImpl,
     subscription::SessionSubscriptions,
 };
-use crate::{
-    registry::{RestorePlan, WindowStateSkip, deduplicator_skip_reason},
-    runtime::StagedArtifact,
-};
+use crate::registry::{RestorePlan, WindowStateSkip, deduplicator_skip_reason};
 
 /// The archives this node's restores read, as the server stages them.
 pub(in crate::application) type ServerRestoreArchives =
-    RestoreArchives<StagedArtifact, VerifiedArchive>;
+    RestoreArchives<StagedRestoreArchive, VerifiedArchive>;
 
 /// A restore whose every step is applied, with the archive and the plan they were applied from.
 struct AppliedRestore {
@@ -102,6 +107,17 @@ pub(in crate::application) struct RestoreRequest {
     pub(in crate::application) reference: CommandExecutionReference,
     pub(in crate::application) restore: Restore,
     pub(in crate::application) archive: RestoreArchive,
+}
+
+/// What the archive of a restore stream is for, as the restore is recorded now.
+enum ArchiveUse {
+    /// The restore is new, or it applies without an archive on this node, and goes on from this one.
+    Needed,
+    /// This node holds the archive, so the restore is applying here, under a caller that waits for
+    /// it or under reconciliation.
+    HeldHere,
+    /// The restore ended, and its outcome is recorded.
+    Ended,
 }
 
 /// How a restore stream is answered.
@@ -133,8 +149,7 @@ impl SessionServiceImpl {
     {
         let leader = self.inner.consensus.current_leader().await;
         if leader.as_ref() != Some(self.inner.consensus.local_node_id()) {
-            let redirect = self.not_leader_response("", leader.into()).await;
-            return Ok(RestoreAnswer::outcome(CommandResponse::executed(redirect)));
+            return Ok(self.restore_led_elsewhere().await);
         }
         match request.restore.mode {
             RestoreMode::DryRun => {
@@ -148,6 +163,13 @@ impl SessionServiceImpl {
         }
     }
 
+    /// The answer to a restore this node does not lead the cluster for, which names the leader.
+    async fn restore_led_elsewhere(&self) -> RestoreAnswer {
+        let leader = self.inner.consensus.current_leader().await;
+        let redirect = self.not_leader_response("", leader.into()).await;
+        RestoreAnswer::outcome(CommandResponse::executed(redirect))
+    }
+
     /// Stages and verifies the archive, plans the restore, and answers with the plan. Nothing is
     /// recorded, and the archive is released when the answer is built.
     async fn dry_run_restore<P, E>(
@@ -159,8 +181,12 @@ impl SessionServiceImpl {
     where
         P: Stream<Item = Result<RestoreStreamPart, E>> + Unpin + Send,
     {
-        let staged = match self.stage_restore_stream(request.archive, parts).await {
-            StagingOutcome::Staged(artifact) => artifact,
+        let room = match self.claim_restore_room(&request).await {
+            RestoreRoom::Held(room) => room,
+            RestoreRoom::Answered(answer) => return Ok(answer),
+        };
+        let staged = match stage_restore_archive(room, request.archive, parts).await {
+            StagingOutcome::Staged(archive) => archive,
             StagingOutcome::Refused(refusal) => return Ok(RestoreAnswer::Refused(refusal)),
             StagingOutcome::Transport(error) => return Err(error),
         };
@@ -184,7 +210,7 @@ impl SessionServiceImpl {
         &self,
         user: &UserName,
         request: &RestoreRequest,
-        staged: StagedArtifact,
+        staged: StagedRestoreArchive,
     ) -> Result<RestoreReport, Report<RestoreRefusal>> {
         let verified = self.verify_restore_archive(Arc::new(staged)).await?;
         let PlannedRestore {
@@ -226,10 +252,10 @@ impl SessionServiceImpl {
         })
     }
 
-    /// Serves a restore that applies: stages the archive unless this node already holds it or
-    /// the restore already ended, and then verifies it, plans a new restore before admitting it,
-    /// and runs the command in a task of its own, so all of it goes on once the archive arrived,
-    /// whether or not the caller waits.
+    /// Serves a restore that applies: waits for the archive's staging room and stages the archive,
+    /// unless this node already holds it or the restore already ended, and then verifies it, plans a
+    /// new restore before admitting it, and runs the command in a task of its own, so all of it goes
+    /// on once the archive arrived, whether or not the caller waits.
     async fn apply_restore_stream<P, E>(
         &self,
         authentication: &UserAuthentication,
@@ -240,47 +266,45 @@ impl SessionServiceImpl {
     where
         P: Stream<Item = Result<RestoreStreamPart, E>> + Unpin + Send,
     {
-        let existing = self
-            .inner
-            .consensus
-            .current_command_execution(&request.reference)
-            .await;
-        if let Some(execution) = &existing
-            && execution.is_applying()
-            && self.inner.restore_archives.retains(&request.reference)
-        {
-            // This node holds the archive, so the restore is applying here, under a caller that
-            // waits for it or under reconciliation. The stream is answered at once rather than
-            // held open while it applies; a later repetition returns its outcome.
-            return Ok(RestoreAnswer::outcome(
-                self.restore_still_applying(authentication.user(), &request)
-                    .await,
-            ));
-        }
-        let needs_archive = match &existing {
-            None => true,
-            Some(execution) => execution.is_applying(),
-        };
-        let mut staged = None;
-        if needs_archive {
-            match self.stage_restore_stream(request.archive, parts).await {
-                StagingOutcome::Staged(artifact) => staged = Some(artifact),
+        let mut held = None;
+        let staged = loop {
+            nervix_primitives::task::consume_budget().await;
+            match self.archive_use(&request.reference).await {
+                // The stream is answered at once rather than held open while the restore applies; a
+                // later repetition returns its outcome.
+                ArchiveUse::HeldHere => {
+                    let response = self
+                        .restore_still_applying(authentication.user(), &request)
+                        .await;
+                    return Ok(RestoreAnswer::outcome(response));
+                }
+                ArchiveUse::Ended => break None,
+                ArchiveUse::Needed => {}
+            }
+            let Some(room) = held.take() else {
+                match self.claim_restore_room(&request).await {
+                    // An earlier call for the same restore can have gone on while this one waited, so
+                    // what the archive is for is asked again before any of it is read.
+                    RestoreRoom::Held(room) => held = Some(room),
+                    RestoreRoom::Answered(answer) => return Ok(answer),
+                }
+                continue;
+            };
+            match stage_restore_archive(room, request.archive, parts).await {
+                StagingOutcome::Staged(archive) => break Some(archive),
                 StagingOutcome::Refused(refusal) => return Ok(RestoreAnswer::Refused(refusal)),
                 StagingOutcome::Transport(error) => return Err(error),
             }
-        }
+        };
         // The whole archive arrived, so the restore no longer depends on the caller: it is
         // verified, planned and applied in a task of its own, which goes on when the caller
         // disconnects.
-        let new_restore = existing.is_none();
         let service = self.clone();
         let user = authentication.user().clone();
         let command = authentication
             .while_current(|| {
                 self.inner.service_tasks.spawn(async move {
-                    service
-                        .admit_and_run_restore(user, request, new_restore, staged)
-                        .await
+                    service.admit_and_run_restore(user, request, staged).await
                 })
             })
             .ok_or_else(revoked)?;
@@ -298,34 +322,66 @@ impl SessionServiceImpl {
         Ok(RestoreAnswer::outcome(response))
     }
 
+    /// What an archive streamed for the restore `reference` names is for now.
+    async fn archive_use(&self, reference: &CommandExecutionReference) -> ArchiveUse {
+        let execution = self
+            .inner
+            .consensus
+            .current_command_execution(reference)
+            .await;
+        match execution {
+            None => ArchiveUse::Needed,
+            Some(execution) if !execution.is_applying() => ArchiveUse::Ended,
+            Some(_) if self.inner.restore_archives.retains(reference) => ArchiveUse::HeldHere,
+            Some(_) => ArchiveUse::Needed,
+        }
+    }
+
     /// Verifies the archive a stream staged, plans a restore not admitted yet, and runs the
     /// restore command. Every refusal happens before the restore writes anything.
+    ///
+    /// One call for a restore at a time does this here. A repetition therefore finds what the call
+    /// before it recorded, rather than plan the restore against what that one already changed, and it
+    /// waits for its turn before it holds any memory the call before it may need to end.
     async fn admit_and_run_restore(
         &self,
         user: UserName,
         request: RestoreRequest,
-        new_restore: bool,
-        staged: Option<StagedArtifact>,
+        staged: Option<StagedRestoreArchive>,
     ) -> CommandResponse {
-        let mut verified = None;
-        if let Some(artifact) = staged {
-            match self.verify_restore_archive(Arc::new(artifact)).await {
-                Ok(archive) => verified = Some(archive),
-                Err(refusal) => return CommandResponse::executed(restore_refused(&refusal)),
-            }
-        }
+        let _owner = self
+            .inner
+            .command_executions
+            .lock(request.reference.clone())
+            .await;
         let mut targets = BTreeSet::new();
-        if new_restore && let Some(archive) = verified.take() {
-            match self
-                .plan_new_restore(&user, &request.restore, archive)
-                .await
-            {
-                Ok(planned) => {
-                    targets = planned.plan.target_domains();
-                    verified = Some(planned.archive);
-                }
+        let mut verified = None;
+        let existing = self
+            .inner
+            .consensus
+            .current_command_execution(&request.reference)
+            .await;
+        let applies = match &existing {
+            None => true,
+            Some(execution) => execution.is_applying(),
+        };
+        if applies && let Some(staged) = staged {
+            let mut archive = match self.verify_restore_archive(Arc::new(staged)).await {
+                Ok(archive) => archive,
                 Err(refusal) => return CommandResponse::executed(restore_refused(&refusal)),
+            };
+            if existing.is_none() {
+                let planned = match self
+                    .plan_new_restore(&user, &request.restore, archive)
+                    .await
+                {
+                    Ok(planned) => planned,
+                    Err(refusal) => return CommandResponse::executed(restore_refused(&refusal)),
+                };
+                targets = planned.plan.target_domains();
+                archive = planned.archive;
             }
+            verified = Some(archive);
         }
         self.run_restore_command(user, request, targets, verified)
             .await
@@ -399,7 +455,7 @@ impl SessionServiceImpl {
     }
 
     /// Admits the restore, or joins its earlier admission, retains the archive this stream staged
-    /// for it, and runs it to its outcome.
+    /// for it, and runs it to its outcome. The caller owns the restore's execution reference.
     async fn run_restore_command(
         &self,
         user: UserName,
@@ -415,11 +471,6 @@ impl SessionServiceImpl {
             Ok(persistent) => persistent,
             Err(error) => return CommandResponse::executed(command_error(format!("{error:#}"))),
         };
-        let _owner = self
-            .inner
-            .command_executions
-            .lock(request.reference.clone())
-            .await;
         let admission = self
             .admit_persistent_command(request.reference.clone(), user.clone(), &persistent, None)
             .await;
@@ -438,7 +489,7 @@ impl SessionServiceImpl {
                 )));
             };
             let archive = RetainedArchive {
-                file: verified.artifact(),
+                file: verified.staged(),
                 contents: Some(verified),
             };
             let retained = self.inner.restore_archives.retain(
@@ -716,7 +767,7 @@ impl SessionServiceImpl {
         self.inner
             .runtime
             .metrics()
-            .record_restore_archive_bytes(archives.retained_bytes(StagedArtifact::length));
+            .record_restore_archive_bytes(archives.retained_bytes(RetainedArtifact::length));
         next
     }
 }

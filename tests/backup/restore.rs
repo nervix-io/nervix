@@ -2169,6 +2169,22 @@ async fn when_restore_is_streamed_until_its_outcome_is_known(
     world.last_restore_end = Some(RestoreStreamEnd::learned_by_probe(end));
 }
 
+/// A restore that waits for something the scenario holds answers nothing meanwhile. An answer ends
+/// the step at once and is named.
+#[then(expr = "the background restore stream remains pending for {string}")]
+async fn then_background_restore_remains_pending(world: &mut ScenarioWorld, duration: String) {
+    let duration =
+        nervix_models::parse_duration_text(&duration).assured("the scenario names a duration");
+    let background = world
+        .background_restore
+        .as_mut()
+        .assured("a preceding step streamed a restore in the background");
+    let ended = nervix_primitives::time::timeout(duration, &mut background.task).await;
+    if let Ok(ended) = ended {
+        panic!("the restore was answered while the scenario held it back: {ended:?}");
+    }
+}
+
 /// Holds the initial admission across a scenario-controlled leadership transfer.
 #[then(
     expr = "the background restore's reference lookup is held on node {string} before admission"

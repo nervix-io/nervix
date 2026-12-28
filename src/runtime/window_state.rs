@@ -12,8 +12,10 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+pub(in crate::runtime) mod assembly;
 pub(in crate::runtime) mod layout;
 
+use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -31,11 +33,11 @@ use super::{
     WindowProcessorError, WindowProcessorState,
     materialized_snapshot::{
         ContainerOpening, MaterializedGeneration, MaterializedGenerationRecord,
-        RestoredMaterializedSnapshot, RestoredRows, SealedContainerPieces, decode_aligned_rkyv,
+        RestoredMaterializedSnapshot, RestoredRows, decode_aligned_rkyv,
     },
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
-    snapshot_staging::{SnapshotStaging, StagedArtifact, StagedPieces},
+    snapshot_staging::SnapshotStaging,
 };
 
 /// One row a published window retains as shared Arrow views of its input and arguments.
@@ -276,7 +278,7 @@ pub(in crate::runtime) struct WindowSnapshotHeader {
     pub(in crate::runtime) copy: WindowCopy,
 }
 
-#[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(in crate::runtime) enum WindowAccumulatorDescriptor {
     Retained,
     LinearHistogram { delayed_removals: u64 },
@@ -340,6 +342,21 @@ impl WindowGenerations {
             ),
         }
     }
+}
+
+fn unaddressable() -> Report<WindowSnapshotError> {
+    Report::new(WindowSnapshotError::Invalid {
+        issue: WindowSnapshotIssue::Length,
+    })
+}
+
+/// What `parts` of a checkpoint take together.
+fn total_bytes(parts: impl IntoIterator<Item = u64>) -> Result<u64, Report<WindowSnapshotError>> {
+    let mut total = 0_u64;
+    for part in parts {
+        total = total.checked_add(part).ok_or_else(unaddressable)?;
+    }
+    Ok(total)
 }
 
 /// What every aggregate keeps beyond the retained rows: its descriptor in the header, and each
@@ -413,9 +430,34 @@ impl<'a> WindowTypedSections<'a> {
             section: WindowSnapshotSection::Header,
         })
     }
+
+    /// The most bytes the sections take together.
+    fn bound(&self) -> Result<u64, Report<WindowSnapshotError>> {
+        let mut sections = Vec::with_capacity(self.sections.len());
+        for section in &self.sections {
+            sections.push(section.bound()?);
+        }
+        total_bytes(sections)
+    }
 }
 
 impl WindowTypedSection<'_> {
+    /// The most bytes the section takes with the length that precedes it: its archived removals, the
+    /// archived section that points at them, and what aligns the two.
+    fn bound(&self) -> Result<u64, Report<WindowSnapshotError>> {
+        let removals = self
+            .removals
+            .len()
+            .checked_mul(size_of::<ArchivedLinearHistogramDelayedRemovalSnapshot>())
+            .ok_or_else(unaddressable)?;
+        total_bytes([
+            TYPED_SECTION_PREFIX_BYTES.arch_into(),
+            removals.arch_into(),
+            align_of::<ArchivedWindowDelayedRemovalSection>().arch_into(),
+            size_of::<ArchivedWindowDelayedRemovalSection>().arch_into(),
+        ])
+    }
+
     /// The section's encoding, refused beyond `limit` bytes.
     fn encode(&self, limit: u64) -> Result<rkyv::util::AlignedVec, Report<WindowSnapshotError>> {
         let section = WindowDelayedRemovalSection {
@@ -563,8 +605,8 @@ impl WindowProcessorStateSnapshot {
 
 /// Encode a window checkpoint in memory, for a window small enough to hold whole under the bulk
 /// budget: replica synchronization, ownership handoff, and periodic persistence of a window whose
-/// rows fit one snapshot section. A larger window is sealed in pieces by
-/// [`seal_window_processor_snapshot`] into the same container.
+/// rows fit one snapshot section. A larger window is sealed part by part into a file by
+/// [`assembly::LiveWindowCheckpoint`], as the same container.
 pub(super) async fn encode_window_processor_snapshot(
     snapshot: &WindowProcessorStateSnapshot,
     revision: u64,
@@ -727,253 +769,6 @@ async fn write_in_units(
         .extend_in_units(bytes)
         .await
         .change_context(WindowSnapshotError::Encode { section })
-}
-
-/// A window checkpoint staged group by group on quota-owned disk.
-///
-/// The nested input and argument containers grow as their groups are sealed, each group's bulk
-/// charge ending once it is staged, so a window larger than the bulk budget never exists whole in
-/// memory. `finish` places the window header, which counts the rows and the containers' bytes,
-/// ahead of them, and the typed delayed-removal sections behind them, in the same container
-/// [`encode_window_processor_snapshot`] writes.
-pub(super) struct WindowCheckpointPieces {
-    staging: SnapshotStaging,
-    revision: u64,
-    incarnation: Option<u64>,
-    first_sequence: Option<u64>,
-    rows: u64,
-    input: SealedContainerPieces,
-    arguments: SealedContainerPieces,
-}
-
-impl WindowCheckpointPieces {
-    pub(super) fn new(staging: &SnapshotStaging, revision: u64, incarnation: Option<u64>) -> Self {
-        // As in the resident encoding, only the outer typed incarnation selects behavior; an empty
-        // window without a lifetime still numbers its nested containers.
-        let branch_generation = incarnation.unwrap_or_default();
-        Self {
-            staging: staging.clone(),
-            revision,
-            incarnation,
-            first_sequence: None,
-            rows: 0,
-            input: SealedContainerPieces::new(staging, revision, branch_generation),
-            arguments: SealedContainerPieces::new(staging, revision, branch_generation),
-        }
-    }
-
-    /// Count `rows` more retained rows, the first of them admitted at `first_sequence`.
-    fn count_rows(
-        &mut self,
-        first_sequence: u64,
-        rows: usize,
-    ) -> Result<(), Report<WindowSnapshotError>> {
-        if self.first_sequence.is_none() {
-            self.first_sequence = Some(first_sequence);
-        }
-        let rows = u64::try_from(rows).change_context(WindowSnapshotError::Encode {
-            section: WindowSnapshotSection::Header,
-        })?;
-        self.rows = self.rows.checked_add(rows).ok_or_else(|| {
-            Report::new(WindowSnapshotError::Invalid {
-                issue: WindowSnapshotIssue::Length,
-            })
-        })?;
-        Ok(())
-    }
-
-    /// The input and argument generations of `entries` in this checkpoint.
-    fn generations_of(&self, entries: &[WindowEntrySnapshot]) -> WindowGenerations {
-        let branch_generation = self.incarnation.unwrap_or_default();
-        WindowGenerations::of(entries, self.revision, branch_generation)
-    }
-
-    /// `records` of `schema` as one nested generation of this checkpoint, for a caller that seals a
-    /// window's input rows and argument columns separately.
-    pub(super) fn nested_generation(
-        &self,
-        schema: StdArc<ArrowSchema>,
-        records: Vec<MaterializedGenerationRecord>,
-    ) -> MaterializedGeneration {
-        let branch_generation = self.incarnation.unwrap_or_default();
-        MaterializedGeneration::new(self.revision, branch_generation, schema, records)
-    }
-
-    /// Seal `entries`, the next retained rows in admission order, in bounded groups.
-    pub(super) async fn append_entries(
-        &mut self,
-        executor: &Executor,
-        entries: &[WindowEntrySnapshot],
-    ) -> Result<(), Report<WindowSnapshotError>> {
-        let Some(first) = entries.first() else {
-            return Ok(());
-        };
-        self.count_rows(first.sequence, entries.len())?;
-        let generations = self.generations_of(entries);
-        self.input
-            .append_generation(executor, &generations.input)
-            .await
-            .change_context(WindowSnapshotError::Encode {
-                section: WindowSnapshotSection::Input,
-            })?;
-        self.arguments
-            .append_generation(executor, &generations.arguments)
-            .await
-            .change_context(WindowSnapshotError::Encode {
-                section: WindowSnapshotSection::Arguments,
-            })
-    }
-
-    /// Seal the input rows `input` holds, the next retained rows from `first_sequence`, whose Arrow
-    /// columns `columns` already holds as one section. The section is kept as it is whenever the
-    /// rows' identities fit one identity record.
-    pub(super) async fn append_encoded_input(
-        &mut self,
-        executor: &Executor,
-        first_sequence: u64,
-        input: &MaterializedGeneration,
-        columns: ChargedBytes,
-    ) -> Result<(), Report<WindowSnapshotError>> {
-        if input.records().is_empty() {
-            return Ok(());
-        }
-        // The rows are counted only once they are sealed, so a refused append leaves the
-        // checkpoint as it was and the same rows can be appended again.
-        self.input
-            .append_encoded(executor, input, columns)
-            .await
-            .change_context(WindowSnapshotError::Encode {
-                section: WindowSnapshotSection::Input,
-            })?;
-        self.count_rows(first_sequence, input.records().len())
-    }
-
-    /// Seal the argument columns `arguments` holds, row-aligned with the input rows sealed last,
-    /// whose Arrow columns `columns` already holds as one section.
-    pub(super) async fn append_encoded_arguments(
-        &mut self,
-        executor: &Executor,
-        arguments: &MaterializedGeneration,
-        columns: ChargedBytes,
-    ) -> Result<(), Report<WindowSnapshotError>> {
-        self.arguments
-            .append_encoded(executor, arguments, columns)
-            .await
-            .change_context(WindowSnapshotError::Encode {
-                section: WindowSnapshotSection::Arguments,
-            })
-    }
-
-    /// The finished checkpoint in one quota-owned artifact, whose window resumes at
-    /// `next_sequence` with `accumulators`, as a copy of kind `copy`.
-    pub(super) async fn finish(
-        self,
-        executor: &Executor,
-        next_sequence: u64,
-        accumulators: &[WindowAccumulatorSnapshot],
-        copy: WindowCopy,
-    ) -> Result<StagedArtifact, Report<WindowSnapshotError>> {
-        let input =
-            self.input
-                .finish(executor)
-                .await
-                .change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::Input,
-                })?;
-        let arguments =
-            self.arguments
-                .finish(executor)
-                .await
-                .change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::Arguments,
-                })?;
-        let typed = WindowTypedSections::of(accumulators, executor)?;
-        let typed_limit = typed.limit;
-        let header = WindowSnapshotHeader {
-            revision: self.revision,
-            first_sequence: self.first_sequence,
-            next_sequence,
-            incarnation: self.incarnation,
-            rows: self.rows,
-            input_bytes: input.length(),
-            argument_bytes: arguments.length(),
-            typed_sections: typed.count()?,
-            accumulators: typed.descriptors,
-            copy,
-        };
-        let framed = header.framed(executor)?;
-        let framed = executor
-            .charge_owned(MemoryClass::Bulk, framed)
-            .await
-            .change_context(WindowSnapshotError::Admission)?;
-        let mut pieces = StagedPieces::new(self.staging);
-        pieces
-            .stage(framed)
-            .await
-            .change_context(WindowSnapshotError::Execution)?;
-        pieces.extend(input);
-        pieces.extend(arguments);
-        // Each typed section is encoded, staged behind its length and released before the next,
-        // so the delayed removals of a histogram never hold more than one section of the bulk
-        // budget. Nothing else of that budget is held here, so each charge waits for room.
-        for section in &typed.sections {
-            nervix_primitives::task::consume_budget().await;
-            let encoded = section.encode(typed_limit)?;
-            let section_length =
-                u32::try_from(encoded.len()).change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::DelayedRemovals,
-                })?;
-            let capacity = TYPED_SECTION_PREFIX_BYTES
-                .checked_add(encoded.len())
-                .assured("a section within its bounded limit fits beside its length prefix");
-            let mut prefixed = Vec::with_capacity(capacity);
-            prefixed.extend_from_slice(&section_length.to_le_bytes());
-            prefixed.extend_from_slice(&encoded);
-            let prefixed = executor
-                .charge_owned(MemoryClass::Bulk, prefixed)
-                .await
-                .change_context(WindowSnapshotError::Admission)?;
-            pieces
-                .stage(prefixed)
-                .await
-                .change_context(WindowSnapshotError::Execution)?;
-        }
-        pieces
-            .concatenate(executor)
-            .await
-            .change_context(WindowSnapshotError::Execution)
-    }
-}
-
-/// Seal a window checkpoint in bounded pieces on quota-owned disk: the same container
-/// [`encode_window_processor_snapshot`] writes in memory, for a window too large to hold whole.
-pub(super) async fn seal_window_processor_snapshot(
-    snapshot: &WindowProcessorStateSnapshot,
-    revision: u64,
-    executor: &Executor,
-    staging: &SnapshotStaging,
-) -> Result<StagedArtifact, Report<WindowSnapshotError>> {
-    let mut pieces = WindowCheckpointPieces::new(staging, revision, snapshot.incarnation);
-    pieces.append_entries(executor, &snapshot.entries).await?;
-    pieces
-        .finish(
-            executor,
-            snapshot.next_sequence,
-            &snapshot.accumulators,
-            snapshot.copy,
-        )
-        .await
-}
-
-/// How one published window is written to the state store.
-pub(super) enum WindowPersistence {
-    /// A checkpoint small enough to encode in memory, written as one value.
-    Resident(PersistedRuntimeStateEntry),
-    /// A checkpoint sealed in bounded pieces on quota-owned disk, published in segments.
-    Sealed {
-        revision: nervix_models::CheckpointRevision,
-        artifact: StagedArtifact,
-    },
 }
 
 /// The schemas a window snapshot's two Arrow sections are laid out by.
@@ -1499,37 +1294,42 @@ impl ReplicatedWindowProcessorState {
         Ok(Some(self.snapshot_of(&published, executor).await?))
     }
 
-    /// What persisting the window published after `after_lsm` writes, or nothing when that window
-    /// is already persisted.
+    /// Saves `published`, one publication of this state, as its branch's checkpoint, and returns
+    /// once the store took it.
     ///
-    /// A live window whose retained rows exceed one snapshot section is sealed in bounded pieces on
-    /// quota-owned disk instead of being encoded in memory, so the windows the runtime persists are
-    /// bounded by its staging quota rather than by the bulk budget.
-    pub(super) async fn persistence_after(
+    /// A live window whose retained rows exceed one snapshot section is written part by part instead
+    /// of being encoded in memory, so the windows the runtime persists are bounded by its disks
+    /// rather than by the bulk budget. It goes through a file while the staging area has room for
+    /// one and straight into the store otherwise, so no save waits for that room.
+    async fn save(
         &self,
-        after_lsm: u64,
+        published: &Generation<Option<WindowPublishedSnapshot>>,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
-    ) -> Result<Option<WindowPersistence>, Report<RuntimePersistenceError>> {
-        let Some(published) = self.generations.load_after(Some(after_lsm)) else {
-            return Ok(None);
-        };
+    ) -> Result<(), Report<RuntimePersistenceError>> {
         let section_limit = executor.limits().snapshot_section_bytes.as_u64();
         if let Some(WindowPublishedSnapshot::Live(snapshot)) = &published.value
             && snapshot.retains_more_than(section_limit)
         {
-            let lineage = self.placement.checkpoint_lineage.current();
-            let artifact =
-                seal_window_processor_snapshot(snapshot, published.revision, executor, staging)
-                    .await
+            let checkpoint =
+                assembly::LiveWindowCheckpoint::of(snapshot, published.revision, executor)
                     .change_context(RuntimePersistenceError::WindowSnapshot)?;
-            return Ok(Some(WindowPersistence::Sealed {
-                revision: nervix_models::CheckpointRevision::new(lineage, published.revision),
-                artifact,
-            }));
+            let lineage = self.placement.checkpoint_lineage.current();
+            let revision = nervix_models::CheckpointRevision::new(lineage, published.revision);
+            return RuntimeStateStore::save_laid_out(
+                store,
+                staging,
+                &self.placement,
+                revision,
+                &checkpoint,
+                executor,
+            )
+            .await;
         }
-        let entry = self.snapshot_of(&published, executor).await?;
-        Ok(Some(WindowPersistence::Resident(entry)))
+        let entry = self.snapshot_of(published, executor).await?;
+        store.persist_captured_snapshot(&self.placement, &entry)?;
+        Ok(())
     }
 
     async fn snapshot_of(
@@ -1577,31 +1377,18 @@ impl BranchSnapshotCodec for WindowSnapshotCodec {
     async fn persist_after(
         state: &ReplicatedWindowProcessorState,
         after_lsm: u64,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {
-        let persistence = state
-            .persistence_after(after_lsm, executor, staging)
+        let Some(published) = state.generations.load_after(Some(after_lsm)) else {
+            return Ok(None);
+        };
+        state
+            .save(&published, store, executor, staging)
             .await
             .change_context(RuntimeStateOperationError::Persistence)?;
-        let revision = match persistence {
-            None => return Ok(None),
-            Some(WindowPersistence::Resident(snapshot)) => {
-                store
-                    .persist_captured_snapshot(&state.placement, &snapshot)
-                    .change_context(RuntimeStateOperationError::Persistence)?;
-                snapshot.lsm
-            }
-            Some(WindowPersistence::Sealed { revision, artifact }) => {
-                store
-                    .publish_checkpoint_artifact(&state.placement, revision, Arc::new(artifact))
-                    .await
-                    .change_context(RuntimeStateOperationError::Persistence)?;
-                revision.lsm
-            }
-        };
-        Ok(Some(revision))
+        Ok(Some(published.revision))
     }
 }
 
@@ -1625,8 +1412,11 @@ pub(super) mod tests {
     use super::*;
     use crate::{
         runtime::{
-            RestoreStagingMaxBytes, WindowArgumentColumns, test_schema,
-            window_checkpoint_cases::WindowCheckpointCase, window_plan,
+            RestoreStagingMaxBytes, WindowArgumentColumns,
+            snapshot_staging::{LaidOutCheckpoint as _, StagedArtifact, written_in_order},
+            test_schema,
+            window_checkpoint_cases::WindowCheckpointCase,
+            window_plan,
         },
         runtime_schema::{
             CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow, RuntimeValue,
@@ -2329,8 +2119,27 @@ pub(super) mod tests {
             });
     }
 
-    /// A window sealed in pieces on quota-owned disk is the same container, byte for byte, as its
-    /// resident encoding, so either one restores the window the other does.
+    /// Writes a window checkpoint into a file, waiting for its room.
+    async fn seal_window_processor_snapshot(
+        snapshot: &WindowProcessorStateSnapshot,
+        revision: u64,
+        executor: &Executor,
+        staging: &SnapshotStaging,
+    ) -> Result<StagedArtifact, Report<WindowSnapshotError>> {
+        let checkpoint = assembly::LiveWindowCheckpoint::of(snapshot, revision, executor)?;
+        let mut file = staging
+            .stage(checkpoint.bound())
+            .await
+            .change_context(WindowSnapshotError::Execution)?;
+        checkpoint.write_into(&mut file, executor).await?;
+        file.finish_written(executor)
+            .await
+            .change_context(WindowSnapshotError::Execution)
+    }
+
+    /// A window written part by part is the same container, byte for byte, as its resident
+    /// encoding, both in a file and in the order a save without a file writes it, so each of them
+    /// restores the window the others do.
     #[test]
     fn bolero_sealed_window_checkpoints_match_their_resident_encoding() {
         use meticulous::{OptionExt as _, ResultExt as _};
@@ -2376,7 +2185,7 @@ pub(super) mod tests {
                         &staging,
                     )
                     .await
-                    .assured("a bounded generated window seals in pieces");
+                    .assured("a bounded generated window seals into a file");
                     let sealed_bytes =
                         std::fs::read(sealed.path()).assured("the sealed checkpoint reads");
                     assert_eq!(
@@ -2386,7 +2195,18 @@ pub(super) mod tests {
                     assert_eq!(sealed.digest(), *blake3::hash(&sealed_bytes).as_bytes());
                     assert_eq!(
                         sealed_bytes, resident,
-                        "the sealed pieces concatenate into the resident container"
+                        "the file holds the resident container"
+                    );
+                    let checkpoint = assembly::LiveWindowCheckpoint::of(
+                        &generated.snapshot,
+                        generated.revision,
+                        &executor,
+                    )
+                    .assured("a bounded generated window is laid out");
+                    assert_eq!(
+                        written_in_order(&checkpoint, &executor).await,
+                        resident,
+                        "the parts written in order are the resident container"
                     );
                     let restored = fixture
                         .open(&sealed_bytes, &executor, generated.incarnation)
@@ -2522,128 +2342,144 @@ pub(super) mod tests {
         }
     }
 
-    /// A published window persists in memory while its rows fit one snapshot section, and is
-    /// sealed in pieces for segmented publication once they do not; both persist the window it
-    /// published.
+    /// One branch's window beside the store and the staging area it is saved through.
+    struct SavedWindow {
+        fixture: WindowSnapshotFixture,
+        executor: Executor,
+        staging: SnapshotStaging,
+        store: Arc<RuntimeStateStore>,
+        state: ReplicatedWindowProcessorState,
+        _directories: [tempfile::TempDir; 2],
+    }
+
+    impl SavedWindow {
+        /// A window whose staging area takes `staging_bytes`.
+        fn staged_within(staging_bytes: u64) -> Self {
+            use meticulous::ResultExt as _;
+
+            let executor = narrow_executor();
+            let staging_directory = tempfile::tempdir().assured("the staging directory opens");
+            let staging = SnapshotStaging::new(
+                staging_directory.path().to_path_buf(),
+                executor.clone(),
+                crate::runtime::snapshot_staging::SnapshotStagingLimits { staging_bytes },
+            );
+            let state_directory = tempfile::tempdir().assured("the state directory opens");
+            let database = fjall::Database::builder(state_directory.path())
+                .open()
+                .assured("the state database opens");
+            let store = RuntimeStateStore::from_database(
+                database,
+                Executor::default(),
+                RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+            )
+            .assured("the state store opens");
+            let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+                domain: nervix_models::DomainName::parse("test").assured("a valid domain name"),
+                state: super::super::RuntimeState::WindowProcessor {
+                    schema: nervix_models::SchemaFingerprint::from_digest([3; 32]),
+                },
+                kind: nervix_models::ModelKind::WindowProcessor,
+                identifier: nervix_models::ModelName::parse("latency_window")
+                    .assured("a valid model name"),
+                unit: nervix_models::Unit::SINGLE,
+                branch_key: None,
+            };
+            Self {
+                fixture: WindowSnapshotFixture::new(),
+                executor,
+                staging,
+                store: Arc::new(store),
+                state: ReplicatedWindowProcessorState::new(placement, None),
+                _directories: [staging_directory, state_directory],
+            }
+        }
+
+        /// Saves what the branch published last, and returns the revision it saved.
+        async fn save(&self) -> Option<u64> {
+            use meticulous::ResultExt as _;
+
+            let save = self
+                .state
+                .persist_published(&self.store, &self.executor, &self.staging);
+            nervix_primitives::time::timeout(std::time::Duration::from_secs(20), save)
+                .await
+                .assured("a save waits for nothing another file holds")
+                .assured("the window is saved")
+        }
+
+        /// Publishes a window of `rows` rows, saves it, and checks that the store holds exactly its
+        /// resident encoding and has nothing more to save.
+        async fn publish_and_save(&self, rows: usize) {
+            use meticulous::{OptionExt as _, ResultExt as _};
+
+            let window = self.fixture.window_of(rows, 9);
+            let revision = self
+                .state
+                .generations
+                .publish(Some(WindowPublishedSnapshot::Live(window.clone())));
+            assert_eq!(self.save().await, Some(revision));
+            let stored = self
+                .store
+                .latest_snapshot(&self.state.placement)
+                .assured("the stored window reads")
+                .verified("the branch saved a window");
+            assert_eq!(stored.lsm, revision);
+            assert_eq!(
+                stored.payload,
+                encode_window_processor_snapshot(&window, revision, &self.executor)
+                    .await
+                    .assured("the window still fits the bulk budget in memory"),
+                "the store holds the window's resident container"
+            );
+            let restored = self
+                .fixture
+                .open(&stored.payload, &self.executor, 9)
+                .await
+                .assured("the saved window opens")
+                .verified("the saved window names its branch lifetime");
+            assert_eq!(restored.entries.len(), rows);
+            assert_eq!(restored.next_sequence, window.next_sequence);
+            assert_eq!(self.state.generations.last_persisted_lsm(), revision);
+            assert_eq!(self.save().await, None, "a saved window needs nothing more");
+        }
+    }
+
+    /// A published window is saved as its resident encoding, whether its rows fit one snapshot
+    /// section, and are encoded in memory, or exceed it, and are written part by part into a file.
     #[nervix_primitives::test]
-    async fn a_window_beyond_one_section_persists_through_sealed_pieces() {
-        use meticulous::{OptionExt as _, ResultExt as _};
+    async fn a_published_window_is_saved_as_its_resident_encoding() {
+        let limits = crate::runtime::snapshot_staging::SnapshotStagingLimits::default();
+        let saved = SavedWindow::staged_within(limits.staging_bytes);
+        assert_eq!(
+            saved.save().await,
+            None,
+            "an unpublished window needs no save"
+        );
+        for rows in [1, 300] {
+            saved.publish_and_save(rows).await;
+        }
+    }
 
-        let fixture = WindowSnapshotFixture::new();
-        let executor = narrow_executor();
-        let directory = tempfile::tempdir().assured("the staging directory opens");
-        let staging = SnapshotStaging::new(
-            directory.path().to_path_buf(),
-            executor.clone(),
-            crate::runtime::snapshot_staging::SnapshotStagingLimits::default(),
-        );
-        let small = fixture.window_of(1, 9);
-        let large = fixture.window_of(300, 9);
-        let placement = RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
-            domain: nervix_models::DomainName::parse("test").assured("a valid domain name"),
-            state: super::super::RuntimeState::WindowProcessor {
-                schema: nervix_models::SchemaFingerprint::from_digest([3; 32]),
-            },
-            kind: nervix_models::ModelKind::WindowProcessor,
-            identifier: nervix_models::ModelName::parse("latency_window")
-                .assured("a valid model name"),
-            unit: nervix_models::Unit::SINGLE,
-            branch_key: None,
-        };
-        let state = ReplicatedWindowProcessorState::new(placement, None);
-        assert!(
-            state
-                .persistence_after(0, &executor, &staging)
-                .await
-                .assured("an unpublished window needs no persistence")
-                .is_none()
-        );
-        let small_revision = state
-            .generations
-            .publish(Some(WindowPublishedSnapshot::Live(small.clone())));
-        let resident = state
-            .persistence_after(0, &executor, &staging)
-            .await
-            .assured("a small window persists")
-            .verified("a newer window was published");
-        let WindowPersistence::Resident(entry) = resident else {
-            panic!("a window within one section persists in memory");
-        };
-        assert_eq!(entry.lsm, small_revision);
-        assert_eq!(
-            entry.payload,
-            encode_window_processor_snapshot(&small, small_revision, &executor)
-                .await
-                .assured("the small window encodes")
-        );
-        let large_revision = state
-            .generations
-            .publish(Some(WindowPublishedSnapshot::Live(large.clone())));
-        let sealed = state
-            .persistence_after(small_revision, &executor, &staging)
-            .await
-            .assured("a large window persists")
-            .verified("a newer window was published");
-        let WindowPersistence::Sealed { revision, artifact } = sealed else {
-            panic!("a window beyond one section seals in pieces");
-        };
-        assert_eq!(revision.lsm, large_revision);
-        let payload = std::fs::read(artifact.path()).assured("the sealed window reads");
-        assert_eq!(
-            payload,
-            encode_window_processor_snapshot(&large, large_revision, &executor)
-                .await
-                .assured("the large window still fits the bulk budget in memory"),
-            "the window sealed in several groups is its resident container"
-        );
-        let restored = fixture
-            .open(&payload, &executor, 9)
-            .await
-            .assured("the sealed window opens")
-            .verified("the sealed window names its branch lifetime");
-        assert_eq!(restored.entries.len(), 300);
-        assert_eq!(restored.next_sequence, large.next_sequence);
-        assert!(
-            state
-                .persistence_after(large_revision, &executor, &staging)
-                .await
-                .assured("a persisted window needs nothing more")
-                .is_none()
-        );
+    /// A window too large to be encoded in memory is saved while other files fill the staging
+    /// area, and is the same checkpoint. The save waits for none of them, and leaves no file.
+    #[nervix_primitives::test]
+    async fn a_large_window_is_saved_while_the_staging_area_is_full() {
+        use meticulous::ResultExt as _;
 
-        let storage_directory = tempfile::tempdir().assured("the state directory opens");
-        let database = fjall::Database::builder(storage_directory.path())
-            .open()
-            .assured("the state database opens");
-        let store = RuntimeStateStore::from_database(
-            database,
-            Executor::default(),
-            RestoreStagingMaxBytes::default_value(&()).as_u64(),
-            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
-        )
-        .assured("the state store opens");
-        assert_eq!(
-            state
-                .persist_published(&store, &executor, &staging)
-                .await
-                .assured("the branch owner persists the segmented window"),
-            Some(large_revision)
-        );
-        let stored = store
-            .latest_snapshot(&state.placement)
-            .assured("the stored window reads")
-            .verified("the branch owner published the window");
-        assert_eq!(stored.lsm, large_revision);
-        assert_eq!(stored.payload, payload);
-        assert_eq!(state.generations.last_persisted_lsm(), large_revision);
-        assert!(
-            state
-                .persist_published(&store, &executor, &staging)
-                .await
-                .assured("the branch owner already persisted this generation")
-                .is_none()
-        );
+        let saved = SavedWindow::staged_within(1024 * 1024);
+        let held = saved
+            .staging
+            .stage(1)
+            .await
+            .assured("an empty staging area has room for one file");
+        for rows in [300, 200] {
+            saved.publish_and_save(rows).await;
+        }
+        assert_eq!(saved.executor.snapshot().bulk_memory.reserved_bytes, 0);
+        drop(held);
     }
 
     /// Delayed removals that need several typed sections are sealed one section at a time into
@@ -2681,11 +2517,11 @@ pub(super) mod tests {
             .assured("the window encodes in memory");
         let sealed = seal_window_processor_snapshot(&window, 4, &executor, &staging)
             .await
-            .assured("the window seals in pieces");
+            .assured("the window seals into a file");
         let sealed = std::fs::read(sealed.path()).assured("the sealed checkpoint reads");
         assert_eq!(
             sealed, resident,
-            "typed sections sealed one at a time concatenate into the resident container"
+            "typed sections sealed one at a time end the resident container"
         );
         let restored = fixture
             .open(&sealed, &executor, 9)

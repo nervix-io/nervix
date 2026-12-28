@@ -97,6 +97,7 @@ shuttle = [
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
   "nervix-rate-limit/shuttle",
+  "nervix-staging-room/shuttle",
   "nervix-wasm/shuttle",
 ]
 # Test-only feature used by the standard test recipes for fault injection, random multinode
@@ -235,6 +236,7 @@ nervix-relay-slicing = { workspace = true }
 nervix-revision-installation = { workspace = true }
 nervix-roto = { workspace = true }
 nervix-simd-kernels = { workspace = true }
+nervix-staging-room = { workspace = true }
 nervix-storage-keys = { workspace = true }
 nervix-tls = { workspace = true }
 nervix-vm = { workspace = true }
@@ -506,6 +508,7 @@ members = [
   "crates/relay-slicing",
   "crates/revision-installation",
   "crates/simd-kernels",
+  "crates/staging-room",
   "crates/storage-keys",
   "crates/test-environment",
   "crates/nervix-cli",
@@ -838,6 +841,7 @@ nervix-revision-installation = { package = "nervix-revision-installation", path 
 nervix-roto = { package = "nervix-roto", path = "crates/nervix-roto" }
 nervix-server = { package = "nervix-server", path = "." }
 nervix-simd-kernels = { package = "nervix-simd-kernels", path = "crates/simd-kernels" }
+nervix-staging-room = { package = "nervix-staging-room", path = "crates/staging-room" }
 nervix-storage-keys = { package = "nervix-storage-keys", path = "crates/storage-keys" }
 nervix-test-environment = { package = "nervix-test-environment", path = "crates/test-environment" }
 nervix-tls = { path = "crates/tls" }

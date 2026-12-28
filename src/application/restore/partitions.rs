@@ -26,14 +26,10 @@ use nervix_backup::{BranchLifecycleRecord, DescribedRuntimeState};
 use nervix_models::{
     BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, ScheduledDomain, SchemaFingerprint, Unit,
 };
-use nervix_primitives::sync::Arc;
 use thiserror::Error;
 
-use super::{prepare::VerifiedArchive, steps::remote_branch_key};
-use crate::runtime::{
-    BackupBranchLifecycleEntry, BranchKey, Runtime, SnapshotStagingError, StagedArtifact,
-    write_restored_branch_lifecycle,
-};
+use super::steps::remote_branch_key;
+use crate::runtime::{BackupBranchLifecycleEntry, BranchKey};
 
 /// Why archived per-key state could not be placed under the restored partition count.
 #[derive(Debug, Error)]
@@ -269,35 +265,6 @@ struct PlacedEntry {
 }
 
 impl RegroupedLifecycle {
-    /// Stages this lifecycle of `entity` as its unit's native checkpoint, within `maximum` bytes.
-    pub(in crate::application) async fn stage(
-        &self,
-        runtime: &Runtime,
-        entity: &nervix_models::ModelName,
-        maximum: u64,
-    ) -> Result<Arc<StagedArtifact>, Report<RestoredPartitionError>> {
-        let staging = || RestoredPartitionError::Staging {
-            entity: entity.clone(),
-        };
-        let charge = VerifiedArchive::reserve_native_checkpoint_encoding(runtime.executor())
-            .await
-            .change_context(RestoredPartitionError::Admission)?;
-        let writer = runtime
-            .stage_artifact(maximum)
-            .await
-            .change_context_lazy(staging)?;
-        let entries = self.entries.clone();
-        let owner = entity.clone();
-        let artifact = writer
-            .encode_artifact(charge, move |output, cancellation| {
-                write_restored_branch_lifecycle(entries.into_iter(), &owner, output, cancellation)
-                    .change_context(SnapshotStagingError::Encode)
-            })
-            .await
-            .change_context_lazy(staging)?;
-        Ok(Arc::new(artifact))
-    }
-
     /// Regroups `lifecycles`, every archived lifecycle of `node`, a node a parametrizer's
     /// partitions divide, by the unit the restored count places each entry's key in. A key archived
     /// in two units keeps the entry of its own unit, or else the entry it was last active in. The

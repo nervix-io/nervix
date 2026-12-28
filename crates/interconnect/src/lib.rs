@@ -107,8 +107,9 @@ pub use connection::IncomingQueue;
 pub use connection::{
     AcknowledgementUnderWay, ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver,
     DuplexResponses, DuplexSendProgress, DuplexSender, EncodedMessage, IncomingByteStream,
-    IncomingEnvelopes, MemberLink, RelayAdmission, RelayCancellationGuard, RelayQuestion,
-    RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun, relay_channel_watermark_bytes,
+    IncomingEnvelopes, MemberLink, ReceivedChunk, RelayAdmission, RelayCancellationGuard,
+    RelayQuestion, RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun,
+    relay_channel_watermark_bytes,
 };
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{

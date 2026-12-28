@@ -32,42 +32,42 @@ use nervix_consensus::{CommandExecution, ConsensusError, RestoreStepEffect};
 use nervix_execution::Executor;
 use nervix_interconnect::{RuntimeState, StatePlacementEnvelope, backup::RestoreStateInventory};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CoordinationIdentity, DomainName,
-    ModelKind, NodeRef, PlannedServerRoom, ResourceId, ResourceUploadIdentity, ResourceUploadKey,
-    RestoreState, RestoreStateAuthority, RestoreStep, SchemaFingerprint, UserName,
+    BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, DomainName, ModelKind, NodeRef,
+    PlannedServerRoom, ResourceId, ResourceUploadIdentity, ResourceUploadKey, RestoreState,
+    RestoreStateAuthority, RestoreStep, SchemaFingerprint, UserName,
 };
 use nervix_primitives::sync::Arc;
 
 use super::{
-    branch_state::BranchStateRestoreError,
-    materialized::ArchivedMaterializedUnit,
+    branch_state::{KeyspaceConversion, WindowStateConversion},
+    inferencer::InferencerConversion,
+    installation::{CheckpointInstaller, PlacedCheckpoint},
+    materialized::{
+        ArchivedMaterializedUnit, MaterializedConversion, RegroupTarget,
+        RegroupedMaterializedConversion,
+    },
     partitions::{RegroupedLifecycle, RestoredPartitions},
     planned_memory::RestoredMemory,
-    prepare::{RestoredParametrizations, VerifiedArchive, create_statements},
+    prepare::{
+        RegroupedLifecycleConversion, RestoredParametrizations, VerifiedArchive, create_statements,
+    },
     runner::{RestoreSteps, StepFailure},
 };
 use crate::{
     application::{
-        backup::{
-            interconnect::{InstallRestoredStateAction, InstallRestoredStateRequest},
-            restore_storage::RestoredStateSource,
-        },
+        backup::{interconnect::InstallRestoredStateAction, restore_storage::StagedBytes},
         model_mutation::RestoredModelBatch,
         resource::ImportedResourceVersion,
         session_service::SessionServiceImpl,
     },
     registry::{PlannedDomain, RestorePlan, deduplicator_skip_reason},
-    runtime::{
-        RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState,
-        StagedArtifact,
-    },
 };
 
 /// What restoring the regrouped state of one domain's divided entities reads.
 struct RegroupedState<'a> {
     domain: &'a PlannedDomain,
     archive: &'a VerifiedArchive,
-    authority: &'a RestoreStateAuthority,
+    installer: &'a CheckpointInstaller<'a>,
     scheduled: &'a nervix_models::ScheduledDomain,
     partitions: &'a RestoredPartitions<'a>,
 }
@@ -225,21 +225,6 @@ pub(super) fn remote_branch_key(
         .map_fields(nervix_backup::StateField::into_remote)
 }
 
-/// Reads one chunk of a staged checkpoint that a request carries to another node.
-///
-/// The chunk's charge goes back before the request is sent: encoding the request waits for bulk
-/// memory of its own, and never waits for it while the chunk holds part of the class.
-pub(super) async fn read_sent_chunk(
-    artifact: Arc<StagedArtifact>,
-    position: u64,
-    length: u64,
-) -> Result<Vec<u8>, StepFailure> {
-    let chunk = StagedArtifact::read_window(artifact, position, length)
-        .await
-        .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-    Ok(chunk.to_vec())
-}
-
 /// The planned domain restored under `target`.
 fn planned_domain<'plan>(
     plan: &'plan RestorePlan,
@@ -287,6 +272,9 @@ impl SessionServiceImpl {
     /// Installs state only after models have published their new stopped-domain schedule. A
     /// retry stages a new fenced generation and replaces the complete stopped-domain set.
     ///
+    /// Each checkpoint is converted in the room its restore claimed beside the archive, and goes
+    /// straight into the state store of every node that keeps it.
+    ///
     /// The keyspaces converted on the way take their restore metadata from the room `resumption`
     /// holds, when the restore waited for that, and from what the class has free otherwise. One that
     /// finds no room leaves the installation in `resumption`, and the step goes on from that
@@ -328,6 +316,12 @@ impl SessionServiceImpl {
             mut inventories,
         } = installation;
         let scheduled = schedule.domain(&domain.target);
+        let executor = self.inner.runtime.executor();
+        let installer = CheckpointInstaller {
+            service: self,
+            authority: &authority,
+            room: archive.installation_room(executor),
+        };
         // Planning checked these keys against the schedule it planned; the published schedule is
         // the one installation stages under, so no key it would not route is staged.
         if state != RestoreState::ConfigurationOnly
@@ -363,7 +357,7 @@ impl SessionServiceImpl {
                 let regrouped = RegroupedState {
                     domain,
                     archive,
-                    authority: &authority,
+                    installer: &installer,
                     scheduled,
                     partitions,
                 };
@@ -550,37 +544,47 @@ impl SessionServiceImpl {
                     }
                     state => state,
                 };
-                let (artifact, offset, length, digest) = match archived {
+                let checkpoint = PlacedCheckpoint {
+                    placement: StatePlacementEnvelope {
+                        domain: domain.target.clone(),
+                        state: runtime_state,
+                        kind: reference.kind,
+                        identifier: reference.identifier.clone(),
+                        unit,
+                        branch_key,
+                    },
+                    branch_fingerprint,
+                    revision,
+                    assigned: &placed_unit.assigned_nodes,
+                };
+                let installed = match archived {
                     DescribedRuntimeState::Inferencer {
                         descriptor, values, ..
                     } => {
-                        let artifact = Arc::new(
-                            super::inferencer::prepare_inferencer_checkpoint(
-                                &self.inner.runtime,
-                                archive,
-                                descriptor,
-                                values,
-                                scheduled,
-                                &lifecycles,
-                            )
+                        let conversion = InferencerConversion::of(
+                            executor,
+                            archive,
+                            descriptor,
+                            values,
+                            scheduled,
+                            &lifecycles,
+                        )
+                        .map_err(|error| checkpoint.conversion_failure(&error))?;
+                        installer
+                            .install_converted(checkpoint, &conversion, &mut inventories)
                             .await
-                            .map_err(|error| {
-                                StepFailure::Failed(format!(
-                                    "inferencer '{}': {error:#}",
-                                    descriptor.entity
-                                ))
-                            })?,
-                        );
-                        let length = artifact.length();
-                        let digest = artifact.digest();
-                        (artifact, 0, length, digest)
                     }
-                    DescribedRuntimeState::Wasm { guest, .. } => (
-                        archive.artifact(),
-                        guest.offset,
-                        guest.length,
-                        *guest.digest.as_bytes(),
-                    ),
+                    DescribedRuntimeState::Wasm { guest, .. } => {
+                        let save = StagedBytes {
+                            file: archive.artifact(),
+                            position: guest.offset,
+                            length: guest.length,
+                        };
+                        let digest = *guest.digest.as_bytes();
+                        installer
+                            .install_native(checkpoint, save, digest, &mut inventories)
+                            .await
+                    }
                     DescribedRuntimeState::Materialized {
                         descriptor, groups, ..
                     } => {
@@ -594,31 +598,26 @@ impl SessionServiceImpl {
                         let declarations =
                             RestoredParametrizations::of(&scheduled.schedule, &reference)
                                 .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-                        let artifact = Arc::new(
-                            super::materialized::convert_materialized_checkpoint(
-                                &self.inner.runtime,
-                                archive,
-                                descriptor,
-                                groups,
-                                schema.clone(),
-                                Arc::new(declarations),
-                            )
+                        let conversion = MaterializedConversion {
+                            executor,
+                            archive,
+                            descriptor,
+                            groups,
+                            schema: schema.clone(),
+                            declarations: Arc::new(declarations),
+                        };
+                        installer
+                            .install_converted(checkpoint, &conversion, &mut inventories)
                             .await
-                            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?,
-                        );
-                        let length = artifact.length();
-                        let digest = artifact.digest();
-                        (artifact, 0, length, digest)
                     }
                     DescribedRuntimeState::BranchLifecycle { .. }
                     | DescribedRuntimeState::KafkaOffsets { .. } => {
-                        let artifact = archive
-                            .stage_native_checkpoint(&self.inner.runtime, &domain.source, index)
+                        let conversion = archive
+                            .record_conversion(executor, &domain.source, index)
+                            .map_err(|error| checkpoint.conversion_failure(&error))?;
+                        installer
+                            .install_converted(checkpoint, &conversion, &mut inventories)
                             .await
-                            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-                        let length = artifact.length();
-                        let digest = artifact.digest();
-                        (artifact, 0, length, digest)
                     }
                     DescribedRuntimeState::Deduplicator {
                         descriptor, groups, ..
@@ -644,39 +643,16 @@ impl SessionServiceImpl {
                             .runtime
                             .pause_restore_branch_state_conversion_if_armed(&domain.target)
                             .await;
-                        let converted = super::branch_state::prepare_deduplicator_checkpoint(
-                            &self.inner.runtime,
+                        let conversion = KeyspaceConversion {
                             archive,
-                            &room,
+                            room: &room,
                             descriptor,
                             groups,
                             key_schema,
-                            super::branch_state::RestoreAdmissionPolicy::new(
-                                &self.inner.operational.control_plane,
-                            ),
-                        )
-                        .await;
-                        let artifact = match converted {
-                            Ok(artifact) => Arc::new(artifact),
-                            Err(error) => {
-                                let Some(missing) = BranchStateRestoreError::missing_room(&error)
-                                else {
-                                    return Err(StepFailure::Failed(format!("{error:#}")));
-                                };
-                                resumption.installation = Some(InterruptedInstallation {
-                                    installation: StateInstallation {
-                                        authority,
-                                        schedule,
-                                        inventories,
-                                    },
-                                    next: index,
-                                });
-                                return Err(StepFailure::MissingRoom { room: missing });
-                            }
                         };
-                        let length = artifact.length();
-                        let digest = artifact.digest();
-                        (artifact, 0, length, digest)
+                        installer
+                            .install_converted(checkpoint, &conversion, &mut inventories)
+                            .await
                     }
                     DescribedRuntimeState::Window {
                         descriptor, groups, ..
@@ -702,48 +678,33 @@ impl SessionServiceImpl {
                             .runtime
                             .pause_restore_branch_state_conversion_if_armed(&domain.target)
                             .await;
-                        let artifact = Arc::new(
-                            super::branch_state::prepare_window_checkpoint(
-                                &self.inner.runtime,
-                                archive,
-                                descriptor,
-                                groups,
-                                window_schemas,
-                                super::branch_state::RestoreAdmissionPolicy::new(
-                                    &self.inner.operational.control_plane,
-                                ),
-                            )
+                        let conversion = WindowStateConversion::of(
+                            executor,
+                            archive,
+                            descriptor,
+                            groups,
+                            window_schemas,
+                        )
+                        .map_err(|error| checkpoint.conversion_failure(&error))?;
+                        installer
+                            .install_converted(checkpoint, &conversion, &mut inventories)
                             .await
-                            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?,
-                        );
-                        let length = artifact.length();
-                        let digest = artifact.digest();
-                        (artifact, 0, length, digest)
                     }
                 };
-                let checkpoint = RestoredRuntimeState {
-                    placement: StatePlacementEnvelope {
-                        domain: domain.target.clone(),
-                        state: runtime_state,
-                        kind: reference.kind,
-                        identifier: reference.identifier,
-                        unit,
-                        branch_key,
-                    },
-                    branch_fingerprint,
-                    revision,
-                    length,
-                    digest,
-                };
-                self.install_restored_checkpoint_on_assigned(
-                    &mut inventories,
-                    &placed_unit.assigned_nodes,
-                    &authority,
-                    &checkpoint,
-                    &artifact,
-                    offset,
-                )
-                .await?;
+                if let Err(failure) = installed {
+                    // Only a keyspace finds no room, and the installation goes on from it.
+                    if let StepFailure::MissingRoom { .. } = &failure {
+                        resumption.installation = Some(InterruptedInstallation {
+                            installation: StateInstallation {
+                                authority,
+                                schedule,
+                                inventories,
+                            },
+                            next: index,
+                        });
+                    }
+                    return Err(failure);
+                }
             }
         }
         // Every keyspace is converted, so their room goes back before the nodes publish.
@@ -776,41 +737,6 @@ impl SessionServiceImpl {
             }
         }
         Ok(authority)
-    }
-
-    /// Installs `checkpoint`, staged in `artifact` from `offset`, on every node `assigned` names,
-    /// counting it in each node's inventory.
-    async fn install_restored_checkpoint_on_assigned(
-        &self,
-        inventories: &mut std::collections::BTreeMap<ClusterNodeName, RestoreStateInventory>,
-        assigned: &[ClusterNodeName],
-        authority: &RestoreStateAuthority,
-        checkpoint: &RestoredRuntimeState,
-        artifact: &Arc<StagedArtifact>,
-        offset: u64,
-    ) -> Result<(), StepFailure> {
-        for owner_or_replica in assigned {
-            nervix_primitives::task::consume_budget().await;
-            let inventory = inventories.entry(owner_or_replica.clone()).or_default();
-            inventory.checkpoints = inventory.checkpoints.checked_add(1).ok_or_else(|| {
-                StepFailure::Failed("restore checkpoint count exceeds address space".to_string())
-            })?;
-            inventory.payload_bytes = inventory
-                .payload_bytes
-                .checked_add(checkpoint.length)
-                .ok_or_else(|| {
-                    StepFailure::Failed("restore state length exceeds address space".to_string())
-                })?;
-            self.install_restored_checkpoint_on(
-                owner_or_replica,
-                authority,
-                checkpoint.clone(),
-                artifact.clone(),
-                offset,
-            )
-            .await?;
-        }
-        Ok(())
     }
 
     /// Installs, for every entity a parametrizer's partitions divide, one branch lifecycle per unit
@@ -846,16 +772,6 @@ impl SessionServiceImpl {
                 .partitions
                 .divided(&reference)
                 .verified("only entities a parametrizer's partitions divide were gathered");
-            // A unit's regrouped lifecycle holds entries of the entity's archived lifecycles, whose
-            // native form takes no more than this bound for all of them together.
-            let entries = archived.length.checked_mul(8).ok_or_else(|| {
-                StepFailure::Failed("restore state length exceeds address space".to_string())
-            })?;
-            let maximum = entries
-                .checked_add(RESTORE_STATE_WORKING_BYTES)
-                .ok_or_else(|| {
-                    StepFailure::Failed("restore state length exceeds address space".to_string())
-                })?;
             let units = RegroupedLifecycle::regroup(node, archived.records)
                 .await
                 .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
@@ -864,11 +780,7 @@ impl SessionServiceImpl {
                 let Some(placed_unit) = node.placement.unit(lifecycle.unit) else {
                     continue;
                 };
-                let artifact = lifecycle
-                    .stage(&self.inner.runtime, &reference.identifier, maximum)
-                    .await
-                    .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-                let checkpoint = RestoredRuntimeState {
+                let checkpoint = PlacedCheckpoint {
                     placement: StatePlacementEnvelope {
                         domain: regrouped.domain.target.clone(),
                         state: RuntimeState::BranchLru {
@@ -881,18 +793,18 @@ impl SessionServiceImpl {
                     },
                     branch_fingerprint: None,
                     revision: lifecycle.revision,
-                    length: artifact.length(),
-                    digest: artifact.digest(),
+                    assigned: &placed_unit.assigned_nodes,
                 };
-                self.install_restored_checkpoint_on_assigned(
-                    inventories,
-                    &placed_unit.assigned_nodes,
-                    regrouped.authority,
-                    &checkpoint,
-                    &artifact,
-                    0,
-                )
-                .await?;
+                let conversion = RegroupedLifecycleConversion {
+                    executor: self.inner.runtime.executor(),
+                    entity: &reference.identifier,
+                    lifecycle: Arc::new(lifecycle),
+                    archived_bytes: archived.length,
+                };
+                regrouped
+                    .installer
+                    .install_converted(checkpoint, &conversion, inventories)
+                    .await?;
             }
         }
         Ok(())
@@ -940,22 +852,7 @@ impl SessionServiceImpl {
                 nervix_primitives::task::consume_budget().await;
                 // The unit's own archived rows come first, so a key archived twice keeps them.
                 archived.sort_by_key(|source| source.descriptor.unit != *unit);
-                let artifact = super::materialized::regroup_materialized_checkpoint(
-                    &self.inner.runtime,
-                    regrouped.archive,
-                    &archived,
-                    *unit,
-                    node,
-                    schema.clone(),
-                    declarations.clone(),
-                )
-                .await
-                .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-                let Some(artifact) = artifact else {
-                    continue;
-                };
-                let artifact = Arc::new(artifact);
-                let checkpoint = RestoredRuntimeState {
+                let checkpoint = PlacedCheckpoint {
                     placement: StatePlacementEnvelope {
                         domain: regrouped.domain.target.clone(),
                         state: RuntimeState::MaterializedRelay {
@@ -969,136 +866,23 @@ impl SessionServiceImpl {
                     },
                     branch_fingerprint: None,
                     revision,
-                    length: artifact.length(),
-                    digest: artifact.digest(),
+                    assigned: &placed_unit.assigned_nodes,
                 };
-                self.install_restored_checkpoint_on_assigned(
-                    inventories,
-                    &placed_unit.assigned_nodes,
-                    regrouped.authority,
-                    &checkpoint,
-                    &artifact,
-                    0,
-                )
-                .await?;
+                let conversion = RegroupedMaterializedConversion {
+                    executor: self.inner.runtime.executor(),
+                    archive: regrouped.archive,
+                    archived: &archived,
+                    target: RegroupTarget { unit: *unit, node },
+                    schema: schema.clone(),
+                    declarations: declarations.clone(),
+                };
+                regrouped
+                    .installer
+                    .install_converted(checkpoint, &conversion, inventories)
+                    .await?;
             }
         }
         Ok(())
-    }
-
-    async fn install_restored_checkpoint_on(
-        &self,
-        node: &ClusterNodeName,
-        authority: &RestoreStateAuthority,
-        checkpoint: RestoredRuntimeState,
-        artifact: Arc<StagedArtifact>,
-        source_offset: u64,
-    ) -> Result<(), StepFailure> {
-        if node == self.inner.consensus.local_node_id() {
-            return self
-                .stage_restored_state_checkpoint(
-                    authority,
-                    checkpoint,
-                    RestoredStateSource::Archive {
-                        artifact,
-                        offset: source_offset,
-                    },
-                )
-                .await
-                .map_err(|error| StepFailure::Failed(format!("{error:#}")));
-        }
-        let coordination = self
-            .inner
-            .interconnect
-            .next_coordination_identity()
-            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-        let domain = checkpoint.placement.domain.clone();
-        let payload_length = checkpoint.length;
-        self.send_restored_state_action(
-            node,
-            &coordination,
-            &domain,
-            authority,
-            InstallRestoredStateAction::Begin {
-                placement: checkpoint.placement,
-                branch_fingerprint: checkpoint
-                    .branch_fingerprint
-                    .map(|fingerprint| *fingerprint.fingerprint()),
-                revision: checkpoint.revision,
-                length: checkpoint.length,
-                digest: checkpoint.digest,
-            },
-        )
-        .await?;
-        let mut offset = 0_u64;
-        while offset < payload_length {
-            nervix_primitives::task::consume_budget().await;
-            let position = source_offset.checked_add(offset).ok_or_else(|| {
-                StepFailure::Failed("restore state offset exceeds address space".to_string())
-            })?;
-            let length = payload_length
-                .checked_sub(offset)
-                .verified("the loop admits only offsets below the payload length")
-                .min(
-                    u64::try_from(RESTORE_STATE_CHUNK_BYTES)
-                        .assured("the 64 KiB checkpoint chunk fits u64"),
-                );
-            let payload = read_sent_chunk(artifact.clone(), position, length).await?;
-            let length = u64::try_from(payload.len())
-                .verified("read_sent_chunk returned at most the requested 64 KiB");
-            self.send_restored_state_action(
-                node,
-                &coordination,
-                &domain,
-                authority,
-                InstallRestoredStateAction::Chunk { offset, payload },
-            )
-            .await?;
-            offset = offset.checked_add(length).ok_or_else(|| {
-                StepFailure::Failed("restore state offset exceeds address space".to_string())
-            })?;
-        }
-        self.send_restored_state_action(
-            node,
-            &coordination,
-            &domain,
-            authority,
-            InstallRestoredStateAction::Finish,
-        )
-        .await
-    }
-
-    async fn send_restored_state_action(
-        &self,
-        node: &ClusterNodeName,
-        coordination: &CoordinationIdentity,
-        domain: &DomainName,
-        authority: &RestoreStateAuthority,
-        action: InstallRestoredStateAction,
-    ) -> Result<(), StepFailure> {
-        let result = self
-            .inner
-            .interconnect
-            .request(
-                node,
-                InstallRestoredStateRequest {
-                    coordination: coordination.clone(),
-                    domain: domain.clone(),
-                    authority: authority.clone(),
-                    action,
-                },
-            )
-            .await
-            .map_err(|error| {
-                StepFailure::Failed(format!(
-                    "failed to send restored state to '{node}': {error:#}"
-                ))
-            })?;
-        result.map_err(|failure| {
-            StepFailure::Failed(format!(
-                "failed to install restored state on '{node}': {failure}"
-            ))
-        })
     }
 
     /// Records `step` with `effect` in consensus, which applies the effect unless the step is
