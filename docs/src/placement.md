@@ -288,9 +288,13 @@ including the former and new owners of a moved neighbor: it keeps buffered work,
 `REQUIRED WAIT` messages, branch-local state, and external ingestor sessions. Its neighbors re-point
 at the committed revision. A moved processor carries its branch-local state to the destination as
 each branch published it at the handoff's freeze: deduplicator keys, window rows, WASM guest
-checkpoints and stateful inferencer tensors. Draining a host moves hard groups and independent execution units one at a time in
-canonical kind/name/unit order. Failover uses immediate termination because the former owner is already
-unavailable.
+checkpoints and stateful inferencer tensors. The records a correlator holds stay behind: the move
+cuts them, their source is told that they were not processed, and the destination starts with none.
+Draining a host moves hard groups and independent execution units one at a time in
+canonical kind/name/unit order. It moves only what the host runs: a group or unit whose primary is on
+another cluster node stays there, even when the host holds its replicas. A drained host can therefore
+remain a replica, both of what the drain moved away and of what ran elsewhere all along. Failover uses
+immediate termination because the former owner is already unavailable.
 
 Colocation rules constrain primary owners. They do not control replica count or replica
 placement; a node rule's requirement restricts every assignment slot, replicas included. An
@@ -709,9 +713,15 @@ and restart procedure.
 Use `SHOW NODES` to list the cluster nodes that the answering node knows about. Each row shows
 whether the node is live, a voter, cordoned, terminating or lost. A lost node's row adds the run that
 the leader recorded lost, since when, and the leader term that recorded it. A node's committed record
-adds its revision, CPU count, memory limit, detected properties and operator tags. A departed node's
-record remains visible until `DROP NODE` removes it. A node that is still announcing its record
-appears without a record in the unfiltered list.
+adds its revision, the run it describes, CPU count, memory limit, the
+[memories](node-settings.md#physical-memory) of its server, detected properties and operator tags. A
+departed node's record remains visible until `DROP NODE` removes it. A node that is still announcing
+its record appears without a record in the unfiltered list.
+
+A live node's row also shows what its graphs hold and how much more memory it can take now, as the
+node reads it when the command asks. [How Much Room A Server
+Has](sizing.md#how-much-room-a-server-has) explains those lines. They are observations: no selector
+reads them, and placement does not use them.
 
 Add `WHERE` to preview a selector against the committed records. For example, this lists the
 nodes tagged `zone=eu` whose GPU and ONNX Runtime can use CUDA.

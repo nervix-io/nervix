@@ -416,6 +416,14 @@ pub(super) struct CorrelatorSideInputs {
     memory: Option<nervix_execution::HeldBytes>,
 }
 
+impl CorrelatorSideInputs {
+    /// The captured values by their `relay_state.<relay>.<field>` names. A field without a value
+    /// was null when the records arrived.
+    pub(super) fn values(&self) -> &HashMap<String, RuntimeValue> {
+        &self.values
+    }
+}
+
 /// One record of a correlator branch, from its arrival until it pairs, times out or is released.
 #[derive(Debug)]
 pub(super) struct CorrelatorPendingMessage {
@@ -1048,7 +1056,7 @@ pub(super) async fn handle_correlator_timeout_action(
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
                 held: super::held_batches::HeldBatchLine::of(
-                    branch.runtime.executor(),
+                    &branch.executor,
                     nervix_models::HeldMemoryHolder::Buffers,
                 )
                 .buffer(),
@@ -1199,7 +1207,9 @@ mod tests {
             });
         BranchRuntime {
             key: None,
+            work: None,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
+            executor: runtime.executor().clone(),
             unit_tenure: None,
             runtime: runtime.clone(),
             domain: domain.clone(),

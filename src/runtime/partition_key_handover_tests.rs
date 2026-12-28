@@ -141,7 +141,9 @@ impl GrownTopic {
             &runtime,
             DomainNodeUnitRef::new(entity.clone().in_domain(&domain), HOLDER),
             &transition,
-            [Some(older_beta())],
+            [Some(older_beta())]
+                .into_iter()
+                .map(|key| (key, nervix_models::InheritedCopyStanding::Retained)),
         );
         let topic = Self {
             runtime,

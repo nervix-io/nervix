@@ -74,6 +74,37 @@ innermost elements.
 A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
 most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
 
+To inspect committed cluster accounts without exposing password material, Plexus provides four
+cluster-scoped read statements that work without `USE`, including beside an attached transaction:
+
+```plexus,ignore
+SHOW USERS [LIMIT <n> [AFTER <name>]] [FORMAT TEXT | JSON];
+SHOW CURRENT USER [FORMAT TEXT | JSON];
+DESCRIBE USER <name> [FORMAT TEXT | JSON];
+SHOW CREATE USER <name> [FORMAT TEXT | JSON];
+```
+
+- `SHOW USERS` returns one keyset-paged slice of the committed user directory at one applied
+  revision, ordered by canonical lower-case login name, with each account's effective access status
+  (`enabled`). When omitted, `LIMIT` defaults to the session collection limit; a positive `LIMIT`
+  above that bound is refused. `AFTER <name>` starts strictly after the canonical name. When more
+  entries remain or the session byte bound is reached, the page returns `next_after` to resume the
+  walk.
+- `SHOW CURRENT USER` returns the authenticated login name of the current session, kept distinct
+  from any account name being inspected.
+- `DESCRIBE USER <name>` returns the account's canonical name, effective access status, applied
+  revision, and complete labels under the captured committed label policy. A missing account is
+  refused distinctly from an existing account with no labels; an oversized single-user reply is
+  refused whole rather than truncated.
+- `SHOW CREATE USER <name>` renders the typed public `CREATE USER` declaration with exact labels
+  and the unquoted password placeholder `<redacted>` beside the account's access status. `<redacted>`
+  is not a valid password literal, so a copied template must be given a new password before it can
+  execute.
+- Completion derives existing user names from the same committed directory for `DESCRIBE USER`,
+  `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`, and `SHOW LABELS ON USER`.
+- Every read defaults to `FORMAT TEXT` and never exposes password hashes, salts, PBKDF2 iteration
+  counts, or authentication history.
+
 The `<cbor_type>` in a declared CBOR wire schema is one of `integer`, `float`, `boolean`, `text`,
 `bytes`, or `array`. `DATETIME` uses `text` with an `RFC3339` codec rule, and `BYTES` uses native
 CBOR byte strings. A `DURATION` uses `text` with an `ISO8601` rule, or `integer` or `float` with a
@@ -342,7 +373,7 @@ The rest of the graph is built with:
 
 - `CREATE DOMAIN`, `CREATE UNPACED DOMAIN`, `CREATE PACED DOMAIN`
 - `CREATE USER`
-- `CREATE <CONNECTOR> CLIENT`, such as `CREATE KAFKA CLIENT`, and `ALTER CLIENT`
+- `CREATE <CONNECTOR> CLIENT`, such as `CREATE KAFKA CLIENT`, and `ALTER <CONNECTOR> CLIENT`
 - `CREATE VHOST`
 - `CREATE HTTP ENDPOINT`
 - `CREATE WEBSOCKETS ENDPOINT`
@@ -428,7 +459,8 @@ Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STA
 STATE` can wait too, but it has no id: it ends with Ctrl-C in the command line client, with the session
 that sent it, or after the `CANCEL AFTER <duration>` it was written with ([Ending A Change
 Early](state-inspection.md#ending-a-change-early)).
-`SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
+`SHOW TRANSACTIONS;`, `DESCRIBE TRANSACTION`, `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`,
+and `SHOW CREATE USER` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
 to inspect live transactions and retained outcomes. See
 [Control Plane](control-plane.md#replicated-plexus-transactions) for attach,
@@ -926,18 +958,20 @@ namespace goes to the driver for the block that contains it.
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
 requests per node. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
-`ALTER CLIENT`, `DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
-without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and the effective
+`DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
+without a connector in their head; `ALTER <CONNECTOR> CLIENT` repeats the client's connector. `DESCRIBE CLIENT <name>` reports the connector and the effective
 settings by block, marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>`
 preserves the blocks and their authored settings. Both inspection commands redact confidential values.
 
 ### Altering client settings
 
-Use `ALTER CLIENT` to change individual settings in one or more blocks. After `SET`, write the
-blocks in the same order as in `CREATE CLIENT`. Include only the blocks you need to change.
+Use `ALTER <CONNECTOR> CLIENT` to change individual settings in one or more blocks. The statement
+repeats the client's connector kind, as `CREATE` does; applying it to a client of another connector
+is refused before anything is saved. After `SET`, write the blocks in the same order as in
+`CREATE <CONNECTOR> CLIENT`. Include only the blocks you need to change.
 
 ```plexus
-ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
+ALTER KAFKA CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
   INGESTOR { 'fetch.max.bytes' = '20971520' };
 ```
 
@@ -950,7 +984,7 @@ definition in effect.
 Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
 
 ```plexus
-ALTER CLIENT partner SET MAX REQUESTS 4;
+ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
 ```
 
 A committed alteration of a running client's settings follows the
@@ -1265,8 +1299,11 @@ that publishes its running cluster parameters shows its interconnect liveness ti
 every prerequisite follows in the order nodes compare them. A timing that differs from the leader's
 carries the leader's value beside it, and a node that has not published a record this node can
 read shows `prerequisites: not published`. The node's committed
-[node record](node-settings.md#the-node-record) follows: the revision that committed it, its
-detected properties and its tags, or `record: not announced`:
+[node record](node-settings.md#the-node-record) follows: the revision that committed it, the
+[memories](node-settings.md#physical-memory) of its server, its detected properties and its tags, or
+`record: not announced`. Beneath its incarnation, each live node also shows what its graphs hold and
+[how much room its server has](sizing.md#how-much-room-a-server-has) for more, as the node reads it
+when the command asks:
 
 ```text
 leader: node-1
@@ -1276,6 +1313,12 @@ cluster created: 2026-11-08T12:00:00Z
 timing drift: node-2
 node: node-1 (leader)
   incarnation: 3
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
+  memory room: 9620726742 limited by data
+    read: incarnation 3 at 2026-12-27T18:08:58.153Z
+    data: room=9620726742 limit=9620726742 (counted by Nervix)
+    available RAM: room=52613349376 (reported by the operating system)
+    control group "/": room=16642998272 limit=17179869184 used=805306368 file-cache=268435456 (reported by cgroup v2)
   capabilities: committed node-1#3 node-cpu-count=8 memory-bytes=17179869184 database-volume-bytes=536870912000 relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576 vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 vm-dynamic-pattern-cache-capacity=64 vm-pattern-sets-per-batch=64 wasm-stack-bytes=524288 wasm-memory-reservation-bytes=4294967296 wasm-memory-guard-bytes=33554432 wasm-memory-growth-reservation-bytes=2147483648 wasm-parallel-compilation=false udf-watchdog=5s connector-retry-multiplier=2 connector-retry-jitter-percent=0 syslog-intake-queue-capacity=64 syslog-read-chunk-bytes=8192 listeners=ListenerBounds { max_connections: 1024, buffer_bytes: 417792, header_bytes: 16384, header_timeout: 30s, tls_timeout: 10s, idle_timeout: 60s, accept_retry_delay: 100ms, http_keepalive: true, http_body_bytes: 33554432, http_body_copy_bytes: 65536, http_body_timeout: 30s, http_refusal_drain_timeout: 5s, websocket_message_bytes: 67108864, websocket_frame_bytes: 16777216, grpc_header_bytes: 16384, grpc_concurrency: 128, grpc_request_timeout: 120s, grpc_max_streams: 256, grpc_keepalive_interval: 30s, grpc_keepalive_timeout: 20s, tcp_keepalive_time: 60s, tcp_keepalive_interval: 10s, tcp_keepalive_retries: 3 } <control-plane, session and client-link capabilities as name=value pairs>
   interconnect: handshakes=32 queue=1024 stream-window=65536 connection-window=262144 setup=5s request=10s progress=5s backoff=200ms max-backoff=5s jitter-permille=0
   membership: gossip-receive-queue-capacity=1024 gossip-tombstone-grace-period=1m
@@ -1295,6 +1338,8 @@ node: node-1 (leader)
   gossip-interval: 500ms
   clock-skew-tolerance: 500ms
   record: revision 41 (incarnation 3)
+  physical memory:
+    host: 67419930624
   properties:
     architecture: x86_64
     cpu.model: AMD EPYC 7763 64-Core Processor
@@ -1311,6 +1356,12 @@ node: node-1 (leader)
     zone=eu
 node: node-2
   incarnation: 7
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
+  memory room: 9620726742 limited by data
+    read: incarnation 7 at 2026-12-27T18:08:58.161Z
+    data: room=9620726742 limit=9620726742 (counted by Nervix)
+    available RAM: room=51539607552 (reported by the operating system)
+    control group "/": room=16911433728 limit=17179869184 used=536870912 file-cache=268435456 (reported by cgroup v2)
   capabilities: awaiting committed claim
   cluster identity: production
   trust root: <64 hexadecimal digits>

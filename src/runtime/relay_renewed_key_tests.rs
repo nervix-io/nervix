@@ -313,3 +313,231 @@ async fn a_row_its_own_partition_keeps_is_released_to_no_claimant() {
     former.until_the_older_record_is_written().await;
     former.stop().await;
 }
+
+/// A timer row carrying the pre-growth origin can write to a materialized relay in the former
+/// partition after the topic grew. The row updates the branch, and the unit keeps listing it for a
+/// claimant instead of confirming it here.
+#[nervix_primitives::test]
+async fn an_earlier_epoch_row_runs_in_the_former_materialized_unit_without_confirming_the_key() {
+    let former = FormerUnit::start(FormerBranch::Pending).await;
+    let earlier = inherited_tenant_key("alpha", 1, PartitionEpochNumber::FIRST);
+    let batch = RelayRecordBatch::single(
+        former.holder.schema.clone(),
+        Some(earlier.clone()),
+        relay_row(2, 2),
+        AckSet::empty(),
+    )
+    .assured("the row builds");
+    hand_in(&former.runtime, &former.unit(), &former.holder.input, batch).await;
+    former
+        .report(RowClaimProgress::Located {
+            key: earlier.clone(),
+            result: Ok(Some(LocatedKey::only_in(former.holder.subject.holder))),
+        })
+        .await;
+    former.until_the_older_record_is_written().await;
+
+    let holdings = former
+        .runtime
+        .unit_holdings(&former.unit())
+        .expect("the holding unit publishes its holdings");
+    assert_eq!(
+        holdings.misplaced.len(),
+        1,
+        "an earlier-epoch row must leave the materialized row listed for claimants"
+    );
+    assert_eq!(
+        former.claim_row().await,
+        Some(RuntimeValue::I64(2)),
+        "the claimant receives the updated row"
+    );
+    former.stop().await;
+}
+
+/// Once a current-epoch record has updated a materialized row in its partition, a late timer row
+/// from an earlier epoch with a newer timestamp may still write its value, but must not downgrade
+/// the stored key's origin back to the earlier epoch.
+#[nervix_primitives::test]
+async fn an_earlier_epoch_row_does_not_downgrade_a_materialized_rows_current_epoch_origin() {
+    let former = FormerUnit::start(FormerBranch::Kept).await;
+    former.hand_older_record().await;
+    former.locate().await;
+    former.until_the_older_record_is_written().await;
+    assert_eq!(former.epoch_of_row(), Some(former.holder.subject.epoch));
+
+    let earlier = inherited_tenant_key("alpha", 1, PartitionEpochNumber::FIRST);
+    let late = RelayRecordBatch::single(
+        former.holder.schema.clone(),
+        Some(earlier),
+        relay_row(3, 3),
+        AckSet::empty(),
+    )
+    .assured("the row builds");
+    former
+        .holder
+        .input
+        .broadcast(late)
+        .await
+        .assured("the state task takes the late earlier-epoch row");
+    timeout(BUDGET, async {
+        while former.value() != Some(RuntimeValue::I64(3)) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the late row writes its value");
+    assert_eq!(
+        former.epoch_of_row(),
+        Some(former.holder.subject.epoch),
+        "a late earlier-epoch row must not replace a current-epoch origin on the materialized row"
+    );
+    former.stop().await;
+}
+
+/// Across two topic growths a third partition can begin a fresh branch while the first partition
+/// still holds the materialized row that belongs to the second partition. Neither a release nor a
+/// forget from the third partition may take or delete that row, and the first partition keeps it
+/// listed in its holdings so the second partition can still claim it.
+#[nervix_primitives::test]
+async fn a_third_partition_cannot_take_or_forget_a_row_that_belongs_to_the_second_partition() {
+    use nervix_interconnect::{PartitionTransitionAnswer, PartitionTransitionRequest};
+
+    const THIRD: Unit = Unit::partition(7);
+    let former = FormerUnit::start(FormerBranch::TakenOver).await;
+    let epoch = former.holder.subject.epoch;
+    let begun_anew = EpochLifetimes::of(epoch).first();
+    let third_table = former.runtime.install_test_branch_partition_of_epoch(
+        &former.holder.subject.domain,
+        &named("by_tenant"),
+        THIRD,
+        epoch,
+        named("node-1"),
+    );
+    third_table.replace(1, [(inherited_tenant_key("alpha", 7, epoch), begun_anew)]);
+
+    let third_subject = PartitionClaimSubject {
+        claimant: THIRD,
+        ..former.holder.subject.clone()
+    };
+
+    let release = timeout(
+        BUDGET,
+        former.runtime.release_materialized_row(
+            &former.holder.task.commands,
+            &third_subject,
+            &Some(former.alpha.clone()),
+        ),
+    )
+    .await
+    .assured("the unit answers a release")
+    .assured("a unit in the claimant's epoch answers what it holds");
+    assert_eq!(
+        release,
+        PartitionClaimOutcome::NotHeld,
+        "the row belongs to the second partition, not the third"
+    );
+
+    let stored = timeout(
+        BUDGET,
+        ask_holder(&former.holder.task.commands, &third_subject, |reply| {
+            RelayStateCommand::PartitionKey(RowHolderRequest {
+                epoch: third_subject.epoch,
+                claimant: third_subject.claimant,
+                step: RowHolderStep::Forget {
+                    keys: vec![PartitionCatalogKey::from(&former.alpha)],
+                    reply,
+                },
+            })
+        }),
+    )
+    .await
+    .assured("the holder answers a forget")
+    .assured("the forget completes");
+    assert!(
+        timeout(BUDGET, stored.reached())
+            .await
+            .assured("no forget waits for a save without a state store"),
+        "the forget confirms without deleting the second partition's row"
+    );
+
+    assert_eq!(
+        former.value(),
+        Some(RuntimeValue::I64(1)),
+        "the third partition's forget must not delete the second partition's row"
+    );
+    let located = former
+        .runtime
+        .answer_partition_transition(PartitionTransitionRequest::Locate {
+            subject: former.holder.subject.clone(),
+            fingerprint: former.alpha.fingerprint(),
+        })
+        .await
+        .assured("the holder still answers locates");
+    assert!(
+        matches!(located, PartitionTransitionAnswer::Located(Some(_))),
+        "the holder must keep the row listed in its holdings for the second partition, found \
+         {located:?}"
+    );
+
+    assert_eq!(
+        former.claim_row().await,
+        Some(RuntimeValue::I64(1)),
+        "the second partition still claims the row"
+    );
+    former.forget().await;
+    former.stop().await;
+}
+
+/// Even when the first partition's local tables lagged and it released the row to a third
+/// partition, the third partition's `released_copy_stays` check sees that the second partition's
+/// table goes on with a branch from before the change and leaves the row with the holder.
+#[nervix_primitives::test]
+async fn a_third_partition_leaves_a_released_row_that_belongs_to_the_second_partition() {
+    const THIRD: Unit = Unit::partition(7);
+    let former = FormerUnit::start(FormerBranch::TakenOver).await;
+    attach_loopback_cluster(&former.runtime, &named("node-1")).await;
+    let epoch = former.holder.subject.epoch;
+    let begun_anew = EpochLifetimes::of(epoch).first();
+    let third_key = inherited_tenant_key("alpha", 7, epoch);
+    let third_table = former.runtime.install_test_branch_partition_of_epoch(
+        &former.holder.subject.domain,
+        &named("by_tenant"),
+        THIRD,
+        epoch,
+        named("node-1"),
+    );
+    third_table.replace(1, [(third_key.clone(), begun_anew)]);
+
+    let inherited = |count: u16| {
+        RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
+            std::num::NonZeroU16::new(count).assured("the fixture uses positive partition counts"),
+        ))
+    };
+    let third_transition = UnitPartitionTransition {
+        parametrizer: named("by_tenant"),
+        epoch,
+        current: inherited(8),
+        previous: inherited(4),
+        holding: BTreeSet::new(),
+        unit: THIRD,
+    };
+    let third_subject = PartitionClaimSubject {
+        claimant: THIRD,
+        ..former.holder.subject.clone()
+    };
+    let stays = former
+        .runtime
+        .released_copy_stays(
+            &third_subject,
+            &third_transition,
+            &third_key,
+            crate::runtime::parametrizer_partition::copy_home::HeldCopy::Former,
+        )
+        .await
+        .assured("all partition tables are reachable");
+    assert!(
+        stays,
+        "a row belonging to the second partition must stay with the holder"
+    );
+    former.stop().await;
+}

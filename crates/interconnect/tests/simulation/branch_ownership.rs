@@ -8,8 +8,8 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use nervix_interconnect::{
-    BranchActivitySource, BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse,
-    BranchPartitionSubject, BranchPlaceMode, ExchangeDeadline, ExchangeDeadlineKind, RequestError,
+    BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
+    BranchPlaceMode, ExchangeDeadline, ExchangeDeadlineKind, RequestError,
 };
 use nervix_models::{
     ParametrizerName, PartitionEpochNumber, RemoteBranchKey, RemoteRuntimeField,
@@ -60,7 +60,6 @@ fn report(tenant: &str, incarnation: u64) -> BranchOwnershipRequest {
         subject: subject(),
         key: key(tenant),
         incarnation,
-        source: BranchActivitySource::EntrypointInput,
         accepted_at: Timestamp::from_unix_nanos(10),
     }
 }
@@ -182,16 +181,11 @@ fn decision_and_report_through_held_reply(run: ScenarioRun) -> Result<(), Simula
                                             subject: actual,
                                             key: actual_key,
                                             incarnation,
-                                            source,
                                             ..
                                         } => {
                                             assert_eq!(actual, subject());
                                             assert_eq!(actual_key, key("A"));
                                             assert_eq!(incarnation, 7);
-                                            assert_eq!(
-                                                source,
-                                                BranchActivitySource::EntrypointInput
-                                            );
                                             first_report.send_replace(true);
                                             stage(&mut report_release).await;
                                             BranchOwnershipAnswer::Reported

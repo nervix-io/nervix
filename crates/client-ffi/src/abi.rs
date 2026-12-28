@@ -351,4 +351,7 @@ neutral_kind!(
     ClockEventKind => Interrupted,
     Admission => Suspended,
     StateChangeOperation => Delete,
+    UserInspectionKind => Refused,
+    UserAccessStatus => Enabled,
+    UserInspectionRefusal => ReplyTooLarge,
 );

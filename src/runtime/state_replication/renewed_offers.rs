@@ -104,13 +104,13 @@ impl Runtime {
         let replication = state.replication();
         let announcer = match state.as_ref() {
             ReplicatedState::BranchLru(lifecycle) => {
-                let asked = BTreeSet::from([replica.clone()]);
-                if !replication.ready_replicas(&asked).is_empty() {
+                if replication.is_replica_ready(replica) {
                     self.offer_changed_branches_to(replica, route.placement(), lifecycle);
                 }
                 return;
             }
-            ReplicatedState::Deduplicator(_)
+            ReplicatedState::Correlator(_)
+            | ReplicatedState::Deduplicator(_)
             | ReplicatedState::Inferencer(_)
             | ReplicatedState::Reorderer(_)
             | ReplicatedState::WasmProcessor(_)
@@ -119,10 +119,7 @@ impl Runtime {
                 // A commit that had to wait for no replica was not offered, so the newest position
                 // can be ahead of the newest offer.
                 let newest = ReplicatedKafkaOffsetState::read(positions).current_lsm();
-                let offered = replication.offer(newest);
-                let offered_again = replication.offer_again(replica);
-                // The second offer joins the announcer the first one started, if it did.
-                offered.or(offered_again)
+                replication.offer_again_at(replica, newest)
             }
             ReplicatedState::BranchAggregated(_) | ReplicatedState::MaterializedRelay(_) => {
                 replication.offer_again(replica)
@@ -134,7 +131,7 @@ impl Runtime {
         let runtime = self.clone();
         let route = route.clone();
         drop(self.inner.state_replication_tasks.spawn(async move {
-            runtime.offer_to_lagging_replicas(route, announcer).await;
+            runtime.offer_to_replica(route, announcer).await;
         }));
     }
 
@@ -156,6 +153,33 @@ impl Runtime {
         drop(self.inner.state_replication_tasks.spawn(async move {
             runtime.renew_offers(renewed).await;
         }));
+    }
+
+    /// Drive the announcers that a continuing owner started in a later history, in canonical order
+    /// by unit, kind of state, branch and replica so simulated runs repeat across processes.
+    pub(super) fn spawn_continuing_offers(&self, mut offers: Vec<routing::ContinuingOffer>) {
+        if offers.is_empty() {
+            return;
+        }
+        offers.sort_unstable_by(|left, right| {
+            let (left_state, right_state) = (left.route.placement(), right.route.placement());
+            left_state
+                .unit_ref()
+                .cmp(&right_state.unit_ref())
+                .then_with(|| {
+                    u8::from(left_state.state.kind()).cmp(&u8::from(right_state.state.kind()))
+                })
+                .then_with(|| {
+                    BranchKey::canonical_order(&left_state.branch_key, &right_state.branch_key)
+                })
+                .then_with(|| left.announcer.replica().cmp(right.announcer.replica()))
+        });
+        for offer in offers {
+            let runtime = self.clone();
+            drop(self.inner.state_replication_tasks.spawn(async move {
+                runtime.offer_to_replica(offer.route, offer.announcer).await;
+            }));
+        }
     }
 
     /// Offer the newest copies of this node's states to the replicas `named` holds, which a

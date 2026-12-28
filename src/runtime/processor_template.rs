@@ -41,6 +41,8 @@ pub(super) struct ProcessorNodeBranch<'a> {
     pub(super) key: &'a Option<BranchKey>,
     /// The incarnation of the branch lifetime, which its retained state belongs to.
     pub(super) incarnation: u64,
+    /// What the branch has in motion on this node, when a parametrizer partition decides about it.
+    pub(super) work: Option<&'a BranchWork>,
 }
 
 /// Every way applying a refreshed template to a running processor, or instantiating a processor
@@ -107,6 +109,16 @@ pub(super) enum ProcessorTemplateError {
         .processor.as_str()
     )]
     HeldRowsRestore {
+        processor: ModelName,
+        branch: BranchScope,
+    },
+    #[error("correlator '{}' has no bound layout for its saved copies", .processor.as_str())]
+    CorrelatorStateLayout { processor: ModelName },
+    #[error(
+        "failed to restore the waiting records of correlator '{}' ({branch})",
+        .processor.as_str()
+    )]
+    CorrelatorRestore {
         processor: ModelName,
         branch: BranchScope,
     },
@@ -294,6 +306,9 @@ impl RelayProcessorOperationNode {
                     timeout_policy: desired_timeout_policy,
                     compiled_key_programs: desired_key_programs,
                     compiled_output_programs: desired_output_programs,
+                    // The branch keeps its layout: the sides, the key and the materialized
+                    // dependencies it follows from never change in place.
+                    state_layout: _,
                 },
             ) => {
                 if left_relays != desired_left_relays || right_relays != desired_right_relays {
@@ -484,6 +499,12 @@ struct StartedHeldRows {
     held_copy: HeldRowsCopy,
 }
 
+/// What a starting branch of a correlator keeps waiting: the records of its newest copy, or none.
+struct StartedWaitingRecords {
+    state: CorrelatorBranchState,
+    publisher: WaitingRecordsPublisher,
+}
+
 impl RelayProcessorTemplate {
     /// An output route whose pending batches count in `held`, the line for route and collect
     /// buffers.
@@ -537,6 +558,7 @@ impl RelayProcessorTemplate {
             unit,
             key,
             incarnation,
+            work,
         } = branch;
         let context = || ProcessorTemplateError::HeldRowsRestore {
             processor: self.processor.clone(),
@@ -575,7 +597,7 @@ impl RelayProcessorTemplate {
                 key,
                 clock: &clock,
                 snapshot: &snapshot,
-                roots: &NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                roots: &NewRowRoots::new(runtime.domain_ack_root_tracker(domain), work.cloned()),
                 routes,
                 buffers: &mut output_buffers,
             };
@@ -589,6 +611,73 @@ impl RelayProcessorTemplate {
             arrival_sequence,
             held_copy,
         })
+    }
+
+    /// Start what `branch` of a correlator keeps waiting: the records of its newest copy, in the
+    /// order they arrived, or none.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the records a branch kept waiting are opened once, as the branch is created"
+        )
+    )]
+    async fn start_waiting_records(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        branch: ProcessorNodeBranch<'_>,
+        layout: Option<&Arc<CorrelatorStateLayout>>,
+        executor: &Executor,
+    ) -> error_stack::Result<StartedWaitingRecords, ProcessorTemplateError> {
+        let ProcessorNodeBranch {
+            unit,
+            key,
+            incarnation,
+            work,
+        } = branch;
+        let layout = layout.ok_or_else(|| {
+            Report::new(ProcessorTemplateError::CorrelatorStateLayout {
+                processor: self.processor.clone(),
+            })
+        })?;
+        let context = || ProcessorTemplateError::CorrelatorRestore {
+            processor: self.processor.clone(),
+            branch: BranchScope::from(key),
+        };
+        let placement = runtime
+            .run_state_placement_for_unit(
+                domain,
+                RuntimeStateKind::Correlator,
+                self.kind,
+                &self.processor,
+                unit,
+                key.clone(),
+            )
+            .change_context_lazy(context)?;
+        let opened = runtime
+            .replicated_correlator_state(placement)
+            .await
+            .change_context_lazy(context)?;
+        let mut state =
+            CorrelatorBranchState::counted(&super::state_memory::line(runtime.executor()));
+        let clock = runtime
+            .bind_domain_clock(domain)
+            .change_context(ProcessorTemplateError::BindDomainClock)?;
+        let publisher = WaitingRecordsPublisher::restore(
+            opened.state,
+            layout.clone(),
+            incarnation,
+            &mut state,
+            &NewRowRoots::new(runtime.domain_ack_root_tracker(domain), work.cloned()),
+            &clock,
+            executor,
+        )
+        .await
+        .change_context_lazy(context)?;
+        // The records wait in the branch now, so nothing reads the copy's bytes any more.
+        drop(opened.charge);
+        Ok(StartedWaitingRecords { state, publisher })
     }
 
     #[cfg_attr(
@@ -611,6 +700,7 @@ impl RelayProcessorTemplate {
             unit,
             key,
             incarnation,
+            work,
         } = branch;
         let held_buffers = runtime
             .executor()
@@ -751,7 +841,10 @@ impl RelayProcessorTemplate {
                         state: restored.state.account(replicated_state.held_state.as_ref()),
                         replicated_state,
                         // The branch resolves where its results start their roots once, here.
-                        result_roots: NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                        result_roots: NewRowRoots::new(
+                            runtime.domain_ack_root_tracker(domain),
+                            work.cloned(),
+                        ),
                         continued_from: restored.continued_from,
                     }
                 }
@@ -793,7 +886,17 @@ impl RelayProcessorTemplate {
                     timeout_policy,
                     compiled_key_programs,
                     compiled_output_programs,
+                    state_layout,
                 } => {
+                    let started = self
+                        .start_waiting_records(
+                            runtime,
+                            domain,
+                            branch,
+                            state_layout.as_ref(),
+                            opening.executor(runtime),
+                        )
+                        .await?;
                     let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
                     RelayProcessorOperationNode::Correlator {
                         output_routes,
@@ -809,9 +912,8 @@ impl RelayProcessorTemplate {
                             .cloned()
                             .map(|program| program.map(Box::new))
                             .collect(),
-                        state: Box::new(CorrelatorBranchState::counted(
-                            &super::state_memory::line(runtime.executor()),
-                        )),
+                        state: Box::new(started.state),
+                        publisher: started.publisher,
                     }
                 }
                 RelayProcessorOperationTemplate::Junction { output_routes } => {
@@ -937,7 +1039,10 @@ impl RelayProcessorTemplate {
                         pending: Vec::new(),
                         // The branch resolves where its guest's rows without input start their
                         // roots once, here.
-                        result_roots: NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                        result_roots: NewRowRoots::new(
+                            runtime.domain_ack_root_tracker(domain),
+                            work.cloned(),
+                        ),
                         state_reset: WasmGuestStateResetFence::Open,
                         failed_timeout_revision: None,
                     }
@@ -1044,6 +1149,10 @@ impl BranchTemplate {
         opening: &RetainedStateOpening,
     ) -> error_stack::Result<BranchLaneRuntime, ProcessorTemplateError> {
         let delivery_lifetime = CancellationToken::new();
+        // The branch's work, its deliveries to other nodes included, reserves through its unit's
+        // executor, bound to the unit's quiesce scope.
+        let executor =
+            runtime.unit_executor(&runtime.unit_quiesce_counters(domain, self.owner.clone()));
         let relays = self
             .relays
             .iter()
@@ -1057,6 +1166,7 @@ impl BranchTemplate {
                         services: template.services.clone(),
                         key: key.clone(),
                         delivery_lifetime: delivery_lifetime.clone(),
+                        executor: executor.clone(),
                     }),
                 )
             })
@@ -1065,6 +1175,13 @@ impl BranchTemplate {
         // because opening a persisted snapshot is admitted, charged work that this synchronous
         // instantiation cannot wait for.
         let materialized_states = HashMap::default();
+        // The branch resolves its count of messages in motion on this node once, here.
+        let work = match (&self.parametrizer, &key) {
+            (Some(parametrizer), Some(key)) => {
+                runtime.branch_work_of_part(domain, parametrizer, key, incarnation)
+            }
+            (None, _) | (_, None) => None,
+        };
         let mut processors = HashMap::default();
         for (processor, template) in &self.processors {
             nervix_primitives::task::consume_budget().await;
@@ -1076,6 +1193,7 @@ impl BranchTemplate {
                         unit: self.owner.unit,
                         key: &key,
                         incarnation,
+                        work: work.as_ref(),
                     },
                     &self.revision,
                     opening,
@@ -1186,7 +1304,9 @@ impl BranchTemplate {
         }
         let mut branch_runtime = BranchRuntime {
             key,
+            work,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
+            executor,
             unit_tenure: None,
             runtime: runtime.clone(),
             domain: domain.clone(),
@@ -1293,6 +1413,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    work: None,
                 },
                 &revision,
                 &RetainedStateOpening::OnNodeExecutor,
@@ -1402,6 +1523,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    work: None,
                 },
                 &ProcessorPlanRevision::new(),
                 &RetainedStateOpening::OnNodeExecutor,
@@ -1694,6 +1816,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    work: None,
                 },
                 &revision,
                 &RetainedStateOpening::OnNodeExecutor,

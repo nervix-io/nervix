@@ -147,7 +147,7 @@ pub enum TlsRequirement {
     Required,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectOptions {
     /// Native DNS configuration, or an existing resolver shared with this client's owner.
     pub dns: ConnectDns,
@@ -220,6 +220,26 @@ pub struct ConnectOptions {
     /// How long a connection attempt to an address of one family runs before an address of the
     /// other family is tried too, when a server's host name has both.
     pub connection_attempt_delay: Duration,
+}
+
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConnectOptions")
+            .field("dns", &self.dns)
+            .field("tls_requirement", &self.tls_requirement)
+            .field(
+                "ca_certificate_pem",
+                &self.ca_certificate_pem.as_ref().map(|bytes| bytes.len()),
+            )
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("seed_servers", &self.seed_servers)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("retry_timeout", &self.retry_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ConnectOptions {
@@ -296,11 +316,23 @@ impl ConnectOptions {
         self
     }
 
-    fn basic_authorization(&self) -> Option<String> {
+    /// Zeroizes and clears any stored password buffer held in these options.
+    pub fn clear_password(&mut self) {
+        if let Some(password) = self.password.as_mut() {
+            zeroize::Zeroize::zeroize(password);
+        }
+        self.password = None;
+    }
+
+    fn basic_authorization(&self) -> Option<zeroize::Zeroizing<String>> {
         let username = self.username.as_ref()?;
         let password = self.password.as_ref()?;
-        let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-        Some(format!("Basic {encoded}"))
+        let raw = zeroize::Zeroizing::new(format!("{username}:{password}"));
+        let encoded = zeroize::Zeroizing::new(BASE64_STANDARD.encode(raw.as_bytes()));
+        Some(zeroize::Zeroizing::new(format!(
+            "Basic {}",
+            encoded.as_str()
+        )))
     }
 }
 
@@ -327,15 +359,19 @@ impl GrpcConnector {
         self.capabilities
     }
 
-    pub(crate) fn new(options: ConnectOptions) -> error_stack::Result<Self, ClientError> {
+    pub(crate) fn new(mut options: ConnectOptions) -> error_stack::Result<Self, ClientError> {
         let capabilities = ClientCapabilities::from_options(&options)?;
-        let authorization =
-            match options.basic_authorization() {
-                Some(authorization) => Some(AsciiMetadataValue::from_str(&authorization).map_err(
-                    |source| Report::new(ClientError::BuildAuthenticationMetadata(source)),
-                )?),
-                None => None,
-            };
+        let authorization = match options.basic_authorization() {
+            Some(authorization) => Some(
+                AsciiMetadataValue::from_str(authorization.as_str()).map_err(|source| {
+                    Report::new(ClientError::BuildAuthenticationMetadata(source))
+                })?,
+            ),
+            None => None,
+        };
+        if let Some(password) = options.password.as_mut() {
+            zeroize::Zeroize::zeroize(password);
+        }
         Ok(Self {
             options: ConnectionParameters {
                 dns: options.dns,

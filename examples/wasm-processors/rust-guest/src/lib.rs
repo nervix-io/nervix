@@ -165,7 +165,11 @@ impl EvenRowFilter {
 
     /// Confirm every row of `input` as the guest accepts it and add its amount to the total, which
     /// the next timeout or flush reports.
-    fn summarize(&mut self, ctx: &mut GuestContext<'_>, input: InputBatch) -> Result<(), GuestError> {
+    fn summarize(
+        &mut self,
+        ctx: &mut GuestContext<'_>,
+        input: InputBatch,
+    ) -> Result<(), GuestError> {
         let amount_column = amount_column_index(ctx.branch().input_schema())
             .ok_or_else(|| Report::new(GuestError::NotInitialized))?;
         let summary = self
@@ -265,7 +269,14 @@ impl EvenRowFilter {
                     .ok_or_else(int32_input_error)?;
                 for row in 0..values.len() {
                     selected.values.push(values.value(row));
-                    rows.push(input.acks().rows.get(input_row).cloned().unwrap_or_default());
+                    rows.push(
+                        input
+                            .acks()
+                            .rows
+                            .get(input_row)
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
                     input_row += 1;
                 }
             }

@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use nervix_execution::MemoryClass;
+use nervix_execution::DataKind;
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, NodeEndpoint};
 use nervix_primitives::time::timeout;
 
@@ -55,9 +55,10 @@ fn relay_payload_for(
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),

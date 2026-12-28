@@ -4,13 +4,17 @@
 //!
 //! - **Owns.** An owner's part in one partition transition, as one value that ends as a whole: where
 //!   both counts place a key, the keys the owner holds outside their partition and publishes for
-//!   claimants, which claimant it gave one to, whether they may leave once they are idle, and
-//!   whether it took over every key its claim catalog named. What of that goes on in the next
-//!   transition when it begins before this one ended. How the partition services of a node leave a
+//!   claimants, which claimant it gave one to, whether they may leave once they are idle, whether it
+//!   settled every key its claim catalog named, and which nodes may keep state of the keys it takes
+//!   over. Which of the branches in its registry live in another partition by now, and which of them
+//!   another one may still have, also as far as an earlier owner took part in that. What of that
+//!   goes on in the next transition when it begins before this one ended. How the partition services
+//!   of a node leave a
 //!   retired transition, and whether an owner left the one a claimant still asks it about. Whether
 //!   every node knows the branches that a partition's table names.
 //! - **Depends on.** The installed partition services and the tables they show, the question to a
-//!   partition's owner, the transition a unit's plan carries and the holdings a unit publishes.
+//!   partition's owner, the transition a unit's plan carries, the nodes an execution revision runs
+//!   each unit on and the holdings a unit publishes.
 //! - **Must not know.** How the leader finds a transition settled, how a claimed key's lifetime moves
 //!   between partitions, or Plexus text.
 
@@ -21,22 +25,127 @@
 
 use std::collections::BTreeMap;
 
-use nervix_branches::EpochLifetimes;
+use nervix_branches::{EpochLifetimes, inherited_copy_standing};
+use nervix_models::InheritedCopyStanding;
 
-use super::{copy_home::KeyInUse, *};
+use super::{confirmation::OwnersWord, copy_home::KeyInUse, *};
 use crate::runtime::partition_claims::{GivenKey, KeyPartitionTarget};
+
+/// The nodes that may keep state of a parametrizer's branches while its partition count changes, by
+/// the unit they run. The owners of its partitions on one node share one value.
+///
+/// Such a node deletes its state of a key once it knows the tables of all partitions and none of
+/// them names the key. So a partition that took a key over has the former one forget it only after
+/// each of these nodes learned that the key is in its new partition.
+#[derive(Debug, Default)]
+pub(super) struct BranchStateKeepers {
+    by_unit: BTreeMap<Unit, BTreeSet<ClusterNodeName>>,
+}
+
+impl BranchStateKeepers {
+    /// The nodes other than `local` that `revision` has run units which keep state per key, for each
+    /// parametrizer whose partition count changes.
+    ///
+    /// A part without such state, and an entry point, only read the tables and have nothing to lose.
+    /// The parametrizer's own units keep a key's lifetime, which the claim itself moves. The node
+    /// `local` knows what its own owners decide before any other node does.
+    pub(super) fn scheduled_by(
+        revision: &ExecutionRevision,
+        local: &ClusterNodeName,
+    ) -> BTreeMap<ParametrizerName, Arc<Self>> {
+        let mut keepers = BTreeMap::<ParametrizerName, Self>::new();
+        for node in revision.nodes.values() {
+            let Some(transition) = &node.partition_transition else {
+                continue;
+            };
+            if node.parametrizer.is_some() {
+                continue;
+            }
+            let of_parametrizer = keepers.entry(transition.parametrizer.clone()).or_default();
+            for (unit, keeper) in node.unit_execution_nodes() {
+                if keeper != *local {
+                    of_parametrizer.add(unit, keeper);
+                }
+            }
+        }
+        keepers
+            .into_iter()
+            .map(|(parametrizer, keepers)| (parametrizer, Arc::new(keepers)))
+            .collect()
+    }
+
+    /// Adds `keeper`, which runs `unit`.
+    pub(super) fn add(&mut self, unit: Unit, keeper: ClusterNodeName) {
+        self.by_unit.entry(unit).or_default().insert(keeper);
+    }
+}
 
 /// An owner's part in its parametrizer's partition transition. Every field serves only the
 /// transition, so they begin together and end together.
 pub(super) struct OwnerTransition {
     pub(super) unit: UnitPartitionTransition,
+    /// Who may keep state of the keys this partition takes over, as the applied schedule has it.
+    keepers: Arc<BranchStateKeepers>,
     holdings: HoldingsTracker,
-    /// Whether this owner took over every key its claim catalog named, or has no catalog to read.
+    /// How far this owner is with the claim catalog of each partition that may hold a key for it,
+    /// where the count decides a key's place.
+    catalogs: BTreeMap<Unit, ClaimCatalog>,
+    /// Whether this owner has finished reading the claim catalogs for an inherited count, where a
+    /// catalog names only keys another partition already gave to this one.
     pub(super) catalog_done: bool,
     /// When this owner first scanned for idle branches in the transition.
     first_scan: Option<Timestamp>,
     /// Whether a claimant took a key over from this partition since its last expiry scan.
     gave_since_scan: bool,
+    /// Whether this owner began during the change, with what is stored of the partition.
+    ///
+    /// That names the partition's branches alone, and so does the copy that a move or a forced
+    /// recovery starts from. So a claimant may have taken over any branch outside its place, and
+    /// the partition that any other one came from may have yet to forget it.
+    resumed: bool,
+}
+
+/// How far a partition's owner is with the keys that another partition holds for it, as that one's
+/// claim catalog names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimCatalog {
+    /// It has yet to go through them.
+    Unread,
+    /// It marked each key it already had as one that the other partition has yet to forget, but a key
+    /// is left that it could not take over.
+    Unfinished,
+    /// It has every key. Before it read the catalog, the owner of the other partition was `heard`
+    /// from last.
+    ///
+    /// A node shows a catalog only once it goes by the current count for good, so the other partition
+    /// gets no further key for this one. But it can start again, from a copy of its branches that is
+    /// older than the last forget it confirmed. It keeps the keys which that copy still names, and
+    /// the change cannot end, until it is asked to forget them once more. Its next owner tells this
+    /// node its complete table as it begins. So the catalog is due again once that owner was heard
+    /// from.
+    Finished { heard: Option<OwnersWord> },
+}
+
+impl ClaimCatalog {
+    /// Whether the catalog has to be read now, while `heard` is the last word of the partition that
+    /// has it. A partition whose next owner has yet to say anything keeps nobody waiting for it.
+    fn is_due(self, heard: Option<OwnersWord>) -> bool {
+        match self {
+            Self::Unread | Self::Unfinished => true,
+            Self::Finished { heard: before } => heard.is_some() && heard != before,
+        }
+    }
+}
+
+/// A claim catalog that a partition's owner has to read now.
+pub(super) struct DueCatalog {
+    /// The partition that has it.
+    pub(super) holder: Unit,
+    /// Whether this owner had every key of that partition already. One that it does not have now has
+    /// ended since, so it may not take it over any more.
+    pub(super) had_every_key: bool,
+    /// What this node last heard from the owner of that partition before the catalog is read.
+    heard: Option<OwnersWord>,
 }
 
 /// A partition's table as this node held it when it asked the partition's owner, which has answered
@@ -62,30 +171,130 @@ impl AnnouncedTable {
 
 impl OwnerTransition {
     /// Begins the part partition `subject` has in the transition of `unit`, and publishes which of
-    /// the branches in `registry` it holds outside their partition.
+    /// the branches in `registry` it holds outside their partition. `keepers` may keep state of the
+    /// parametrizer's branches.
+    #[cfg(test)]
     pub(super) fn begin(
         runtime: &Runtime,
         subject: &BranchPartitionSubject,
         unit: UnitPartitionTransition,
+        keepers: Arc<BranchStateKeepers>,
         registry: &BranchRegistry<BranchKey, ()>,
     ) -> Self {
-        let holdings = HoldingsTracker::begin(
+        Self::begin_with_given(
+            runtime,
+            subject,
+            unit,
+            keepers,
+            registry,
+            std::iter::empty(),
+        )
+    }
+
+    /// Begins the part partition `subject` has in the transition of `unit`, preserving any branches
+    /// that a previous run of this partition already gave away (`given`) and still keeps draining
+    /// until their claimant forgets them. `keepers` may keep state of the parametrizer's branches.
+    pub(super) fn begin_with_given(
+        runtime: &Runtime,
+        subject: &BranchPartitionSubject,
+        unit: UnitPartitionTransition,
+        keepers: Arc<BranchStateKeepers>,
+        registry: &BranchRegistry<BranchKey, ()>,
+        given: impl IntoIterator<Item = (BranchKey, GivenKey)>,
+    ) -> Self {
+        let holdings = HoldingsTracker::begin_with_given(
             runtime,
             partition_key(subject),
             &unit,
-            registry.branches().map(|(key, _)| Some(key.clone())),
+            registry.snapshot_entries().into_iter().map(|entry| {
+                let standing = inherited_copy_standing(
+                    entry.key.inherited_origin().map(|origin| origin.epoch),
+                    entry.incarnation,
+                    entry.claimed_in,
+                );
+                (Some(entry.key), standing)
+            }),
+            given,
         );
+        let mut catalogs = BTreeMap::new();
+        if unit.is_current_unit() && !unit.needs_key_lookup() {
+            for holder in unit.catalog_peers() {
+                catalogs.insert(holder, ClaimCatalog::Unread);
+            }
+        }
         // A partition only the previous count has takes over no key. An inherited key is taken over
         // once its producer shows where it lies. So a catalog names one only when it was given to
-        // this partition before, and this owner has yet to learn of that.
-        let catalog_done = !unit.is_current_unit();
+        // this partition before, and this owner has yet to learn of that. Where the count decides a
+        // key's place, `catalogs` tracks each holder separately.
+        let catalog_done = !unit.is_current_unit() || !unit.needs_key_lookup();
         Self {
             unit,
+            keepers,
             holdings,
+            catalogs,
             catalog_done,
             first_scan: None,
             gave_since_scan: false,
+            resumed: false,
         }
+    }
+
+    /// The part of an owner that goes on with what is stored of its partition.
+    pub(super) fn resumed(mut self) -> Self {
+        self.resumed = true;
+        self
+    }
+
+    /// The claim catalogs that this owner of a partition in `domain` has to read now.
+    pub(super) fn due_catalogs(&self, runtime: &Runtime, domain: &DomainName) -> Vec<DueCatalog> {
+        let mut due = Vec::new();
+        for (holder, catalog) in &self.catalogs {
+            // Read before the catalog is, so an owner that begins meanwhile is heard from later.
+            let heard = runtime.last_word_of(&self.unit.partition_of(domain, *holder));
+            if catalog.is_due(heard) {
+                due.push(DueCatalog {
+                    holder: *holder,
+                    had_every_key: matches!(catalog, ClaimCatalog::Finished { .. }),
+                    heard,
+                });
+            }
+        }
+        due
+    }
+
+    /// Notes that this owner went through every key of the catalog `read`. It marked each one it had
+    /// already, and settled the others, unless `every_key_settled` says that one is left.
+    pub(super) fn went_through_catalog(&mut self, read: &DueCatalog, every_key_settled: bool) {
+        let catalog = if every_key_settled {
+            ClaimCatalog::Finished { heard: read.heard }
+        } else if read.had_every_key {
+            // It stays due as it is, because the other partition's owner was heard from since.
+            return;
+        } else {
+            ClaimCatalog::Unfinished
+        };
+        self.catalogs.insert(read.holder, catalog);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_finished_catalogs(&self) -> bool {
+        self.catalog_done
+            && self
+                .catalogs
+                .values()
+                .all(|catalog| matches!(catalog, ClaimCatalog::Finished { .. }))
+    }
+
+    /// Follows a newly applied schedule that keeps this owner. From now on `keepers` may keep state
+    /// of the branches, and nobody waits any longer for a node that runs none of their parts.
+    pub(super) fn reschedule(&mut self, keepers: Arc<BranchStateKeepers>) {
+        self.keepers = keepers;
+    }
+
+    /// The nodes that may keep state of the keys in partition `unit`, if there are any besides this
+    /// one.
+    pub(super) fn keepers_of(&self, unit: Unit) -> Option<&BTreeSet<ClusterNodeName>> {
+        self.keepers.by_unit.get(&unit)
     }
 
     /// Which start of the partition's part in the transition this is. Every key the partition gives
@@ -99,9 +308,42 @@ impl OwnerTransition {
         self.holdings.needs_confirmation(&Some(key.clone()))
     }
 
+    /// Whether a claimant may have taken the branch of `key` over from an earlier owner of the
+    /// partition, so that it goes on elsewhere although this one still has it.
+    pub(super) fn may_have_given_away(&self, key: &BranchKey) -> bool {
+        self.resumed && self.holds_outside_place(key)
+    }
+
+    /// Whether every branch this partition holds outside its place counts as given away.
+    ///
+    /// Where the count places the keys, another partition takes each of them over, or an earlier
+    /// owner gave it away already. An inherited key may stay, so it is this partition's own until a
+    /// claimant asks for it.
+    fn gave_all_misplaced_away(&self) -> bool {
+        self.resumed && !self.unit.needs_key_lookup()
+    }
+
+    /// Whether an earlier owner of the partition may have taken `key` over from another partition
+    /// that has yet to forget it. That one's claim catalog names such a key, and this owner marks it
+    /// once it reads that.
+    fn may_owe_forget(&self, key: &BranchKey) -> bool {
+        if !self.resumed {
+            return false;
+        }
+        let Ok(former) = self.unit.previous.unit_of(&Some(key.clone())) else {
+            return false;
+        };
+        self.catalogs.get(&former) == Some(&ClaimCatalog::Unread)
+    }
+
     /// Input of the current epoch reached this partition with `key`. A key held since before the
-    /// change therefore stays here, and is no longer pending.
+    /// change therefore stays here, and is no longer pending. Under inherited partitioning, a
+    /// report carrying an earlier epoch's origin (such as timer output from a branch that has not
+    /// seen new input yet) leaves the key pending for claimants.
     pub(super) fn confirm(&mut self, key: &BranchKey) {
+        if self.unit.needs_key_lookup() && !key.is_of_epoch(self.unit.epoch) {
+            return;
+        }
         let key = Some(key.clone());
         if self.holdings.needs_confirmation(&key) {
             self.holdings.confirmed_here(&key);
@@ -124,14 +366,18 @@ impl OwnerTransition {
     }
 
     /// Notes that the partition `claimant` asked for `key` with the handle `asked_with`, and that
-    /// the key goes there. Its catalog names the key from now on.
-    pub(super) fn give_to(&mut self, claimant: Unit, asked_with: &BranchKey) {
+    /// the key goes there. Its catalog names the key from now on. Returns whether what this
+    /// partition remembers about the handover changed.
+    pub(super) fn give_to(&mut self, claimant: Unit, asked_with: &BranchKey) -> bool {
         let given = GivenKey {
             claimant,
             asked_for: asked_with.inherited_origin(),
         };
         if self.holdings.gave(asked_with, given) {
             self.holdings.publish(0, 0);
+            true
+        } else {
+            false
         }
     }
 
@@ -142,6 +388,18 @@ impl OwnerTransition {
         match self.holdings.target_of(key) {
             Some(KeyPartitionTarget::Given(given)) => Some(given),
             Some(KeyPartitionTarget::Known(_) | KeyPartitionTarget::Unknown) | None => None,
+        }
+    }
+
+    /// How this partition gave `key` away, for a checkpoint of its registry while the key drains.
+    pub(super) fn given_for_checkpoint(&self, key: &BranchKey) -> Option<GivenKey> {
+        match self.holdings.target_of(key) {
+            Some(KeyPartitionTarget::Given(given)) => Some(given),
+            Some(KeyPartitionTarget::Known(claimant)) => Some(GivenKey {
+                claimant,
+                asked_for: None,
+            }),
+            Some(KeyPartitionTarget::Unknown) | None => None,
         }
     }
 
@@ -170,6 +428,11 @@ impl OwnerTransition {
         keys_are_leaving || just_began || !self.unit.needs_key_lookup()
     }
 
+    /// Whether a claimant took a key over from this partition since its last expiry scan began.
+    pub(super) fn gave_since_scan(&self) -> bool {
+        self.gave_since_scan
+    }
+
     /// Counts one key this owner took over from another partition.
     pub(super) fn claimed_one(&mut self) {
         self.holdings.claimed_one();
@@ -183,20 +446,90 @@ impl OwnerTransition {
     /// finds the branch here.
     pub(super) fn claimed_from_catalog(&mut self, key: &BranchKey) {
         if !self.unit.shows_place_here(key) {
-            self.holdings.hold_unplaced(key);
+            self.holdings
+                .hold_unplaced(key, InheritedCopyStanding::Claimed);
             self.holdings.publish(0, 0);
         }
     }
 
-    /// Withdraws every published key `registry` no longer holds.
-    pub(super) fn withdraw_removed(&mut self, registry: &BranchRegistry<BranchKey, ()>) {
-        if self.holdings.retain(|key| registry.contains_key(key)) {
+    /// Withdraws `keys`, whose branches left the partition, from what it publishes as held outside
+    /// their place.
+    pub(super) fn withdraw(&mut self, keys: &[BranchKey]) {
+        if self.holdings.withdraw(keys) {
             self.holdings.publish(0, 0);
         }
     }
 }
 
 impl ParametrizerPartition {
+    /// Whether the branch of `key` lives in another partition by now, or is about to. It only waits
+    /// here until that one has it forgotten. So it takes no room here, makes none, and counts there
+    /// alone.
+    pub(super) fn gave_away(&self, key: &BranchKey) -> bool {
+        match &self.transition {
+            Some(transition) if transition.gave_all_misplaced_away() => {
+                transition.holds_outside_place(key)
+            }
+            Some(_) | None => self.table.is_released(key),
+        }
+    }
+
+    /// Whether the partition the branch of `key` was taken over from has yet to forget it, or may
+    /// have to, as far as this owner knows. The branch's entry is all that remembers to ask, so the
+    /// branch neither expires nor makes room for another one until then. Nothing has to be asked any
+    /// more once the transition retired.
+    pub(super) fn owes_forget(&self, key: &BranchKey) -> bool {
+        let Some(transition) = &self.transition else {
+            return false;
+        };
+        self.table.owed_forget(key).is_some()
+            || (transition.may_owe_forget(key) && self.table.is_restored(key))
+    }
+
+    /// Whether a claim keeps the branch of `key` in this partition, however idle it is and however
+    /// full the partition: it is still to be forgotten, here or where it came from.
+    pub(super) fn is_kept_for_claim(&self, key: &BranchKey) -> bool {
+        self.gave_away(key) || self.owes_forget(key)
+    }
+
+    /// Pins the branches this partition gave away, as far as its owner can tell when it begins. One
+    /// that saw the change begin gave none away yet, and pins each as a claimant takes it over.
+    pub(super) fn pin_given_away(&mut self) {
+        let given_away = self
+            .registry
+            .least_recent(self.registry.unpinned_len(), |key| !self.gave_away(key));
+        self.registry.pin(&given_away);
+    }
+
+    /// Puts the branches that no claim keeps here any longer back among the others, as the first
+    /// ones to leave. The partition's next trim ends as many as it holds beyond its share.
+    pub(super) fn unpin_settled(&mut self) {
+        let settled = self
+            .registry
+            .pinned_keys(|key| !self.is_kept_for_claim(key));
+        self.registry.unpin(&settled);
+    }
+
+    /// Withdraws the mark that the partitions `owed` names have yet to forget the branch of `key`.
+    /// So a branch that was due can leave now.
+    pub(super) fn confirm_forgotten(&mut self, key: &BranchKey, owed: &Arc<OwedForget>) {
+        self.table.confirm_forgotten(key, owed);
+        if !self.is_kept_for_claim(key) {
+            self.registry.unpin(std::slice::from_ref(key));
+        }
+    }
+
+    /// Whether records of a key can still reach the partition it was taken over from.
+    ///
+    /// Where the count places the keys, all records of a key go to its new partition. Where Kafka or
+    /// Pulsar places them, older records of the key can be unread in its former external partition.
+    pub(super) fn former_partition_takes_records(&self) -> bool {
+        match &self.transition {
+            Some(transition) => transition.unit.needs_key_lookup(),
+            None => false,
+        }
+    }
+
     /// The partition that this one gave the branch of `key` to, while the branch only waits here to
     /// be forgotten and a record can still ask for it, here or in a third partition.
     pub(super) fn given_to(&self, key: &BranchKey) -> Option<Unit> {
@@ -205,7 +538,7 @@ impl ParametrizerPartition {
 
     /// How this partition gave the branch of `key` away, while [`Self::given_to`] names one.
     fn given(&self, key: &BranchKey) -> Option<GivenKey> {
-        if !self.table.is_draining(key) {
+        if !self.table.is_released(key) {
             return None;
         }
         self.transition.as_ref()?.given(key)
@@ -263,7 +596,7 @@ impl ParametrizerPartition {
             }
             self.table.owe_forget(key, entry.pending_forget.clone());
             if let Some(given) = given {
-                self.table.drain(key);
+                self.table.release(key);
                 gave |= transition.holdings.gave(key, given);
             }
         }
@@ -273,7 +606,25 @@ impl ParametrizerPartition {
     }
 }
 
+impl UnitPartitionTransition {
+    /// The partition `unit` of the parametrizer in `domain`, in the epoch of the change.
+    pub(super) fn partition_of(&self, domain: &DomainName, unit: Unit) -> BranchPartitionSubject {
+        BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: self.parametrizer.clone(),
+            unit,
+            epoch: self.epoch,
+        }
+    }
+}
+
 impl Runtime {
+    /// What this node last heard from the owner of `partition`, once it has a table of it.
+    fn last_word_of(&self, partition: &BranchPartitionSubject) -> Option<OwnersWord> {
+        let service = self.branch_partition_service(partition).ok()?;
+        service.last_word()
+    }
+
     /// This node's table of the partition `unit` under the current count of `transition`, once every
     /// node knows what it names. It asks the partition's owner once, and fails when that owner does
     /// not answer.
@@ -291,12 +642,7 @@ impl Runtime {
         transition: &UnitPartitionTransition,
         unit: Unit,
     ) -> error_stack::Result<AnnouncedTable, BranchOwnershipError> {
-        let service = self.branch_partition_service(&BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: transition.parametrizer.clone(),
-            unit,
-            epoch: transition.epoch,
-        })?;
+        let service = self.branch_partition_service(&transition.partition_of(domain, unit))?;
         let table = service.view.load_full();
         if service.decides_here {
             // A round keeps the owner locked until it ends.
@@ -339,14 +685,15 @@ impl Runtime {
     ) {
         let entity = parametrizer.in_domain(domain);
         let mut installed = BTreeMap::new();
-        for service in &self.inner.parametrizer_partitions {
-            if service.key().entity == entity {
-                installed.insert(service.key().unit, service.value().clone());
+        for (key, service) in self.inner.parametrizer_partitions.all().iter() {
+            if key.entity == entity {
+                installed.insert(key.unit, service.clone());
             }
         }
         let mut left_transition = false;
         for (unit, service) in installed {
             nervix_primitives::task::consume_budget().await;
+            service.leave_transition();
             if !kept.contains(&unit) {
                 self.set_partition_service_aside(&partition_key(&service.subject));
                 continue;
@@ -354,6 +701,7 @@ impl Runtime {
             if let Some(owner) = service.owner.lock().await.as_mut()
                 && owner.transition.take().is_some()
             {
+                owner.unpin_settled();
                 // The checkpoints of its registry named the transition.
                 owner.renew_registry();
                 left_transition = true;
@@ -375,12 +723,7 @@ impl Runtime {
         )
     )]
     pub(super) fn set_partition_service_aside(&self, partition: &DomainNodeUnitRef) {
-        let installed = self
-            .inner
-            .parametrizer_partitions
-            .get(partition)
-            .map(|service| service.value().clone());
-        let Some(service) = installed else {
+        let Some(service) = self.inner.parametrizer_partitions.get(partition) else {
             return;
         };
         self.inner
@@ -413,5 +756,188 @@ impl Runtime {
         owner
             .as_ref()
             .is_some_and(|owner| owner.transition.is_none())
+    }
+
+    /// Installs the branch of `key` that another partition released, stores it and tells the
+    /// partition's followers, after which its holder may forget it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a moved key is claimed once per repartition epoch"
+        )
+    )]
+    pub(super) async fn admit_released_branch(
+        &self,
+        service: &ParametrizerPartitionService,
+        owner: &mut ParametrizerPartition,
+        ordered: &OrderedBranchKey,
+        released: ReleasedFromPartition,
+        accepted_at: Option<Timestamp>,
+    ) -> Result<(), RemoteOperationFailure> {
+        let _backup_publication = self.backup_publication(&owner.subject.domain);
+        let last_activity = match accepted_at {
+            Some(accepted_at) => released.branch.last_activity.max(accepted_at),
+            None => released.branch.last_activity,
+        };
+        let publication = owner.admit_claimed(
+            ordered.clone(),
+            last_activity,
+            released.branch.incarnation,
+            released.copies.into_forget_order(service.subject.unit),
+        );
+        if accepted_at.is_none()
+            && let Some(transition) = owner.transition.as_mut()
+        {
+            transition.claimed_from_catalog(ordered.key());
+        }
+        for change in &publication.changes {
+            let Some(changed_key) = BranchKey::from_remote_key(change.key.clone())
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            match change.kind {
+                BranchDecisionKind::Create => self.observe_owned_branch_created(
+                    &owner.subject.domain,
+                    &owner.subject.parametrizer,
+                    &changed_key,
+                ),
+                BranchDecisionKind::Remove => self.observe_owned_branch_removed(
+                    &owner.subject.domain,
+                    &owner.subject.parametrizer,
+                    &changed_key,
+                    Some(BranchEvictionReason::Lru),
+                ),
+                BranchDecisionKind::Keep
+                | BranchDecisionKind::Release
+                | BranchDecisionKind::Drain => {}
+            }
+        }
+        self.settle_claim_step(service, owner, Some(&publication))
+            .await
+    }
+
+    /// Stores what one step of a claim changed in this partition, and tells every running
+    /// follower.
+    ///
+    /// That can fail on the way, or end early together with the request it belongs to, as when an
+    /// entry point stops. A follower that has not confirmed the step by then stays behind, and the
+    /// next step or the owner's maintenance sends it the complete table.
+    ///
+    /// Where the store keeps the registry of a later owner, the step is refused: the branch stays
+    /// with the partition that holds it, and the other side asks the later owner.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant takes over, releases or forgets one moved branch key"
+        )
+    )]
+    pub(super) async fn settle_claim_step(
+        &self,
+        service: &ParametrizerPartitionService,
+        owner: &mut ParametrizerPartition,
+        change: Option<&BranchTablePublication>,
+    ) -> Result<(), RemoteOperationFailure> {
+        let registry = self.persist_partition_registry(owner).map_err(|error| {
+            RemoteOperationFailure::failed(subject_failure(&owner.subject), format!("{error:#}"))
+        })?;
+        if registry == RegistrySave::Superseded {
+            return Err(RemoteOperationFailure::not_ready(subject_failure(
+                &owner.subject,
+            )));
+        }
+        let published = service
+            .publish_table(owner, change, &self.former_views(service), self)
+            .await;
+        if let Some(change) = change {
+            self.end_witnessed_departures(service, change);
+        }
+        published
+    }
+
+    /// Keep a moved key durable at its old owner until the claimant and its replicas have stored
+    /// their lifecycle checkpoints. Repeated release and forget requests have the same answer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant releases or forgets one moved branch key"
+        )
+    )]
+    pub(in crate::runtime) async fn answer_parametrizer_partition_claim(
+        &self,
+        subject: &PartitionClaimSubject,
+        key: Option<BranchKey>,
+        step: PartitionClaimStep,
+    ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
+        let failure_subject = RemoteOperationSubject::Entity {
+            domain: subject.domain.clone(),
+            entity: subject.entity.clone(),
+        };
+        let (Some(key), Some(partition)) = (key, subject.held_partition()) else {
+            return Err(RemoteOperationFailure::rejected(failure_subject));
+        };
+        let service = self
+            .branch_partition_service(&partition)
+            .map_err(|_| RemoteOperationFailure::not_ready(failure_subject.clone()))?;
+        let mut installed = match self.partition_owner_readiness(&service).await {
+            OwnerReadiness::Decides(owner) => owner,
+            OwnerReadiness::Rests => return Err(service.resting_refusal()),
+            OwnerReadiness::NotOwner => {
+                return Err(RemoteOperationFailure::not_ready(failure_subject));
+            }
+        };
+        let owner = &mut *installed;
+        if subject.holder == subject.claimant {
+            return Err(RemoteOperationFailure::not_ready(failure_subject));
+        }
+        let Some(transition) = &owner.transition else {
+            // This owner left the transition the claimant is still in, so it holds nothing outside
+            // its partition. Refusing would hold back the claimant's record until its node retires
+            // the transition too.
+            return Ok(match step {
+                PartitionClaimStep::Release => {
+                    PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
+                }
+                PartitionClaimStep::Forget => PartitionTransitionAnswer::Forgotten,
+            });
+        };
+        if transition.unit.epoch != subject.epoch || !owner.may_give(&key, subject.claimant) {
+            return Err(RemoteOperationFailure::not_ready(failure_subject));
+        }
+        match step {
+            PartitionClaimStep::Release => {
+                // A cut that asked for its instant may have read the claimant's partition before the
+                // claimant took the branch over, so it must still find the branch here.
+                let _backup_publication = self.backup_publication_after_cuts(&subject.domain).await;
+                // A branch that was given away counts in its new partition, and here no more.
+                let counted = !owner.gave_away(&key);
+                let (outcome, change) = owner.release(&key, subject.claimant);
+                if counted && change.is_some() {
+                    self.observe_owned_branch_removed(
+                        &subject.domain,
+                        &partition.parametrizer,
+                        &key,
+                        None,
+                    );
+                }
+                // A released branch is stored even when this release changes nothing, since the one
+                // that did may have failed to store it.
+                if matches!(outcome, PartitionClaimOutcome::Released { .. })
+                    || !service.claim_steps_are_settled(owner, self)
+                {
+                    self.settle_claim_step(&service, owner, change.as_ref())
+                        .await?;
+                }
+                Ok(PartitionTransitionAnswer::Claim(outcome))
+            }
+            PartitionClaimStep::Forget => {
+                self.forget_moved_key(&service, owner, &key).await?;
+                Ok(PartitionTransitionAnswer::Forgotten)
+            }
+        }
     }
 }

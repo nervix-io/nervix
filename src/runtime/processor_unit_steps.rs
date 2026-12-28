@@ -659,6 +659,7 @@ fn retained_state_placement(
         ModelKind::WasmProcessor => RuntimeStateKind::WasmProcessor,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         ModelKind::Reorderer => RuntimeStateKind::Reorderer,
+        ModelKind::Correlator => RuntimeStateKind::Correlator,
         _ => return None,
     };
     // A partitioned processor keeps each branch under the unit that owns it.

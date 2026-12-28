@@ -19,9 +19,9 @@ use nervix_models::{
     ClusterNodeName, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef, DomainState,
     DynamicModelUpdate, EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
-    ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations,
-    WasmStateReset,
+    ParametrizerPartitionEpoch, PartitionEpochNumber, PlacedNode, ResolvedParametrization,
+    ScheduledDomain, ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit,
+    WasmStateGenerations, WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -383,6 +383,22 @@ impl ExecutionNode {
             self.is_primary_on(node)
         }
     }
+
+    /// Every cluster node [`Self::executes_on`] accepts, across every unit: each assigned node of a
+    /// node that runs on every cluster node, and otherwise each unit's primary, or each of its
+    /// assigned nodes when it has no primary.
+    pub(crate) fn execution_nodes(&self) -> BTreeSet<&ClusterNodeName> {
+        let mut nodes = BTreeSet::new();
+        for unit in self.units.values() {
+            match &unit.primary_node {
+                Some(primary) if !self.executes_on_every_cluster_node => {
+                    nodes.insert(primary);
+                }
+                Some(_) | None => nodes.extend(&unit.assigned_nodes),
+            }
+        }
+        nodes
+    }
 }
 
 /// A complete, in-memory revision; every plan and assignment comes from the same schedule.
@@ -445,6 +461,17 @@ impl ExecutionRevision {
             }
         }
         owners
+    }
+
+    /// The epoch by which this revision routes the branches of `parametrizer`.
+    pub(crate) fn partition_epoch_of(
+        &self,
+        parametrizer: &ParametrizerName,
+    ) -> PartitionEpochNumber {
+        match self.partition_epochs.get(parametrizer) {
+            Some(epoch) => epoch.number,
+            None => PartitionEpochNumber::FIRST,
+        }
     }
 
     #[cfg(test)]
@@ -772,15 +799,30 @@ impl PlannedClusterRevision {
         }
     }
 
+    /// The graph node `unit` belongs to, as this revision has it.
+    fn node_of(&self, unit: &DomainNodeUnitRef) -> Option<&ExecutionNode> {
+        let domain = self.domains.get(&unit.entity.domain)?;
+        domain.revision.nodes.get(&unit.entity.node)
+    }
+
     /// Whether `unit` executes on `node` once this revision is applied.
     pub(crate) fn executes_on(&self, unit: &DomainNodeUnitRef, node: &ClusterNodeName) -> bool {
-        let Some(domain) = self.domains.get(&unit.entity.domain) else {
-            return false;
-        };
-        let Some(entity) = domain.revision.nodes.get(&unit.entity.node) else {
+        let Some(entity) = self.node_of(unit) else {
             return false;
         };
         entity.unit_executes_on(unit.unit, node)
+    }
+
+    /// Whether this revision keeps `unit` but has no cluster node for it, neither to execute it nor
+    /// to keep a replica of it.
+    pub(crate) fn leaves_unplaced(&self, unit: &DomainNodeUnitRef) -> bool {
+        let Some(entity) = self.node_of(unit) else {
+            return false;
+        };
+        let Some(placed) = entity.units.get(&unit.unit) else {
+            return false;
+        };
+        placed.primary_node.is_none() && placed.assigned_nodes.is_empty()
     }
 }
 
@@ -1208,6 +1250,33 @@ mod tests {
         ScheduledDomain::new(named(domain), vec![schema, relay], Vec::new())
     }
 
+    /// Which nodes execute a graph node is told in two ways, by asking about one node and by
+    /// listing them all. Both say the same of a node with a primary, of one that has none, and of a
+    /// listener, which executes wherever it is assigned.
+    #[test]
+    fn the_execution_nodes_are_exactly_the_nodes_an_entity_executes_on() {
+        let cluster = ["node-1", "node-2", "node-3"].map(named::<ClusterNodeName>);
+        let [owner, replica, _] = cluster.clone();
+        let assigned = vec![owner.clone(), replica.clone()];
+        for (primary, listens, expected) in [
+            (Some(owner.clone()), false, vec![&owner]),
+            (None, false, vec![&owner, &replica]),
+            (Some(owner.clone()), true, vec![&owner, &replica]),
+            (None, true, vec![&owner, &replica]),
+        ] {
+            let mut scheduled = schedule(nonzero!(2usize));
+            relay_placement(&mut scheduled).place_every_unit(primary, assigned.clone());
+            let revision = ExecutionRevision::from_scheduled(&scheduled)
+                .assured("the fixture schedules a complete domain");
+            let mut entity = revision.nodes[&relay()].clone();
+            entity.executes_on_every_cluster_node = listens;
+
+            let executing = cluster.iter().filter(|node| entity.executes_on(node));
+            assert_eq!(entity.execution_nodes(), executing.collect());
+            assert_eq!(entity.execution_nodes(), expected.into_iter().collect());
+        }
+    }
+
     #[test]
     fn inferencer_model_identity_covers_every_pinned_model_and_state_field() {
         use nervix_models::{
@@ -1397,6 +1466,34 @@ mod tests {
                 "a node that still runs the previous schedule names the source"
             );
         }
+    }
+
+    /// A unit that waits for a node is still part of its plan, and one the plan does not hold waits
+    /// for none.
+    #[test]
+    fn a_plan_tells_a_unit_it_has_no_node_for_from_one_it_does_not_hold() {
+        let unit_of = |domain: &str, relay: NodeRef| {
+            DomainNodeUnitRef::new(DomainNodeRef::new(named(domain), relay), Unit::SINGLE)
+        };
+        let unit = unit_of("testing", relay());
+        let node = named::<ClusterNodeName>("node-1");
+        let mut scheduled = schedule(nonzero!(2usize));
+        let plan_of = |scheduled: &ScheduledDomain| {
+            PlannedClusterRevision::of(&ClusterSchedule::from_iter([scheduled.clone()]))
+                .assured("a schema and its relay form one complete plan")
+        };
+        assert!(plan_of(&scheduled).leaves_unplaced(&unit));
+
+        let replicas_alone = vec![node.clone(), named("node-2")];
+        relay_placement(&mut scheduled).place_every_unit(None, replicas_alone);
+        assert!(!plan_of(&scheduled).leaves_unplaced(&unit));
+        place_relay(&mut scheduled, &node);
+        let placed = plan_of(&scheduled);
+        assert!(!placed.leaves_unplaced(&unit));
+
+        let dropped = NodeRef::new(ModelKind::Relay, named::<ModelName>("dropped"));
+        assert!(!placed.leaves_unplaced(&unit_of("testing", dropped)));
+        assert!(!placed.leaves_unplaced(&unit_of("another", relay())));
     }
 
     /// The next owner of a unit goes on from the state its previous owner kept while both revisions

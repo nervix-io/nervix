@@ -8,15 +8,15 @@
 //!   it holds that the current count places in another unit, with that unit, and each one it gave
 //!   away until its node has stored that; the keys it claimed; the claims it has in flight), the
 //!   registry claimants and observers read them through, the announcement of every change to it,
-//!   the catalog pages and holdings answers built from them, the wait of a leader's question until
-//!   the units it names settle, the way a claimant's release or forget takes to the unit that
-//!   holds the key and back, the turn such steps and the demands of holders take for a place among
-//!   a processor unit's commands, whether a holder keeps what a claimant asks for because its own
-//!   partition goes on with it, and whether it takes a forget while a planned move may have captured
-//!   its state.
-//! - **Depends on.** Branch-key fingerprints, units, epochs, the interconnect answer shapes, the
-//!   commands of the holding units, their counted work and their ownership freeze, and the wait
-//!   for a stored revision of their state.
+//!   the catalog pages and holdings answers built from them, from when on the catalog of a
+//!   parametrizer's partition is whole, the wait of a leader's question until the units it names
+//!   settle, the way a claimant's release or forget takes to the unit that holds the key and back,
+//!   the turn such steps and the demands of holders take for a place among a processor unit's
+//!   commands, whether a holder keeps what a claimant asks for because its own partition goes on
+//!   with it, and whether it takes a forget while a planned move may have captured its state.
+//! - **Depends on.** Branch-key fingerprints, units, epochs, also the one the installed plan routes
+//!   by, the interconnect answer shapes, the commands of the holding units, their counted work and
+//!   their ownership freeze, and the wait for a stored revision of their state.
 //! - **Must not know.** How a unit parks input, moves or stores state, or when a transition retires.
 
 #![cfg_attr(
@@ -44,8 +44,9 @@ use nervix_interconnect::{
     UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RelayName, RemoteBranchKey, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, InheritedCopyStanding,
+    ModelKind, NodeUnitRef, ParametrizerName, PartitionEpochNumber, RelayName, RemoteBranchKey,
+    Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -65,7 +66,7 @@ use super::{
     materialized_partition_moves::{RelayStateCommand, RowHolderRequest, RowHolderStep},
     parametrizer_partition::{
         PartitionClaimStep,
-        copy_home::{CopyHome, HeldCopy},
+        copy_home::{HeldCopy, HeldCopyDisposition},
     },
     partition_claims::{GivenKey, KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::{HolderKeyRequest, HolderStep},
@@ -76,6 +77,15 @@ use super::{
 #[path = "partition_holdings_shuttle_tests.rs"]
 mod shuttle_tests;
 
+/// One claimant partition's release or forget request against a key copy held by another unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldKeyClaim<'a> {
+    pub(super) claimant: Unit,
+    pub(super) key: &'a BranchKey,
+    pub(super) copy: HeldCopy,
+    pub(super) step: PartitionClaimStep,
+}
+
 /// The keys one unit holds outside their partition, in fingerprint order. Persistent, so a
 /// publication shares it rather than copying it.
 pub(super) type MisplacedKeys = GenericOrdMap<BranchKeyFingerprint, MisplacedKey, DefaultSharedPtr>;
@@ -85,6 +95,8 @@ pub(super) type MisplacedKeys = GenericOrdMap<BranchKeyFingerprint, MisplacedKey
 pub(super) struct MisplacedKey {
     /// The key as the unit has it, with the origin of the last record the unit had of it.
     pub(super) key: BranchKey,
+    /// How this unit came to hold the copy in its origin's partition epoch.
+    pub(super) standing: InheritedCopyStanding,
     pub(super) target: KeyPartitionTarget,
 }
 
@@ -642,11 +654,39 @@ impl HoldingsTracker {
         runtime: &Runtime,
         unit: DomainNodeUnitRef,
         transition: &UnitPartitionTransition,
-        held: impl IntoIterator<Item = Option<BranchKey>>,
+        held: impl IntoIterator<Item = (Option<BranchKey>, InheritedCopyStanding)>,
+    ) -> Self {
+        Self::begin_with_given(runtime, unit, transition, held, std::iter::empty())
+    }
+
+    /// Begins tracking `unit`, which holds `held` under `transition` and already gave `given` away
+    /// before this owner began, and publishes what it holds outside its partition.
+    ///
+    /// A key whose stored handle already proves its place in this unit under the current inherited
+    /// partition epoch is settled here and is never published as misplaced after a restart, planned
+    /// move, or failover.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the owner supplies iterators over the keys of its own branch registry"
+        )
+    )]
+    pub(super) fn begin_with_given(
+        runtime: &Runtime,
+        unit: DomainNodeUnitRef,
+        transition: &UnitPartitionTransition,
+        held: impl IntoIterator<Item = (Option<BranchKey>, InheritedCopyStanding)>,
+        given: impl IntoIterator<Item = (BranchKey, GivenKey)>,
     ) -> Self {
         let mut misplaced = MisplacedKeys::new();
-        for key in held {
+        for (key, standing) in held {
             if !transition.misplaces(&key) {
+                continue;
+            }
+            if let Some(concrete) = key.as_ref()
+                && transition.current.is_inherited()
+                && transition.shows_place_here(concrete)
+            {
                 continue;
             }
             if let (Some(concrete), Some(target)) = (key.as_ref(), transition.target_of(&key)) {
@@ -654,9 +694,21 @@ impl HoldingsTracker {
                     concrete.fingerprint(),
                     MisplacedKey {
                         key: concrete.clone(),
+                        standing,
                         target,
                     },
                 );
+            }
+        }
+        for (key, given) in given {
+            let Some(entry) = misplaced.get_mut(&key.fingerprint()) else {
+                continue;
+            };
+            if matches!(
+                entry.target,
+                KeyPartitionTarget::Unknown | KeyPartitionTarget::Given(_)
+            ) {
+                entry.target = KeyPartitionTarget::Given(given);
             }
         }
         let start = runtime.next_holder_start(&unit);
@@ -721,11 +773,12 @@ impl HoldingsTracker {
 
     /// Notes that the unit holds `key` for whichever unit gets the next input of it. That can be
     /// this one, whose input then confirms the key here.
-    pub(super) fn hold_unplaced(&mut self, key: &BranchKey) {
+    pub(super) fn hold_unplaced(&mut self, key: &BranchKey, standing: InheritedCopyStanding) {
         self.misplaced.insert(
             key.fingerprint(),
             MisplacedKey {
                 key: key.clone(),
+                standing,
                 target: KeyPartitionTarget::Unknown,
             },
         );
@@ -764,18 +817,23 @@ impl HoldingsTracker {
         }
     }
 
-    /// Whether `copy`, which the unit of `transition` holds of `key`'s state, stays here although a
-    /// claimant takes `step` for it.
+    /// Whether `claim.copy`, which the unit of `transition` holds of `claim.key`'s state, stays
+    /// here for this unit, stays for another partition besides `claim.claimant`, or may be
+    /// released or forgotten for `claim.claimant` on `claim.step`.
     ///
-    /// Records of a key that inherits its partition can reach two partitions while the external
-    /// partitions change. When the one the key left reads an older record first, it goes on with the
-    /// key's branch, and its table says so before that record reaches this unit. A claimant that
-    /// asks for the state meanwhile, or tells the unit to forget it, takes nothing away.
+    /// Records of a key that inherits its partition can reach two or more partitions while the
+    /// external partitions change. When the one the key left reads an older record first, it goes
+    /// on with the key's branch, and its table says so before that record reaches this unit. When a
+    /// second partition took the branch over across two growths, its table says so before its
+    /// record reaches that partition's unit. A different claimant that asks for the state
+    /// meanwhile, or tells this unit to forget it, takes nothing away; for a copy belonging to
+    /// another partition, this unit keeps it listed so that partition can still locate and claim
+    /// it.
     ///
     /// Input can also have confirmed the key here already. A forget that arrives long after its
     /// claim, because its first request failed or a backup held it back, then no longer means what
     /// the unit holds: an older record brought the key back. The unit's own partition names the key
-    /// again; its table shows a branch it gave away as draining, or not at all. The branch that runs
+    /// again; its table shows a branch it gave away as released, or not at all. The branch that runs
     /// here also has to be the named one: a timer's record can have resumed the one the claimant
     /// took over. A row has no lifetime. A table this node does not know decides nothing, so the
     /// unit forgets nothing by it, and a claimant that asks for the state looks at the table itself.
@@ -784,24 +842,38 @@ impl HoldingsTracker {
         runtime: &Runtime,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
-        key: &BranchKey,
-        copy: HeldCopy,
-        step: PartitionClaimStep,
-    ) -> bool {
+        claim: HeldKeyClaim<'_>,
+    ) -> HeldCopyDisposition {
         if !transition.needs_key_lookup() {
-            return false;
+            return HeldCopyDisposition::ForClaimant;
         }
-        if self.misplaced.contains_key(&key.fingerprint()) {
-            return runtime.copy_home(domain, transition, key, copy) == CopyHome::Here;
+        if self.misplaced.contains_key(&claim.key.fingerprint()) {
+            return runtime.copy_disposition_for_claimant(
+                domain,
+                transition,
+                claim.claimant,
+                claim.key,
+                claim.copy,
+            );
         }
-        let named = match runtime.transition_branch_incarnation(domain, transition, key) {
+        let named = match runtime.transition_branch_incarnation(domain, transition, claim.key) {
             Ok(Some(named)) => named,
-            Ok(None) => return false,
-            Err(_) => return step == PartitionClaimStep::Forget,
+            Ok(None) => return HeldCopyDisposition::ForClaimant,
+            Err(_) => {
+                return match claim.step {
+                    PartitionClaimStep::Forget => HeldCopyDisposition::KeptForAnother,
+                    PartitionClaimStep::Release => HeldCopyDisposition::ForClaimant,
+                };
+            }
         };
-        match copy {
+        let matches = match claim.copy {
             HeldCopy::Branch(incarnation) => incarnation == named,
             HeldCopy::Reached | HeldCopy::Former => true,
+        };
+        if matches {
+            HeldCopyDisposition::KeptHere
+        } else {
+            HeldCopyDisposition::ForClaimant
         }
     }
 
@@ -818,6 +890,17 @@ impl HoldingsTracker {
             .checked_add(keys)
             .assured("a unit claims fewer than 2^64 keys in one epoch");
         self.publication.observe_claimed(&self.parametrizer, keys);
+    }
+
+    /// Drops `keys`, which this unit no longer holds, and reports whether it counted any of them.
+    pub(super) fn withdraw(&mut self, keys: &[BranchKey]) -> bool {
+        let mut counted = false;
+        for key in keys {
+            if self.misplaced.remove(&key.fingerprint()).is_some() {
+                counted = true;
+            }
+        }
+        counted
     }
 
     /// Drops every key `holds` says this unit no longer holds, and reports whether any was.
@@ -1004,6 +1087,26 @@ impl Runtime {
             },
         ))
     }
+
+    /// Whether this node can still go back to the count of partitions before the one `claim` is for.
+    ///
+    /// A node builds the partitions of the next count before it installs the plan that goes by them.
+    /// If it cannot install that plan, it goes on with the partitions of the count before, which can
+    /// take keys until the node builds the next ones again. So until then the catalog of such a
+    /// partition does not name every key it will have. A node without a plan of the domain has no
+    /// count to go back to.
+    fn may_go_back_before(&self, claim: &PartitionClaimSubject) -> bool {
+        let Some(partition) = claim.held_partition() else {
+            return false;
+        };
+        let Some(execution) = self.inner.executions.get(&partition.domain) else {
+            return false;
+        };
+        let installed = execution
+            .revision
+            .partition_epoch_of(&partition.parametrizer);
+        installed < partition.epoch
+    }
 }
 
 impl Runtime {
@@ -1024,11 +1127,17 @@ impl Runtime {
                     holdings.misplaced.get(&fingerprint).map(|held| {
                         nervix_interconnect::PartitionKeyLocation {
                             origin: held.key.inherited_origin(),
+                            standing: held.standing,
                         }
                     }),
                 ))
             }
             PartitionTransitionRequest::CatalogShard { subject, after } => {
+                // A partition that has read the whole catalog takes over none of its keys later. It
+                // asks again, and nothing waits for that.
+                if self.may_go_back_before(&subject) {
+                    return Err(RemoteOperationFailure::not_ready(subject.operation()));
+                }
                 let Some(holdings) = self.holdings_for_claimant(&subject).await? else {
                     return Ok(PartitionTransitionAnswer::CatalogShard(
                         PartitionCatalogShard {
@@ -1309,6 +1418,7 @@ impl AskedProcessor {
         let (reply, answer) = HolderReply::channel();
         let request = HolderKeyRequest {
             epoch: subject.epoch,
+            claimant: subject.claimant,
             key,
             step: step(reply),
         };
@@ -1490,7 +1600,8 @@ mod tests {
     };
     use nervix_models::{
         CheckpointLineage, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef,
-        ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Unit,
+        InheritedCopyStanding, ModelKind, ModelName, NodeRef, ParametrizerName,
+        PartitionEpochNumber, Unit,
     };
     use nervix_primitives::sync::mpsc;
     use nervix_recovery::NoReceiver as _;
@@ -1736,5 +1847,121 @@ mod tests {
         let returned = runtime.next_holder_start(&unit);
         assert_eq!(returned.lineage, RETURNED);
         assert!(next_owner < returned);
+    }
+
+    /// Units of processors and materialized relays begin their holdings through `HoldingsTracker`:
+    /// keys whose stored inherited origin already proves they belong to this unit in the current
+    /// epoch are not published as misplaced after a restart, planned move, or failover, whereas
+    /// earlier-epoch keys and keys with another unit's origin remain misplaced. Restored given
+    /// entries appear with `KeyPartitionTarget::Given` from the initial publication.
+    #[test]
+    fn holdings_tracker_skips_inherited_keys_settled_in_the_current_epoch() {
+        use std::{collections::BTreeSet, num::NonZeroU16};
+
+        use nervix_models::{
+            ExternalPartition, FieldName, InheritedPartitionOrigin, PartitionEpochNumber,
+            ResolvedParametrizerPartitions,
+        };
+
+        use super::{
+            super::{
+                BranchKey, RelayPartitioning,
+                partition_claims::{GivenKey, KeyPartitionTarget, UnitPartitionTransition},
+            },
+            HoldingsTracker,
+        };
+        use crate::runtime_schema::RuntimeValue;
+
+        let runtime = Runtime::new();
+        let domain: DomainName = named("orders");
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Deduplicator,
+                named::<ModelName>("grown_dedup"),
+            ),
+            Unit::partition(5),
+        );
+        let previous_epoch = PartitionEpochNumber::FIRST;
+        let current_epoch = previous_epoch.next();
+        let transition = UnitPartitionTransition {
+            parametrizer: named("by_customer"),
+            epoch: current_epoch,
+            current: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
+                NonZeroU16::new(8).expect("nonzero"),
+            )),
+            previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
+                NonZeroU16::new(4).expect("nonzero"),
+            )),
+            holding: BTreeSet::new(),
+            unit: Unit::partition(5),
+        };
+        let key_with_origin = |name: &str, epoch: PartitionEpochNumber, shard: u32| {
+            BranchKey::from_inherited_fields(
+                [(
+                    FieldName::parse("customer").expect("literal field name"),
+                    RuntimeValue::String(name.to_string()),
+                )],
+                InheritedPartitionOrigin {
+                    partition: ExternalPartition::new(shard),
+                    epoch,
+                    unit: Unit::partition(shard),
+                },
+            )
+            .expect("a literal inherited branch key builds")
+        };
+        let settled_here = key_with_origin("acme", current_epoch, 5);
+        let from_previous_epoch = key_with_origin("beta", previous_epoch, 1);
+        let settled_elsewhere = key_with_origin("gamma", current_epoch, 6);
+        let given_origin = InheritedPartitionOrigin {
+            partition: ExternalPartition::new(7),
+            epoch: current_epoch,
+            unit: Unit::partition(7),
+        };
+        let given = GivenKey {
+            claimant: Unit::partition(7),
+            asked_for: Some(given_origin),
+        };
+
+        let tracker = HoldingsTracker::begin_with_given(
+            &runtime,
+            unit,
+            &transition,
+            [
+                (Some(settled_here.clone()), InheritedCopyStanding::Retained),
+                (
+                    Some(from_previous_epoch.clone()),
+                    InheritedCopyStanding::Retained,
+                ),
+                (
+                    Some(settled_elsewhere.clone()),
+                    InheritedCopyStanding::Retained,
+                ),
+            ],
+            [(from_previous_epoch.clone(), given)],
+        );
+
+        assert!(
+            !tracker.needs_confirmation(&Some(settled_here.clone())),
+            "a key settled in the current epoch is not misplaced after restart"
+        );
+        assert_eq!(tracker.target_of(&settled_here), None);
+        assert!(
+            tracker.needs_confirmation(&Some(from_previous_epoch.clone())),
+            "an earlier-epoch key remains misplaced"
+        );
+        assert_eq!(
+            tracker.target_of(&from_previous_epoch),
+            Some(KeyPartitionTarget::Given(given)),
+            "a restored given key publishes its claimant immediately"
+        );
+        assert!(
+            tracker.needs_confirmation(&Some(settled_elsewhere.clone())),
+            "a key whose current-epoch origin names another unit remains misplaced"
+        );
+        assert_eq!(
+            tracker.target_of(&settled_elsewhere),
+            Some(KeyPartitionTarget::Unknown)
+        );
     }
 }

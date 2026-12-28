@@ -1,0 +1,13 @@
+# Added to the deployment of the capability roll. The container of every node has a memory limit, so
+# the limit a node sizes itself from and the room it shows come from the control group the container
+# runtime made, and the run compares them with what the kernel says of that group. Three such
+# containers fit the 16 GB of the CI worker.
+services:
+  nervix-1:
+    mem_limit: 4g
+
+  nervix-2:
+    mem_limit: 4g
+
+  nervix-3:
+    mem_limit: 4g

@@ -2466,6 +2466,10 @@ impl SessionServiceImpl {
                 self.show_entity_labels(domain.as_ref(), show, session)
                     .await
             }
+            Statement::ShowUsers(show) => self.show_users(show).await,
+            Statement::ShowCurrentUser(show) => self.show_current_user(show, session).await,
+            Statement::DescribeUser(describe) => self.describe_user(describe).await,
+            Statement::ShowCreateUser(show) => self.show_create_user(show).await,
             Statement::ShowCreate(show) => {
                 let domain = domain
                     .as_ref()
@@ -2562,13 +2566,20 @@ impl SessionServiceImpl {
             Statement::ShowClusterStatus(_) => {
                 let stops = self.cluster_status_stop_lines().await;
                 let node_rules = self.node_rule_annotations().await;
+                let schedule = self.inner.consensus.current_schedule().await;
+                let requested_replicas = self.requested_replicas();
                 let status = ClusterStatus {
                     node: self.inner.consensus.local_node_id().clone(),
                     graphs: self.inner.runtime_admission.graphs(),
+                    under_replicated_units: nervix_models::under_replicated_units(
+                        &schedule,
+                        requested_replicas,
+                    ),
                 };
                 let text = render_cluster_status(
                     &self.inner.cluster,
                     &self.inner.consensus,
+                    &schedule,
                     &status,
                     stops,
                     &node_rules,
@@ -2609,6 +2620,7 @@ impl SessionServiceImpl {
                     &self.inner.consensus,
                     &self.inner.interconnect,
                     &self.inner.runtime,
+                    &self.inner.node_memory,
                 )
                 .await,
             ),

@@ -28,7 +28,7 @@ use nervix_primitives::{
 };
 use nonzero_ext::nonzero;
 
-use super::{remote_dispatch::RemoteRelayDecodeError, *};
+use super::{remote_dispatch::RemoteRelayDecodeError, test_fixtures::counted_branch, *};
 use crate::{
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -80,6 +80,7 @@ async fn runtime_report_chain_detached_relay_delivery_log() {
         &domain("default"),
         Unit::SINGLE,
         &batch,
+        &nervix_execution::Executor::default(),
     ))
     .await
     .assured("a detached delivery reports its failure without rejecting the local batch");
@@ -282,6 +283,84 @@ async fn relay_owner_buffer_retains_the_upstream_ack_until_fanout() {
     );
 }
 
+/// What only sessions read keeps no branch alive while it waits in the owner's buffer, but its
+/// source still waits until the owner hands it on. When a change gives the relay a consumer
+/// meanwhile, the batch is in motion in its branch again and that consumer answers for it.
+#[nervix_primitives::test]
+async fn a_batch_taken_for_sessions_alone_counts_again_for_a_consumer_that_joined() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let relay = named::<RelayName>("orders");
+    let services = test_relay_boundary_services();
+    let (mut owner_receiver, _owner_buffer) =
+        services.activate_owner_buffer(Unit::SINGLE, relay_metrics(&runtime, &domain, &relay));
+    let acme = counted_branch("acme");
+    let (mut acks, completion) = AckSet::root();
+    acks.hold(
+        acme.start(WorkOrigin::Accepted)
+            .expect("a living branch takes input"),
+    );
+    let batch = RelayRecordBatch::single(
+        test_schema(&[("value", ParseAsType::I64)]),
+        string_branch_key("tenant", "acme"),
+        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
+        acks,
+    )
+    .expect("relay consumer join test batch should build");
+    services
+        .enqueue_owner_batch(&batch, Unit::SINGLE)
+        .await
+        .expect("the relay owner buffer should admit the batch");
+    batch.ack_success();
+    drop(batch);
+    assert!(
+        !acme.read().accepted,
+        "the branch does not wait for a batch that only sessions read"
+    );
+
+    let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+    let taken = owner_receiver
+        .recv()
+        .await
+        .expect("the owner buffer should retain the batch");
+    services
+        .fanout_owner_batch(
+            &domain,
+            &relay,
+            Unit::SINGLE,
+            &taken,
+            &runtime.inner.fault_injection,
+            &watch::channel(RelayOwnerOrder::Serve).1,
+        )
+        .await
+        .expect("the consumer that joined takes the batch");
+    drop(taken);
+    let received = timeout(Duration::from_secs(1), consumer.recv())
+        .await
+        .expect("the consumer should receive the batch")
+        .expect("the consumer's channel should stay open");
+    assert!(
+        acme.read().accepted,
+        "the consumer has the batch in motion in its branch"
+    );
+    let completion = completion.wait();
+    tokio::pin!(completion);
+    assert!(
+        futures_util::poll!(&mut completion).is_pending(),
+        "the source waits for the consumer that joined"
+    );
+
+    received.ack_success();
+    drop(received);
+    assert!(!acme.read().accepted);
+    assert_eq!(
+        timeout(Duration::from_secs(1), &mut completion)
+            .await
+            .expect("the consumer's answer should resolve the source's share"),
+        AckOutcome::Ack
+    );
+}
+
 /// A producer whose batch finds the owner's buffer full waits for room outside the relay's gates.
 /// When the owner ends meanwhile, the producer's next attempt finds no consumer left and answers as
 /// a producer that waited inside the gates did: refused while the relay stays, done once a drop
@@ -409,6 +488,7 @@ async fn a_swap_fence_completes_while_a_producer_waits_for_room_in_the_owner_buf
                     &producer_relay,
                     &producer_services,
                     &batch,
+                    producing.executor(),
                     OwnerEntry::Produced,
                 )
                 .await;
@@ -518,7 +598,14 @@ async fn relay_dispatch_detaches_subscription_delivery_from_ack_chain() {
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, OwnerEntry::Produced)
+        .ingest_stream_boundary_message(
+            &domain,
+            &relay,
+            &services,
+            &batch,
+            runtime.executor(),
+            OwnerEntry::Produced,
+        )
         .await
         .expect("dispatch should succeed");
 
@@ -577,7 +664,14 @@ async fn relay_dispatch_detaches_detached_runtime_consumers_from_ack_chain() {
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, OwnerEntry::Produced)
+        .ingest_stream_boundary_message(
+            &domain,
+            &relay,
+            &services,
+            &batch,
+            runtime.executor(),
+            OwnerEntry::Produced,
+        )
         .await
         .expect("dispatch should succeed");
 
@@ -630,7 +724,14 @@ async fn relay_runtime_consumer_broadcast_fans_out_to_multiple_attached_receiver
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, OwnerEntry::Produced)
+        .ingest_stream_boundary_message(
+            &domain,
+            &relay,
+            &services,
+            &batch,
+            runtime.executor(),
+            OwnerEntry::Produced,
+        )
         .await
         .expect("dispatch should succeed");
     acks.ack_success();
@@ -691,6 +792,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         .expect("a whole relay schedules its single unit");
     let mut relay_runtime = ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
         delivery_lifetime: CancellationToken::new(),
+        executor: runtime.executor().clone(),
         runtime: runtime.clone(),
         domain: domain.clone(),
         relay: relay.clone(),
@@ -716,7 +818,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         .expect("first fan-in should receive")
         .expect("first fan-in should stay open");
     assert_eq!(received.message_count(), 1);
-    for ack in received.acks {
+    for ack in &received.acks {
         ack.ack_success();
     }
     let received = timeout(Duration::from_secs(1), second_fan_in.recv())
@@ -724,7 +826,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         .expect("second fan-in should receive")
         .expect("second fan-in should stay open");
     assert_eq!(received.message_count(), 1);
-    for ack in received.acks {
+    for ack in &received.acks {
         ack.ack_success();
     }
     acks.ack_success();
@@ -917,6 +1019,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
                 domain: inbound_domain,
                 relay,
                 unit: Unit::SINGLE,
+                branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc,
                 metadata: vec![metadata],
@@ -1113,6 +1216,7 @@ impl JoinedRelayOwner {
             domain: self.domain.clone(),
             relay: self.relay.clone(),
             unit: Unit::SINGLE,
+            branch: None,
             key: BranchKey::to_remote_key(key),
             batch_ipc,
             metadata: vec![
@@ -1226,10 +1330,8 @@ impl JoinedRelayOwner {
         );
     }
 
-    fn relay_memory(&self) -> nervix_execution::MemoryBudgetSnapshot {
-        self.runtime
-            .executor()
-            .memory(nervix_execution::MemoryClass::Relay)
+    fn total(&self) -> nervix_execution::DataSnapshot {
+        self.runtime.executor().data_memory()
     }
 }
 
@@ -1401,8 +1503,8 @@ async fn an_owner_delivery_counts_as_relay_work_until_its_buffer_takes_it_and_pa
     owner.runtime.shutdown().await;
 }
 
-/// A granted delivery holds all the relay memory it needs, so it reaches its relay while other
-/// deliveries hold everything else of the budget, and asks the budget for nothing more.
+/// A granted delivery holds all the memory it needs, so it reaches its relay while other
+/// work holds everything else of the node's total and transfer extra, and asks for nothing more.
 #[nervix_primitives::test]
 async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
     let owner = JoinedRelayOwner::start().await;
@@ -1422,13 +1524,11 @@ async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
         .expect("a whole relay schedules its single unit");
     // The relay's subscribers see every batch its owner fans out, and hold no acknowledgement.
     let mut fanned_out = owner.services.subscription_receiver();
-    let room = owner.relay_memory().available_bytes();
-    let others = owner
-        .runtime
-        .executor()
-        .try_reserve(nervix_execution::MemoryClass::Relay, room)
-        .expect("the fixture takes the rest of the relay budget");
-    let granted = owner.relay_memory().granted;
+    let others = crate::runtime::fill_room_for(
+        owner.runtime.executor(),
+        nervix_execution::DataKind::Transfer,
+    );
+    let granted = owner.total().granted;
 
     timeout(
         Duration::from_secs(30),
@@ -1445,7 +1545,7 @@ async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
         delivered.key, key,
         "the relay owner fans the batch out on its own branch"
     );
-    let memory = owner.relay_memory();
+    let memory = owner.total();
     assert_eq!(memory.refused, 0);
     assert_eq!(
         memory.granted, granted,
@@ -1508,6 +1608,7 @@ async fn a_routed_attached_delivery_fails_on_a_node_that_no_longer_runs_its_cons
                 domain: domain.clone(),
                 relay: relay.clone(),
                 unit: Unit::SINGLE,
+                branch: None,
                 key: BranchKey::to_remote_key(&None),
                 batch_ipc,
                 metadata: vec![test_runtime_row([]).metadata().to_remote()],
@@ -1603,6 +1704,7 @@ async fn a_remote_payload_that_does_not_decode_names_its_defect() {
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit: Unit::SINGLE,
+                    branch: None,
                     key,
                     batch_ipc: batch_ipc.clone(),
                     metadata,
@@ -1693,6 +1795,7 @@ async fn a_subscription_fanout_that_does_not_decode_is_refused() {
                 domain: domain.clone(),
                 relay: relay.clone(),
                 unit: Unit::SINGLE,
+                branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: batch_ipc.clone(),
                 metadata,
@@ -1727,10 +1830,10 @@ async fn a_routed_batch_is_counted_while_waiting_for_a_subscription() {
         .receivers()
         .set_capacity(nonzero!(1usize));
     let subscription = services.subscription_receiver();
-    let batch = quiesce_test_batch();
+    let mut batch = quiesce_test_batch();
     services.fanout_local_subscriptions(&batch).await;
 
-    let dispatch = services.inject_remote_message(Unit::SINGLE, &batch);
+    let dispatch = services.inject_remote_message(Unit::SINGLE, &mut batch);
     assert_eq!(services.fanout.transit().held(), 1);
     let mut dispatch = std::pin::pin!(dispatch);
     assert!(futures_util::poll!(&mut dispatch).is_pending());
@@ -1750,8 +1853,8 @@ async fn a_routed_batch_is_counted_while_waiting_for_a_subscription() {
 #[test]
 fn cancelling_a_routed_batch_before_its_first_poll_releases_its_admission() {
     let services = test_relay_boundary_services();
-    let batch = quiesce_test_batch();
-    let dispatch = services.inject_remote_message(Unit::SINGLE, &batch);
+    let mut batch = quiesce_test_batch();
+    let dispatch = services.inject_remote_message(Unit::SINGLE, &mut batch);
     assert_eq!(services.fanout.transit().held(), 1);
 
     drop(dispatch);
@@ -1763,10 +1866,10 @@ fn cancelling_a_routed_batch_before_its_first_poll_releases_its_admission() {
 async fn a_routed_attached_batch_fails_its_acknowledgement_without_an_attached_consumer() {
     let services = test_relay_boundary_services();
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
 
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect_err("no attached consumer of the relay runs on this node");
 
@@ -1784,13 +1887,12 @@ async fn a_routed_attached_batch_completes_when_its_attached_consumer_does() {
     let services = test_relay_boundary_services();
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks.clone());
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
 
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect("the attached consumer on this node takes the routed batch");
-    acks.ack_success();
     let completion = completion.wait();
     tokio::pin!(completion);
     assert!(
@@ -1822,14 +1924,12 @@ async fn a_routed_batch_for_a_dropped_consumer_counts_its_share_as_done() {
     assert!(consumer.depart_releasing().is_empty());
     drop(consumer);
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks.clone());
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
 
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect("a batch routed for a consumer a drop destroyed here is taken");
-    // The routed share is the one the delivery's handler resolves once the batch is taken.
-    acks.ack_success();
     assert_eq!(
         timeout(Duration::from_secs(1), completion.wait())
             .await
@@ -1843,9 +1943,9 @@ async fn a_routed_batch_for_a_dropped_consumer_counts_its_share_as_done() {
     services.remove_local_runtime_consumer(AckMode::Attached);
     drop(consumer);
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect_err("no attached consumer of the relay runs on this node any more");
     assert!(matches!(
@@ -1862,12 +1962,11 @@ async fn a_dropped_consumer_releases_the_share_of_a_batch_it_had_not_taken() {
     let mut dropped = services.add_local_runtime_consumer(AckMode::Attached);
     let mut staying = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks.clone());
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect("both attached consumers take the routed batch");
-    acks.ack_success();
 
     services.remove_dropped_unit_runtime_consumer(AckMode::Attached, Unit::SINGLE);
     for taken in dropped.depart_releasing() {
@@ -1903,7 +2002,7 @@ async fn a_routed_detached_batch_needs_no_attached_consumer() {
     let services = test_relay_boundary_services();
 
     services
-        .inject_remote_message(Unit::SINGLE, &quiesce_test_batch())
+        .inject_remote_message(Unit::SINGLE, &mut quiesce_test_batch())
         .await
         .expect("a detached routed batch carries no acknowledgement to complete");
 }
@@ -2206,6 +2305,7 @@ async fn an_ended_producer_cannot_attach_to_a_recreated_relay_branch() {
     let services = test_relay_boundary_services();
     let mut producer = ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
         delivery_lifetime: CancellationToken::new(),
+        executor: runtime.executor().clone(),
         runtime,
         domain: domain("default"),
         relay: named("orders"),
@@ -2636,12 +2736,12 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         .with_ingested_at_watermarks(Timestamp::from_unix_nanos(11))
         .metadata()
         .clone()]),
-        acks: vec![AckSet::empty()],
+        acks: vec![AckSet::empty()].into(),
         relay_hold: None,
         claimed: false,
     };
 
-    let granted_before = executor.snapshot().relay_memory.granted;
+    let granted_before = executor.snapshot().data.granted;
     let body = batch
         .batch
         .encode_arrow_ipc(&executor)
@@ -2650,7 +2750,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
     assert_eq!(
         executor
             .snapshot()
-            .relay_memory
+            .data
             .granted
             .checked_sub(granted_before)
             .expect("the granted count only grows"),

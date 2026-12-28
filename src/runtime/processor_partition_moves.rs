@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_branches::ClaimOrigin;
+use nervix_branches::{ClaimOrigin, inherited_copy_standing};
 use nervix_execution::CapacityWaits;
 use nervix_interconnect::{
     PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, ReleasedBranch,
@@ -235,6 +235,8 @@ fn current_guest_state(
 pub(super) struct HolderKeyRequest {
     /// The epoch the claimant claims in; a holder in another epoch is not ready for it.
     pub(super) epoch: PartitionEpochNumber,
+    /// The partition unit asking for the key.
+    pub(super) claimant: Unit,
     pub(super) key: Option<BranchKey>,
     pub(super) step: HolderStep,
 }
@@ -481,7 +483,16 @@ impl ProcessorPartitionMoves {
             runtime,
             unit,
             &transition,
-            entries.iter().map(|entry| entry.key.clone()),
+            entries.iter().map(|entry| {
+                let mut epoch = None;
+                if let Some(key) = entry.key.as_ref()
+                    && let Some(origin) = key.inherited_origin()
+                {
+                    epoch = Some(origin.epoch);
+                }
+                let standing = inherited_copy_standing(epoch, entry.incarnation, entry.claimed_in);
+                (entry.key.clone(), standing)
+            }),
         );
         // The keys of an inherited parametrizer have no partition of their own to compare: each is
         // located when its first input asks for it, which finds a holder that still names it.
@@ -1587,37 +1598,6 @@ impl ProcessorPartitionMoves {
         }
     }
 
-    /// Whether the branch of `key` in `slot` stays in this unit although a claimant takes `step` for
-    /// it. A branch that runs is then the unit's own, so no further claimant finds it; one the unit
-    /// released earlier stays listed until input or an offer of the key resumes it.
-    fn keeps_branch(
-        &mut self,
-        context: &ProcessorRuntimeContext,
-        instances: &ProcessorBranches,
-        key: &Option<BranchKey>,
-        slot: &ProcessorBranchSlot,
-        step: PartitionClaimStep,
-    ) -> bool {
-        let (Some(branch), Some(incarnation)) = (key, instances.incarnation_of(key)) else {
-            return false;
-        };
-        let kept = self.holdings.keeps(
-            &context.runtime_handle,
-            &context.domain,
-            &self.transition,
-            branch,
-            HeldCopy::Branch(incarnation),
-            step,
-        );
-        // Input of the key that waits here confirms it once it is located.
-        let unconfirmed = self.holdings.needs_confirmation(key) && !self.claimant.is_moving(branch);
-        if kept && unconfirmed && slot.live().is_some() {
-            self.holdings.confirmed_here(key);
-            self.publish();
-        }
-        kept
-    }
-
     /// Settles the claims that installed their keys' branches, for a unit that ends once its stored
     /// lifecycle names them, and returns the input they parked, in the order each key's input must
     /// be delivered.
@@ -1678,7 +1658,9 @@ impl ProcessorPartitionMoves {
         let mut released = Vec::new();
         match self.claimant.located(key, holder) {
             CatalogResolution::Begin { key, inputs } => {
-                self.holdings.confirmed_here(&Some(key.clone()));
+                if self.confirms_located(&key, &inputs) {
+                    self.holdings.confirmed_here(&Some(key.clone()));
+                }
                 released.extend(inputs);
                 self.spawn_outdated_forgets(runtime, domain, instances, key, outdated);
                 TakenOffer::keep(offer);
@@ -1757,13 +1739,17 @@ impl ProcessorPartitionMoves {
                 }
                 match built {
                     Ok(prepared) => {
+                        let claimed_in = instances.claimed_in_of(&Some(key.clone()));
                         install_built_branch(
                             context,
                             template,
                             instances,
                             &key,
-                            incarnation,
-                            last_activity,
+                            InstalledBranchMetadata {
+                                incarnation,
+                                last_activity,
+                                claimed_in,
+                            },
                             prepared,
                         );
                         return self.locate(context, template, instances, key, copies, offer);
@@ -1783,8 +1769,11 @@ impl ProcessorPartitionMoves {
                         template,
                         instances,
                         &key,
-                        incarnation,
-                        last_activity,
+                        InstalledBranchMetadata {
+                            incarnation,
+                            last_activity,
+                            claimed_in: key.inherited_origin().map(|origin| origin.epoch),
+                        },
                         prepared.claimed_from(origin),
                     );
                     self.claimant.claim_installed(&key);
@@ -1964,6 +1953,13 @@ fn processor_state_kind(kind: ModelKind) -> RuntimeStateKind {
     }
 }
 
+/// Lifecycle metadata recorded when starting an installed processor branch.
+struct InstalledBranchMetadata {
+    incarnation: u64,
+    last_activity: Timestamp,
+    claimed_in: Option<PartitionEpochNumber>,
+}
+
 /// Start the branch an install attempt built for `key` and record it in `instances` under the
 /// lifetime its holder handed over, which changes the unit's lifecycle.
 fn install_built_branch(
@@ -1971,10 +1967,14 @@ fn install_built_branch(
     template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     key: &BranchKey,
-    incarnation: u64,
-    last_activity: Timestamp,
+    metadata: InstalledBranchMetadata,
     mut prepared: PreparedProcessorBranch,
 ) {
+    let InstalledBranchMetadata {
+        incarnation,
+        last_activity,
+        claimed_in,
+    } = metadata;
     let branch = Some(key.clone());
     let mut recoveries = WindowRecoveries::default();
     if let Some(published_at) = prepared.take_window_recovery(template) {
@@ -1986,10 +1986,11 @@ fn install_built_branch(
         &ModelName::from(&template.owner.node.identifier),
     );
     let task = prepared.start(VecDeque::new());
-    instances.insert_restored(
+    instances.insert_restored_claimed(
         branch.clone(),
         last_activity,
         incarnation,
+        claimed_in,
         ProcessorBranchSlot::Live(task),
     );
     if instances.version() < incarnation {
@@ -2296,13 +2297,17 @@ pub(super) fn begin_holder_step(
     let stays = match slot.as_ref() {
         ProcessorBranchSlot::Changing { .. } => false,
         ProcessorBranchSlot::Live(_) if moves.is_replacing(&request.key) => false,
-        _ => moves.keeps_branch(
-            context,
-            instances,
-            &request.key,
-            slot.as_ref(),
-            request.step.kind(),
-        ),
+        _ => {
+            let live = slot.live().is_some();
+            moves.keeps_branch(
+                context,
+                instances,
+                request.claimant,
+                &request.key,
+                live,
+                request.step.kind(),
+            )
+        }
     };
     if stays {
         return nothing_to_take(moves, instances, request.step);

@@ -171,7 +171,7 @@ impl<'a> InferencerAdmission<'a> {
                 let acks = std::mem::take(&mut batch.acks);
                 self.handle_input_errors(
                     &batch,
-                    acks.into_iter().enumerate(),
+                    acks.into_rows().into_iter().enumerate(),
                     MessageErrorClass::INTERNAL,
                     format!("{error:#}"),
                 )
@@ -204,9 +204,9 @@ impl<'a> InferencerAdmission<'a> {
                     .branch
                     .remote_ack_timing
                     .keep_alive_while_pending(
-                        batch.acks.as_slice(),
+                        &*batch.acks,
                         self.session
-                            .run(self.branch.runtime.executor(), self.prepared, &mapped),
+                            .run(&self.branch.executor, self.prepared, &mapped),
                     )
                     .await),
                 Err(error) => Err(error.change_context(InferencerAdmissionError::InputsOutput)),
@@ -214,6 +214,7 @@ impl<'a> InferencerAdmission<'a> {
         };
         drop(executed);
         let mut acks = std::mem::take(&mut batch.acks)
+            .into_rows()
             .into_iter()
             .map(Some)
             .collect::<Vec<_>>();
@@ -308,9 +309,9 @@ impl<'a> InferencerAdmission<'a> {
         self.branch
             .remote_ack_timing
             .keep_alive_while_pending(
-                batch.acks.as_slice(),
+                &*batch.acks,
                 self.session.load(
-                    self.branch.runtime.executor(),
+                    &self.branch.executor,
                     &self.branch.runtime.inner.loaded_models,
                     &model,
                     &path,
@@ -353,9 +354,9 @@ impl<'a> InferencerAdmission<'a> {
         self.branch
             .remote_ack_timing
             .keep_alive_while_pending(
-                batch.acks.as_slice(),
+                &*batch.acks,
                 execute_program_with_selection_in_context(
-                    self.branch.runtime.executor(),
+                    &self.branch.executor,
                     &self.program.compiled,
                     &projected,
                     &VmExecutionContext {

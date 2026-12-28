@@ -76,7 +76,7 @@ impl ParametrizerPartition {
         if !self.registry.contains_key(key) {
             return CatalogedStep::TakeOver;
         }
-        if self.table.is_draining(key) {
+        if self.table.is_released(key) {
             return CatalogedStep::AwaitForget;
         }
         let known = self.table.owed_forget(key).cloned();
@@ -172,13 +172,20 @@ impl Runtime {
                 service.await_replicas(owed.since);
                 return Ok(FormerPartitionForget::Withheld);
             }
+            let may_forget = match service.owner.lock().await.as_ref() {
+                Some(owner) => service.former_partition_may_forget(owner, holder, self),
+                None => false,
+            };
+            if !may_forget {
+                return Ok(FormerPartitionForget::Withheld);
+            }
             let claim = service.claim_from(holder);
             let page = ForgetPage::of(key, holder);
             self.request_partition_forget(&claim, &page, ForgetAwaitedBy::Transition)
                 .await?;
         }
         if let Some(owner) = service.owner.lock().await.as_mut() {
-            owner.table.confirm_forgotten(key, owed);
+            owner.confirm_forgotten(key, owed);
         }
         Ok(FormerPartitionForget::Confirmed)
     }
@@ -235,6 +242,69 @@ impl Runtime {
                 .reported("have a claimed key's former partition forget it");
         }
         Ok(outcome)
+    }
+
+    /// Has the former partition forget `cataloged`, which reappeared in its catalog after this
+    /// partition already had every key from it. A branch that still lives here keeps its mark so
+    /// maintenance retries if withheld; one that ended since is forgotten without beginning again,
+    /// and keeps the catalog due until confirmed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a key that reappeared in a restarted former partition's catalog is \
+                      forgotten there without being taken over again"
+        )
+    )]
+    pub(super) async fn forget_reappeared_cataloged_key(
+        &self,
+        service: &ParametrizerPartitionService,
+        turn: &MutexGuard<'_, ()>,
+        cataloged: &CatalogedKey,
+    ) -> bool {
+        let key = &cataloged.key;
+        let (held_here, owed) = {
+            let mut guard = service.owner.lock().await;
+            let Some(owner) = guard.as_mut() else {
+                return false;
+            };
+            match owner.step_for(cataloged) {
+                CatalogedStep::AwaitForget => return false,
+                CatalogedStep::Forget(owed) => {
+                    let _backup_publication = self.backup_publication(&service.subject.domain);
+                    if self.settle_claim_step(service, owner, None).await.is_err() {
+                        return false;
+                    }
+                    (true, owed)
+                }
+                CatalogedStep::TakeOver => {
+                    if owner.last_save.is_none()
+                        && owner.registry.version() <= owner.last_persisted_lsm
+                    {
+                        owner.renew_registry();
+                    }
+                    let _backup_publication = self.backup_publication(&service.subject.domain);
+                    if self.settle_claim_step(service, owner, None).await.is_err() {
+                        return false;
+                    }
+                    let owed = Arc::new(OwedForget {
+                        holders: vec![cataloged.holder],
+                        since: owner.registry.version(),
+                    });
+                    (false, owed)
+                }
+            }
+        };
+        let forgotten = self
+            .forget_claimed_partition_key(service, turn, key, &owed)
+            .await;
+        if matches!(forgotten, Ok(FormerPartitionForget::Confirmed)) {
+            return true;
+        }
+        forgotten.reported("have a cataloged key's former partition forget it");
+        // The owner's own mark has the request repeated for a branch that it has. For one that
+        // ended, only the catalog tells the next pass to.
+        held_here
     }
 
     /// Whether every replica of the partition `subject`, which this node owns, confirmed revision

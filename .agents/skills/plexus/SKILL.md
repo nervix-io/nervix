@@ -112,10 +112,15 @@ For connector calls waiting on a node, read
 before interpreting the blocking capacity in `DESCRIBE CLUSTER`.
 `DESCRIBE CLUSTER` and `SHOW NODES` show each live node's `held memory`: the total its graphs hold
 and a line per kind of holder, read from that node when the command asks it; the lines overlap where
-holders share a batch and need not add up to the total. Read
+holders share a batch and need not add up to the total. The `memory room:` line beneath it is how much
+more memory the node can take now and what limits it: Data, the RAM available on the server or a
+control group, such as its container's. File cache counts as room, `(incomplete)` means that a limit
+could not be read, and nothing is reserved. Read
+[How Much Room A Server Has](../../../docs/src/sizing.md#how-much-room-a-server-has),
 [Reading DESCRIBE CLUSTER During A Roll](../../../docs/src/sizing.md#reading-describe-cluster-during-a-roll)
 and [Metrics And Observability](../../../docs/src/metrics-and-observability.md) before judging how
-full a node is from them.
+full a node is from them. `physical memory:` lists the server's RAM and its GPUs, each by a permanent
+identity; a listed GPU is not proof that a model can run on it.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),
@@ -313,7 +318,11 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   ordering, and offsets.
 - Isolation: decide which routes are unparametrized and which use a parametrizer. For each
   parametrizer, use the Parametrization chapter to choose the key fields, TTL, branch limit and
-  partition policy. `MAX BRANCHES` is the total its partitions share, at least the partition count,
+  partition policy. A branch's `TTL` counts from the moment nothing of it is in motion any more, so
+  a destination that is down, a `REQUIRED WAIT` or an open correlation keeps a branch and its state
+  beyond it, while generator output and unread subscriptions do not; read
+  [TTL](../../../docs/src/relay.md#ttl) and allow for such branches in `MAX BRANCHES`.
+  `MAX BRANCHES` is the total its partitions share, at least the partition count,
   and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. Read
   [Partitioned Branches](../../../docs/src/partitioned-branches.md) for the partition model: the
   three declarations, the execution units each graph node runs as, which hops keep a record on one
@@ -760,8 +769,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     digits](../../../docs/src/filter-map-functions.md#decimal-arithmetic), so write `CAST` where the
     result fills a field, and `round` or `round_half_even` inside it where digits are lost:
     `SET tax = CAST(round(input.price * input.tax_rate, 2))`. A `*` whose digits after the point
-    exceed 38, or 76 when an operand has more than 38 digits, is refused; aggregates and list
-    arithmetic functions take no decimal;
+    exceed 38, or 76 when an operand has more than 38 digits, is refused. Window aggregates and
+    list functions accept decimals: `SUM`/`sum` return any decimal with at least the argument's
+    scale, `AVG`/`mean` of a decimal or integer return any decimal (truncated toward zero) or
+    `F32`/`F64`, `list_add`/`sub`/`mul`/`div` (and `_scalar`) and `dot` use the decimal arithmetic
+    result types, `list_abs` and ordering/collection/distinct/top-k aggregates keep the decimal
+    type, and statistical aggregates/list statistics read decimals as closest `F64`;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
     `m`, `h` or `d` written right after it (`30s`, `1h 30m`); months, years, weeks and spellings
     such as `min` are refused, and a cast converts a duration to and from no other type;
@@ -976,7 +989,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   branches. Keep collection separate per source relay and branch, and remember that one
   node-wide materialized dependency or message-error relay must be exact-branch compatible with
   every source. An emitter is not a part of any branch: a branch's removal, by TTL or by the limit,
-  never discards rows it holds, so a long flush interval costs latency, not rows. Check
+  never discards rows it holds, so a long flush interval costs latency, not rows. Rows of accepted
+  input that an attached emitter still holds keep their branch from expiring. Check
   [branch semantics](../../../docs/src/emitters.md#branch-semantics) when combining inputs, long
   flush intervals or required materialized-state waits.
 - Give every emitter an explicit transport-supported `MODE` as the final emitter subclause before
@@ -1023,8 +1037,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
 - Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous
   requests through that named client on each node. Local emitters share the places, and waiting for
-  a place uses none of the request deadline or `GIVE UP AFTER`. Use `ALTER CLIENT <name> SET MAX
-  REQUESTS <count>` to change the limit and `DESCRIBE CLIENT` to inspect the answering node's use.
+  a place uses none of the request deadline or `GIVE UP AFTER`. Use `ALTER HTTP CLIENT <name> SET
+  MAX REQUESTS <count>` or `ALTER CLICKHOUSE CLIENT <name> SET MAX REQUESTS <count>` to change the
+  limit and `DESCRIBE CLIENT` to inspect the answering node's use.
   See [Limiting active requests](../../../docs/src/database-client-pools.md#limiting-active-requests).
 - Request/response emitters do not take `ACK TIMEOUT`. ClickHouse, OTEL and Sentry clients require a
   positive `timeout_ms`; SQS or Iceberg object-store clients use it when a request
@@ -1451,6 +1466,14 @@ and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#pa
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
 Give `CREATE USER` and `--initial-user-password` a password of at least 15 characters and at most 128
 bytes, the [password profile](../../../docs/src/cryptography.md#the-password-profile); Nervix refuses any other.
+Prefer interactive entry over TLS rather than shell arguments, source files, or `?auth=` browser URLs;
+`nervix-cli` and the web console omit password-bearing commands from REPL history and redact passwords in
+diagnostics, previews, and autocomplete.
+Inspect committed cluster accounts without selecting a domain using `SHOW USERS [LIMIT <n> [AFTER <name>]]`,
+`SHOW CURRENT USER`, `DESCRIBE USER <name>`, and `SHOW CREATE USER <name>` (all accepting optional
+`FORMAT TEXT | JSON`, defaulting to `TEXT`; see [Plexus Overview](../../../docs/src/plexus-overview.md)).
+`SHOW CREATE USER` prints an unquoted `<redacted>` password marker that must be replaced with a valid
+password before executing.
 
 For node CPU semaphore permits, memory ceilings, native runtime threads and derived
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)

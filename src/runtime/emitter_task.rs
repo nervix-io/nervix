@@ -81,6 +81,9 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// The process-local metric store independently retains these children for inspection.
     pub(super) interactions: EmitterInteractionMetrics,
     pub(super) runtime: Runtime,
+    /// The executor the emitter's work runs through: the node's, within its unit's quiesce scope,
+    /// so the sends a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) emitter: EmitterName,
     /// The unit of the emitter this task runs: its `Single` unit, or one of its instances.
@@ -108,7 +111,8 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     pub(super) lost_in_flight: Option<nervix_models::LostInFlightAction>,
     /// The endpoint's Prometheus exposition registry, installed for `PROMETHEUS EXPOSITION`
     /// emitters from the domain revision's `endpoint_routes`.
-    pub(super) exposition_registry: Option<StdArc<prometheus::Registry>>,
+    pub(super) exposition_registry:
+        Option<StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>>,
 }
 
 impl EmitterConnectorContext {
@@ -129,6 +133,8 @@ struct EmitterBatchContext<'a> {
     error_routing: &'a SharedDomainRouting,
     metrics_dirty: &'a BranchMetricsMark,
     runtime: &'a Runtime,
+    /// The emitter unit's executor, its context's.
+    executor: &'a Executor,
     routing: &'a mut DomainRoutingCache,
     /// Bound once with the task, so resolving a batch's materialized dependencies never re-binds
     /// the domain's execution.
@@ -934,6 +940,11 @@ impl EmitterTask {
             physical_node_id,
             plan.connector.kind(),
         );
+        if let EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(exposition)) =
+            &plan.connector
+        {
+            task_interactions.record_exposition_series(0, exposition.max_series);
+        }
         let task_node = ModelName::from(&emitter.name);
         let mut task_input_metrics = HashMap::new();
         for input in &inputs {
@@ -983,6 +994,7 @@ impl EmitterTask {
             ),
         };
         let (flush_policy, mut flush_policy_updates) = watch::channel(emitter.flush_policy.clone());
+        let task_mode = emitter.mode;
         let error_arms_read_rows = emitter.error_arms_read_rows;
         let without_body = emitter.without_body;
         let task_materialized_state = emitter.materialized_state.clone();
@@ -1000,6 +1012,7 @@ impl EmitterTask {
             NodeUnitRef::new(NodeRef::new(ModelKind::Emitter, &emitter.name), unit),
         );
         let force_flush = runtime.force_flush_participant(domain, quiesce_counters.clone());
+        let unit_executor = runtime.unit_executor(&quiesce_counters);
         let held_messages = runtime
             .inner
             .emitter_buffers
@@ -1094,7 +1107,8 @@ impl EmitterTask {
                         held_buffers.clone(),
                     ),
                     None => RelayInteractionInput::immediate(input.relay, input.fan_in),
-                };
+                }
+                .outside_branches(task_mode);
                 let interaction_input = match input.relay_unit {
                     Some(relay_unit) => interaction_input.of_relay_unit(relay_unit),
                     None => interaction_input,
@@ -1141,6 +1155,7 @@ impl EmitterTask {
                 confirmation_waits,
                 interactions: task_interactions,
                 runtime: runtime.clone(),
+                executor: unit_executor,
                 domain: task_domain.clone(),
                 emitter: task_emitter.clone(),
                 unit,
@@ -1196,6 +1211,7 @@ impl EmitterTask {
                 error_routing: &context.routing,
                 metrics_dirty: &context.metrics_dirty,
                 runtime: &runtime,
+                executor: &context.executor,
                 routing: &mut routing,
                 domain_clock: &domain_clock,
                 domain: &task_domain,

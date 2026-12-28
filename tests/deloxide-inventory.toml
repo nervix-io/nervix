@@ -2225,7 +2225,7 @@ scenario = "A restore publication pause follows the admitted coordinator after t
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A remote generator repeatedly describes and reads a stable materialized generation, holds no relay memory beside its retained view while its source owner refuses relay grants, then reads its replacement through authenticated snapshot transfer. Sealing exercises the existing tracked assignment and sealed-cache locks; transport waits, async memory admission and task-local reuse are outside the detector."
+coverage = "A remote generator repeatedly describes and reads a stable materialized generation, holds no transfer memory beside its retained view while its source owner refuses relay grants, then reads its replacement through authenticated snapshot transfer. Sealing exercises the existing tracked assignment and sealed-cache locks; transport waits, async memory admission and task-local reuse are outside the detector."
 examples = 1
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "scenario.materialized-read-reuse"
@@ -2785,13 +2785,13 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
+coverage = "A node whose memory cannot hold Data, the four extras and the database caches is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "scenario.prerequisite-preflight-refusal"
-invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a limit that holds its budgets."
+invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a memory limit that holds Data, the extras and the caches."
 invocation = "scenarios"
-scenario = "A node whose memory limit cannot hold its memory budgets refuses to start at preflight on a cluster of <cluster_size>"
+scenario = "A node whose memory cannot hold Data, the four extras and the database caches refuses to start at preflight on a cluster of <cluster_size>"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3165,13 +3165,13 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
+coverage = "Under scheduling stress: a node whose memory cannot hold Data, the four extras and the database caches is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "stress.prerequisite-preflight-refusal"
-invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a limit that holds its budgets."
+invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a memory limit that holds Data, the extras and the caches."
 invocation = "stress-scenarios"
-scenario = "A node whose memory limit cannot hold its memory budgets refuses to start at preflight on a cluster of <cluster_size>"
+scenario = "A node whose memory cannot hold Data, the four extras and the database caches refuses to start at preflight on a cluster of <cluster_size>"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -3385,7 +3385,7 @@ scenario = "A restore publication pause follows the admitted coordinator after t
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress: a remote generator reads and reuses a stable complete generation, holds no relay memory beside its retained view while its source owner refuses relay grants, then reads its replacement; existing assignment and sealed-cache locks are tracked. Async transport waits, memory admission and task-local reuse remain outside Deloxide."
+coverage = "Under scheduling stress: a remote generator reads and reuses a stable complete generation, holds no transfer memory beside its retained view while its source owner refuses relay grants, then reads its replacement; existing assignment and sealed-cache locks are tracked. Async transport waits, memory admission and task-local reuse remain outside Deloxide."
 examples = 1
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "stress.materialized-read-reuse"
@@ -4598,6 +4598,10 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The total's admission lock is taken by a request that finds the total at Data or other requests waiting, by a release or a quiesce engagement while something waits, by the release of a grant that went past Data, and by every snapshot of the total for metrics and DESCRIBE CLUSTER. A waiting request's grant and its withdrawal take the admission lock and then the request's own lock, the one nested order in this file, never the reverse. No registered workload holds a node at Data, so the lane reaches no waiting request and not that nested order; the Shuttle checks in data::shuttle_checks race a release, a hold's end, an engagement and a withdrawal against waiting requests over this owner. The lane makes no lock-order claim about this file."
+path = "crates/execution/src/data.rs"
+
+[[owner]]
 gap = "Interruption of the consensus lane's worker between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios. Native workloads reach the lane's normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
 path = "crates/execution/src/workers.rs"
 workloads = [
@@ -5439,6 +5443,36 @@ workloads = [
 [[owner]]
 gap = "These workloads reach the tracked maintenance-handle lock during partition installation and retirement. The partition registry's async owner lock and immutable table publication are outside Deloxide; the targeted Shuttle and Turmoil tests cover their ordering and transport faults."
 path = "src/runtime/parametrizer_partition.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed workloads reach the lock of a branch's count of its work in motion whenever a parametrized record enters its branch, changes hands and is finished. Nothing is acquired under it. The partition owner's rounds of questions, its async owner lock and the wake-ups are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/branch_work.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed workloads reach the view-update lock whenever a node's view of a partition begins, takes in a decision or a whole table, or ends, and when a node looks for the draining branches it finished. Only the lock of one branch's count is acquired under it, always in that order. No registered workload undoes a failed schedule change, so none reaches the lock where a view that was given up is followed again; the tests of counted_ahead_tests run that path outside the lane. The partition owner's async owner lock and the immutable publication of the view are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/parametrizer_partition/counted_view.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed three-node workloads reach the tracked maintenance-handle lock when a node that follows a partition starts to report the draining branches it finished. The owner's rounds of questions and its async owner lock are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/parametrizer_partition/expiry.rs"
 workloads = [
   "scenario.branch-state-resume",
   "stress.branch-state-resume",
@@ -8533,6 +8567,11 @@ selections = ["deloxide", "deloxide-order"]
 
 
 [[owner]]
+gap = "Each projection takes a single read guard on the applied consensus StateMachineData publication and releases it before returning, with no nested lock acquisition or wait. No Deloxide lane workload claims this immutable read path; read-versus-commit publication ordering is covered by the registered Shuttle check user_directory::tests::shuttle_user_directory_and_description_reads_hold_one_revision_against_label_commit and the public Cluster Users scenarios."
+path = "crates/consensus/src/user_directory.rs"
+workloads = []
+
+[[owner]]
 path = "crates/consensus/src/entity_labels.rs"
 workloads = [
   "scenario.entity-label-publication-1",
@@ -8745,4 +8784,16 @@ workloads = [
   "stress.dead-relay-owner-swap-staying",
   "scenario.forced-failover-delivery",
   "stress.forced-failover-delivery",
+]
+
+[[owner]]
+gap = "The current CI campaign pause leaves Deloxide lane acquisition evidence pending; the live packaged diagnostic (deloxide-order) chaos run of blocked-replica (0 findings across all node processes), the Shuttle checks in src/runtime/state_replication/branch_offers_shuttle_tests.rs, and the loopback owner tests in src/runtime/state_replication/checkpoint_announcement_tests.rs verify BranchOfferLedger. BranchOfferLedger::pending is a leaf mutex held only for one short in-memory map read or update with no nested lock acquisitions and no await points while locked."
+path = "src/runtime/state_replication/branch_offers.rs"
+workloads = [
+  "scenario.inferencer-replica",
+  "stress.inferencer-replica",
+  "scenario.inferencer-fenced-owner",
+  "stress.inferencer-fenced-owner",
+  "scenario.inferencer-promoted-acknowledgement",
+  "stress.inferencer-promoted-acknowledgement",
 ]

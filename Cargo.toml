@@ -217,6 +217,7 @@ nervix-crypto = { workspace = true }
 nervix-crypto-policy = { workspace = true }
 nervix-dataflow-graph = { workspace = true }
 nervix-deadlock = { workspace = true, optional = true }
+nervix-decimal = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-duration-interchange = { workspace = true }
 nervix-execution = { workspace = true }
@@ -242,6 +243,7 @@ nix = { workspace = true, features = ["fs"] }
 nonzero_ext = { workspace = true }
 num-rational = { workspace = true }
 nvml-wrapper = { workspace = true }
+nvml-wrapper-sys = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["trace"] }
@@ -257,6 +259,7 @@ ort = { workspace = true, features = [
   "webgpu",
 ] }
 petgraph = { workspace = true }
+procfs-core = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
@@ -665,6 +668,8 @@ futures-channel = "0.3"
 futures-util = "0.3"
 globwalk = "0.9.1"
 gloo-net = "0.8.0"
+# Generated Storage Write API client and messages for the BigQuery test dependency.
+googleapis-tonic-google-cloud-bigquery-storage-v1 = "0.34.0"
 # The generated Cloud KMS gRPC messages and client, for the storage keys' Google Cloud KMS
 # authority. It enables tonic's code generation only, so the channel's TLS stays the workspace's.
 googleapis-tonic-google-cloud-kms-v1 = "0.46.0"
@@ -844,6 +849,7 @@ nix = "0.32.0"
 # compiler rather than by a runtime guard.
 nonzero_ext = "0.3"
 nvml-wrapper = "0.13.0"
+nvml-wrapper-sys = "0.10.0"
 opendal = "0.58"
 # The Reqwest transport an Iceberg object-store operator carries in its context, built over the
 # emitter's own client. Its TLS features stay off: that client brings its AWS-LC configuration.
@@ -872,6 +878,7 @@ playwright-rs = { version = "0.22.0", default-features = false, features = [
   "rustls-tls-webpki-roots",
   "aws-lc",
 ] }
+procfs-core = { version = "0.18", default-features = false }
 prometheus = "0.14.0"
 prost = "0.14.6"
 prost-reflect = "0.16.5"

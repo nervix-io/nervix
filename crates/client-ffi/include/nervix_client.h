@@ -74,6 +74,22 @@ typedef struct nx_outcome nx_outcome;
 typedef struct nx_inspection nx_inspection;
 typedef struct nx_entity_labels nx_entity_labels;
 typedef struct nx_node_inspection nx_node_inspection;
+typedef struct nx_user_inspection nx_user_inspection;
+typedef enum {
+    NX_USER_INSPECTION_DIRECTORY = 1,
+    NX_USER_INSPECTION_CURRENT_USER = 2,
+    NX_USER_INSPECTION_DESCRIPTION = 3,
+    NX_USER_INSPECTION_CREATE_DECLARATION = 4,
+    NX_USER_INSPECTION_REFUSED = 5
+} nx_user_inspection_kind;
+typedef enum {
+    NX_USER_ACCESS_ENABLED = 1
+} nx_user_access_status;
+typedef enum {
+    NX_USER_INSPECTION_REFUSAL_INVALID_LIMIT = 1,
+    NX_USER_INSPECTION_REFUSAL_USER_NOT_FOUND = 2,
+    NX_USER_INSPECTION_REFUSAL_REPLY_TOO_LARGE = 3
+} nx_user_inspection_refusal;
 typedef struct nx_drop_report nx_drop_report;
 typedef struct nx_stop_report nx_stop_report;
 typedef struct nx_state_change_report nx_state_change_report;
@@ -794,6 +810,35 @@ size_t nx_node_inspection_count(const nx_node_inspection *inspection);
 bool nx_node_inspection_name(const nx_node_inspection *inspection, size_t index, const uint8_t **data, size_t *len);
 void nx_node_inspection_json(const nx_node_inspection *inspection, const uint8_t **data, size_t *len);
 void nx_node_inspection_free(nx_node_inspection *inspection);
+
+/* Retain a typed cluster user inspection (SHOW USERS, SHOW CURRENT USER, DESCRIBE USER,
+   SHOW CREATE USER, or typed refusal) independently of its outcome. Free with
+   nx_user_inspection_free. All returned byte spans borrow the handle. */
+nx_error *nx_outcome_user_inspection(const nx_outcome *outcome, nx_user_inspection **out);
+void nx_user_inspection_free(nx_user_inspection *inspection);
+nx_user_inspection_kind nx_user_inspection_kind_of(const nx_user_inspection *inspection);
+void nx_user_inspection_json(const nx_user_inspection *inspection, const uint8_t **data, size_t *len);
+bool nx_user_inspection_revision(const nx_user_inspection *inspection, uint64_t *out);
+bool nx_user_inspection_current_user(const nx_user_inspection *inspection, const uint8_t **data, size_t *len);
+bool nx_user_inspection_name(const nx_user_inspection *inspection, const uint8_t **data, size_t *len);
+bool nx_user_inspection_status(const nx_user_inspection *inspection, nx_user_access_status *out);
+bool nx_user_inspection_declaration(const nx_user_inspection *inspection, const uint8_t **data, size_t *len);
+bool nx_user_inspection_next_after(const nx_user_inspection *inspection, const uint8_t **data, size_t *len);
+size_t nx_user_inspection_user_count(const nx_user_inspection *inspection);
+nx_error *nx_user_inspection_user_at(const nx_user_inspection *inspection, size_t index,
+                                     const uint8_t **name, size_t *name_len,
+                                     nx_user_access_status *status);
+size_t nx_user_inspection_label_count(const nx_user_inspection *inspection);
+nx_error *nx_user_inspection_label_at(const nx_user_inspection *inspection, size_t index,
+                                      const uint8_t **key, size_t *key_len,
+                                      const uint8_t **value, size_t *value_len);
+bool nx_user_inspection_policy(const nx_user_inspection *inspection, uint64_t *revision,
+                               uint64_t *count, uint64_t *key_bytes, uint64_t *value_bytes,
+                               uint64_t *bytes);
+bool nx_user_inspection_refusal_of(const nx_user_inspection *inspection,
+                                   nx_user_inspection_refusal *out);
+bool nx_user_inspection_refusal_detail(const nx_user_inspection *inspection,
+                                       const uint8_t **data, size_t *len);
 void nx_entity_labels_free(nx_entity_labels *labels);
 /* All returned byte spans borrow labels, and retain exact UTF-8 including empty values. */
 /* Returns false for a cluster-wide user. */
@@ -955,8 +1000,16 @@ void nx_state_change_report_free(nx_state_change_report *report);
 
 /* ---- Cluster status ----------------------------------------------------------------------- */
 
-/* Retain what SHOW CLUSTER STATUS says of the node that answered it, independently of outcome.
-   Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with nx_cluster_status_free. */
+/* Which execution-unit shape an under-replicated unit has. */
+typedef enum nx_unit_kind {
+    NX_UNIT_SINGLE = 1,
+    NX_UNIT_PARTITION = 2,
+    NX_UNIT_INSTANCE = 3
+} nx_unit_kind;
+
+/* Retain what SHOW CLUSTER STATUS says of the node that answered it and the cluster schedule,
+   independently of outcome. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
+   nx_cluster_status_free. */
 nx_error *nx_outcome_cluster_status(const nx_outcome *outcome, nx_cluster_status **out);
 /* The node that answered. All returned byte spans borrow status. */
 void nx_cluster_status_node(const nx_cluster_status *status, const uint8_t **data, size_t *len);
@@ -968,6 +1021,20 @@ bool nx_cluster_status_loaded_revision(const nx_cluster_status *status, uint64_t
 bool nx_cluster_status_refused_graphs(const nx_cluster_status *status, uint64_t *revision,
                                       const uint8_t **domain, size_t *domain_len,
                                       const uint8_t **reason, size_t *reason_len);
+/* How many scheduled units that keep replicated state currently have fewer assigned replicas than
+   the cluster asks for. */
+size_t nx_cluster_status_under_replicated_unit_count(const nx_cluster_status *status);
+/* One under-replicated stateful unit, in domain, entity and unit order. Returns false when index
+   is outside the list. When unit_kind is NX_UNIT_SINGLE, has_unit_index is false and unit_index is
+   zero; otherwise has_unit_index is true and unit_index is the partition or instance number. All
+   returned byte spans borrow status. */
+bool nx_cluster_status_under_replicated_unit(const nx_cluster_status *status, size_t index,
+                                             const uint8_t **domain, size_t *domain_len,
+                                             const uint8_t **entity_kind, size_t *entity_kind_len,
+                                             const uint8_t **entity, size_t *entity_len,
+                                             nx_unit_kind *unit_kind, bool *has_unit_index,
+                                             uint64_t *unit_index, uint32_t *replicas,
+                                             uint32_t *requested_replicas);
 /* One lossless JSON document of the same facts. */
 void nx_cluster_status_json(const nx_cluster_status *status, const uint8_t **data, size_t *len);
 void nx_cluster_status_free(nx_cluster_status *status);

@@ -189,6 +189,7 @@ impl Runtime {
         let restore_staging_max_bytes = restore_staging_max_bytes.as_u64();
         let events = RuntimeEvents::new(settings.data_plane.event_capacity().arch_into());
         let (domain_status_changed, _) = watch::channel(0);
+        let (installed_routing_revisions, _) = watch::channel(0);
         let state_store = db
             .map(|db| {
                 RuntimeStateStore::from_database(
@@ -270,9 +271,10 @@ impl Runtime {
                 emitter_confirmation_waits: DashMap::default(),
                 emitter_registrations: Notify::new(),
                 executions: DashMap::default(),
-                parametrizer_partitions: DashMap::default(),
+                parametrizer_partitions: parametrizer_partition::InstalledPartitions::default(),
                 parametrizer_branch_changes: DashMap::default(),
-                previous_parametrizer_partitions: DashMap::default(),
+                previous_parametrizer_partitions:
+                    parametrizer_partition::InstalledPartitions::default(),
                 carried_route_items: DashMap::default(),
                 branch_place_sequence: AtomicU64::new(1),
                 domain_routings: domain_execution::DomainRoutings::default(),
@@ -284,8 +286,11 @@ impl Runtime {
                 test_installed_schedule: Mutex::new(crate::registry::InstalledSchedule::default()),
                 domain_instantiation_errors: DashMap::default(),
                 domains: DashMap::default(),
+                domain_statuses: domain_execution::DomainStatuses::default(),
                 domain_status_changed,
+                installed_routing_revisions,
                 local_intake: watch::channel(LocalIntake::Open).0,
+                local_drain_quiesce: nervix_primitives::sync::blocking::OnceLock::new(),
                 node_save: watch::channel(NodeSave::Serving).0,
                 in_flight_by_domain: DashMap::default(),
                 in_flight_by_ingestor: DashMap::default(),
@@ -952,7 +957,10 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
-    pub(crate) fn take_relocation_commit_refusal(&self, domain: &DomainName) -> bool {
+    pub(crate) fn take_relocation_commit_refusal(
+        &self,
+        domain: &DomainName,
+    ) -> Option<crate::fault_injection::relocation_commit::RelocationCommitFailure> {
         self.inner
             .fault_injection
             .take_relocation_commit_refusal(domain)

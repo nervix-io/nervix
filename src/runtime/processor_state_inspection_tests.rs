@@ -50,7 +50,30 @@ impl ProcessorBranchTask {
     }
 }
 
+impl SelectedStateBranch {
+    /// What the branch answers an inspection with.
+    pub(in crate::runtime) async fn inspected(
+        &self,
+    ) -> error_stack::Result<HeldRowsView, BranchStateReadError> {
+        self.task().inspected().await
+    }
+}
+
 impl HeldRowsView {
+    /// The records a correlator branch keeps waiting, or nothing for a branch of another kind.
+    pub(in crate::runtime) fn waiting_records(&self) -> Option<Vec<RuntimeRow>> {
+        let Self::Correlator(_) = self else {
+            return None;
+        };
+        let mut records = Vec::new();
+        self.visit(|held| {
+            if let HeldRows::Record(record) = held {
+                records.push(record.row.clone());
+            }
+        });
+        Some(records)
+    }
+
     /// How many rows the view shows.
     pub(in crate::runtime) fn rows(&self) -> usize {
         let mut rows = 0;

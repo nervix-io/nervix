@@ -1077,7 +1077,7 @@ impl RuntimeIngestorHost {
     /// groups of their own and dispatches them, returning the acknowledgement the batch's ingestor
     /// waits on.
     ///
-    /// When every data-path permit is held, or the relay class has no room for a payload's next
+    /// When every data-path permit is held, or the node's total has no room for a payload's next
     /// piece, the batch waits and is never refused: its ingestor takes nothing further from its
     /// transport, `maintenance` keeps the transport serviced, and its caller counts the batch as
     /// work its unit admitted. Its `ACK TIMEOUT` starts only once it is dispatched. Until its first
@@ -1110,6 +1110,9 @@ impl RuntimeIngestorHost {
             if messages.is_empty() {
                 let roots = BatchRoots::new(&self.ack_root_trackers, 0);
                 return Ok(self.batch_acknowledgement(roots));
+            }
+            if *self.shutdown.borrow() {
+                return Err(Report::new(IngestorIntakeError::Stopped));
             }
             // The batch never joins the open group, where what the loop replayed may still wait.
             self.flush_replayed().await;
@@ -1297,7 +1300,7 @@ impl RuntimeIngestorHost {
     /// open ingest group, and accepts it there.
     ///
     /// Its ingestor cannot present the batch again, so when every data-path permit is held, or the
-    /// relay class has no room for a payload's next piece, the batch waits and is never refused:
+    /// node's total has no room for a payload's next piece, the batch waits and is never refused:
     /// its ingestor takes nothing further from its transport, `maintenance` keeps the transport
     /// serviced, and the waiting batch counts as work its unit admitted. Until its first run of
     /// messages is decoded, the wait ends when the ingestor stops, which [leaves the batch to the
@@ -1320,6 +1323,11 @@ impl RuntimeIngestorHost {
         let row_bound = self.group_row_bound();
         loop {
             nervix_primitives::task::consume_budget().await;
+            if *self.shutdown.borrow() {
+                let payload = Self::owned_batch(messages).await;
+                let stopped = Report::new(IngestorIntakeError::Stopped);
+                return self.leave_to_next_copy(payload, stopped);
+            }
             let payloads = messages
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
@@ -1560,6 +1568,11 @@ impl RuntimeIngestorHost {
                 | IngestorQuiesceIntake::Dropped
                 | IngestorQuiesceIntake::Rejected => return Ok(false),
             };
+            if *self.shutdown.borrow() {
+                let stopped = Report::new(IngestorIntakeError::Stopped);
+                self.leave_to_next_copy(payload, stopped)?;
+                return Ok(false);
+            }
             let mut decoding = BatchDecoding::new(
                 &self.codec,
                 payload.kept_payloads(),
@@ -2042,7 +2055,7 @@ impl RuntimeIngestorHost {
     /// delivered one.
     ///
     /// Its sender gave the buffer ownership of a retained payload. Its decoding waits for a permit
-    /// of the node's data-path semaphore, and for room in the relay class, rather than being
+    /// of the node's data-path semaphore, and for room in the node's total, rather than being
     /// refused, and the payload stays retained, counted with its bytes, until its first run of
     /// messages is decoded. A shutdown or a new quiesce before then ends that wait and leaves the
     /// payload at the front of the buffer, so it is delivered first when this copy of the unit, or
@@ -2813,7 +2826,10 @@ async fn wait_for_retry(
 ) -> bool {
     // The rows already taken in do not wait for the transport, and a drain waits for them.
     flush_for_lifecycle(host).await;
+    // The stop goes first. The transport presents again what the loop could not settle, and a
+    // stopping loop would only read that to put it down again.
     nervix_primitives::select! {
+        biased;
         changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
         _ = host.wait_for_quiesce_change() => true,
         _ = sleep(delay) => true,

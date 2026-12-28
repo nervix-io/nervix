@@ -38,6 +38,8 @@ use crate::runtime::{
 const COUNTED_MESSAGE: RelayMessagePosition = RelayMessagePosition::new([0; 16], 0);
 
 impl RelayBoundaryServices {
+    /// Delivers `batch` to each runtime consumer of `unit` on another node, encoding the body and
+    /// storing the records through `executor`, the relay unit's.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -56,11 +58,26 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         unit: Unit,
         batch: &RelayRecordBatch,
+        executor: &Executor,
+    ) -> RelayDispatchResult {
+        self.dispatch_remote_runtime_consumers_part(domain, unit, batch, executor, None)
+            .await
+    }
+
+    /// Takes `batch`'s delivery channels and delivers it to its remote consumers, recording sent
+    /// part handles when the batch goes in parts.
+    pub(super) async fn dispatch_remote_runtime_consumers_part(
+        &self,
+        domain: &DomainName,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+        executor: &Executor,
+        part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         let Some(channels) = self.take_remote_delivery_channels(unit, batch).await else {
             return Ok(());
         };
-        self.deliver_through_channels(domain, unit, batch, channels, None)
+        self.deliver_through_channels(domain, unit, batch, channels, executor, part)
             .await
     }
 
@@ -233,7 +250,8 @@ impl RelayBoundaryServices {
         }
     }
 
-    /// Delivers `batch` to the remote consumers whose channels `channels` holds, in order. When it is
+    /// Delivers `batch` to the remote consumers whose channels `channels` holds, in order,
+    /// encoding the body and storing the records through `executor`, the relay unit's. When it is
     /// a part of a batch in parts, `part` gets what each destination was sent and has to answer.
     pub(super) async fn deliver_through_channels(
         &self,
@@ -241,6 +259,7 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         channels: RemoteDeliveryChannels,
+        executor: &Executor,
         part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         // A consumer's node reports the batch's records alive to their sources once it has admitted
@@ -248,7 +267,7 @@ impl RelayBoundaryServices {
         // takes its work by value, and an `async fn` keeps a future handed to it twice, so it borrows
         // the deliveries where this call keeps them.
         let deliveries = std::pin::pin!(
-            self.deliver_to_remote_runtime_consumers(domain, unit, batch, channels, part)
+            self.deliver_to_remote_runtime_consumers(domain, unit, batch, channels, executor, part)
         );
         self.remote_ack_timing
             .keep_alive_while_pending(batch, deliveries)
@@ -261,6 +280,7 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         channels: RemoteDeliveryChannels,
+        executor: &Executor,
         mut part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         let RemoteDeliveryChannels {
@@ -313,7 +333,7 @@ impl RelayBoundaryServices {
             let deadline = dispatcher.delivery_deadline(timing);
             let course = DeliveryCourse {
                 node: &consumer.node_id,
-                channel: RelayDeliveryChannel::new(&outbound_slot, None),
+                channel: RelayDeliveryChannel::new(&outbound_slot, None, executor),
                 deadline,
                 timing,
                 parts_memory: part
@@ -628,4 +648,49 @@ impl RefusedConsumerDelivery<'_> {
 struct TakenChannels {
     taken: Vec<TakenDeliveryChannel>,
     ended: bool,
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    /// The task of every relay owner holds such a delivery for what it hands on, so keeping the
+    /// batch's records alive while the delivery waits takes no room for a second copy of it.
+    #[nervix_primitives::test]
+    async fn a_delivery_to_consumers_on_other_nodes_is_stored_once() {
+        let services = test_relay_boundary_services();
+        let batch = quiesce_test_batch();
+        let domain = domain("default");
+        let executor = Executor::default();
+
+        let delivery = size_of_val(&services.deliver_to_remote_runtime_consumers(
+            &domain,
+            Unit::SINGLE,
+            &batch,
+            RemoteDeliveryChannels {
+                consumers: StdArc::new(Vec::new()),
+                _direct_hold: None,
+                first_message: RelayMessagePosition::new([1; 16], 0),
+                taken: Vec::new(),
+                ended: false,
+            },
+            &executor,
+            None,
+        ));
+        let kept_alive = size_of_val(&services.dispatch_remote_runtime_consumers(
+            &domain,
+            Unit::SINGLE,
+            &batch,
+            &executor,
+        ));
+        assert!(
+            kept_alive < 2 * delivery,
+            "a delivery of {delivery} bytes takes {kept_alive} bytes while its records are kept \
+             alive"
+        );
+    }
 }

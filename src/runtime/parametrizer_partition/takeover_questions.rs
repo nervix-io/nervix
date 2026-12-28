@@ -107,7 +107,7 @@ impl Runtime {
         key: &BranchKey,
     ) -> Result<(), RemoteOperationFailure> {
         let subject = &service.subject;
-        if owner.table.is_draining(key) && owner.owes_forget(key) {
+        if owner.table.is_released(key) && owner.owes_forget(key) {
             // This entry is all that remembers an older copy in a third partition. The owner's
             // maintenance has that one forgotten first.
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
@@ -115,8 +115,10 @@ impl Runtime {
         // A cut that asked for its instant may have read the claimant's partition before the
         // claimant took the branch over, so it must still find the branch here.
         let _backup_publication = self.backup_publication_after_cuts(&subject.domain).await;
+        // A branch that was given away counts in its new partition, and here no more.
+        let counted = !owner.gave_away(key);
         let change = owner.forget(key);
-        if change.is_some() {
+        if counted && change.is_some() {
             self.observe_owned_branch_removed(&subject.domain, &subject.parametrizer, key, None);
         }
         if change.is_some() || !service.claim_steps_are_settled(owner, self) {

@@ -9,7 +9,7 @@ use arrow_array::{
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field};
 use meticulous::ResultExt as _;
-use nervix_execution::{BudgetedBuffer, ExecutionConfig};
+use nervix_execution::{BudgetedBuffer, ExecutionConfig, MemoryClass};
 use nervix_models::{
     DecimalDigits, DecimalValue, DurationValue, ExternalPartition, FieldName,
     InheritedPartitionOrigin, PartitionEpochNumber, Unit,
@@ -143,6 +143,7 @@ fn identities_of(keys: &[Option<BranchKey>]) -> SealedRecordIdentities {
         identities.push(SealedRecordIdentity {
             branch: BranchKey::to_remote_key(key),
             watermarks: RuntimeRecordMetadata::test().to_remote(),
+            standing: Default::default(),
         });
     }
     SealedRecordIdentities { identities }
@@ -242,7 +243,7 @@ fn opening_identities_holds_at_most_what_their_opening_charges() {
             u64::try_from(keys.len()).assured("a test group fits"),
             1,
             RestoredRows::Window,
-            executor.memory(MemoryClass::Relay).capacity_bytes,
+            executor.data_limits().data.as_u64(),
         )
         .assured("a test group's views are counted")
         .metadata_bytes;

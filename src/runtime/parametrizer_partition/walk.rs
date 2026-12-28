@@ -57,7 +57,7 @@ impl BranchWalk {
     ) -> Self {
         let mut tables = Vec::new();
         for view in views {
-            let next = view.following(keys.start(), &keys);
+            let next = view.branch_following(keys.start(), &keys);
             tables.push(WalkedTable { view, next });
         }
         Self { tables, keys }
@@ -80,7 +80,9 @@ impl Iterator for BranchWalk {
                 .as_ref()
                 .is_some_and(|next| next.sort_key == first.sort_key);
             if stands_there {
-                table.next = table.view.following(&AfterKey(&first.sort_key), &self.keys);
+                table.next = table
+                    .view
+                    .branch_following(&AfterKey(&first.sort_key), &self.keys);
             }
         }
         Some(first)
@@ -89,7 +91,7 @@ impl Iterator for BranchWalk {
 
 impl BranchTableView {
     /// This table's first branch after `place`, when it still lies in `keys`.
-    fn following(
+    fn branch_following(
         &self,
         place: &impl Comparable<BranchSortKey>,
         keys: &KeyRange,
@@ -113,7 +115,7 @@ impl BranchTableView {
 mod tests {
     use std::ops::Bound;
 
-    use nervix_interconnect::BranchTableEntryWire;
+    use nervix_interconnect::{BranchTableEntryWire, BranchTableStanding};
     use nervix_models::{ClusterNodeName, FieldName, ParseAsType, SchemaField};
 
     use super::*;
@@ -151,12 +153,15 @@ mod tests {
             .map(|fields| BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(key(fields))),
                 incarnation: 1,
-                draining: false,
+                standing: BranchTableStanding::Living,
             })
             .collect();
         let owner = ClusterNodeName::parse("node-1").expect("a valid test node");
-        let view = BranchTableView::replace_from_wire(order(), owner, 1, entries);
-        StdArc::new(view.expect("the test table holds keys of its schema"))
+        StdArc::new(BranchTableView::of_ordered_test_table(
+            order(),
+            owner,
+            entries,
+        ))
     }
 
     fn whole() -> KeyRange {

@@ -135,6 +135,12 @@ impl Runtime {
         );
         let (mut receiver, owner_buffer) =
             services.activate_owner_buffer(unit, global_metrics.clone());
+        // The owner's deliveries are work in motion behind the relay unit's gates: while a quiesce
+        // holds the unit, they may go into the Quiesce Extra.
+        let executor = self.unit_executor(&self.unit_quiesce_counters(
+            domain,
+            NodeUnitRef::new(NodeRef::new(ModelKind::Relay, relay), unit),
+        ));
         let runtime = self.clone();
         let domain = domain.clone();
         let relay = relay.clone();
@@ -167,6 +173,7 @@ impl Runtime {
                 parametrizer,
                 orders: followed.clone(),
                 tenure: tenure_rx,
+                executor,
             };
             let mut held_unplaced =
                 VecDeque::<(RelayRecordBatch, RelayOwnerBatchCompletion)>::new();
@@ -381,6 +388,75 @@ impl Runtime {
             tenure,
             task,
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) async fn fanout_relay_owner_batch(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        services: &RelayBoundaryServices,
+        branches: &mut RelayOwnerBranchState,
+        batch: RelayRecordBatch,
+    ) -> RelayDispatchResult {
+        let hand_on = self
+            .hand_relay_owner_batch_on(domain, relay, unit, services, branches, batch)
+            .await;
+        match hand_on {
+            RelayOwnerBatchHandOn::Done(result) => result,
+            RelayOwnerBatchHandOn::Remote(remote) => remote.deliver(self, services).await,
+            RelayOwnerBatchHandOn::HoldWhileStopping(_) => {
+                unreachable!("without a domain stopping watcher, fan-out never yields to hold")
+            }
+        }
+    }
+
+    /// The part of `key`'s branch in this relay owner: the part it holds, or, on the branch's
+    /// first batch, a new part for the incarnation the table of the unit's parametrizer partition
+    /// on this node holds. Reading that table never waits for the network: a table that does not
+    /// hold the key makes the batch one of a removed branch, and a table this node cannot read
+    /// leaves the new part to learn its incarnation at the partition's next change.
+    pub(in crate::runtime) fn follow_relay_owner_branch(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        branches: &mut RelayOwnerBranchState,
+        key: &BranchKey,
+    ) -> RelayOwnerBatchBranch {
+        if let Some(part) = branches.instances.get(key) {
+            return RelayOwnerBatchBranch::Held(part.recorders.clone());
+        }
+        let incarnation = match branches.parametrizer.as_ref() {
+            Some(parametrizer) => {
+                match self.branch_partition_view_for_unit(domain, parametrizer, unit) {
+                    Ok(view) => match view.entry(key) {
+                        Some(entry) => Some(entry.incarnation),
+                        None => return RelayOwnerBatchBranch::Removed,
+                    },
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+        let recorders = Arc::new(self.inner.metrics.resolve_relay_metric_recorders(
+            domain,
+            relay,
+            unit,
+            branches.physical_node_id.as_ref(),
+            RELAY_BUFFER_DIRECTION_CONCRETE,
+            Some(key.fingerprint()),
+        ));
+        branches.instances.insert(
+            key.clone(),
+            RelayOwnerBranch {
+                incarnation,
+                recorders: recorders.clone(),
+                _held: self.hold_relay_owner_branch(),
+            },
+        );
+        RelayOwnerBatchBranch::Held(recorders)
     }
 }
 

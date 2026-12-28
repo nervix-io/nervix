@@ -20,6 +20,14 @@ use std::{borrow::Cow, fmt::Display, num::NonZeroU64};
 pub use emitter_payload::{EmitterPayloadContainer, EmitterPayloadPresentation};
 pub use entity_presentation::EntityPresentation;
 pub(crate) use entity_presentation::{request_headers_to_plexus, upgrade_headers_to_plexus};
+
+pub(crate) fn append_entity_labels(creation: String, labels: &crate::EntityLabels) -> String {
+    entity_labels::append_labels(creation, labels)
+}
+
+pub(crate) fn render_string_literal(value: &str) -> String {
+    string_literal(value)
+}
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use thiserror::Error;
@@ -896,6 +904,10 @@ impl Statement {
         match self {
             Self::MutateEntityLabels(edit) => Ok(edit.to_canonical_plexus()),
             Self::ShowLabels(show) => Ok(show.to_canonical_plexus()),
+            Self::ShowUsers(show) => Ok(show.to_canonical_plexus()),
+            Self::ShowCurrentUser(show) => Ok(show.to_canonical_plexus()),
+            Self::DescribeUser(describe) => Ok(describe.to_canonical_plexus()),
+            Self::ShowCreateUser(show) => Ok(show.to_canonical_plexus()),
             Self::AlterCluster(alter) => Ok(alter.to_canonical_plexus()),
             Self::Create(create) => {
                 let rendered = create.body.to_canonical_plexus()?;
@@ -1824,7 +1836,11 @@ impl AlterClient {
             }
         };
         Ok(clause_statement(
-            format!("ALTER CLIENT {}", self.client.as_str()),
+            format!(
+                "ALTER {} CLIENT {}",
+                self.connector.keyword(),
+                self.client.as_str()
+            ),
             clauses,
         ))
     }

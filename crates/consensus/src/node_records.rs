@@ -326,7 +326,8 @@ mod tests {
 
     use nervix_models::{
         CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice, GpuDevices,
-        GpuInventory, MAX_NODE_TAGS, MAX_PROPERTY_LIST_ITEMS, MAX_PROPERTY_TEXT_BYTES,
+        GpuInventory, GpuMemory, GpuPartition, GpuPartitionUuid, GpuPartitions, GpuUuid,
+        MAX_GPU_PARTITIONS, MAX_NODE_TAGS, MAX_PROPERTY_LIST_ITEMS, MAX_PROPERTY_TEXT_BYTES,
         MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES, NodeCapabilityRecord, NodeProperties, NodeTags,
         OnnxRuntime, PropertyText, TagKey, TagValue, UndetectedReason,
     };
@@ -358,6 +359,11 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_cpu_permit_capabilities(),
+                    data_memory: nervix_arbitrary::Arbitrary::new(
+                        &[],
+                        nervix_arbitrary::Domain::Vocabulary,
+                    )
+                    .node_data_memory_capabilities(),
                     runtime: nervix_models::DataPlaneSettings::default().capabilities(),
                     shutdown: nervix_models::ShutdownSettings::default().capabilities(),
                     interconnect: nervix_interconnect::TransportSettings::default().capabilities(),
@@ -411,6 +417,7 @@ mod tests {
                     .listener_bounds(),
                     cpu_count: NonZeroU64::new(4),
                     memory_bytes: NonZeroU64::new(8 << 30),
+                    host_memory_bytes: None,
                     database_volume_bytes: 1 << 40,
                     receive: nervix_interconnect::PeerReceiveSettings::default().bounds(),
                 },
@@ -669,8 +676,8 @@ mod tests {
         assert_eq!(state.node_records.len(), 0);
     }
 
-    /// The largest record the bounds admit: every tag and every listed device and provider at
-    /// their byte bounds.
+    /// The largest record the bounds admit: every tag, every listed provider and every listed
+    /// device at their byte bounds, with each device divided into as many partitions as one lists.
     fn largest_record() -> NodeRecord {
         let text =
             |byte: char, length: usize| -> String { std::iter::repeat_n(byte, length).collect() };
@@ -685,10 +692,25 @@ mod tests {
         }
         let property =
             || PropertyText::new(text('p', MAX_PROPERTY_TEXT_BYTES)).expect("text at its bound");
+        let partition = GpuPartition {
+            uuid: Detected::Value(
+                GpuPartitionUuid::from_bytes([0xFF; 16]).expect("an identifier other than nil"),
+            ),
+            instance: Detected::Value(u32::MAX),
+            memory_bytes: Detected::Value(NonZeroU64::MAX),
+        };
+        let partitions = GpuPartitions::try_from(vec![partition; MAX_GPU_PARTITIONS])
+            .expect("the partition list bound");
         let devices = (0..MAX_PROPERTY_LIST_ITEMS)
             .map(|_| GpuDevice {
                 model: Detected::Value(property()),
-                memory_bytes: Detected::Value(NonZeroU64::MAX),
+                uuid: Detected::Value(
+                    GpuUuid::from_bytes([0xFF; 16]).expect("an identifier other than nil"),
+                ),
+                memory: GpuMemory::Partitioned {
+                    bytes: Detected::Value(NonZeroU64::MAX),
+                    partitions: Detected::Value(partitions.clone()),
+                },
             })
             .collect::<Vec<_>>();
         let providers = (0..MAX_PROPERTY_LIST_ITEMS)
@@ -727,6 +749,11 @@ mod tests {
         };
         DurableBatch::encode(&command, command_bytes)
             .expect("the largest node record's announcement fits one command");
+        assert!(
+            DurableBatch::encode(&largest.properties, 100_000).is_ok(),
+            "the bounds on property text, devices, partitions and providers keep a record's \
+             properties under 100 KB"
+        );
         DurableBatch::encode(&NodeRecordAnnouncement { record: largest }, command_bytes)
             .expect("the largest node record's request fits one command");
     }

@@ -26,11 +26,74 @@ public final class InspectionTests {
                 assertEquals(List.of("node-1"), nodes.names());
                 assertTrue(nodes.json().contains("\"architecture\":"));
                 assertTrue(nodes.json().contains("\"lost\":null"));
-                assertTrue(nodes.json().contains("\"held_memory\":{\"Reported\":{\"total_bytes\":"));
+                assertTrue(nodes.json().contains("\"physical_memory\":[{\"id\":\"host\","));
+                assertTrue(nodes.json().contains("\"memory\":{\"Reported\":{\"incarnation\":"));
+                assertTrue(nodes.json().contains("\"room\":{\"bytes\":"));
             }
             // ANCHOR_END: node_inspection
             try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {
                 assertNull(outcome.nodeInspection());
+            }
+        }
+    }
+
+    @Test
+    void userInspectionListsAndDescribesAccountsWithoutPassword() throws Exception {
+        var cluster = new Cluster();
+        String user = cluster.unique("inspected");
+        try (var session = cluster.connect(); var cancel = deadline()) {
+            completed(session, "CREATE USER " + user + " WITH PASSWORD 'host-secret-password' LABELS { 'team' = 'Operations', 'empty' = '' };");
+            // ANCHOR: user_inspection
+            try (var outcome = session.command("SHOW USERS LIMIT 1;", cancel); var paged = outcome.userInspection()) {
+                assertNotNull(paged);
+                assertEquals(Nervix.UserInspectionKind.DIRECTORY, paged.kind());
+                assertEquals(1, paged.kind().code());
+                assertNotNull(paged.revision());
+                assertNotNull(paged.nextAfter());
+            }
+            try (var outcome = session.command("SHOW USERS;", cancel); var directory = outcome.userInspection()) {
+                assertNotNull(directory);
+                var expectedEntry = new Nervix.UserDirectoryEntry(user, Nervix.UserAccessStatus.ENABLED);
+                assertEquals(user, expectedEntry.name());
+                assertEquals(1, expectedEntry.status().code());
+                assertTrue(directory.users().contains(expectedEntry));
+                assertFalse(directory.json().contains("host-secret-password"));
+            }
+            try (var outcome = session.command("SHOW CURRENT USER;", cancel); var current = outcome.userInspection()) {
+                assertNotNull(current);
+                assertEquals(Nervix.UserInspectionKind.CURRENT_USER, current.kind());
+                assertEquals("default", current.currentUser());
+                assertNull(current.name());
+            }
+            try (var outcome = session.command("DESCRIBE USER " + user + ";", cancel); var described = outcome.userInspection()) {
+                assertNotNull(described);
+                assertEquals(Nervix.UserInspectionKind.DESCRIPTION, described.kind());
+                assertEquals(user, described.name());
+                assertNull(described.currentUser());
+                assertEquals(Nervix.UserAccessStatus.ENABLED, described.status());
+                assertTrue(described.policyRevision() > 0);
+                assertEquals("Operations", described.labels().get("team"));
+                assertEquals("", described.labels().get("empty"));
+                assertFalse(described.json().contains("host-secret-password"));
+            }
+            try (var outcome = session.command("SHOW CREATE USER " + user + ";", cancel); var created = outcome.userInspection()) {
+                assertNotNull(created);
+                assertEquals(Nervix.UserInspectionKind.CREATE_DECLARATION, created.kind());
+                assertTrue(created.declaration().contains("CREATE USER " + user + " WITH PASSWORD <redacted>"));
+                assertFalse(created.declaration().contains("host-secret-password"));
+            }
+            try (var outcome = session.command("DESCRIBE USER missing_" + user + ";", cancel); var missing = outcome.userInspection()) {
+                assertNotNull(missing);
+                assertEquals(Nervix.UserInspectionKind.REFUSED, missing.kind());
+                assertEquals(Nervix.UserInspectionRefusal.USER_NOT_FOUND, missing.refusal());
+                assertEquals(2, missing.refusal().code());
+                assertNotEquals(Nervix.UserInspectionRefusal.INVALID_LIMIT, missing.refusal());
+                assertNotEquals(Nervix.UserInspectionRefusal.REPLY_TOO_LARGE, missing.refusal());
+                assertTrue(missing.refusalDetail().contains("missing_" + user));
+            }
+            // ANCHOR_END: user_inspection
+            try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {
+                assertNull(outcome.userInspection());
             }
         }
     }
@@ -50,8 +113,13 @@ public final class InspectionTests {
             assertNull(refused, () -> "revision " + Long.toUnsignedString(refused.revision())
                 + ", domain " + refused.domain() + ": " + refused.reason());
             assertNotNull(status.loadedRevision());
+            for (var unit : status.underReplicatedUnits()) {
+                fail("unexpected under-replicated unit " + unit.domain() + " " + unit.entityKind() + " " + unit.entity()
+                    + " " + unit.unitKind() + " " + unit.unitIndex() + " " + unit.replicas() + "/" + unit.requestedReplicas());
+            }
+            assertTrue(status.underReplicatedUnits().isEmpty());
             assertEquals("{\"node\":\"" + status.node() + "\",\"graphs\":{\"loaded_revision\":"
-                + Long.toUnsignedString(status.loadedRevision()) + ",\"refused\":null}}", status.json());
+                + Long.toUnsignedString(status.loadedRevision()) + ",\"refused\":null},\"under_replicated_units\":[]}", status.json());
             // ANCHOR_END: cluster_status
             assertTrue(message.contains("- node=" + status.node() + " loaded_revision=" + Long.toUnsignedString(status.loadedRevision())));
             try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {

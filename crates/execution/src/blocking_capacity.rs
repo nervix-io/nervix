@@ -118,7 +118,6 @@ impl BlockingCapacity {
         self.protected
     }
 
-    #[cfg(any(test, not(feature = "shuttle")))]
     pub(crate) fn shared_threads(self) -> NonZeroUsize {
         self.shared
     }

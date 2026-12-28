@@ -60,13 +60,17 @@ mod fields;
 mod inspection;
 mod node_inspection;
 mod notice;
-pub use cluster_status::ClusterStatus;
+mod user_inspection;
+pub use cluster_status::{ClusterStatus, UnderReplicatedUnit};
 pub use command_reports::{
     DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, StopCut, StopCutKind,
     StopCutReason, StopEnding, StopNode, StopReport,
 };
 pub use entity_labels::{EntityLabelViewKind, EntityLabelsInspection};
 pub use node_inspection::NodeInspection;
+pub use user_inspection::{
+    UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
+};
 mod outcome;
 mod producer;
 mod schema;

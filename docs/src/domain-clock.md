@@ -660,16 +660,12 @@ meanwhile and releases no collected input, and keeps the acknowledgements it hol
 keepalive beat. A change of the clock wakes it, and it evaluates its cadence again at once; the beat
 keeps acknowledgements alive and reads no clock.
 
-Emitter branch activity is measured at input acceptance in the domain's coordinate. TTL expiry is
-checked by physical maintenance against domain time, independently for each source's held
-branches. A wait for required materialized state belongs to that held work, so its branch outlives
-the TTL until the wait ends: the scan that finds the branch held counts its TTL again from that
-scan's domain time. Removing a branch neither reassigns surviving records' execution snapshots nor
-creates a publish for an empty buffer. Force flush, retry and stop retain their existing clock
-ownership; branch maintenance does not turn a physical drain deadline into a logical one.
-The emitter retention owner captures the node's configured branch scan interval at startup;
-its physical wake is registered in the clock-boundary check. An unreadable clock defers that
-scan without discarding held work, and a pending stop defers expiry while its drain owns the task.
+An emitter measures no branch activity: it is not a part of any branch. The records it holds from an
+attached path, those that wait for required materialized state included, keep the branches before it
+from expiring until it answers for them, as [Branch Lifetime](#branch-lifetime) describes. A
+branch's removal neither reassigns a held record's execution snapshot nor creates a publish for an
+empty buffer. Force flush, retry and stop retain their existing clock ownership; branch maintenance
+does not turn a physical drain deadline into a logical one.
 
 An HTTP emitter's prepared method, target, headers, and optional body retain the execution
 snapshot of the admitted record through retries and an entity-pause drain. Changing the emitter
@@ -819,12 +815,26 @@ contract, which the runtime and every connector crate share, so a connector stam
 through the same owner the runtime uses. Repository validation checks these ownership boundaries
 across the workspace, so a new runtime or connector path must choose its time class explicitly.
 
-Materialized relay branch activity uses the bound domain clock, independently of the row event
-watermarks used by `LAST BY TIMESTAMP`. Its activity tracker is not persisted: a restored relay
-initializes every restored branch at its activation-time clock snapshot and measures the complete
-TTL from that coordinate. Restoring or restarting the relay preserves the rows' event watermarks
-without turning those timestamps into activity or expiry. The physical scan only releases a
-branch once its domain-clock TTL has elapsed.
+### Branch Lifetime
+
+A branch's TTL counts in the domain's coordinate, from the time at which the last record the branch
+accepted was finished ([TTL](./relay.md#ttl)). Two readings make up that count, both of the clock
+installed for the domain on the node that takes them:
+
+- the entry point that accepts a record reads the clock and reports the time with the record's key
+- a node whose last piece of a branch's work ends reads the clock at that moment, and keeps the time
+  for the parametrizer partition's next question. While the clock cannot be read, as when its
+  authority is unassigned, the node reports that work as unfinished, and it takes the first reading
+  that succeeds as the time of its end
+
+The parametrizer partition compares both with its own reading of the same clock at the start of each
+expiry scan. The scans run on the physical clock, so they only add latency, and a scan whose clock
+cannot be read removes nothing. The partition's lifecycle checkpoint keeps the times: a branch
+restored on another node continues its count, and does not start it over.
+
+A materialized relay keeps no activity of its own. The event watermarks that `LAST BY TIMESTAMP`
+compares are data, independent of the branch's activity and expiry, and a restore or a restart
+preserves them without turning them into either.
 
 Physical monotonic time is measured with the timers and instants of the
 [primitive boundary](./execution-primitives.md),

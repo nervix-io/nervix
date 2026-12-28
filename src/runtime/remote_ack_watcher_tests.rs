@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_interconnect::{Envelope, IncomingEnvelopes, Transport, TransportOptions};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint,
@@ -208,9 +208,9 @@ fn watch(
     shares
 }
 
-/// The relay memory the watches of `runtime` hold.
+/// The memory the watches of `runtime` hold in the node's total.
 fn held_by_watches(runtime: &Runtime) -> u64 {
-    runtime.executor().memory(MemoryClass::Relay).reserved_bytes
+    runtime.executor().data_memory().total_bytes
 }
 
 /// Waits until the watches of `runtime` hold `expected` relay memory.

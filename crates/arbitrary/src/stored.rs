@@ -153,6 +153,22 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A complete current Data claim: Data and every extra positive, with the record's full positive
+    /// range.
+    pub fn node_data_memory_capabilities(&mut self) -> nervix_models::DataMemoryCapabilities {
+        let mut bytes = || {
+            std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=u64::MAX))
+                .assured("the generated size is positive")
+        };
+        nervix_models::DataMemoryCapabilities {
+            data: bytes(),
+            completion_extra: bytes(),
+            transfer_extra: bytes(),
+            emitting_extra: bytes(),
+            quiesce_extra: bytes(),
+        }
+    }
+
     pub fn node_membership_capabilities(&mut self) -> nervix_models::MembershipCapabilities {
         let queue = std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=65_536))
             .assured("the generated gossip queue is positive");
@@ -438,15 +454,18 @@ impl Arbitrary<'_> {
                 connector_host: self.node_connector_host_capabilities(),
                 membership: self.node_membership_capabilities(),
                 cpu_permits: self.node_cpu_permit_capabilities(),
+                data_memory: self.node_data_memory_capabilities(),
                 cpu_count: cpu,
                 memory_bytes: memory,
                 receive,
                 listeners: self.listener_bounds(),
                 database_volume_bytes: self.entropy.boundary_biased(0..=u64::MAX),
+                host_memory_bytes: None,
             },
         };
         // Keep every earlier capacity in the same place in the input.
         record.capabilities.shutdown.fatal_shutdown_timeout = self.physical_duration();
+        record.capabilities.host_memory_bytes = self.entropy.flag().then(|| self.positive_u64());
         record
     }
 
@@ -507,15 +526,67 @@ impl Arbitrary<'_> {
             })
     }
 
-    /// What an inspection shows of a live node's held memory: its report, or why it has none.
-    pub fn node_held_memory(&mut self) -> nervix_models::NodeHeldMemory {
+    /// What an inspection shows of a live node's memory: a reading of its current run, or why there
+    /// is none.
+    pub fn inspected_node_memory(&mut self) -> nervix_models::InspectedNodeMemory {
         if self.entropy.flag() {
-            nervix_models::NodeHeldMemory::Reported(self.held_memory_report())
+            nervix_models::InspectedNodeMemory::Reported(self.node_memory_reading())
         } else {
-            nervix_models::NodeHeldMemory::Unavailable {
+            nervix_models::InspectedNodeMemory::Unavailable {
                 reason: self.string(),
             }
         }
+    }
+
+    /// One reading of a node's memory, with every figure across its full width and each missing
+    /// figure for any reason, whether or not the figures agree with one another.
+    pub fn node_memory_reading(&mut self) -> nervix_models::NodeMemoryReading {
+        let held = self.held_memory_report();
+        let data_limit_bytes = self.positive_u64();
+        let available_ram_bytes = self.measured(|arbitrary| arbitrary.entropy.any_u64());
+        let control_groups = self.measured(|arbitrary| {
+            let count = arbitrary.entropy.count(RECORDS);
+            let mut groups = Vec::new();
+            for _ in 0..count {
+                groups.push(arbitrary.control_group_memory());
+            }
+            groups
+        });
+        nervix_models::NodeMemoryReading {
+            incarnation: self.incarnation(),
+            observed_at: self.timestamp(),
+            held,
+            data_limit_bytes,
+            available_ram_bytes,
+            control_groups,
+        }
+    }
+
+    fn control_group_memory(&mut self) -> nervix_models::ControlGroupMemory {
+        nervix_models::ControlGroupMemory {
+            group: nervix_models::ControlGroup {
+                hierarchy: self.entropy.pick([
+                    nervix_models::ControlGroupHierarchy::Unified,
+                    nervix_models::ControlGroupHierarchy::MemoryController,
+                ]),
+                path: self.string(),
+            },
+            limit_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),
+            used_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),
+            file_cache_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),
+        }
+    }
+
+    fn measured<T>(&mut self, value: impl FnOnce(&mut Self) -> T) -> nervix_models::Measured<T> {
+        if self.entropy.flag() {
+            return nervix_models::Measured::Value(value(self));
+        }
+        nervix_models::Measured::Unmeasured(self.entropy.pick([
+            nervix_models::UnmeasuredReason::NotReported,
+            nervix_models::UnmeasuredReason::Unreadable,
+            nervix_models::UnmeasuredReason::NotUnderstood,
+            nervix_models::UnmeasuredReason::NotTaken,
+        ]))
     }
 
     /// Operator tags: none, a few, or as many as a node holds, with keys and values drawn up to
@@ -578,7 +649,8 @@ impl Arbitrary<'_> {
                 for _ in 0..count {
                     devices.push(nervix_models::GpuDevice {
                         model: self.detected(|arbitrary| arbitrary.property_text()),
-                        memory_bytes: self.detected(|arbitrary| arbitrary.positive_u64()),
+                        uuid: self.detected(Self::gpu_uuid),
+                        memory: self.gpu_memory(),
                     });
                 }
                 nervix_models::GpuInventory::Devices {
@@ -590,6 +662,53 @@ impl Arbitrary<'_> {
             1 => nervix_models::GpuInventory::NoDevice,
             _ => nervix_models::GpuInventory::Undetected(self.undetected_reason()),
         }
+    }
+
+    /// The identifier of a GPU: any UUID but the nil one.
+    fn gpu_uuid(&mut self) -> nervix_models::GpuUuid {
+        nervix_models::GpuUuid::from_bytes(self.identifier_bytes())
+            .verified("the generated bytes are not all zero")
+    }
+
+    fn gpu_memory(&mut self) -> nervix_models::GpuMemory {
+        match self.entropy.up_to(2) {
+            0 => nervix_models::GpuMemory::Dedicated {
+                bytes: self.detected(Self::positive_u64),
+            },
+            1 => nervix_models::GpuMemory::Partitioned {
+                bytes: self.detected(Self::positive_u64),
+                partitions: self.detected(Self::gpu_partitions),
+            },
+            _ => nervix_models::GpuMemory::HostRam,
+        }
+    }
+
+    /// The partitions of one GPU, from none through their bound, with GPU instances that several
+    /// partitions share.
+    fn gpu_partitions(&mut self) -> nervix_models::GpuPartitions {
+        let count = self.entropy.count(nervix_models::MAX_GPU_PARTITIONS);
+        let mut partitions = Vec::new();
+        for _ in 0..count {
+            partitions.push(nervix_models::GpuPartition {
+                uuid: self.detected(|arbitrary| {
+                    nervix_models::GpuPartitionUuid::from_bytes(arbitrary.identifier_bytes())
+                        .verified("the generated bytes are not all zero")
+                }),
+                instance: self.detected(|arbitrary| {
+                    u32::try_from(arbitrary.entropy.boundary_biased(0..=u64::from(u32::MAX)))
+                        .verified("the draw is at most the largest u32")
+                }),
+                memory_bytes: self.detected(Self::positive_u64),
+            });
+        }
+        nervix_models::GpuPartitions::try_from(partitions)
+            .verified("at most the partition bound of partitions")
+    }
+
+    /// Sixteen bytes of an identifier, not all zero.
+    fn identifier_bytes(&mut self) -> [u8; 16] {
+        let high = u128::from(self.positive_u64().get()) << 64;
+        (high | u128::from(self.entropy.any_u64())).to_be_bytes()
     }
 
     fn onnx_runtime(&mut self) -> nervix_models::OnnxRuntime {
@@ -1099,8 +1218,9 @@ impl Arbitrary<'_> {
         ])
     }
 
-    /// What a cluster status says of any node: any revision loaded or none, and any newer revision
-    /// refused for any domain and reason, or none.
+    /// What a cluster status says of any node: any revision loaded or none, any newer revision
+    /// refused for any domain and reason or none, and any sorted set of under-replicated stateful
+    /// units whose assigned replica counts stay strictly below their requested counts.
     pub fn cluster_status(&mut self) -> ClusterStatus {
         let node = self.cluster_node();
         let loaded_revision = if self.entropy.flag() {
@@ -1117,12 +1237,40 @@ impl Arbitrary<'_> {
         } else {
             None
         };
+        let count = usize::from(self.entropy.byte() % 5);
+        let mut units = std::collections::BTreeMap::new();
+        for _ in 0..count {
+            let domain: nervix_models::DomainName = self.name();
+            let node_ref = NodeRef::new(self.model_kind(), self.name::<nervix_models::ModelName>());
+            let unit = self.unit();
+            let requested_replicas =
+                u32::try_from(self.entropy.boundary_biased(1..=u64::from(u32::MAX)))
+                    .assured("the generated requested replica count fits in u32");
+            let max_replicas = u64::from(
+                requested_replicas
+                    .checked_sub(1)
+                    .assured("requested_replicas is at least 1"),
+            );
+            let replicas = u32::try_from(self.entropy.boundary_biased(0..=max_replicas))
+                .assured("the generated replica count fits in u32");
+            units.insert(
+                (domain.clone(), node_ref.clone(), unit),
+                nervix_models::UnderReplicatedUnit {
+                    domain,
+                    node: node_ref,
+                    unit,
+                    replicas,
+                    requested_replicas,
+                },
+            );
+        }
         ClusterStatus {
             node,
             graphs: NodeGraphs {
                 loaded_revision,
                 refused,
             },
+            under_replicated_units: units.into_values().collect(),
         }
     }
 

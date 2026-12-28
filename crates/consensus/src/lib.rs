@@ -158,6 +158,8 @@ mod raft_record;
 mod records;
 mod replication;
 mod restore;
+mod user_directory;
+pub use user_directory::UserDirectoryReadError;
 mod retention;
 mod runtime_admission_read;
 pub use runtime_admission_read::RuntimeAdmissionReadError;
@@ -4739,6 +4741,20 @@ impl Observer {
             .borrow_watched()
             .current_leader
             .clone()
+    }
+
+    /// Whether the membership Raft committed lists `node`, voter or learner. It is read from the
+    /// metrics a [`RaftTopologyWatcher`] wakes on, so a waiter that subscribed to the topology
+    /// before this read wakes at the committed change that drops `node`.
+    pub fn committed_membership_lists(&self, node: &ClusterNodeName) -> bool {
+        self.inner
+            .raft
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership()
+            .nodes()
+            .any(|(member, _)| member == node)
     }
 
     pub async fn membership_nodes(&self) -> BTreeMap<ClusterNodeName, String> {

@@ -33,8 +33,7 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
-    linked_branches::LinkedBranches,
-    tests::{at, ordered, tenant},
+    tests::{at, clock_at, ordered, tenant},
     *,
 };
 use crate::{
@@ -151,20 +150,33 @@ fn scheduled() -> ScheduledDomain {
     ScheduledDomain::new(domain("default"), nodes, Vec::new())
 }
 
-/// The incarnation of each tenant's branch in `branches`.
-fn incarnations(branches: &LinkedBranches) -> BTreeMap<&'static str, u64> {
+/// The incarnation of each tenant's branch among `branches`.
+fn incarnations<'a>(
+    branches: impl IntoIterator<Item = (&'a BranchKey, BranchTableEntry)>,
+) -> BTreeMap<&'static str, u64> {
     let mut held = BTreeMap::new();
-    for name in TENANTS {
-        if let Some(entry) = branches.get(&tenant(name)) {
-            held.insert(name, entry.incarnation);
-        }
+    for (key, entry) in branches {
+        let name = TENANTS
+            .into_iter()
+            .find(|name| tenant(name) == *key)
+            .expect("a table holds only tenants these tests place");
+        held.insert(name, entry.incarnation);
     }
-    assert_eq!(
-        held.len(),
-        branches.len(),
-        "a table holds only tenants these tests place"
-    );
     held
+}
+
+/// The runtime of a node whose owners look at their partitions every `maintenance_interval`, and never
+/// for expired branches.
+pub(super) fn runtime_looking_every(maintenance_interval: Duration) -> Runtime {
+    let mut settings = RuntimeSettings::resolve(Some(maintenance_interval), None)
+        .assured("any positive interval is a valid snapshot interval");
+    settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
+        branch_expiration_scan: Some(NO_MAINTENANCE_TICK),
+        ..Default::default()
+    })
+    .assured("any positive interval is a valid scan interval");
+    Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
+        .assured("a runtime without a state store opens nothing that can fail")
 }
 
 /// One node of the test cluster.
@@ -184,16 +196,7 @@ impl TestNode {
         maintenance_interval: Duration,
     ) -> Self {
         let transport = authority.interconnect("test", name).await;
-        let mut settings = RuntimeSettings::resolve(Some(maintenance_interval), None)
-            .assured("any positive interval is a valid snapshot interval");
-        settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
-            branch_expiration_scan: Some(NO_MAINTENANCE_TICK),
-            ..Default::default()
-        })
-        .assured("any positive interval is a valid scan interval");
-        let runtime =
-            Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
-                .assured("a runtime without a state store opens nothing that can fail");
+        let runtime = runtime_looking_every(maintenance_interval);
         attach_loopback_cluster_over(&runtime, name, transport.clone()).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),
@@ -215,8 +218,6 @@ impl TestNode {
             .parametrizer_partitions
             .get(&partition_key(&partition()))
             .expect("this node installed the partition's service")
-            .value()
-            .clone()
     }
 }
 
@@ -363,11 +364,10 @@ impl OwnerAndFollower {
             subject.clone(),
             None,
             owning(),
-            RelayPartitioning::Whole,
             tenant_order(),
             self.follower.service().generation,
-            OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
-            runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
+            clock_at(at(0)),
+            ServiceOrigin::on(runtime, &partition()),
         ));
         assert!(self.followed().is_empty());
     }
@@ -436,9 +436,10 @@ impl OwnerAndFollower {
             key,
             last_ingestion,
             incarnation,
+            claimed_in,
         } in checkpoint.entries
         {
-            owner.restore_entry(ordered(&key), last_ingestion, incarnation);
+            owner.restore_entry(ordered(&key), last_ingestion, incarnation, claimed_in);
         }
         owner.registry.set_version(checkpoint.version);
         owner.table.version = checkpoint.version;
@@ -448,23 +449,25 @@ impl OwnerAndFollower {
             subject.clone(),
             Some(owner),
             owning(),
-            RelayPartitioning::Whole,
             tenant_order(),
             self.owner.service().generation,
-            OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
-            runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
+            self.owner.service().clock.clone(),
+            ServiceOrigin::on(runtime, &partition()),
         ));
     }
 
     /// The branches the owner decided on.
     async fn decided(&self) -> BTreeMap<&'static str, u64> {
-        self.with_owner(|owner| incarnations(&owner.table.branches))
-            .await
+        self.with_owner(|owner| {
+            let branches = owner.table.branches.iter();
+            incarnations(branches.map(|(key, entry)| (key, entry.clone())))
+        })
+        .await
     }
 
     /// The branches the follower knows of.
     pub(super) fn followed(&self) -> BTreeMap<&'static str, u64> {
-        incarnations(&self.follower.service().view.load().branches)
+        incarnations(self.follower.service().view.load().decided())
     }
 
     pub(in crate::runtime) async fn assert_follower_knows_what_was_decided(&self) {
