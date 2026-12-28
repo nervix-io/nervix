@@ -2106,6 +2106,62 @@ table UserLabelOwner { name: string (required); }
 union EntityLabelOwner { ModelLabelOwner, DomainLabelOwner, ResourceLabelOwner, UserLabelOwner }
 table EntityLabelsInspection { owner: EntityLabelOwner (required); labels: [LabelEntry] (required); policy: EntityLabelPolicy (required); view: EntityLabelView (required); }
 
+// Cluster user directory, current session login, single-user description, redacted creation
+// declaration and typed refusals for user-inspection commands.
+enum UserAccessStatus : ubyte {
+  Enabled
+}
+enum UserInspectionRefusal : ubyte {
+  InvalidLimit,
+  UserNotFound,
+  ReplyTooLarge
+}
+table UserDirectoryEntry {
+  name: string (required);
+  /// Required.
+  status: UserAccessStatus = null;
+}
+table UserDirectoryPage {
+  revision: ulong;
+  users: [UserDirectoryEntry] (required);
+  next_after: string;
+}
+table CurrentUserInspection {
+  current_user: string (required);
+}
+table UserDescription {
+  name: string (required);
+  /// Required.
+  status: UserAccessStatus = null;
+  revision: ulong;
+  labels: [LabelEntry] (required);
+  policy: EntityLabelPolicy (required);
+}
+table UserCreateDeclaration {
+  name: string (required);
+  /// Required.
+  status: UserAccessStatus = null;
+  revision: ulong;
+  labels: [LabelEntry] (required);
+  policy: EntityLabelPolicy (required);
+  declaration: string (required);
+}
+table UserInspectionRefused {
+  /// Required.
+  reason: UserInspectionRefusal = null;
+  detail: string;
+}
+union UserInspectionBody {
+  UserDirectoryPage,
+  CurrentUserInspection,
+  UserDescription,
+  UserCreateDeclaration,
+  UserInspectionRefused
+}
+table UserInspection {
+  body: UserInspectionBody (required);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Drop and stop reports
 // ---------------------------------------------------------------------------------------------
@@ -2411,6 +2467,9 @@ table CommandOutcome {
   state_change: StateChangeReport;
   /// Present when the command was SHOW CLUSTER STATUS. The message renders it too.
   cluster_status: ClusterStatus;
+  /// Typed cluster user directory, current login, single-user description, redacted creation
+  /// declaration or refusal, independent of the requested presentation format.
+  user_inspection: UserInspection;
 }
 
 table TransactionAttached {

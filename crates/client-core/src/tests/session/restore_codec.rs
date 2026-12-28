@@ -699,6 +699,7 @@ async fn assert_retry_preserves_the_original_archive(reply: ScriptedReply) {
             inspection: None,
             entity_labels: None,
             node_inspection: None,
+            user_inspection: None,
             state: None,
             resource: None,
             backup: None,

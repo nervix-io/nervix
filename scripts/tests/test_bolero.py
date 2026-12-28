@@ -146,6 +146,8 @@ class InventoryTests(unittest.TestCase):
             "kani-evidence-lossless",
             "kani-evidence-malformed",
             "client-wire-entity-labels",
+            "client-wire-user-inspection",
+            "client-wire-user-inspection-malformed",
             "client-wire-node-inspection",
             "client-wire-command-reports",
             "client-wire-state-change",
@@ -705,6 +707,8 @@ class InventoryTests(unittest.TestCase):
             "described-node-memory",
             "prometheus-exposition-emitter",
             "prometheus-exposition-emitter-plan",
+            "snowflake-identifier-encoding",
+            "snowflake-timestamp-nanos-encoding",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
             "nervix-cli",
@@ -774,6 +778,7 @@ class InventoryTests(unittest.TestCase):
             "nervix-crypto",
             "nervix-crypto-policy",
             "nervix-storage-keys",
+            "nervix-test-environment",
         })
         for target in inventory.targets:
             self.assertTrue(target.source.is_file())
@@ -795,6 +800,8 @@ class InventoryTests(unittest.TestCase):
         }
         for target, version in {
             "client-wire-entity-labels": 11,
+            "client-wire-user-inspection": 1,
+            "client-wire-user-inspection-malformed": 1,
             "client-wire-node-inspection": 22,
             "client-wire-command-reports": 7,
             "client-wire-cluster-status": 2,

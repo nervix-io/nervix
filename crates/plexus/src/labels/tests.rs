@@ -122,7 +122,7 @@ fn administrative_creations_and_catalog_targets_use_the_shared_grammar() {
         (
             "CREATE USER customer WITH PASSWORD 'test-password'",
             "USER customer",
-            "user_name",
+            "ref:user",
         ),
         (
             "CREATE RESOURCE catalog",

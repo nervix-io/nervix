@@ -44,7 +44,7 @@ use crate::{
         RelayProcessorOperationTemplate, RelayProcessorOutputsTemplate,
         RelayProcessorRelayTemplate, RelayRecordBatch, ReorderKeyPart, RestoreStagingMaxBytes,
         Runtime, RuntimePersistenceError, RuntimeState, RuntimeStatePlacement, RuntimeStateStore,
-        VmTypedArray,
+        VmTypedArray, WorkOrigin,
         arrow_column_cases::{generated_columns, generated_schema_type},
         compile_correlator_key_programs,
         processor_key_columns::named_key_part,
@@ -583,7 +583,7 @@ impl Correlator {
             self.layout.clone(),
             incarnation,
             &mut state,
-            &NewRowRoots::new(tracker.clone()),
+            &NewRowRoots::new(tracker.clone(), None),
             &held_domain_clock(now),
             executor,
         )
@@ -640,12 +640,12 @@ impl Branch {
             observed,
         } = arrival;
         let observed = self.state.side_inputs(observed);
-        let roots = NewRowRoots::new(self.tracker.clone());
+        let roots = NewRowRoots::new(self.tracker.clone(), None);
         for ArrivingRecord { row, key } in records {
             let message = RelayMessage {
                 key: self.key.clone(),
                 record: row,
-                acks: roots.start(),
+                acks: roots.start(WorkOrigin::Accepted),
             };
             let pending =
                 CorrelatorPendingMessage::arriving(received_at, message, observed.clone());
@@ -673,7 +673,7 @@ impl Branch {
         let message = RelayMessage {
             key: self.key.clone(),
             record: row,
-            acks: NewRowRoots::new(self.tracker.clone()).start(),
+            acks: NewRowRoots::new(self.tracker.clone(), None).start(WorkOrigin::Accepted),
         };
         let pending = CorrelatorPendingMessage::arriving(received_at, message, observed);
         let pair = self
