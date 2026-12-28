@@ -202,6 +202,7 @@ mod partition_transition;
 mod placement_groups;
 mod preflight;
 mod recorded_move;
+mod user_inspection;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };

@@ -20,8 +20,6 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
-pub(super) use self::owner_questions::SilentOwner;
-
 pub(super) mod counting_guest;
 pub(super) mod node_worker_stack;
 mod owner_questions;
@@ -61,6 +59,7 @@ use nervix_wasm::{
 
 pub(super) use self::scheduled_domains::{scheduled_single_partition, scheduled_statements};
 use super::{
+    branch_work::ViewGeneration,
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
     *,
@@ -72,6 +71,10 @@ use crate::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
     },
 };
+
+mod partition_owners;
+
+pub(super) use partition_owners::{RestingOwner, SilentOwner};
 
 /// The start number `sequence` of a unit's part in a partition transition, under one owner run.
 pub(super) fn holder_start(sequence: u64) -> nervix_models::HolderStart {
@@ -390,6 +393,14 @@ pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
 
+/// A living branch of `tenant` with nothing in motion on this node.
+pub(super) fn counted_branch(tenant: &str) -> BranchWork {
+    let clock = DomainClockLifecycle::new(named("default"));
+    clock.install_held(Timestamp::from_unix_nanos(1));
+    let key = string_branch_key("tenant", tenant).expect("one string field forms a branch key");
+    BranchWork::new(key, 7, ViewGeneration(1), clock)
+}
+
 /// The branch of tenant `name` as a record names it in `epoch` that came from the external
 /// partition `partition`, which a parametrizer that inherits its partitions keeps in the unit of
 /// the same number.
@@ -645,93 +656,6 @@ impl RelayOffers {
         }
         self.seen = Some(current);
         Some(current)
-    }
-}
-
-/// A planned move of a partition whose owner is on this node, from the copy of the owner's registry
-/// on. The owner rests until the move ends.
-pub(super) struct RestingOwner {
-    runtime: Runtime,
-    domain: DomainName,
-    /// What the move holds: the partition's unit alone.
-    targets: EntityGateTargets,
-    /// The step of the move the hold is kept for.
-    held_for: nervix_models::GateOperation,
-}
-
-impl RestingOwner {
-    /// Holds the only partition of `parametrizer` and copies its owner's registry, as the leader of
-    /// the move asks this node to.
-    pub(super) async fn copied_from(
-        runtime: &Runtime,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-    ) -> Self {
-        Self::of_partition(runtime, domain, parametrizer, Unit::SINGLE).await
-    }
-
-    /// Holds the partition `unit` of `parametrizer` and copies its owner's registry, as the leader
-    /// of the move asks this node to.
-    pub(super) async fn of_partition(
-        runtime: &Runtime,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        unit: Unit,
-    ) -> Self {
-        let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
-        let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), unit)]);
-        let held_for = nervix_models::GateOperation::Move(nervix_models::MoveStep {
-            id: nervix_models::MoveId::from_u128(1),
-            leader: named("node-1"),
-            term: 1,
-            recorded_at: 1,
-        });
-        let held = runtime.freeze_drained_ownership_handoff(&held_for, domain, &[], &targets);
-        assert!(
-            held.is_drained(),
-            "no relay feeds a parametrizer, so its hold has nothing to wait for"
-        );
-        runtime
-            .copy_parametrizer_partition_for_move(&held_for, domain, &partition, unit)
-            .await
-            .expect("the move holds the partition it copies");
-        Self {
-            runtime: runtime.clone(),
-            domain: domain.clone(),
-            targets,
-            held_for,
-        }
-    }
-
-    /// Whether a question on this node watches for the end of the move.
-    pub(super) fn is_waited_for(&self) -> bool {
-        self.runtime
-            .inner
-            .handoff_releases
-            .is_awaited(nervix_interconnect::HandoffRelease::ServicesChanged)
-    }
-
-    /// Waits until a question on this node watches for the end of the move.
-    pub(super) async fn until_waited_for(&self) {
-        timeout(Duration::from_secs(30), async {
-            while !self.is_waited_for() {
-                nervix_primitives::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("a question meets the owner that rests");
-    }
-
-    /// Ends the move without another owner, as this node does once the move is given up.
-    pub(super) fn give_up(self) {
-        let node = &self.runtime.inner;
-        Runtime::lift_ownership_freeze(
-            &node.frozen_ownership_handoff_entities,
-            &node.handoff_releases,
-            &self.domain,
-            &self.targets,
-            &self.held_for,
-        );
     }
 }
 
@@ -1638,17 +1562,20 @@ impl EntrypointTestDomain<'_> {
                 nervix_models::RelayParametrization::unparametrized()
             } else {
                 let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
-                nodes.push(NodeSchedule::new(
-                    nervix_models::Model::Parametrizer(CreateParametrizer {
-                        labels: Default::default(),
-                        name: parametrizer.clone(),
-                        schema: named("entrypoint_branch"),
-                        ttl: "5m".to_string(),
-                        partitions: nervix_models::ParametrizerPartitions::ONE,
-                        max_branches: nonzero_ext::nonzero!(1024u64),
-                    }),
-                    fingerprint,
-                ));
+                nodes.push(
+                    NodeSchedule::new(
+                        nervix_models::Model::Parametrizer(CreateParametrizer {
+                            labels: Default::default(),
+                            name: parametrizer.clone(),
+                            schema: named("entrypoint_branch"),
+                            ttl: "5m".to_string(),
+                            partitions: nervix_models::ParametrizerPartitions::ONE,
+                            max_branches: nonzero_ext::nonzero!(1024u64),
+                        }),
+                        fingerprint,
+                    )
+                    .with_resolved_parametrization(Some(self.parametrization(relay))),
+                );
                 nervix_models::RelayParametrization::parametrized_by(parametrizer)
             };
             nodes.push(
@@ -2336,6 +2263,7 @@ pub(super) async fn forwarded_row(
         relay: relay.clone(),
         unit: Unit::SINGLE,
         key: BranchKey::to_remote_key(&None),
+        branch: None,
         batch_ipc,
         metadata: vec![test_runtime_row([]).metadata().to_remote()],
         acks: vec![Some(RemoteAckRegistration {

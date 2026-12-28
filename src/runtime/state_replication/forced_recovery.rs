@@ -281,10 +281,7 @@ impl Runtime {
                 .attach_printable("the requested node is not a replica of the former owner"));
         }
         let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
-        let source_lineage = match self.inner.checkpoint_lineages.get(&key) {
-            Some(lineages) => lineages.of(UnitHistory::CommittedOwner).current(),
-            None => nervix_models::CheckpointLineage::new(0),
-        };
+        let source_lineage = self.owner_lineage_of_unit(&key);
         self.inner
             .replica_acknowledgement_gates
             .begin(
@@ -361,10 +358,7 @@ impl Runtime {
             recovery_sources,
         } = &target;
         let unit_ref = DomainNodeUnitRef::new(request.entity.in_domain(domain), unit);
-        let source_lineage = match self.inner.checkpoint_lineages.get(&unit_ref) {
-            Some(lineages) => lineages.of(UnitHistory::CommittedOwner).current(),
-            None => nervix_models::CheckpointLineage::new(0),
-        };
+        let source_lineage = self.owner_lineage_of_unit(&unit_ref);
         // Close the unit's confirmation path before reading even its first lifecycle copy. The
         // selection may then safely span branch lists, branch state and a guest's own state.
         self.inner

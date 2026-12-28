@@ -60,8 +60,8 @@ use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{
     EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission, RelayAdmissionDecision,
     RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayMessagePosition,
-    RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute, Transport,
-    WasmStateResetTarget,
+    RelayMessageSpan, RelayPayload, RelayPayloadBranch, RelayPayloadKind, RelayPayloadRoute,
+    RelayRowsOrigin, Transport, WasmStateResetTarget,
 };
 use nervix_models::{
     AckMode, BranchKeyFingerprint, CheckpointLineage, ClientConfigEntry, ClientName,
@@ -228,6 +228,7 @@ mod branch_runtime;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod branch_table_benchmark;
+pub(crate) mod branch_work;
 mod capacity_attempt;
 mod claimed_key_forgets;
 mod claimed_lifecycle;
@@ -425,6 +426,7 @@ mod resources;
 pub mod revision_index_inspection;
 pub(crate) use resources::RuntimeResourceError;
 mod connector_host_settings;
+mod row_acks;
 mod runtime_lifecycle;
 mod runtime_settings;
 pub use connector_host_settings::{
@@ -504,6 +506,7 @@ use branch_runtime::{
     PendingMaterializedBatch, RouteStop, branch_lru_placement, flush_branch_junction,
     persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
+use branch_work::{BranchHold, BranchWork, WorkOrigin};
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]
 pub(crate) use client_emitter::ClientAttemptFailure;
@@ -650,9 +653,8 @@ use ingestor_quiesce::{
 use ingestor_start::IngestorRuntime;
 use internal_batch_payloads::{PreparedPayload, PreparedWrite};
 use kafka_offset_state::{
-    CommittedUnitOffset, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
-    KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,
-    UnitOffsetOriginator,
+    KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment, KafkaOffsetStateOriginator,
+    KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState, UnitOffsetOriginator,
 };
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
@@ -732,7 +734,7 @@ use processors::{
     BranchTemplate, CompiledCorrelatorKeyProgram, CompiledCorrelatorKeyPrograms,
     CompiledCorrelatorOutputProgram, CompiledInferencerInputProgram, CompiledReordererProgram,
     CompiledWindowAggregateProgram, FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext,
-    NewRowRoots, PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult,
+    NewRowRoots, OwnOutput, PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult,
     PlannedMessageError, PlannedSidecar, ProcessorCompileError, ProcessorLiveStateError,
     ProcessorMaterializedError, ProcessorPlanRevision, ProcessorUnitRevision, ProgramName,
     PublishedProcessorPlan, RelayProcessorNode, RelayProcessorOperationNode,
@@ -740,7 +742,7 @@ use processors::{
     RelayProcessorOutputsNode, RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate,
     RelayProcessorTemplate, ReorderKeyPart, ReordererOrdering, ReordererOutputBuffer,
     ReordererRowOrder, WasmAckContext, WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext,
-    WasmHeldInputs, WindowBounds, WindowFlushContext,
+    WasmHeldInputs, WindowBounds, WindowClosing, WindowFlushContext,
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
@@ -776,6 +778,7 @@ use reorderer::{
     HeldRowsCopy, ReordererFlushContext, ResumedRowTarget, RowKey, flush_branch_reorderer_output,
 };
 use reorderer_state::{HeldRowSchemas, ReplicatedReordererState};
+use row_acks::RowAcks;
 pub(crate) use schedule_apply::CommittedRuntimeFacts;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,

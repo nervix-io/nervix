@@ -1185,7 +1185,7 @@ fn carried_route_items_keep_fifo_order_and_drop_abandoned_broker_acks() {
     // 1. Live MODE ACK batch (AtResolution completion still alive).
     let (live_ack, _live_completion) = AckSet::root();
     let mut batch_live = crate::runtime::test_fixtures::input_batch();
-    batch_live.acks = vec![live_ack];
+    batch_live.acks = vec![live_ack].into();
 
     // 2. Abandoned confirmed broker batch (AfterConfirmation completion dropped on connector stop).
     let tracker = Arc::new(crate::runtime_ack::AckRootTracker::default());
@@ -1193,13 +1193,13 @@ fn carried_route_items_keep_fifo_order_and_drop_abandoned_broker_acks() {
         AckSet::confirmed_roots(crate::runtime_ack::RootCounts::Domain(tracker));
     drop(broker_completion);
     let mut batch_abandoned = crate::runtime::test_fixtures::input_batch();
-    batch_abandoned.acks = vec![broker_ack];
+    batch_abandoned.acks = vec![broker_ack].into();
 
     // 3. Unobserved MODE NO ACK batch (AtResolution completion dropped by ingest_group).
     let (no_ack_root, unobserved_completion) = AckSet::root();
     drop(unobserved_completion);
     let mut batch_no_ack = crate::runtime::test_fixtures::input_batch();
-    batch_no_ack.acks = vec![no_ack_root];
+    batch_no_ack.acks = vec![no_ack_root].into();
 
     let mut queued = std::collections::VecDeque::new();
     queued.push_back(CarriedRouteItem::Prepared(batch_live));

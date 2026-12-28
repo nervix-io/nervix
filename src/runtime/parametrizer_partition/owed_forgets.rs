@@ -76,7 +76,7 @@ impl ParametrizerPartition {
         if !self.registry.contains_key(key) {
             return CatalogedStep::TakeOver;
         }
-        if self.table.is_draining(key) {
+        if self.table.is_released(key) {
             return CatalogedStep::AwaitForget;
         }
         let known = self.table.owed_forget(key).cloned();

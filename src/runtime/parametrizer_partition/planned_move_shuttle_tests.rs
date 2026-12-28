@@ -27,7 +27,7 @@ use nervix_models::{EntityGateTargets, GateOperation, MoveId, MoveStep, NodeUnit
 use nervix_primitives::task::JoinHandle;
 
 use super::super::{
-    tests::{at, ordered, subject, tenant},
+    tests::{at, clock_at, ordered, subject, tenant},
     *,
 };
 use crate::runtime::decode_branch_lru_snapshot;
@@ -121,18 +121,14 @@ impl MovingPartition {
 
     /// Installs on `runtime` the service of a schedule that gives the partition to `scheduled`.
     fn install(runtime: &Runtime, scheduled: &str, owner: Option<ParametrizerPartition>) {
-        let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject()));
-        let subject = subject();
-        let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
         runtime.install_partition_service(&ParametrizerPartitionService::new(
-            subject,
+            subject(),
             owner,
             node(scheduled),
-            RelayPartitioning::Whole,
             tenant_order(),
             runtime.next_branch_place_request(),
-            freeze,
-            changes,
+            clock_at(at(0)),
+            ServiceOrigin::on(runtime, &subject()),
         ));
     }
 
@@ -393,17 +389,17 @@ impl SwitchingPartition {
         subject: &BranchPartitionSubject,
         owner: Option<ParametrizerPartition>,
     ) {
-        let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(subject));
-        let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
+        let clock = runtime
+            .domain_clock_lifecycle(&subject.domain)
+            .unwrap_or_else(|_| DomainClockLifecycle::new(subject.domain.clone()));
         runtime.install_partition_service(&ParametrizerPartitionService::new(
             subject.clone(),
             owner,
             node("node-1"),
-            RelayPartitioning::Whole,
             tenant_order(),
             runtime.next_branch_place_request(),
-            freeze,
-            changes,
+            clock,
+            ServiceOrigin::on(runtime, subject),
         ));
     }
 
@@ -419,9 +415,7 @@ impl SwitchingPartition {
             .inner
             .parametrizer_partitions
             .get(&service_key)
-            .expect("epoch 1 is installed on owner_node")
-            .value()
-            .clone();
+            .expect("epoch 1 is installed on owner_node");
         let (entries, version) = {
             let mut guard = existing.owner.lock().await;
             let current = guard.as_mut().expect("owner_node owns epoch 1");
@@ -467,9 +461,7 @@ impl SwitchingPartition {
             .inner
             .parametrizer_partitions
             .get(&service_key)
-            .expect("late_node has a partition service")
-            .value()
-            .clone();
+            .expect("late_node has a partition service");
         let owner_service = self
             .owner_node
             .branch_partition_service(&late_service.subject)?;
@@ -595,6 +587,10 @@ fn a_place_racing_a_rolled_back_partition_count_switch() {
                  {known:?}"
             );
         }
+        nodes
+            .owner_node
+            .retire_parametrizer_partition_service(&partition_key(&subject()), false)
+            .await;
     });
 }
 

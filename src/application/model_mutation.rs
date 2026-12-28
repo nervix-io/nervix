@@ -2485,6 +2485,10 @@ impl SessionServiceImpl {
                 self.show_entity_labels(domain.as_ref(), show, session)
                     .await
             }
+            Statement::ShowUsers(show) => self.show_users(show).await,
+            Statement::ShowCurrentUser(show) => self.show_current_user(show, session).await,
+            Statement::DescribeUser(describe) => self.describe_user(describe).await,
+            Statement::ShowCreateUser(show) => self.show_create_user(show).await,
             Statement::ShowCreate(show) => {
                 let domain = domain
                     .as_ref()

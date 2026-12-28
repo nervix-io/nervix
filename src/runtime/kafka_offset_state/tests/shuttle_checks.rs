@@ -1,8 +1,8 @@
 //! Interleavings of the production Kafka domain-offset coordinator.
 //!
 //! Layer: test harness.
-//! - **Owns.** Start-seed preservation, barrier independence, replica acknowledgement and
-//!   replica-removal wake invariants for `ReplicatedKafkaOffsetState`.
+//! - **Owns.** Start-seed preservation, barrier independence, and the wake invariants of a replica's
+//!   acknowledgement, removal and replacement for `ReplicatedKafkaOffsetState`.
 //! - **Depends on.** The production Kafka offset state and Shuttle runner.
 //! - **Must not know.** Kafka brokers, storage engines or cluster scheduling policy.
 
@@ -337,16 +337,21 @@ fn shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed() {
     check_interleavings(quorum_wait_racing_its_replica_acknowledgement);
 }
 
-/// The owner waits for its one replica to confirm a committed revision while a new
-/// schedule drops that replica and leaves the owner with none. Whether the rebind lands
-/// before the wait reads its roles, between its registration and read, or after it parks,
-/// the wait wakes and completes.
-fn quorum_wait_racing_rebind_without_replicas() {
+/// The owner waits for its one replica to confirm a committed revision while a new schedule takes
+/// that replica away. The schedule leaves the owner with no replica, or names `successor` in its
+/// place. The successor holds the revision and reports it before the rebind names it or after.
+/// Whether the rebind lands before the wait reads its roles, between its registration and read, or
+/// after it parks, the wait wakes and completes.
+fn quorum_wait_racing_a_rebind(successor: Option<&'static str>) {
     shuttle::future::block_on(async {
         let node_1 = ClusterNodeName::parse("node-1")
             .assured("the test node name satisfies the cluster-node grammar");
         let node_2 = ClusterNodeName::parse("node-2")
             .assured("the test node name satisfies the cluster-node grammar");
+        let successor = successor.map(|successor| {
+            ClusterNodeName::parse(successor)
+                .assured("the test node name satisfies the cluster-node grammar")
+        });
         let state = Arc::new(
             ReplicatedKafkaOffsetState::new(offset_placement(), None)
                 .assured("the empty Kafka offset state is valid"),
@@ -373,15 +378,27 @@ fn quorum_wait_racing_rebind_without_replicas() {
         let waiting = nervix_primitives::task::spawn(async move {
             read.wait_for_replica_quorum(lsm).await;
         });
-        let rebinding = nervix_primitives::task::spawn(async move {
-            let _rebound = ReplicatedKafkaOffsetState::bind_running(
-                &state,
-                StateReplicationRoles::owned_by(Some(node_1.clone())),
-                Some(&node_1),
-                2,
-                &unit,
-            );
+        let roles = match &successor {
+            Some(successor) => {
+                StateReplicationRoles::new(Some(node_1.clone()), vec![successor.clone()], 1)
+            }
+            None => StateReplicationRoles::owned_by(Some(node_1.clone())),
+        };
+        let rebinding = nervix_primitives::task::spawn({
+            let state = state.clone();
+            async move {
+                let _rebound = ReplicatedKafkaOffsetState::bind_running(
+                    &state,
+                    roles,
+                    Some(&node_1),
+                    2,
+                    &unit,
+                );
+            }
         });
+        if let Some(successor) = successor {
+            state.replication().record(&successor, lsm);
+        }
         rebinding.await.assured(MODEL_TASK_JOINS);
         waiting.await.assured(MODEL_TASK_JOINS);
     });
@@ -391,5 +408,12 @@ fn quorum_wait_racing_rebind_without_replicas() {
 /// however the rebind interleaves with the wait's read and registration.
 #[test]
 fn shuttle_a_quorum_wait_wakes_when_rebind_removes_its_only_replica() {
-    check_interleavings(quorum_wait_racing_rebind_without_replicas);
+    check_interleavings(|| quorum_wait_racing_a_rebind(None));
+}
+
+/// A replica that already holds the revision reports it only once, which can be before the schedule
+/// names it here. The rebind that names it then has to wake the wait, because no report follows.
+#[test]
+fn shuttle_a_quorum_wait_wakes_when_a_rebind_names_a_replica_that_holds_its_position() {
+    check_interleavings(|| quorum_wait_racing_a_rebind(Some("node-3")));
 }
