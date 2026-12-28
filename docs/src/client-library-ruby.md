@@ -136,7 +136,9 @@ describe the acceptance policy used by the read. `domain` is `nil` for a cluster
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `nil` when the outcome has no node inspection. The report outlives the outcome
 and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
-each live node's held memory and committed records.
+committed records with the memories of each server, and how much memory each live node's graphs hold
+and how much room is left, as the node read it when it was asked. [Node
+Inspection](client-session-protocol.md#node-inspection) describes the projection.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}

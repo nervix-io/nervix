@@ -15,7 +15,7 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
     # A slow restart of one server must not count as its loss, which would move its partitions.
     And the server process cluster is configured with these Plexus commands
       """
-      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 5m;
+      ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0, NODE_UNAVAILABILITY_TIMEOUT = 5m;
       CREATE UNPACED DOMAIN {{domain}};
       CREATE RESOURCE inference;
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
@@ -211,7 +211,7 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
     And a <cluster_size> node nervix-server process cluster is started with state snapshot interval "10h"
     And the server process cluster is configured with these Plexus commands
       """
-      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 5m;
+      ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0, NODE_UNAVAILABILITY_TIMEOUT = 5m;
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA tenant_order (tenant STRING, order_id STRING);
       CREATE SCHEMA tenant_key (tenant STRING);

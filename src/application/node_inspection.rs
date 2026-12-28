@@ -1,8 +1,8 @@
 //! Cluster node inspection from the answering node's local observations.
 //!
 //! Layer: control plane.
-//! - **Owns.** Capturing observed membership, committed facts and the held memory each live node
-//!   reports, applying a node selector and reporting the answer in its requested presentation.
+//! - **Owns.** Capturing observed membership, committed facts and the memory reading each live node
+//!   gives, applying a node selector and reporting the answer in its requested presentation.
 //! - **Depends on.** The consensus observer, cluster availability and the pure selector decision.
 //! - **Must not know.** Transport framing, the membership planner or placement decisions.
 
@@ -17,7 +17,7 @@ use error_stack::{Report, ResultExt as _};
 use nervix_consensus::{CommittedNodeObservations, GossipState};
 use nervix_execution::{CpuForm, MemoryClass};
 use nervix_models::{
-    ClusterNodeName, CommittedNodeRecord, InspectionFormat, NodeHeldMemory, NodeInspection,
+    ClusterNodeName, CommittedNodeRecord, InspectedNodeMemory, InspectionFormat, NodeInspection,
     NodeInspectionRow, NodeLoss, ShowNodes,
 };
 use thiserror::Error;
@@ -26,8 +26,8 @@ use super::{
     SessionServiceImpl,
     cluster_description::{loss_line, property_lines, tag_lines},
     command_result::{CommandDiagnostic, CommandResult},
-    held_memory::{held_memory_line, held_memory_of},
     model_mutation::{command_error, command_ok},
+    node_memory::{NodeMemoryDescription, PhysicalMemoryDescription},
 };
 use crate::registry::node_selector::NodeSelector;
 
@@ -40,8 +40,8 @@ struct NodeObservations {
     terminating: BTreeSet<ClusterNodeName>,
     losses: BTreeMap<ClusterNodeName, NodeLoss>,
     records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
-    /// What each live node's graphs held when the answering node asked it.
-    held: BTreeMap<ClusterNodeName, NodeHeldMemory>,
+    /// The memory of each run in `live`, as it answered the answering node.
+    memory: BTreeMap<ClusterNodeName, InspectedNodeMemory>,
 }
 
 #[derive(Debug, Error)]
@@ -78,15 +78,16 @@ impl NodeObservations {
         show: ShowNodes,
     ) -> Result<CommandResult, Report<NodeInspectionError>> {
         // Every live node is asked for its figures before the inspection takes its charge, so the
-        // charge is never held while a node's answer is awaited.
+        // charge is never held while a node's answer is awaited. A node can restart meanwhile, so
+        // the live runs are read after the last answer, and the answers are shown for those.
+        let asked = service.inner.cluster.availability_state().await;
+        let answers = service
+            .inner
+            .node_memory
+            .ask(asked.live_node_ids(), &service.inner.interconnect)
+            .await;
         let availability = service.inner.cluster.availability_state().await;
-        let held = held_memory_of(
-            availability.live_node_ids(),
-            service.inner.consensus.local_node_id(),
-            &service.inner.interconnect,
-            &service.inner.runtime,
-        )
-        .await;
+        let memory = answers.of_live_runs(availability.live_identities());
         let executor = service.inner.runtime.executor();
         let reservation = executor
             .reserve(
@@ -107,8 +108,11 @@ impl NodeObservations {
                 if cancellation.is_cancelled() {
                     return Err(Report::new(NodeInspectionError::Cancelled));
                 }
-                let observations =
-                    Self::capture(availability, consensus.committed_node_observations(), held);
+                let observations = Self::capture(
+                    availability,
+                    consensus.committed_node_observations(),
+                    memory,
+                );
                 observations.render(selector.as_ref(), show.format)
             })
             .await
@@ -118,7 +122,7 @@ impl NodeObservations {
     fn capture(
         availability: GossipState,
         committed: CommittedNodeObservations,
-        held: BTreeMap<ClusterNodeName, NodeHeldMemory>,
+        memory: BTreeMap<ClusterNodeName, InspectedNodeMemory>,
     ) -> Self {
         let CommittedNodeObservations {
             members: mut names,
@@ -144,7 +148,7 @@ impl NodeObservations {
             terminating,
             losses,
             records,
-            held,
+            memory,
         }
     }
 
@@ -179,7 +183,7 @@ impl NodeObservations {
                 cordoned: self.cordoned.contains(&name),
                 terminating: self.terminating.contains(&name),
                 lost: self.losses.get(&name).copied(),
-                held_memory: self.held.remove(&name),
+                memory: self.memory.remove(&name),
                 name,
                 record,
             });
@@ -213,20 +217,28 @@ impl NodeObservations {
             if let Some(loss) = &node.lost {
                 lines.push(loss_line(loss));
             }
-            if let Some(held) = &node.held_memory {
-                lines.push(held_memory_line(held));
+            if let Some(memory) = &node.memory {
+                lines.extend(NodeMemoryDescription { memory }.lines());
             }
             let Some(record) = &node.record else {
                 lines.push("  record: not announced".to_string());
                 continue;
             };
-            lines.push(format!("  record: revision {}", record.revision));
+            lines.push(format!(
+                "  record: revision {} (incarnation {})",
+                record.revision, record.incarnation
+            ));
             if let Some(count) = record.cpu_count {
                 lines.push(format!("  cpu.count: {count}"));
             }
             if let Some(limit) = record.memory_limit {
                 lines.push(format!("  memory.limit: {limit}"));
             }
+            let physical = PhysicalMemoryDescription {
+                host_memory: record.host_memory,
+                gpus: &record.properties.gpus,
+            };
+            lines.extend(physical.lines());
             lines.push("  properties:".to_string());
             lines.extend(property_lines(&record.properties));
             lines.extend(tag_lines(&record.tags));

@@ -728,9 +728,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_2e51946710f4043f_logs`,
-`raft_2e51946710f4043f_meta`, `raft_2e51946710f4043f_state` and
-`raft_2e51946710f4043f_snapshots`, named by the stored-shape marker `2e51946710f4043f` ([Keyspace
+owns exactly four current keyspaces: `raft_460bbe71a14d8145_logs`,
+`raft_460bbe71a14d8145_meta`, `raft_460bbe71a14d8145_state` and
+`raft_460bbe71a14d8145_snapshots`, named by the stored-shape marker `460bbe71a14d8145` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -769,7 +769,7 @@ the transaction, as the step effect and commit plan step keep it too. That shape
 every statement, a `SYNC` included, although no transaction queues one. The database also stores
 committed node records under record-family tag `C`, each with the revision that committed it, its
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
-host, membership, CPU permit, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
+host, membership, CPU permit, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities and the RAM of its server, its detected properties, with the permanent identifier of each GPU and hardware partition and the memory each works in, and its tags. The boxed node record
 announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
 `g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
 and the leader term that recorded it. Record-family tags `s` and `U` hold [each domain's Models and
@@ -777,7 +777,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 118. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 120. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function

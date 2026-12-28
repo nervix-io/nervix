@@ -15,7 +15,7 @@ Feature: What an operator deleted or corrected before a SYNC stays so when its s
     # A slow restart of one server must not count as its loss, which would move its partitions.
     And the server process cluster is configured with these Plexus commands
       """
-      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 5m;
+      ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0, NODE_UNAVAILABILITY_TIMEOUT = 5m;
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA payment (tenant STRING, payment_id STRING);
       CREATE SCHEMA spending_limit (tenant STRING, amount I64);

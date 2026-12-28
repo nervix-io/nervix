@@ -451,8 +451,11 @@ parameters, runtime, control plane and licensing) across the three levels, whose
 level and the kind beside the text. The two runtime frames also carry the error of a graph node, an
 ingestor's decode rejection and a record too large for an emitter's destination, and their reports
 print its class and the node's kind and name. The node inspection a `SHOW NODES` returns is covered
-by a node that reports its held memory, a node that gave no figures and a node that is lost; the
-report prints a line for every kind of holder, state included, by the holder's name.
+by nodes that gave a memory reading, a node without one and a node that is lost; the report prints a
+line for every kind of holder, state included, by the holder's name, and one for every control group,
+each figure as its bytes or the reason it is missing. The records there describe GPUs with memory of
+their own, a GPU divided into partitions and one that uses the server's RAM, each by its permanent
+identifier.
 The cluster status is covered by a node that runs the graphs of one revision and refused a newer
 one, and by a node that has loaded no graph; the report prints an absent revision as `none`, so a
 reader that takes it for zero fails.

@@ -61,12 +61,12 @@ mod connection;
 mod entropy;
 mod handoff_releases;
 mod health;
-mod held_memory;
 mod identity;
 mod inferencer_description;
 mod kafka_start;
 mod listener;
 mod node_drain;
+mod node_memory;
 mod observation;
 mod operation;
 mod partition_transition;
@@ -115,7 +115,6 @@ pub use health::{
     HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
     RunProbes, RunStanding,
 };
-pub use held_memory::{DescribeHeldMemoryRequest, DescribeHeldMemoryResponse};
 pub use identity::{
     ClusterIdError, JoinTerms, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, TransportIdentity,
     validate_cluster_id,
@@ -127,6 +126,7 @@ pub use node_drain::{
     StoppingNodeDrainAction, StoppingNodeDrainRequest, StoppingNodeDrainResponse,
     StoppingNodeUnmoved,
 };
+pub use node_memory::{DescribeNodeMemoryRequest, DescribeNodeMemoryResponse};
 pub use observation::{
     ConnectionDirection, ConnectionFailureReason, RelayAdmissionOutcome, RequestAnswer,
     RequestOutcome, StreamResetReason, TransferDirection, TransportCounters, TransportSnapshot,

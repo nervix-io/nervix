@@ -2621,6 +2621,7 @@ impl SessionServiceImpl {
                     &self.inner.consensus,
                     &self.inner.interconnect,
                     &self.inner.runtime,
+                    &self.inner.node_memory,
                 )
                 .await,
             ),

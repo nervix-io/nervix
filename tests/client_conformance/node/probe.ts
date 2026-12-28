@@ -2373,6 +2373,169 @@ function entityLabelLines(value: wire.EntityLabelsInspection): string[] {
   return lines;
 }
 
+/** The reason a memory reading has no value for one figure. */
+function nodeUnmeasured(value: wire.NodeUnmeasured | null): string {
+  return wire.NodeUnmeasuredReason[member(member(value).reason())];
+}
+
+/** One figure of a memory reading, or the reason it has none. */
+function nodeBytesMeasurement(
+  kind: wire.NodeBytesMeasurement,
+  read: (table: wire.NodeMeasuredBytes | wire.NodeUnmeasured) => unknown,
+): string {
+  switch (kind) {
+    case wire.NodeBytesMeasurement.NodeMeasuredBytes: {
+      const measured = member(read(new wire.NodeMeasuredBytes()) as wire.NodeMeasuredBytes | null);
+      return `${member(measured.bytes())}`;
+    }
+    case wire.NodeBytesMeasurement.NodeUnmeasured:
+      return nodeUnmeasured(read(new wire.NodeUnmeasured()) as wire.NodeUnmeasured | null);
+    default: throw new Error(`undeclared memory figure ${kind}`);
+  }
+}
+
+function nodeControlGroupLines(reading: wire.NodeMemoryReading): string[] {
+  if (reading.controlGroupsType() === wire.NodeControlGroupsMeasurement.NodeUnmeasured) {
+    const unmeasured = reading.controlGroups(new wire.NodeUnmeasured()) as wire.NodeUnmeasured | null;
+    return [`NODE_CONTROL_GROUPS ${nodeUnmeasured(unmeasured)}`];
+  }
+  if (reading.controlGroupsType() !== wire.NodeControlGroupsMeasurement.NodeControlGroups) {
+    throw new Error(`undeclared control groups ${reading.controlGroupsType()}`);
+  }
+  const groups = member(reading.controlGroups(new wire.NodeControlGroups()) as wire.NodeControlGroups | null);
+  const lines = [`NODE_CONTROL_GROUPS ${groups.groupsLength()}`];
+  for (let index = 0; index < groups.groupsLength(); index += 1) {
+    const memory = member(groups.groups(index));
+    const limit = nodeBytesMeasurement(memory.limitType(), (table) => memory.limit(table));
+    const used = nodeBytesMeasurement(memory.usedType(), (table) => memory.used(table));
+    const cache = nodeBytesMeasurement(memory.fileCacheType(), (table) => memory.fileCache(table));
+    lines.push(`NODE_CONTROL_GROUP hierarchy=${wire.NodeControlGroupHierarchy[member(memory.hierarchy())]} path=${text(bytesOf((encoding) => memory.path(encoding)))} limit=${limit} used=${used} file_cache=${cache}`);
+  }
+  return lines;
+}
+
+function nodeMemoryLines(row: wire.NodeInspectionRow): string[] {
+  switch (row.memoryType()) {
+    case wire.NodeMemory.NONE: return [];
+    case wire.NodeMemory.NodeMemoryUnavailable: {
+      const unavailable = member(row.memory(new wire.NodeMemoryUnavailable()) as wire.NodeMemoryUnavailable | null);
+      return [`NODE_MEMORY unavailable=${text(bytesOf((encoding) => unavailable.reason(encoding)))}`];
+    }
+    case wire.NodeMemory.NodeMemoryReading: {
+      const reading = member(row.memory(new wire.NodeMemoryReading()) as wire.NodeMemoryReading | null);
+      const available = nodeBytesMeasurement(reading.availableRamType(), (table) => reading.availableRam(table));
+      const held = member(reading.held());
+      const lines = [
+        `NODE_MEMORY incarnation=${member(reading.incarnation())} observed_at=${member(reading.observedAt())} data_limit=${member(reading.dataLimit())} available_ram=${available}`,
+        `NODE_HELD_MEMORY total=${member(held.total())}`,
+      ];
+      for (let position = 0; position < held.linesLength(); position += 1) {
+        const line = member(held.lines(position));
+        lines.push(`NODE_HELD_LINE holder=${wire.NodeHeldMemoryHolder[member(line.holder())]} bytes=${member(line.bytes())}`);
+      }
+      return [...lines, ...nodeControlGroupLines(reading)];
+    }
+    default: throw new Error(`undeclared node memory ${row.memoryType()}`);
+  }
+}
+
+/** The reason a detected property holds no value. */
+function nodeUndetected(value: wire.NodeUndetected | null): string {
+  return wire.NodeUndetectedReason[member(member(value).reason())];
+}
+
+function nodeTextDetection(
+  kind: wire.NodeTextDetection,
+  read: (table: wire.NodeDetectedText | wire.NodeUndetected) => unknown,
+): string {
+  switch (kind) {
+    case wire.NodeTextDetection.NodeDetectedText: {
+      const detected = member(read(new wire.NodeDetectedText()) as wire.NodeDetectedText | null);
+      return text(bytesOf((encoding) => detected.value(encoding)));
+    }
+    case wire.NodeTextDetection.NodeUndetected:
+      return nodeUndetected(read(new wire.NodeUndetected()) as wire.NodeUndetected | null);
+    default: throw new Error(`undeclared text detection ${kind}`);
+  }
+}
+
+function nodeBytesDetection(
+  kind: wire.NodeBytesDetection,
+  read: (table: wire.NodeDetectedBytes | wire.NodeUndetected) => unknown,
+): string {
+  switch (kind) {
+    case wire.NodeBytesDetection.NodeDetectedBytes: {
+      const detected = member(read(new wire.NodeDetectedBytes()) as wire.NodeDetectedBytes | null);
+      return `${member(detected.bytes())}`;
+    }
+    case wire.NodeBytesDetection.NodeUndetected:
+      return nodeUndetected(read(new wire.NodeUndetected()) as wire.NodeUndetected | null);
+    default: throw new Error(`undeclared bytes detection ${kind}`);
+  }
+}
+
+function nodeGpuPartitionLine(partition: wire.NodeGpuPartition): string {
+  const uuid = nodeTextDetection(partition.uuidType(), (table) => partition.uuid(table));
+  const memory = nodeBytesDetection(partition.memoryType(), (table) => partition.memory(table));
+  let instance: string;
+  switch (partition.instanceType()) {
+    case wire.NodeGpuInstanceDetection.NodeDetectedGpuInstance: {
+      const detected = member(partition.instance(new wire.NodeDetectedGpuInstance()) as wire.NodeDetectedGpuInstance | null);
+      instance = `${member(detected.number())}`;
+      break;
+    }
+    case wire.NodeGpuInstanceDetection.NodeUndetected:
+      instance = nodeUndetected(partition.instance(new wire.NodeUndetected()) as wire.NodeUndetected | null);
+      break;
+    default: throw new Error(`undeclared GPU instance ${partition.instanceType()}`);
+  }
+  return `NODE_GPU_PARTITION uuid=${uuid} instance=${instance} memory=${memory}`;
+}
+
+function nodeGpuDeviceLines(device: wire.NodeGpuDevice): string[] {
+  const uuid = nodeTextDetection(device.uuidType(), (table) => device.uuid(table));
+  switch (device.memoryType()) {
+    case wire.NodeGpuMemory.NodeDedicatedGpuMemory: {
+      const memory = member(device.memory(new wire.NodeDedicatedGpuMemory()) as wire.NodeDedicatedGpuMemory | null);
+      return [`NODE_GPU uuid=${uuid} dedicated=${nodeBytesDetection(memory.bytesType(), (table) => memory.bytes(table))}`];
+    }
+    case wire.NodeGpuMemory.NodePartitionedGpuMemory: {
+      const memory = member(device.memory(new wire.NodePartitionedGpuMemory()) as wire.NodePartitionedGpuMemory | null);
+      const bytes = nodeBytesDetection(memory.bytesType(), (table) => memory.bytes(table));
+      if (memory.partitionsType() === wire.NodeGpuPartitionsDetection.NodeUndetected) {
+        const undetected = memory.partitions(new wire.NodeUndetected()) as wire.NodeUndetected | null;
+        return [`NODE_GPU uuid=${uuid} partitioned=${bytes} partitions=${nodeUndetected(undetected)}`];
+      }
+      if (memory.partitionsType() !== wire.NodeGpuPartitionsDetection.NodeGpuPartitions) {
+        throw new Error(`undeclared GPU partitions ${memory.partitionsType()}`);
+      }
+      const partitions = member(memory.partitions(new wire.NodeGpuPartitions()) as wire.NodeGpuPartitions | null);
+      const lines = [`NODE_GPU uuid=${uuid} partitioned=${bytes} partitions=${partitions.partitionsLength()}`];
+      for (let index = 0; index < partitions.partitionsLength(); index += 1) {
+        lines.push(nodeGpuPartitionLine(member(partitions.partitions(index))));
+      }
+      return lines;
+    }
+    case wire.NodeGpuMemory.NodeHostRamGpuMemory: return [`NODE_GPU uuid=${uuid} host_ram`];
+    default: throw new Error(`undeclared GPU memory ${device.memoryType()}`);
+  }
+}
+
+function nodeGpuLines(properties: wire.NodeDetectedProperties): string[] {
+  switch (properties.gpusType()) {
+    case wire.NodeGpuInventory.NodeNoGpuDevice:
+    case wire.NodeGpuInventory.NodeUndetected: return [];
+    case wire.NodeGpuInventory.NodeGpuDevices: break;
+    default: throw new Error(`undeclared GPU inventory ${properties.gpusType()}`);
+  }
+  const inventory = member(properties.gpus(new wire.NodeGpuDevices()) as wire.NodeGpuDevices | null);
+  const lines: string[] = [];
+  for (let index = 0; index < inventory.devicesLength(); index += 1) {
+    lines.push(...nodeGpuDeviceLines(member(inventory.devices(index))));
+  }
+  return lines;
+}
+
 function nodeInspectionLines(value: wire.NodeInspection): string[] {
   const lines: string[] = [];
   for (let index = 0; index < value.nodesLength(); index += 1) {
@@ -2382,19 +2545,7 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
     if (lost !== null) {
       lines.push(`NODE_LOSS incarnation=${member(lost.incarnation())} since=${member(lost.since())} term=${member(lost.term())}`);
     }
-    if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryReport) {
-      const report = member(row.heldMemory(new wire.NodeHeldMemoryReport()) as wire.NodeHeldMemoryReport | null);
-      lines.push(`NODE_HELD_MEMORY total=${member(report.total())}`);
-      for (let position = 0; position < report.linesLength(); position += 1) {
-        const line = member(report.lines(position));
-        lines.push(`NODE_HELD_LINE holder=${wire.NodeHeldMemoryHolder[member(line.holder())]} bytes=${member(line.bytes())}`);
-      }
-    } else if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryUnavailable) {
-      const unavailable = member(row.heldMemory(new wire.NodeHeldMemoryUnavailable()) as wire.NodeHeldMemoryUnavailable | null);
-      lines.push(`NODE_HELD_MEMORY unavailable=${text(bytesOf((encoding) => unavailable.reason(encoding)))}`);
-    } else if (row.heldMemoryType() !== wire.NodeHeldMemory.NONE) {
-      throw new Error(`undeclared held memory ${row.heldMemoryType()}`);
-    }
+    lines.push(...nodeMemoryLines(row));
     const record = row.record();
     if (record === null) {
       lines.push('NODE_RECORD none');
@@ -2402,7 +2553,8 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
     }
     const properties = member(record.properties());
     const architecture = text(bytesOf((encoding) => properties.architecture(encoding)));
-    lines.push(`NODE_RECORD revision=${member(record.revision())} cpu_count=${record.cpuCount() ?? 'none'} memory_limit=${record.memoryLimit() ?? 'none'} architecture=${architecture}`);
+    lines.push(`NODE_RECORD revision=${member(record.revision())} incarnation=${member(record.incarnation())} cpu_count=${record.cpuCount() ?? 'none'} memory_limit=${record.memoryLimit() ?? 'none'} host_memory=${record.hostMemory() ?? 'none'} architecture=${architecture}`);
+    lines.push(...nodeGpuLines(properties));
     for (let index = 0; index < record.tagsLength(); index += 1) {
       const entry = member(record.tags(index));
       lines.push(`NODE_TAG key=${text(bytesOf((encoding) => entry.key(encoding)))} value=${text(bytesOf((encoding) => entry.value(encoding)))}`);
