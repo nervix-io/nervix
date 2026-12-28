@@ -139,6 +139,7 @@ impl ClaimProgress {
             Self::CatalogRead(_)
             | Self::Recorded { .. }
             | Self::Forgotten { .. }
+            | Self::CheckedTakeover { .. }
             | Self::HandedOver(_) => None,
         }
     }
@@ -383,6 +384,7 @@ impl ProcessorPartitionMoves {
             ClaimProgress::CatalogRead(_)
             | ClaimProgress::Recorded { .. }
             | ClaimProgress::Forgotten { .. }
+            | ClaimProgress::CheckedTakeover { .. }
             | ClaimProgress::HandedOver(_) => return Some(claim),
         };
         if !self.claimant.is_parked(&key) {

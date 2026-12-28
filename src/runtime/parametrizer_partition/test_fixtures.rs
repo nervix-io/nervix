@@ -210,7 +210,7 @@ impl BranchTableView {
 impl Runtime {
     /// The clock of `domain`, or one that nobody installs when the test's runtime does not run the
     /// domain.
-    fn test_partition_clock(&self, domain: &DomainName) -> DomainClockLifecycle {
+    pub(super) fn test_partition_clock(&self, domain: &DomainName) -> DomainClockLifecycle {
         self.domain_clock_lifecycle(domain)
             .unwrap_or_else(|_| DomainClockLifecycle::new(domain.clone()))
     }
