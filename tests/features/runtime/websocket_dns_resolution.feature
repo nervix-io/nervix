@@ -23,7 +23,7 @@ Feature: WebSocket client name resolution
         WAIT JAQ '.user_id == 42' ACCEPT DATA
         TIMEOUT 5s;
       CREATE WEBSOCKETS CLIENT ws_main WITH SIGNALING PROTOCOL initial_frame CONFIG {
-        'endpoint' = '{{websocket_forwarded_addr}}/ws/{{test_id}}'
+        endpoint = '{{websocket_forwarded_addr}}/ws/{{test_id}}'
       };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK

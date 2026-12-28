@@ -13,10 +13,10 @@ Feature: Redis Pub/Sub declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1/2?protocol=resp3',
-        'connect_timeout_ms' = '1000',
-        'idle_timeout_ms' = '30000',
-        'max_message_size' = '1048576'
+        addr = 'redis://127.0.0.1:1/2?protocol=resp3',
+        connect_timeout_ms = '1000',
+        idle_timeout_ms = '30000',
+        max_message_size = '1048576'
       };
       """
     When these Plexus commands are executed on the leader node
@@ -68,9 +68,9 @@ Feature: Redis Pub/Sub declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1',
-        'idle_timeout_ms' = '30000',
-        'max_message_size' = '1048576'
+        addr = 'redis://127.0.0.1:1',
+        idle_timeout_ms = '30000',
+        max_message_size = '1048576'
       };
       """
     When these Plexus commands are executed on the leader node
@@ -128,9 +128,9 @@ Feature: Redis Pub/Sub declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1',
-        'idle_timeout_ms' = '30000',
-        'max_message_size' = '1048576'
+        addr = 'redis://127.0.0.1:1',
+        idle_timeout_ms = '30000',
+        max_message_size = '1048576'
       };
       """
     When these Plexus commands fail
@@ -160,9 +160,9 @@ Feature: Redis Pub/Sub declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1',
-        'idle_timeout_ms' = '30000',
-        'max_message_size' = '1048576'
+        addr = 'redis://127.0.0.1:1',
+        idle_timeout_ms = '30000',
+        max_message_size = '1048576'
       };
       """
     When these Plexus commands fail
@@ -196,9 +196,9 @@ Feature: Redis Pub/Sub declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1',
-        'idle_timeout_ms' = '30000',
-        'max_message_size' = '1048576'
+        addr = 'redis://127.0.0.1:1',
+        idle_timeout_ms = '30000',
+        max_message_size = '1048576'
       };
       """
     When these Plexus commands fail
@@ -242,9 +242,9 @@ Feature: Redis Pub/Sub declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1',
-        'idle_timeout_ms' = '30000',
-        'max_message_size' = '1048576'
+        addr = 'redis://127.0.0.1:1',
+        idle_timeout_ms = '30000',
+        max_message_size = '1048576'
       };
       """
     When these Plexus commands fail

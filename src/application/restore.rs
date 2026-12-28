@@ -46,7 +46,7 @@ use error_stack::Report;
 use futures_util::Stream;
 use meticulous::OptionExt as _;
 use nervix_backup::DescribedRuntimeState;
-use nervix_consensus::{CommandExecution, RestoreExecution};
+use nervix_consensus::{CommandExecution, RestoreExecution, UserAuthentication};
 use nervix_models::{
     ClusterNodeName, ClusterSchedule, CommandExecutionReference, DomainName, DomainStatus,
     DomainStopCause, LicensingStopReason, MemoryAssessment, ModelKind, NodeRef, PlacedNode,
@@ -122,9 +122,10 @@ impl SessionServiceImpl {
     /// the stream is read is returned as the transport's own error.
     pub(in crate::application) async fn serve_restore_stream<P, E>(
         &self,
-        user: UserName,
+        authentication: &UserAuthentication,
         request: RestoreRequest,
         parts: P,
+        revoked: fn() -> E,
     ) -> Result<RestoreAnswer, E>
     where
         P: Stream<Item = Result<RestoreStreamPart, E>> + Unpin + Send,
@@ -135,8 +136,14 @@ impl SessionServiceImpl {
             return Ok(RestoreAnswer::outcome(CommandResponse::executed(redirect)));
         }
         match request.restore.mode {
-            RestoreMode::DryRun => self.dry_run_restore(user, request, parts).await,
-            RestoreMode::Apply => self.apply_restore_stream(user, request, parts).await,
+            RestoreMode::DryRun => {
+                self.dry_run_restore(authentication.user().clone(), request, parts)
+                    .await
+            }
+            RestoreMode::Apply => {
+                self.apply_restore_stream(authentication, request, parts, revoked)
+                    .await
+            }
         }
     }
 
@@ -223,9 +230,10 @@ impl SessionServiceImpl {
     /// whether or not the caller waits.
     async fn apply_restore_stream<P, E>(
         &self,
-        user: UserName,
+        authentication: &UserAuthentication,
         request: RestoreRequest,
         parts: P,
+        revoked: fn() -> E,
     ) -> Result<RestoreAnswer, E>
     where
         P: Stream<Item = Result<RestoreStreamPart, E>> + Unpin + Send,
@@ -243,7 +251,8 @@ impl SessionServiceImpl {
             // waits for it or under reconciliation. The stream is answered at once rather than
             // held open while it applies; a later repetition returns its outcome.
             return Ok(RestoreAnswer::outcome(
-                self.restore_still_applying(&user, &request).await,
+                self.restore_still_applying(authentication.user(), &request)
+                    .await,
             ));
         }
         let needs_archive = match &existing {
@@ -263,11 +272,16 @@ impl SessionServiceImpl {
         // disconnects.
         let new_restore = existing.is_none();
         let service = self.clone();
-        let command = self.inner.service_tasks.spawn(async move {
-            service
-                .admit_and_run_restore(user, request, new_restore, staged)
-                .await
-        });
+        let user = authentication.user().clone();
+        let command = authentication
+            .while_current(|| {
+                self.inner.service_tasks.spawn(async move {
+                    service
+                        .admit_and_run_restore(user, request, new_restore, staged)
+                        .await
+                })
+            })
+            .ok_or_else(revoked)?;
         let response = match command.await {
             Ok(Some(response)) => response,
             Ok(None) => CommandResponse::executed(command_error(
@@ -331,7 +345,7 @@ impl SessionServiceImpl {
             Err(error) => return CommandResponse::executed(command_error(format!("{error:#}"))),
         };
         match self
-            .admit_persistent_command(request.reference.clone(), user.clone(), &persistent)
+            .admit_persistent_command(request.reference.clone(), user.clone(), &persistent, None)
             .await
         {
             Ok(CommandAdmission::Admitted(_) | CommandAdmission::Existing(_)) => {
@@ -405,7 +419,7 @@ impl SessionServiceImpl {
             .lock(request.reference.clone())
             .await;
         let admission = self
-            .admit_persistent_command(request.reference.clone(), user.clone(), &persistent)
+            .admit_persistent_command(request.reference.clone(), user.clone(), &persistent, None)
             .await;
         let (execution, origin) = match admission {
             Ok(CommandAdmission::Admitted(execution)) => (execution, CommandOrigin::Executed),

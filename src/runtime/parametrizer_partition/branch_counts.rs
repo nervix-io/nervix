@@ -32,17 +32,23 @@ impl Runtime {
         &self,
         domain: &DomainName,
     ) -> Vec<PartitionBranchCount> {
+        let installed = self.inner.parametrizer_partitions.all();
+        let set_aside = self.inner.previous_parametrizer_partitions.all();
         let mut owned = Vec::new();
-        for service in self.inner.parametrizer_partitions.all().values() {
+        for service in installed.values().chain(set_aside.values()) {
             if service.decides_here && service.subject.domain == *domain {
                 owned.push(service.clone());
             }
         }
-        for service in self.inner.previous_parametrizer_partitions.all().values() {
-            if service.decides_here && service.subject.domain == *domain {
-                owned.push(service.clone());
-            }
-        }
+        // The installed services have no order of their own, and every run waits for the owners in
+        // the same one.
+        owned.sort_unstable_by(|a, b| {
+            let (a, b) = (&a.subject, &b.subject);
+            a.parametrizer
+                .cmp(&b.parametrizer)
+                .then_with(|| a.unit.cmp(&b.unit))
+                .then_with(|| a.epoch.cmp(&b.epoch))
+        });
         let mut counts = Vec::with_capacity(owned.len());
         for service in owned {
             nervix_primitives::task::consume_budget().await;
@@ -65,12 +71,6 @@ impl Runtime {
                 branches: owner.table.held().arch_into(),
             });
         }
-        counts.sort_unstable_by(|a, b| {
-            a.parametrizer
-                .cmp(&b.parametrizer)
-                .then_with(|| a.unit.cmp(&b.unit))
-                .then_with(|| a.epoch.cmp(&b.epoch))
-        });
         counts
     }
 }

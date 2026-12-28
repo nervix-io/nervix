@@ -17,8 +17,8 @@ Feature: Cancelling a shared database pool open
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE POSTGRES CLIENT postgres_shared POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{postgres_pool}}&application_name=nervix_cancelled_{{test_id}}',
-        'pool_acquire_timeout_ms' = 120000
+        addr = '{{postgres_pool}}&application_name=nervix_cancelled_{{test_id}}',
+        pool_acquire_timeout_ms = 120000
       };
       CREATE POSTGRES TABLE EMITTER writer FROM notifications
         TO postgres_shared TABLE 'cancelled_pool_out_{{test_id}}'

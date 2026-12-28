@@ -672,6 +672,8 @@ impl<'a> PrintedOutcome<'a> {
                 vec![self.message.to_string()]
             }
             CommandDisposition::Failed
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
             | CommandDisposition::TransactionDetached { .. }
             | CommandDisposition::TransactionTakenOver { .. }
             | CommandDisposition::ExecutionReferenceConflict(_)
@@ -707,6 +709,8 @@ fn print_outcome(outcome: &PrintedOutcome<'_>, query_source: &str) {
             }
         }
         CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
         | CommandDisposition::NotLeader(_)
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }

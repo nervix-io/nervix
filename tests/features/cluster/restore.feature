@@ -325,6 +325,7 @@ Feature: Restore configuration, users and resources from a backup archive
     When these Plexus commands are executed through the client on the leader node
       """
       CREATE USER alice WITH PASSWORD 'current-password';
+      CREATE USER restore_operator WITH PASSWORD 'restore-operator-password';
       """
     And the CLI restores "cluster" from "users.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "already exists; restore with ON EXISTING USER SKIP or ON EXISTING USER REPLACE"
@@ -333,7 +334,7 @@ Feature: Restore configuration, users and resources from a backup archive
       """
       authentication failed
       """
-    When the CLI restores "cluster --on-existing-user <policy>" from "users.nvxb" on node "{{leader}}" reporting JSON
+    When the CLI restores "cluster --on-existing-user <policy>" from "users.nvxb" on node "{{leader}}" reporting JSON as user "restore_operator" with password "restore-operator-password"
     Then the CLI restore succeeded with users <created> created, <skipped> skipped and <replaced> replaced
     When the client connects to the leader node as user "alice" with password "<alice_password>"
     Then the last command output contains

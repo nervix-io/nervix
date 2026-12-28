@@ -60,7 +60,7 @@ def auditing(session: nx.Session, unique: str) -> Iterator[str]:
     completed(
         session,
         f"CREATE SYSLOG CLIENT {prefix}_collector "
-        "CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };",
+        "CONFIG { protocol = 'udp', addr = '127.0.0.1:1' };",
     )
     # A datagram carries at most 65,507 bytes, and the message alone is longer than that.
     completed(

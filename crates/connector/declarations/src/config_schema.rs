@@ -199,6 +199,57 @@ impl ClientConfigOwner {
     }
 }
 
+/// How a Plexus client configuration block writes a setting's key.
+///
+/// The grammar, canonical renderer, web console, and generated reference all read this one answer
+/// from each connector's [`ClientConfigSchema`] so no second list can drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClientConfigKeyWrittenForm {
+    /// Written without quotes in exact lower case (`endpoint = '…'`).
+    Keyword,
+    /// Written as a quoted string literal (`'s3.sse.type' = 'kms'`).
+    Quoted,
+}
+
+impl ClientConfigKeyWrittenForm {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Keyword => "without quotes",
+            Self::Quoted => "quoted",
+        }
+    }
+}
+
+/// Whether `name` is a Plexus word: nonempty, starting with an ASCII letter or `_`, followed by
+/// ASCII letters, digits, or `_`.
+///
+/// ```
+/// use nervix_connector_declarations::is_plexus_word;
+/// assert!(is_plexus_word("timeout_ms"));
+/// assert!(!is_plexus_word("oauth2-server-uri"));
+/// assert!(!is_plexus_word("bootstrap.servers"));
+/// assert!(!is_plexus_word(""));
+/// ```
+pub const fn is_plexus_word(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientConfigPresence {
     Required,
@@ -985,6 +1036,30 @@ impl ClientConfigKey {
         }
     }
 
+    /// How a Plexus client configuration block writes this declared key.
+    ///
+    /// A Nervix-owned key whose name is a Plexus word is written without quotes in lower case;
+    /// every driver-owned key and every non-word key (such as `oauth2-server-uri`) stays quoted.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigKey as K, ClientConfigKeyWrittenForm as W, ClientConfigValue as V,
+    /// };
+    /// assert_eq!(K::required("endpoint", V::String).written_form(), W::Keyword);
+    /// assert_eq!(K::optional("oauth2-server-uri", V::String).written_form(), W::Quoted);
+    /// assert_eq!(K::optional("token", V::String).driver().written_form(), W::Quoted);
+    /// ```
+    pub const fn written_form(self) -> ClientConfigKeyWrittenForm {
+        match self.owner {
+            ClientConfigOwner::Nervix if is_plexus_word(self.name) => {
+                ClientConfigKeyWrittenForm::Keyword
+            }
+            ClientConfigOwner::Nervix | ClientConfigOwner::Driver => {
+                ClientConfigKeyWrittenForm::Quoted
+            }
+        }
+    }
+
     /// Declare where this setting is written and which connector entities can read it.
     pub const fn in_block(self, block: ClientConfigBlock, readers: ClientConfigReaders) -> Self {
         Self {
@@ -1734,6 +1809,62 @@ impl ClientConfigSchema {
             Ok(index) => Some(&self.keys[index]),
             Err(_) => None,
         }
+    }
+
+    /// How a Plexus client configuration block writes `key` for this client.
+    ///
+    /// Declared keys follow [`ClientConfigKey::written_form`]; undeclared keys (delegated driver
+    /// namespaces, operator-named secret keys, and any unknown key carried by a Model) are written
+    /// quoted.
+    pub fn key_written_form(self, key: &str) -> ClientConfigKeyWrittenForm {
+        match self.key(key) {
+            Some(declared) => declared.written_form(),
+            None => ClientConfigKeyWrittenForm::Quoted,
+        }
+    }
+
+    /// Whether `block` of this client accepts `key` written as a quoted string literal in Plexus.
+    ///
+    /// A quoted key is accepted only when it is:
+    /// - a declared key of `block` whose written form is [`ClientConfigKeyWrittenForm::Quoted`]
+    ///   (a driver-owned key or a Nervix-owned non-word key such as `oauth2-server-uri`),
+    /// - a key under a declared delegated driver namespace (on blocks other than `QUERY`), or
+    /// - a key in the client's declared `with_secret_keys` family in `CONFIG` (`Global`).
+    ///
+    /// Every other quoted key — including the previous quoted spelling of a Nervix keyword and
+    /// every quoted key on a strict client — is refused by the parser.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigBlock as B, ClientConfigKey as K, ClientConfigNamespace as N,
+    ///     ClientConfigSchema, ClientConfigValue as V,
+    /// };
+    /// const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+    ///     &[
+    ///         K::optional("endpoint", V::String),
+    ///         K::optional("oauth2-server-uri", V::String),
+    ///         K::optional("scope", V::String).driver(),
+    ///     ],
+    ///     &[N::Prefix("s3.")],
+    ///     &[],
+    /// ).with_secret_keys("secret.");
+    /// assert!(!SCHEMA.accepts_quoted_key(B::Global, "endpoint"));
+    /// assert!(SCHEMA.accepts_quoted_key(B::Global, "oauth2-server-uri"));
+    /// assert!(SCHEMA.accepts_quoted_key(B::Global, "scope"));
+    /// assert!(SCHEMA.accepts_quoted_key(B::Global, "s3.sse.type"));
+    /// assert!(SCHEMA.accepts_quoted_key(B::Global, "secret.api_key"));
+    /// assert!(!SCHEMA.accepts_quoted_key(B::Ingestor, "secret.api_key"));
+    /// assert!(!SCHEMA.accepts_quoted_key(B::Global, "unknown"));
+    /// ```
+    pub fn accepts_quoted_key(self, block: ClientConfigBlock, key: &str) -> bool {
+        if let Some(declared) = self.key(key) {
+            return declared.block == block
+                && declared.written_form() == ClientConfigKeyWrittenForm::Quoted;
+        }
+        if block == ClientConfigBlock::Global && self.names_secret_key(key) {
+            return true;
+        }
+        block != ClientConfigBlock::Query && self.delegates(key)
     }
 
     /// Whether `value`, written for `choice`'s selector, selects one of its choices. A Boolean

@@ -57,6 +57,18 @@ wire_enum!(ALL_EXECUTION_REFERENCE_CONFLICTS: ExecutionReferenceConflict => wire
     Position,
 });
 
+/// How an entered password failed the shared profile, without including its value or size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordProfileRefusal {
+    TooShort,
+    TooLong,
+}
+
+wire_enum!(ALL_PASSWORD_PROFILE_REFUSALS: PasswordProfileRefusal => wire::PasswordProfileRefusal {
+    TooShort,
+    TooLong,
+});
+
 /// What became of a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandDisposition {
@@ -66,6 +78,8 @@ pub enum CommandDisposition {
     },
     /// The command failed definitively; the outcome's message and diagnostics say why.
     Failed,
+    UserNotFound(nervix_models::UserName),
+    PasswordProfileRefused(PasswordProfileRefusal),
     NotLeader(LeaderRedirect),
     /// The serving leader holds no binding for the session's transaction. Attach it again and
     /// retry.
@@ -106,6 +120,23 @@ impl CommandDisposition {
                 wire::CommandDisposition::RequestFailed,
                 wire::RequestFailed::create(encoder.fbb(), &wire::RequestFailedArgs {}),
             ),
+            Self::UserNotFound(user) => {
+                let name = encoder.text("UserNotFound.name", user.as_str())?;
+                let missing = wire::UserNotFound::create(
+                    encoder.fbb(),
+                    &wire::UserNotFoundArgs { name: Some(name) },
+                );
+                EncodedUnion::new(wire::CommandDisposition::UserNotFound, missing)
+            }
+            Self::PasswordProfileRefused(refusal) => {
+                let profile = wire::PasswordProfileRefused::create(
+                    encoder.fbb(),
+                    &wire::PasswordProfileRefusedArgs {
+                        reason: Some((*refusal).into()),
+                    },
+                );
+                EncodedUnion::new(wire::CommandDisposition::PasswordProfileRefused, profile)
+            }
             Self::NotLeader(redirect) => EncodedUnion::new(
                 wire::CommandDisposition::LeaderRedirect,
                 redirect.encode(encoder)?,
@@ -216,6 +247,15 @@ impl CommandDisposition {
                 expected: decode_preview_identity(decoder, stale.expected())?,
                 current: decode_preview_identity(decoder, stale.current())?,
             });
+        }
+        if let Some(missing) = outcome.disposition_as_user_not_found() {
+            let name = decoder.name("UserNotFound.name", missing.name())?;
+            return Ok(Self::UserNotFound(name));
+        }
+        if let Some(profile) = outcome.disposition_as_password_profile_refused() {
+            let reason =
+                decoder.required_enumeration("PasswordProfileRefused.reason", profile.reason())?;
+            return Ok(Self::PasswordProfileRefused(reason));
         }
         match outcome.disposition_type() {
             wire::CommandDisposition::RequestFailed => Ok(Self::Failed),

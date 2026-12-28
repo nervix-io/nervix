@@ -25,15 +25,15 @@ CREATE [IF NOT EXISTS] POSTGRES|MYSQL|MONGODB|REDIS CLIENT <name>
 CREATE POSTGRES CLIENT postgres_main
   POOL SIZE MIN 2 MAX 8
   CONFIG {
-    'addr' = 'postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full'
+    addr = 'postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full'
   };
 
 CREATE REDIS CLIENT redis_main
   POOL SIZE MIN 1 MAX 4
   MOUNT dev_tls VERSION 1
   CONFIG {
-    'addr' = 'rediss://USER:PASSWORD@HOST:6379/0',
-    'tls_ca_file' = '{{ dev_tls }}/ca.pem'
+    addr = 'rediss://USER:PASSWORD@HOST:6379/0',
+    tls_ca_file = '{{ dev_tls }}/ca.pem'
   };
 ```
 
@@ -286,9 +286,9 @@ affects a Redis Pub/Sub ingestor's dedicated subscription connection, which its 
 CREATE REDIS CLIENT redis_edge
   POOL SIZE MIN 1 MAX 4
   CONFIG {
-    'addr' = 'redis://HOST:6379/0',
-    'pool_idle_timeout_ms' = '240000',
-    'pool_max_lifetime_ms' = '900000'
+    addr = 'redis://HOST:6379/0',
+    pool_idle_timeout_ms = '240000',
+    pool_max_lifetime_ms = '900000'
   };
 ```
 
@@ -327,9 +327,9 @@ on its emitter's policy.
 CREATE POSTGRES CLIENT postgres_behind_proxy
   POOL SIZE MIN 1 MAX 8
   CONFIG {
-    'addr' = 'postgresql://USER:PASSWORD@HOST:6432/DATABASE?sslmode=verify-full',
-    'pool_idle_timeout_ms' = '240000',
-    'pool_max_lifetime_ms' = '900000'
+    addr = 'postgresql://USER:PASSWORD@HOST:6432/DATABASE?sslmode=verify-full',
+    pool_idle_timeout_ms = '240000',
+    pool_max_lifetime_ms = '900000'
   };
 ```
 
@@ -367,11 +367,11 @@ maximum age, while giving every checkout an explicit default deadline.
 
 ```plexus
 CREATE MYSQL CLIENT mysql_edge POOL SIZE MIN 1 MAX 4 CONFIG {
-  'addr' = 'mysql://USER:PASSWORD@HOST:3306/DATABASE',
-  'pool_acquire_timeout_ms' = '1500',
-  'pool_idle_timeout_ms' = '60000',
-  'pool_max_lifetime_ms' = '900000',
-  'pool_maintenance_interval_ms' = '1000'
+  addr = 'mysql://USER:PASSWORD@HOST:3306/DATABASE',
+  pool_acquire_timeout_ms = '1500',
+  pool_idle_timeout_ms = '60000',
+  pool_max_lifetime_ms = '900000',
+  pool_maintenance_interval_ms = '1000'
 };
 ```
 
@@ -421,7 +421,7 @@ Both counts are strongly persisted with the rest of the client definition, and
 CREATE POSTGRES CLIENT postgres_main
   POOL SIZE MIN 2 MAX 8
   CONFIG {
-    'addr' = 'postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full'
+    addr = 'postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full'
   };
 ```
 
@@ -458,8 +458,8 @@ requests uncapped.
 
 ```plexus
 CREATE HTTP CLIENT partner MAX REQUESTS 2 CONFIG {
-  'endpoint' = 'https://partner.example.com',
-  'timeout_ms' = 5000
+  endpoint = 'https://partner.example.com',
+  timeout_ms = 5000
 };
 ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
 DESCRIBE CLIENT partner;

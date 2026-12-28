@@ -730,8 +730,9 @@ with its digits. A receiver refuses a value that holds more digits than its decl
 
 The fingerprint also covers [state change runs](#state-change-runs): the change a run carries with
 its condition and the `SET` list of an update, the key-ordered range of branches it visits with
-branch-key positions, its end with its counts, failed branches and visited key positions, and the
-start of the holding unit that a claimed key's release names.
+branch-key positions, its end with its counts, failed branches and visited key positions, the branch
+tables that a run and its end say the statement had confirmed, with the name of the unit's task that
+this holds for, and the start of the holding unit that a claimed key's release names.
 
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
 retained in transactions, with their committed acceptance limits. It identifies the combined label,
@@ -2349,21 +2350,23 @@ data. It shapes this delivery alone, and the next one on the channel is asked fo
 A delivery can also need room that only the receiver's own batches in parts can give back. The
 receiver sends such batches too, and the way of their rows can lead back to it. For example, node-1
 sends a batch in parts to a relay on node-2, and an emitter on node-1 publishes what node-2 makes of
-it. node-1 keeps the records of the rows it sent until they are answered, which is once they are
-published. A delivery that brings them back and waited for the room of those records would wait for
-itself. A node therefore counts what the batches it sends in parts hold of its total: the records of
-their unanswered rows, and what a part on its way holds beside them. It compares each delivery that
-asks for a grant with the rest of Data. When a delivery of several rows needs more than that, its
-sender hears `row_descriptions` at once and goes on with half of the rows, as above. The count
-reserves nothing, and a node that sends no batch in parts counts nothing.
+it. node-1 keeps the records of the rows it sent, and holds the unsent rows of the batch in Data,
+until they are answered, which is once they are published. A delivery that brings them back and
+waited for that room would wait for itself. A node therefore tracks whether it currently has batches
+in parts (`RelayPartsMemory`, which counts the records of their unanswered rows and what a part on
+its way holds beside them). While that count is nonzero, it compares each incoming delivery of
+several rows against the free room actually left in Data beside what the node currently holds
+(taking the larger of Data's total and the parts count). When the delivery needs more than that
+free room, its sender hears `row_descriptions` at once and goes on with half of the rows, as above.
+When a node has no batch in parts, a full Data total is ordinary backpressure and the delivery waits
+whole unless it exceeds Data itself.
 
-The receiver asks for fewer rows in this way only while the rest of Data has room for one whole
-operation: `--execution-relay-encoded-bytes`, `--execution-relay-decoded-bytes` and
-`--execution-relay-scratch-bytes` together. One batch in parts leaves that much at the default
-settings, whatever its rows hold. Several at once can leave less. A smaller delivery would then
-carry only a few rows, and so would all that follow it from the same batch, since a sender never
-goes back to more rows within a batch. So the delivery waits for the answers to the parts instead,
-no longer than its `REMOTE_RELAY_TOTAL_TIMEOUT`.
+The receiver asks for fewer rows in this way only while free Data still exceeds the fixed minimum
+charge of a smaller part of that delivery: `--execution-relay-decoded-bytes` and
+`--execution-relay-scratch-bytes` together, the channel watermark, and one row's acknowledgement
+watch when every row registers an acknowledgement. When free Data is at or below that floor, not
+even a single-row part could fit, so the delivery waits whole instead of splitting, no longer than
+its `REMOTE_RELAY_TOTAL_TIMEOUT`.
 
 A receiver refuses a grant for capacity when Data cannot reserve the body, the largest
 decoded batch, decode scratch and the acknowledgement watches of the batch's rows, when its
@@ -2879,9 +2882,10 @@ unit](data-plane-concurrency.md#keys-whose-records-never-arrive). A node also as
 branch left its partition during a change of the partition count and [none of the node's tables shows
 where it went](data-plane-concurrency.md#partition-transitions-and-key-claims). While a unit needs
 the answer for branches that the node's table may lack, a page of a [state
-read](./state-inspection.md#when-the-schedule-changes-during-a-reply) or a [state
-change](./data-plane-concurrency.md#state-changes) that waits to list the partition's branches shares
-the same question.
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) that waits to list the
+partition's branches shares the same question. A [statement that changes
+state](./data-plane-concurrency.md#state-changes) asks this way too, once for each unit it goes over,
+whether or not anything on the node says that the table may be outdated.
 
 An owner tells its followers that a branch drains before it tells them that the branch left because
 a claimant took it over. The removal of a branch that did not drain before ends the branch. An owner
@@ -2909,9 +2913,8 @@ fails if the owner has moved past the revision it had announced. Each page uses 
 configured command payload limit; the other half covers the enclosing reply and its accounting. The
 owner serves these pages without taking its placement lock, so it can answer while waiting for the
 node to finish. A follower also reads them without any news. A page of a [state
-read](./state-inspection.md#when-the-schedule-changes-during-a-reply) and a [state
-change](./data-plane-concurrency.md#state-changes) ask for the table they wait for, because the
-owner of a quiet partition would send it only with its next scan or snapshot.
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) asks for the table it waits
+for, because the owner of a quiet partition would send it only with its next scan or snapshot.
 
 An entry point reports each accepted batch with its key, the incarnation of the branch it counted the
 batch in and the domain time of its acceptance. That is the only report that refreshes a branch. An
@@ -5307,6 +5310,13 @@ While a parametrizer moves between partition counts, a run visits one of two set
 - **The keys the current count places in the unit**, in one range of branch-key positions. The
   request carries the visits of that range that concern the unit, at most 1,024 keys within the
   visit byte bound, or the visits of a single key that more units held.
+
+A run over the keys of the unit's own partition [has the branch tables
+confirmed](./data-plane-concurrency.md#state-changes) that name them, and its end says so: whether
+the owner of the unit's partition confirmed its table or the owners of all partitions of the change
+did, and the name of the unit's task that asked them, a UUID that no other task has. The coordinator
+hands both on with the start of the next run in the same unit, whichever node runs it by then. That
+run goes by them if the same task still runs the unit, and has the tables confirmed anew otherwise.
 
 Cursors and visited-key positions carry branch-key positions between nodes as state-table reads do
 (sensitive key values remain sensitive and never appear in logs or errors), failed branches cross as

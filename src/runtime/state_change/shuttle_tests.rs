@@ -60,7 +60,7 @@ use crate::{
         entity_gate::shuttle_tests::held_drain,
         materialized_partition_moves::{RowHolderRequest, RowHolderStep},
         materialized_state::{MaterializedRelayStateOriginator, MaterializedRelayStateRead},
-        parametrizer_partition::TestBranchPartition,
+        parametrizer_partition::{BranchTableView, TestBranchPartition},
         partition_holdings::ask_holder,
         processor_branch_task::{
             ProcessorBranchCommand, ProcessorBranchStopMode,
@@ -173,7 +173,8 @@ fn rows_where(name: &str, value: i64) -> SelectedRows {
     }
 }
 
-/// Changes `rows` in the first page of the branches of `unit` that follow `after`.
+/// Changes `rows` in the first page of the branches of `unit` that follow `after`, once the owner of
+/// the unit's branch table confirmed it, as the run of a statement does.
 async fn change_page(
     unit: &StateChangeUnit,
     rows: &SelectedRows,
@@ -184,8 +185,26 @@ async fn change_page(
         after,
         through: None,
     };
-    unit.change_placed_page(rows, &range, &Arc::new(RangeVisits::of(&[])), stop)
-        .await
+    let visits = Arc::new(RangeVisits::of(&[]));
+    let mut confirmed = None;
+    loop {
+        consume_budget().await;
+        let mut page = unit
+            .change_placed_page(rows, &range, &visits, confirmed.as_ref(), stop)
+            .await;
+        if page.next != NextPage::Unconfirmed {
+            return page;
+        }
+        page.next = match unit.confirm_branch_tables(stop).await {
+            TablesConfirmation::Confirmed(tables) => {
+                confirmed = Some(tables);
+                continue;
+            }
+            TablesConfirmation::Stopped => NextPage::Stopped,
+            TablesConfirmation::UnitEnded => NextPage::UnitEnded { after: range.after },
+        };
+        return page;
+    }
 }
 
 /// Changes `rows` in a page of `unit` on a task of its own, as the run of a statement does.
@@ -946,7 +965,7 @@ fn a_statement_beside_a_planned_move(deadline: Instant) {
                 assert!(rest.failed.is_empty(), "{rest:?}");
                 counts.add(rest.counts);
             }
-            next @ (NextPage::After(_) | NextPage::Stopped) => {
+            next @ (NextPage::Unconfirmed | NextPage::After(_) | NextPage::Stopped) => {
                 panic!("a page of two branches nobody called off ends with {next:?}")
             }
         }

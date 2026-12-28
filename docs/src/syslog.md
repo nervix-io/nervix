@@ -124,8 +124,8 @@ A syslog client declares one socket endpoint, which a listener binds and a colle
 CREATE SYSLOG CLIENT <name>
   [MOUNT <resource> VERSION <n>|LATEST]
   CONFIG {
-    'protocol' = 'udp'|'tcp'|'tls',
-    'addr' = '<host:port>',
+    protocol = 'udp'|'tcp'|'tls',
+    addr = '<host:port>',
     ...
   };
 ```
@@ -181,12 +181,12 @@ TLS file paths use normal client resource mounts. For example:
 CREATE SYSLOG CLIENT syslog_tls
   MOUNT syslog_identity VERSION 1
   CONFIG {
-    'protocol' = 'tls',
-    'addr' = '0.0.0.0:6514',
-    'tls_cert_file' = '{{ syslog_identity }}/server.crt',
-    'tls_key_file' = '{{ syslog_identity }}/server.key'
+    protocol = 'tls',
+    addr = '0.0.0.0:6514',
+    tls_cert_file = '{{ syslog_identity }}/server.crt',
+    tls_key_file = '{{ syslog_identity }}/server.key'
   }
-  INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_identity }}/clients-ca.crt' };
+  INGESTOR { max_connections = '64', tls_client_ca_file = '{{ syslog_identity }}/clients-ca.crt' };
 ```
 
 For a TLS listener, `tls_cert_file` and `tls_key_file` are both required. Supplying
