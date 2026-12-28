@@ -66,6 +66,7 @@ mod redis;
 pub mod restartable_kafka;
 pub mod restartable_pulsar;
 pub mod restartable_rabbitmq;
+pub mod snowflake;
 pub mod vault;
 
 use collector_output::{CollectorFollower, CollectorOutput};
@@ -258,6 +259,9 @@ pub const GCS_ADDR: &str = "gcs_addr";
 pub const CLOUD_KMS_ADDR: &str = "cloud_kms_addr";
 pub const AZURITE_ADDR: &str = "azurite_addr";
 pub const QUICKWIT_ADDR: &str = "quickwit_addr";
+/// The local Snowflake SQL API v2 fixture's explicit HTTPS origin behind the verified nginx TLS
+/// front (`https://localhost:<port>`).
+pub const SNOWFLAKE_ADDR: &str = "snowflake_addr";
 pub const OTLP_ADDR: &str = "otlp_addr";
 pub const OTEL_COLLECTOR_GRPC_ADDR: &str = "otel_collector_grpc_addr";
 pub const OTEL_COLLECTOR_HTTP_ADDR: &str = "otel_collector_http_addr";
@@ -2465,7 +2469,10 @@ fn dependency_configuration_hash(role: &str) -> String {
     hasher.update(role.as_bytes());
     hasher.update(&[0]);
     hasher.update(DEPENDENCY_CONFIGURATION_SOURCE);
-    for file in DEPENDENCY_CONFIGURATION_FILES {
+    for file in DEPENDENCY_CONFIGURATION_FILES
+        .iter()
+        .chain(snowflake::configuration_files(role))
+    {
         let file_len: u64 = file.len().arch_into();
         hasher.update(&file_len.to_le_bytes());
         hasher.update(file);

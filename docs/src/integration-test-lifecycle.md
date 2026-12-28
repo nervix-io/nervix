@@ -3805,6 +3805,63 @@ abandoned and its containers are left to the runner, because waiting without a b
 that already has its result loses it to the job's own timeout. Dropping the runtime then waits at
 most 60 seconds for blocking tasks a scenario left parked in a driver.
 
+### Local Snowflake SQL API Fixture
+
+Snowflake tests start a local SQL API v2 service lazily through
+`DependencyEnvironment::start_snowflake`: Fakesnow 0.15.0 pinned by digest
+(`ghcr.io/tekumara/fakesnow@sha256:e7eae30673b1d7090a4525f329ac367f973e9d6a8c9e028acc50bff5e6594ddb`)
+listening on HTTP port `64616` on a private container network behind a pinned nginx 1.27 Alpine TLS
+front (`docker.io/library/nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10`)
+listening on container port `8443` mapped to a dynamic loopback port (`https://localhost:<port>`).
+The proxy presents the test certificate authority's leaf certificate for `localhost` and
+`*.nervix.test`, disables request and response buffering (`proxy_buffering off` and
+`proxy_request_buffering off`), and forwards requests without rewriting or stripping bodies or
+parameters. Unrelated suites never start the fixture, and `scripts/chaos/tool-images.sh` pins the
+same image digests for downstream Snowflake chaos scenarios.
+
+Because Fakesnow logs nothing on startup and returns HTTP `404` on `/health`, startup readiness is
+verified through the TLS front by sending an authenticated HTTPS `POST /api/v2/statements` running
+`SELECT 1` and requiring HTTP `200`, `sqlState == "00000"`, and cell `[["1"]]` within the
+reusable readiness budget. The public SQL API v2 test client refuses non-local origins and trusts
+only the supplied test CA, keeping credentials and row values out of diagnostics. Each test scopes
+its objects to a per-run, per-attempt database and schema through `SnowflakeScope` and cleans up on
+every ending via `DROP SCHEMA IF EXISTS <db>.<schema> CASCADE`, because Fakesnow 0.15.0 does not
+implement `DROP DATABASE` (DuckDB returns SQLSTATE `42000`); ephemeral container teardown removes
+the entire in-memory catalog.
+
+Fakesnow 0.15.0 covers ordinary table writes, typed scalar values, ordered batch lookups,
+`requestId` + `retry=true` idempotency after a discarded reply, `NOT NULL` HTTP `422` refusals,
+column-metadata guards, async status polling (`202` to `200`), deterministic cancellation of an
+observable running `GENERATOR` + `SHA2` query (`code == "000604"` and `SQLSTATE 57014`; Fakesnow
+0.15.0 does not implement `SYSTEM$WAIT`), multi-partition gzip continuations
+(`Content-Encoding: gzip` on continuation partitions), and basic array values including `[2, 5]`,
+`[]`, and SQL `NULL` distinctness. Its verified gaps are kept out of product code and covered
+instead by the independent in-process scripted HTTPS peer (`ScriptedSnowflakeServer`):
+
+- **Statement parameters:** Fakesnow rejects any non-empty `parameters` object with HTTP `400`
+  (`code == "390000"`), even `MULTI_STATEMENT_COUNT = "1"`. The nginx proxy never strips
+  `parameters`; ordinary requests omit `parameters` because the SQL API defaults to one statement.
+- **Authentication, throttling, framing and outcomes:** Fakesnow accepts any bearer token and does
+  not emulate HTTP `401`/`403`, HTTP `429` with `Retry-After`, truncated response bodies, malformed
+  metadata, HTTP `408` statement timeouts, or HTTP `503` transient failures.
+- **Sub-microsecond timestamps:** Fakesnow truncates `TIMESTAMP_NTZ` values to microsecond
+  resolution (turning `1969-12-31 23:59:59.999999999` into `-0.000001000`). The scripted HTTPS peer
+  covers full nanosecond precision including pre-epoch `-1ns` (`-0.000000001`).
+- **Structured `ARRAY` metadata and decimal precision:** Fakesnow accepts `ARRAY(NUMBER(20,0))` in
+  DDL but reports `variant` in `resultSetMetaData.rowType` and `INFORMATION_SCHEMA.COLUMNS`,
+  rejects `ARRAY(NUMBER(20,0) NOT NULL)` with HTTP `422` (`001003`), lacks
+  `INFORMATION_SCHEMA.ELEMENT_TYPES`, and rounds exact decimals inside JSON arrays to `f64`
+  scientific notation. The scripted HTTPS peer supplies accurate structured `ARRAY` `rowType`
+  element fields, `INFORMATION_SCHEMA.ELEMENT_TYPES`, query-bound `DESCRIBE RESULT '<handle>'`,
+  and exact decimal JSON array tokens, alongside negative checks proving that `variant` metadata or
+  silently rounded decimals cannot qualify.
+
+Run the standalone contract suite with:
+
+```bash
+just test-environment --test snowflake_contract
+```
+
 A container that fails to stop or to be removed does not keep the others from being torn down. Its
 failure keeps a `ContainerTeardownError` report with the Docker or Testcontainers cause beneath it,
 and so does a Ryuk cleanup container the suite fails to remove. The teardown stays typed until the
