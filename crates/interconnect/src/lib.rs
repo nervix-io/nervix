@@ -1009,6 +1009,14 @@ pub enum EntityGatePurpose {
     /// handoff.
     PartitionChange,
     OwnershipHandoff,
+    /// An `ALTER` that changes an ingestor's `INSTANCES` layout. It freezes and transfers unit
+    /// ownership state like [`Self::OwnershipHandoff`], while surviving ingestor instances keep
+    /// honoring their declared `ON QUIESCE` mode (`BUFFER`, `DROP`, `SUSPEND`).
+    IngestorLayoutChange,
+    /// Disables quiesce buffering on ingestor instances about to be removed or moved off their
+    /// node by an `ALTER` that changes `INSTANCES`, before surviving instances pause, so departing
+    /// instances unsubscribe and drain into the still-running graph.
+    DepartingIngestorUnits,
     WasmStateReset(WasmStateResetScope),
 }
 
@@ -1018,14 +1026,24 @@ impl EntityGatePurpose {
             Self::ModelAlteration => "model alteration",
             Self::PartitionChange => "partition count change",
             Self::OwnershipHandoff => "ownership handoff",
+            Self::IngestorLayoutChange => "ingestor layout change",
+            Self::DepartingIngestorUnits => "departing ingestor drain",
             Self::WasmStateReset(_) => "WASM state reset",
         }
+    }
+
+    /// Whether this gate freezes drained units for ownership-handoff state capture and transfer.
+    pub const fn is_ownership_handoff(self) -> bool {
+        matches!(self, Self::OwnershipHandoff | Self::IngestorLayoutChange)
     }
 
     /// Whether the units this gate holds keep what they park, a share a window retains or a
     /// message waiting on materialized state, so a drain does not wait for it.
     pub const fn keeps_parked_work(self) -> bool {
-        matches!(self, Self::OwnershipHandoff | Self::PartitionChange)
+        matches!(
+            self,
+            Self::OwnershipHandoff | Self::IngestorLayoutChange | Self::PartitionChange
+        )
     }
 }
 

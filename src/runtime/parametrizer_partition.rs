@@ -2538,7 +2538,7 @@ impl Runtime {
         )
     )]
     pub(super) async fn stop_parametrizer_partition_services(&self, domain: &DomainName) {
-        let keys = self
+        let mut keys = self
             .inner
             .parametrizer_partitions
             .all()
@@ -2546,6 +2546,7 @@ impl Runtime {
             .filter(|key| &key.entity.domain == domain)
             .cloned()
             .collect::<Vec<_>>();
+        keys.sort_unstable();
         for key in keys {
             self.retire_parametrizer_partition_service(&key, true).await;
         }
@@ -2565,7 +2566,7 @@ impl Runtime {
         )
     )]
     pub(super) async fn clear_parametrizer_partitions(&self, domain: &DomainName) {
-        let keys = self
+        let mut keys = self
             .inner
             .parametrizer_partitions
             .all()
@@ -2573,6 +2574,7 @@ impl Runtime {
             .filter(|key| &key.entity.domain == domain)
             .cloned()
             .collect::<Vec<_>>();
+        keys.sort_unstable();
         for key in keys {
             self.retire_parametrizer_partition_service(&key, false)
                 .await;
@@ -2592,7 +2594,7 @@ impl Runtime {
         &self,
         domain: Option<&DomainName>,
     ) {
-        let keys = self
+        let mut keys = self
             .inner
             .previous_parametrizer_partitions
             .all()
@@ -2600,6 +2602,7 @@ impl Runtime {
             .filter(|(key, _)| domain.is_none_or(|domain| &key.entity.domain == domain))
             .cloned()
             .collect::<Vec<_>>();
+        keys.sort_unstable();
         for key in keys {
             if let Some(service) = self.inner.previous_parametrizer_partitions.remove(&key) {
                 self.retire_parametrizer_partition_service_handle(service.clone(), false)
@@ -2612,14 +2615,15 @@ impl Runtime {
         // successor and anchor one full TTL grace window from activation so activity carried
         // across a late node's swap refreshes its branch before any expiry scan runs.
         if domain.is_none() {
-            let active = self
+            let mut active = self
                 .inner
                 .parametrizer_partitions
                 .all()
-                .values()
-                .cloned()
+                .iter()
+                .map(|(key, service)| (key.clone(), service.clone()))
                 .collect::<Vec<_>>();
-            for service in active {
+            active.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            for (_, service) in active {
                 nervix_primitives::task::consume_budget().await;
                 let mut guard = service.owner.lock().await;
                 if let Some(owner) = guard.as_mut()

@@ -186,6 +186,7 @@ impl MovingPartition {
             &subject.domain,
             &[],
             &Self::targets(),
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
         assert!(
             drained.is_drained(),

@@ -2236,9 +2236,11 @@ impl IngestorQuiesceControl {
     pub(in crate::runtime) fn client_intake_state(&self) -> ClientIntakeState {
         match self.cause() {
             None => ClientIntakeState::Open,
-            Some(IngestorQuiesceCause::OwnershipHandoff | IngestorQuiesceCause::Shutdown) => {
-                ClientIntakeState::Draining
-            }
+            Some(
+                IngestorQuiesceCause::OwnershipHandoff
+                | IngestorQuiesceCause::DepartingUnit
+                | IngestorQuiesceCause::Shutdown,
+            ) => ClientIntakeState::Draining,
             Some(
                 IngestorQuiesceCause::EntityHold
                 | IngestorQuiesceCause::DomainPause

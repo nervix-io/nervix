@@ -230,7 +230,13 @@ impl RestingOwner {
         let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
         let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), unit)]);
         let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
-        let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
+        let held = runtime.freeze_drained_ownership_handoff(
+            &coordination,
+            domain,
+            &[],
+            &targets,
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
+        );
         assert!(
             held.is_drained(),
             "no relay feeds a parametrizer, so its hold has nothing to wait for"

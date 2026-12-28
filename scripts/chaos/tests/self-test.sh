@@ -1192,6 +1192,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/slow-replica-self-test.sh"
 "${script_dir}/kept-connections-self-test.sh"
 "${script_dir}/kept-records-self-test.sh"
+"${script_dir}/altered-instances-self-test.sh"
 "${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/many-rows-self-test.sh"
 "${script_dir}/crowded-links-self-test.sh"
