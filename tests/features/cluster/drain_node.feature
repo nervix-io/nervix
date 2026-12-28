@@ -412,6 +412,158 @@ Feature: Drain node
       owner=node-2
       """
 
+  @planned-bound-group-drain
+  Scenario Outline: Draining a node beside a node-rule-bound placement group moves other work and fails naming what stayed (replicas=<replicas>)
+    Given runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-3 starts with node-tags = zone=eu
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-1"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA route_event ( id I64 );
+      CREATE RELAY eu_input SCHEMA route_event UNPARAMETRIZED;
+      CREATE RELAY eu_stage SCHEMA route_event UNPARAMETRIZED;
+      CREATE RELAY eu_output SCHEMA route_event UNPARAMETRIZED;
+      CREATE JUNCTION eu_source FROM eu_input UNPARAMETRIZED
+        TO eu_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION eu_target FROM eu_stage UNPARAMETRIZED
+        TO eu_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE RELAY free_input SCHEMA route_event UNPARAMETRIZED;
+      CREATE RELAY free_stage SCHEMA route_event UNPARAMETRIZED;
+      CREATE RELAY free_output SCHEMA route_event UNPARAMETRIZED;
+      CREATE JUNCTION free_source FROM free_input UNPARAMETRIZED
+        TO free_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION free_target FROM free_stage UNPARAMETRIZED
+        TO free_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION side_junction FROM free_input UNPARAMETRIZED
+        TO free_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT eu_group FROM eu_source TO eu_target REQUIRE COLOCATION;
+      CREATE PLACEMENT eu_only FOR eu_source REQUIRE NODES WHERE tag('zone') = 'eu';
+      CREATE PLACEMENT free_group FROM free_source TO free_target REQUIRE COLOCATION;
+      START;
+      RELOCATE RELAY eu_input ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY eu_output ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY free_input ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY free_output ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION free_source ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE JUNCTION side_junction ONTO NODE node-3 IGNORE PREFERENCES;
+      """
+    Then node "node-1" eventually reports status containing "kind=junction name=eu_source owner=node-3"
+    And node "node-1" eventually reports status containing "kind=junction name=free_source owner=node-3"
+    And node "node-1" eventually reports status containing "kind=junction name=side_junction owner=node-3"
+    When these Plexus commands fail with "eu_only"
+      """
+      DRAIN NODE node-3;
+      """
+    Then the last command error contains
+      """
+      drained node 'node-3' (moved 4 of 7 scheduled graph node(s))
+      quiesce level: ENTITY_PAUSE
+      """
+    And the last command error contains
+      """
+      placement group [eu_source, eu_target, eu_stage] owner=node-3 not moved:
+      """
+    And the last command error contains
+      """
+      - kind=junction name=free_source from=node-3 to=
+      """
+    And the last command error contains
+      """
+      - kind=junction name=free_target from=node-3 to=
+      """
+    And the last command error contains
+      """
+      - kind=junction name=side_junction from=node-3 to=
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      kind=junction name=eu_source owner=node-3
+      """
+    And the last command output contains
+      """
+      kind=junction name=eu_target owner=node-3
+      """
+    And the last command output does not contain
+      """
+      kind=junction name=free_source owner=node-3
+      """
+    And the last command output does not contain
+      """
+      kind=junction name=side_junction owner=node-3
+      """
+
+    Examples:
+      | replicas |
+      | 0        |
+      | 1        |
+
+  @planned-bound-unit-drain
+  Scenario Outline: Draining a node beside a single node-rule-bound unit moves other work and fails naming what stayed (replicas=<replicas>)
+    Given runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-3 starts with node-tags = zone=eu
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-1"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA route_event ( id I64 );
+      CREATE RELAY route_input SCHEMA route_event UNPARAMETRIZED;
+      CREATE RELAY route_output SCHEMA route_event UNPARAMETRIZED;
+      CREATE JUNCTION bound_junction FROM route_input UNPARAMETRIZED
+        TO route_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION free_junction FROM route_input UNPARAMETRIZED
+        TO route_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT eu_only FOR bound_junction REQUIRE NODES WHERE tag('zone') = 'eu';
+      START;
+      RELOCATE RELAY route_input ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY route_output ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION free_junction ONTO NODE node-3 IGNORE PREFERENCES;
+      """
+    Then node "node-1" eventually reports status containing "kind=junction name=bound_junction owner=node-3"
+    And node "node-1" eventually reports status containing "kind=junction name=free_junction owner=node-3"
+    When these Plexus commands fail with "eu_only"
+      """
+      DRAIN NODE node-3;
+      """
+    Then the last command error contains
+      """
+      drained node 'node-3' (moved 1 of 2 scheduled graph node(s))
+      quiesce level: ENTITY_PAUSE
+      """
+    And the last command error contains
+      """
+      junction bound_junction owner=node-3 not moved:
+      """
+    And the last command error contains
+      """
+      - kind=junction name=free_junction from=node-3 to=
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      kind=junction name=bound_junction owner=node-3
+      """
+    And the last command output does not contain
+      """
+      kind=junction name=free_junction owner=node-3
+      """
+
+    Examples:
+      | replicas |
+      | 0        |
+      | 1        |
+
   @planned-required-wait-handoff @retained_task_handles
   Scenario: A pending REQUIRED WAIT batch does not block its owner's drain
     Given entity gate deadline is configured as "5s"

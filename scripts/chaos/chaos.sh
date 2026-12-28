@@ -60,6 +60,7 @@ Usage:
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run blocked-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run bound-group-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -348,6 +349,9 @@ blocked-replica  A materialized relay with two replicas whose link to one replic
 stopped-owner  A graceful stop of the node that runs a window and a placement group, whose copies
                another node keeps, while readings go on arriving, judged by what the node reported
                of its moves and by an exact result ledger (three-node)
+bound-group-stop  A graceful stop of the node that runs a node-rule-bound placement group and an
+                  unrestricted window beside it, whose copy another node keeps, while readings go on
+                  arriving, judged by NowhereToMove and an exact result ledger (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -574,7 +578,7 @@ case "${command_name}" in
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            restarted-replica | blocked-replica | stopped-owner)
+            restarted-replica | blocked-replica | stopped-owner | bound-group-stop)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)

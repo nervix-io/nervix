@@ -1149,6 +1149,13 @@
           "run": ["stopped-owner"]
         },
         {
+          "id": "bound-group-stop",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of confirmed readings a stopping node lost because an unmovable node-rule-bound placement group stopped the drain before reaching the window beside it; budget estimated before the first CI measurement",
+          "run": ["bound-group-stop"]
+        },
+        {
           "id": "crowded-sender",
           "shard": 13,
           "budget_minutes": 15,

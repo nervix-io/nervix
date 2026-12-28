@@ -6270,6 +6270,11 @@ test-chaos-blocked-replica:
 test-chaos-stopped-owner:
     exec bash scripts/chaos/tests/stopped-owner-self-test.sh
 
+# Run the bound-group-stop option checks, its deployment overlay, its record generator and its
+# strict verdict without the other external harness checks.
+test-chaos-bound-group-stop:
+    exec bash scripts/chaos/tests/bound-group-stop-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.

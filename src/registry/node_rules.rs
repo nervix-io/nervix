@@ -859,6 +859,23 @@ impl crate::registry::graph::ActiveGraph {
         }
         Ok(targets)
     }
+
+    /// The winning `REQUIRE` placement rule names constraining each runtime node, in name order.
+    /// A runtime node absent from the map has no winning `REQUIRE` rule.
+    pub(crate) fn node_rule_requirements(&self) -> BTreeMap<NodeRef, Vec<PlacementName>> {
+        let rules = self.placement.node_rules();
+        if rules.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut requirements = BTreeMap::new();
+        for node in rules.ladders.keys() {
+            let names = rules.requirement_rules(node);
+            if !names.is_empty() {
+                requirements.insert(node.clone(), names);
+            }
+        }
+        requirements
+    }
 }
 
 #[cfg(test)]

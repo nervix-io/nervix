@@ -1,0 +1,16 @@
+# Added to the deployment of the bound-group-stop scenario. Each node carries its own zone tag so
+# the scenario binds a placement group to whichever non-leader node it stops, while giving every
+# stopping node 30 seconds to move its units.
+services:
+  nervix-1:
+    environment:
+      NERVIX_SHUTDOWN_TIMEOUT: 30s
+      NERVIX_NODE_TAGS: zone=zone-1
+  nervix-2:
+    environment:
+      NERVIX_SHUTDOWN_TIMEOUT: 30s
+      NERVIX_NODE_TAGS: zone=zone-2
+  nervix-3:
+    environment:
+      NERVIX_SHUTDOWN_TIMEOUT: 30s
+      NERVIX_NODE_TAGS: zone=zone-3

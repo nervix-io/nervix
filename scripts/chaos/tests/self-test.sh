@@ -1150,6 +1150,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/restarted-replica-self-test.sh"
 "${script_dir}/blocked-replica-self-test.sh"
 "${script_dir}/stopped-owner-self-test.sh"
+"${script_dir}/bound-group-stop-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
 "${script_dir}/resumed-owner-self-test.sh"

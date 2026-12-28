@@ -1326,12 +1326,17 @@ node refuses no relocation.
 forms, and the plan output.
 
 `DRAIN NODE` cordons first, visits domains and schedule units in canonical order, and continues with
-independent units after one times out. Its result lists every successful move and failure. Any failed
-unit makes the command unsuccessful, while a later `DRAIN NODE` retries the units still owned by the
-cordoned node. A drain moves the units the node runs, whether or not a hard colocation group joins
-them, and leaves the replicas the node holds. A node that is left with replicas alone is drained: with
-one state replica, for example, a moved unit keeps the drained node as its replica. Endpoint and
-Syslog listeners bind on every live node and are not schedule units.
+remaining groups and independent units after one times out or when placement node rules admit no
+other live, schedulable node for a group or unit. Any unmovable group or unit stays assigned to the
+drained node with its state replicas untouched, and the drain moves every other movable unit in the
+domain before finishing. Its result lists every successful move, every failure, and each unmovable
+group or unit with the placement node rule(s) keeping it on the node. Any failed or unmoved unit
+makes the command unsuccessful, while a later `DRAIN NODE` retries the units still owned by the
+cordoned node (for example, after another eligible node joins). A drain moves the units the node
+runs, whether or not a hard colocation group joins them, and leaves the replicas the node holds. A
+node that is left with replicas alone is drained: with one state replica, for example, a moved unit
+keeps the drained node as its replica. Endpoint and Syslog listeners bind on every live node and are
+not schedule units.
 
 [Shutdown And Recovery](shutdown.md) is the complete account of stopping a node and recovering from
 a forced ending. This section states how a graceful shutdown uses the planned handoff above.

@@ -111,11 +111,14 @@ Stop admission, the save and terminal teardown each report one of two outcomes:
 The moves report one of three:
 
 - **Moved.** Every unit of the node moved to another node.
-- **NowhereToMove.** No other node could take the node's units, so they stay saved on the node and a
-  restart restores them. The stop is a success.
-- **Disrupted.** Another node could have taken the units, but they did not all move within the
-  shutdown timeout, or their move failed. The units left stay saved on the node, and the work they
-  carry stops until it restarts.
+- **NowhereToMove.** Every unit left on the node had no other live, schedulable node that could
+  take it — either no replacement node existed at all, or every unit that did not move was bound
+  by placement node rules that no other live, schedulable node satisfies. Any unit that another
+  node could take moved with its state first; the units left stay saved on the node and a restart
+  restores them. The stop is a success.
+- **Disrupted.** Another node could have taken at least one of the units left on the node, but it
+  did not move within the shutdown timeout, or its move failed. The units left stay saved on the
+  node, and the work they carry stops until it restarts.
 
 A node whose moves are `Disrupted` still runs terminal teardown in order, then exits with status
 `1`. The absence of `shutdown terminal-teardown phase finished` in a node's log is the definitive
@@ -1129,20 +1132,25 @@ asked left the cluster, that node takes none of its work, counts as no voter tha
 release of its cordon is bounded, and is not asked again for the rest of its shutdown; the node
 waits for the leader that follows instead.
 
-The leader answers with why the units it left on the node did not move. When each of them had no
-other node that could take it, because no live, schedulable node remained or every destination it
-chose refused as terminating, the node logs `the leader found no other node that can take the units
-left on this node` and its moves report `NowhereToMove`. When any of them could have moved and did
-not, the moves report `Disrupted`, unless the stopping node, once the leader has answered, finds no
-other live, schedulable node that is not terminating: a move can fail toward a node that began
-stopping or left while the leader attempted it, before any refusal said why, and the units that did
-not move then had nowhere to move, so its moves report `NowhereToMove`.
+The leader answers with why the units it left on the node did not move. While walking a domain's
+hard placement groups and independent units, the drain skips past any group or unit whose placement
+node rules admit no other live, schedulable node — leaving its assignment and any state replicas
+untouched, recording the group or unit and the blocking rule(s), and continuing to move every other
+unit in the domain that another node can take. When every unit left on the node had no other node
+that could take it — because no live, schedulable node remained, every destination chosen refused as
+terminating, or placement node rules admitted no other live, schedulable node — the node saves the
+units that stayed, logs `the leader found no other node that can take the units left on this node`,
+and its moves report `NowhereToMove` with exit status `0`. When any unit that stayed could have
+moved and did not, the moves report `Disrupted`, unless the stopping node, once the leader has
+answered, finds no other live, schedulable node that is not terminating: a move can fail toward a
+node that began stopping or left while the leader attempted it, before any refusal said why, and the
+units that did not move then had nowhere to move, so its moves report `NowhereToMove`.
 
 When no live, schedulable node besides the stopping one exists, as on a single node or when every
 node stops at once, nothing moves: the node logs `no other node can take this node's units, so they
 stay saved here and a restart restores them`, and its moves report `NowhereToMove`. A node whose
 units all moved logs `every unit of this node moved to another node`, and its moves report
-`Moved`.
+`Moved` only when no unit was left behind.
 
 Another node may be running a [statement that changes state](./state-inspection.md#changing-state)
 in units of the stopping node. Once those units have moved or are saved, none of their rows changes

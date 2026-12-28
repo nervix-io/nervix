@@ -85,10 +85,10 @@ fn common_live_group_primary(
 }
 
 /// One unit of a scheduled node, with the placement a move of it rewrites.
-struct MovableUnit<'a> {
-    node: &'a ScheduledNode,
-    placement: &'a mut NodePlacement,
-    unit: Unit,
+pub(super) struct MovableUnit<'a> {
+    pub(super) node: &'a ScheduledNode,
+    pub(super) placement: &'a mut NodePlacement,
+    pub(super) unit: Unit,
 }
 
 /// The least time a stopping node waits for the release of the cordon its own drain set. It is what
@@ -160,12 +160,12 @@ struct NodeDrainReport {
 
 /// Why the units a drain left on its node did not move, gathered unit by unit.
 #[derive(Debug, Default)]
-struct DrainUnmovedUnits(Option<StoppingNodeUnmoved>);
+pub(super) struct DrainUnmovedUnits(Option<StoppingNodeUnmoved>);
 
 impl DrainUnmovedUnits {
     /// Records a unit the drain left on its node for `reason`. A drain that left one unit that
     /// could have moved left units that could have moved, whatever else it left.
-    fn record(&mut self, reason: StoppingNodeUnmoved) {
+    pub(super) fn record(&mut self, reason: StoppingNodeUnmoved) {
         let gathered = match (self.0, reason) {
             (Some(StoppingNodeUnmoved::CouldHaveMoved), _)
             | (_, StoppingNodeUnmoved::CouldHaveMoved) => StoppingNodeUnmoved::CouldHaveMoved,
@@ -258,6 +258,12 @@ pub(in crate::application) enum ShutdownSave {
     /// not move once the moves end.
     MovesFirst,
 }
+
+mod drain_selection;
+mod unit_targets;
+
+use drain_selection::{DrainLedger, DrainStepInputs};
+pub(in crate::application) use unit_targets::UnitTargets;
 
 /// What moving this node's scheduled work to other nodes did.
 enum ShutdownOwnershipMove {
@@ -1142,12 +1148,6 @@ impl SessionServiceImpl {
                 };
 
                 let mut next = current_domain.clone();
-                let excluded = failed_units
-                    .iter()
-                    .filter_map(|(failed_domain, label)| {
-                        (failed_domain == &domain).then_some(label.clone())
-                    })
-                    .collect::<BTreeSet<_>>();
                 let targets = match UnitTargets::of_graph(
                     &graph,
                     &domain,
@@ -1165,14 +1165,21 @@ impl SessionServiceImpl {
                         break;
                     }
                 };
-                let Some(drain_move) = Self::move_next_scheduled_node_for_drain_excluding(
-                    &mut next,
-                    &desired,
-                    &node_id,
-                    &live_voter_set,
-                    &targets,
-                    &excluded,
-                ) else {
+                let step_inputs = DrainStepInputs {
+                    domain: &domain,
+                    desired: &desired,
+                    node_id: &node_id,
+                    live_voters: &live_voter_set,
+                    targets: &targets,
+                };
+                let mut ledger = DrainLedger {
+                    failed_units: &mut failed_units,
+                    unmoved,
+                    outcomes: &mut outcomes,
+                };
+                let Some(drain_move) =
+                    Self::next_movable_drain_step(&mut next, &step_inputs, &mut ledger)
+                else {
                     continue;
                 };
                 let unit_key = (domain.clone(), drain_move.label.clone());
@@ -2086,24 +2093,6 @@ impl SessionServiceImpl {
         }
     }
 
-    #[cfg(test)]
-    fn move_next_scheduled_node_for_drain(
-        scheduled: &mut ScheduledDomain,
-        desired: &ScheduledDomain,
-        node_id: &ClusterNodeName,
-        live_nodes: &BTreeSet<ClusterNodeName>,
-        targets: &UnitTargets,
-    ) -> Option<DrainMove> {
-        Self::move_next_scheduled_node_for_drain_excluding(
-            scheduled,
-            desired,
-            node_id,
-            live_nodes,
-            targets,
-            &BTreeSet::new(),
-        )
-    }
-
     /// The nodes a drain may move units onto: the planning snapshot's schedulable nodes `candidates`,
     /// without the nodes that refused a move of this drain because they are terminating.
     fn drain_replacement_nodes(
@@ -2132,139 +2121,9 @@ impl SessionServiceImpl {
         Some(node.clone())
     }
 
-    fn move_next_scheduled_node_for_drain_excluding(
-        scheduled: &mut ScheduledDomain,
-        desired: &ScheduledDomain,
-        node_id: &ClusterNodeName,
-        live_nodes: &BTreeSet<ClusterNodeName>,
-        targets: &UnitTargets,
-        // Failed units are keyed by their human-readable label, which is a node id for a single
-        // node and a bracketed member list for a placement group, so this stays a string set.
-        excluded: &BTreeSet<String>,
-    ) -> Option<DrainMove> {
-        let mut groups = desired.schedule.placement_groups.iter().collect::<Vec<_>>();
-        groups.sort_by(|left, right| {
-            left.members
-                .first()
-                .map(|member| {
-                    (
-                        member.node.kind.as_ref(),
-                        &member.node.identifier,
-                        member.unit,
-                    )
-                })
-                .cmp(&right.members.first().map(|member| {
-                    (
-                        member.node.kind.as_ref(),
-                        &member.node.identifier,
-                        member.unit,
-                    )
-                }))
-                .then_with(|| left.members.len().cmp(&right.members.len()))
-        });
-        for group in groups {
-            let label = format!(
-                "placement group [{}]",
-                format_placement_unit_nodes(&group.members)
-            );
-            if excluded.contains(&label) {
-                continue;
-            }
-            // A planned move keeps the drained node as a replica of what it handed over, so a drain
-            // counts only what the node still runs, for a group as for a unit outside one.
-            let mut runs_on_drained_node = false;
-            for member in &group.members {
-                if let Some(placed) = scheduled.node(&member.node)
-                    && placed.unit_execution_node(member.unit) == Some(node_id)
-                {
-                    runs_on_drained_node = true;
-                    break;
-                }
-            }
-            if runs_on_drained_node {
-                return Self::relocate_placement_group_assignment(
-                    scheduled,
-                    desired,
-                    group,
-                    node_id,
-                    live_nodes,
-                    &targets.of_members(&group.members),
-                    AssignmentRelocation::Planned,
-                );
-            }
-        }
-
-        let grouped_members = desired
-            .schedule
-            .placement_groups
-            .iter()
-            .flat_map(|group| group.members.iter().cloned())
-            .collect::<HashSet<_>>();
-        let mut identities = scheduled.schedule.nodes.keys().cloned().collect::<Vec<_>>();
-        identities.sort_by(|left, right| {
-            left.kind
-                .as_ref()
-                .cmp(right.kind.as_ref())
-                .then_with(|| left.identifier.cmp(&right.identifier))
-        });
-        for identity in identities {
-            let Some(placed) = scheduled.node(&identity) else {
-                continue;
-            };
-            if !desired.schedule.nodes.contains_key(&identity) {
-                continue;
-            }
-            // Each unit the drained node runs moves on its own, in unit order.
-            for unit in placed.units_executing_on(node_id) {
-                let member = NodeUnitRef::new(identity.clone(), unit);
-                if grouped_members.contains(&member) {
-                    continue;
-                }
-                let label = Self::scheduled_unit_label(placed.node, unit);
-                if excluded.contains(&label) {
-                    continue;
-                }
-                let Some(desired_unit) = desired.placement.unit(&member) else {
-                    continue;
-                };
-                if desired_unit.assigned_nodes.is_empty()
-                    || desired_unit
-                        .assigned_nodes
-                        .iter()
-                        .any(|assigned| assigned == node_id)
-                {
-                    continue;
-                }
-
-                let placement = scheduled
-                    .placement
-                    .of_mut(&identity)
-                    .verified("the unit was read from the placement of this same node");
-                let node = scheduled
-                    .schedule
-                    .nodes
-                    .get(&identity)
-                    .verified("the identity was read from these same nodes");
-                return Self::relocate_scheduled_unit_assignment(
-                    MovableUnit {
-                        node,
-                        placement,
-                        unit,
-                    },
-                    Some(desired_unit),
-                    node_id,
-                    live_nodes,
-                    targets.of_node(&identity),
-                    AssignmentRelocation::Planned,
-                );
-            }
-        }
-        None
-    }
-
     /// How drain and failover outcomes name one unit of a scheduled node: its kind and name, and
     /// the partition or instance it is when the node has several units.
-    fn scheduled_unit_label(node: &ScheduledNode, unit: Unit) -> String {
+    pub(super) fn scheduled_unit_label(node: &ScheduledNode, unit: Unit) -> String {
         format!(
             "{} {}{}",
             node.kind().as_ref(),
@@ -2273,7 +2132,7 @@ impl SessionServiceImpl {
         )
     }
 
-    fn relocate_placement_group_assignment(
+    pub(super) fn relocate_placement_group_assignment(
         current: &mut ScheduledDomain,
         desired: &ScheduledDomain,
         group: &PlacementGroup,
@@ -2441,7 +2300,7 @@ impl SessionServiceImpl {
 
     /// Moves `movable` off `unavailable_node_id`, towards where `desired_unit` is placed, and
     /// reports the move. A unit not assigned to that node is left alone.
-    fn relocate_scheduled_unit_assignment(
+    pub(super) fn relocate_scheduled_unit_assignment(
         movable: MovableUnit<'_>,
         desired_unit: Option<&ScheduledUnit>,
         unavailable_node_id: &ClusterNodeName,
@@ -2890,65 +2749,6 @@ impl SessionServiceImpl {
 
     fn scheduled_node_should_follow_desired_assignment(node: &ScheduledNode) -> bool {
         node.executes_on_every_cluster_node()
-    }
-}
-
-/// The cluster nodes a unit may move to on a failover or a drain: every schedulable node, narrowed
-/// for each runtime node a node rule constrains to the ones its winning requirements admit.
-pub(in crate::application) struct UnitTargets {
-    schedulable: BTreeSet<ClusterNodeName>,
-    constrained: std::collections::BTreeMap<nervix_models::NodeRef, BTreeSet<ClusterNodeName>>,
-}
-
-impl UnitTargets {
-    /// Targets for a schedule no node rule constrains.
-    pub(in crate::application) fn unconstrained(schedulable: BTreeSet<ClusterNodeName>) -> Self {
-        Self {
-            schedulable,
-            constrained: std::collections::BTreeMap::new(),
-        }
-    }
-
-    /// Targets narrowed by the node rules of `graph`, judged by the committed `records`.
-    pub(in crate::application) fn of_graph(
-        graph: &crate::registry::ActiveGraph,
-        domain: &DomainName,
-        records: &std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
-        schedulable: BTreeSet<ClusterNodeName>,
-    ) -> error_stack::Result<Self, crate::registry::RegistryError> {
-        let constrained = graph.node_rule_targets(domain, records, &schedulable)?;
-        Ok(Self {
-            schedulable,
-            constrained,
-        })
-    }
-
-    pub(in crate::application) fn schedulable(&self) -> &BTreeSet<ClusterNodeName> {
-        &self.schedulable
-    }
-
-    /// Where a unit of `node` may move.
-    pub(in crate::application) fn of_node(
-        &self,
-        node: &nervix_models::NodeRef,
-    ) -> &BTreeSet<ClusterNodeName> {
-        match self.constrained.get(node) {
-            Some(admitted) => admitted,
-            None => &self.schedulable,
-        }
-    }
-
-    /// Where a hard colocation group may move: the nodes every member may move to.
-    pub(in crate::application) fn of_members(
-        &self,
-        members: &[NodeUnitRef],
-    ) -> BTreeSet<ClusterNodeName> {
-        let mut targets = self.schedulable.clone();
-        for member in members {
-            let admitted = self.of_node(&member.node);
-            targets.retain(|node| admitted.contains(node));
-        }
-        targets
     }
 }
 
