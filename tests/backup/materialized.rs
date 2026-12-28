@@ -448,9 +448,8 @@ async fn capture_missing_materialized_state(
     }
 }
 
-/// Holds the node's next materialized snapshot fetch once its first received chunk is charged to
-/// the node's bulk memory, until the node's restore checkpoint maintenance next asks bulk memory for
-/// its working set, so the maintenance meets a fetch that holds part of the free room.
+/// Holds the node's next materialized snapshot fetch after it receives its first chunk, until the
+/// next restore checkpoint maintenance sweep completes while the fetch holds Transfer memory.
 #[when(
     expr = "node {string} holds its next materialized snapshot fetch on its first chunk until \
             restore maintenance completes"
@@ -487,8 +486,8 @@ async fn then_held_materialized_snapshot_fetch_resumes(
     .unwrap_or_else(|_| {
         panic!(
             "node '{node_id}' never resumed its held materialized snapshot fetch within \
-             {duration:?}: its restore maintenance did not ask for bulk memory while the fetch \
-             held its first chunk"
+             {duration:?}: its restore maintenance did not complete while the fetch held its \
+             first chunk"
         )
     });
 }

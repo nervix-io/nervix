@@ -953,12 +953,12 @@ drain can reach zero while their branch tasks remain paused.
 
 Before admission, restore verification measures the manifest and obtains a separate retained
 Data reservation for archive descriptions, parsing, planning copies and native
-conversion scratch. The default per-node ceiling is 2 GiB; raw resources and guest saves stay on
+conversion scratch. Its ceiling is the node's configured Data limit. Raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
 retain until they finish, including cancellation. Parsing and the pure restore planner run behind
 the node's control semaphore. Native checkpoints stream into quota-owned files and use the same
-bounded installation path as guest saves. The ordinary bulk budget stays at 32 MiB, with fixed
-2 MiB conversion I/O and installation jobs. [Restore Intake And
+bounded installation path as guest saves. Writer buffers are bounded by the configured chunk size
+with a 2 MiB working-set floor. Installation uses fixed 2 MiB storage jobs. [Restore Intake And
 Preparation](backup-and-restore-architecture.md#restore-intake-and-preparation) owns the preparation
 estimate, and [Backup And Restore](backup-and-restore.md#limits) its allocation limits.
 

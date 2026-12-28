@@ -184,7 +184,7 @@ that record describes.
 
 Archives travel as streamed bulk transfers with an exact declared length, in bounded chunks under
 HTTP/2 flow control, so neither end holds a whole archive in memory. An interrupted transfer is not
-resumed; its retry fetches the archive again from the beginning. Cluster Interconnect defines the bulk pool, its memory-derived transfer streams, and the transfer
+resumed; its retry fetches the archive again from the beginning. Cluster Interconnect defines the bulk traffic pool, its configured stream limit, and the transfer
 subquota in [Traffic And Resource Isolation](./interconnect.md#traffic-and-resource-isolation), and
 the streamed response and its deadlines in [Exchange Forms](./interconnect.md#exchange-forms).
 

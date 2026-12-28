@@ -85,8 +85,9 @@ before a lifecycle names them. The saves of TTL or LRU evicted branches are omit
 available for local branch reappearance without preventing a backup of the current lifecycle. The
 owner checks the committed generation before it selects a save, and stages one save at a time. It
 reads a stored one from the cut's database view under an admitted Data charge
-for the inline checkpoint and a bulk charge of two 64 KiB buffers beside the staged writer's output
-buffer of one resolved bulk chunk, so an accepted guest save can exceed the node's bulk budget. A
+for the inline checkpoint and Quiesce working memory for two 64 KiB buffers beside the staged
+writer's output buffer of one configured chunk. A staged guest save can be larger than those
+buffers. A
 save taken from memory needs no charge to read, because the node's state memory already counts it;
 the cut keeps it until its section is staged, so a branch can hold that one save more while its
 backup is written. The raw section and its descriptor take their bytes and revision from the same

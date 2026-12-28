@@ -316,12 +316,12 @@ names suspend, resume and close separately and retains the underlying typed repo
 is transient and keeps the emitter instance for its next policy attempt. Readiness changes do not
 clear pending-work failures; only a successful publish or commit clears the host's task failure.
 
-A materialized snapshot's open takes each section's bytes and its decoder's scratch as one bulk
-charge, which it waits for while it holds nothing else of the class. The decoded columns and row
+A materialized snapshot's open takes each section's bytes and its decoder's scratch together
+against the node's total. The decoded columns and row
 metadata the snapshot keeps are drawn from one state-read share, which the open waits for while it
 holds nothing of that class; an open that outgrows its share gives everything back and opens the
 container again within the share it needed. A container another node transferred is written to disk
-as it arrives and opened from there in the same way, and no open holds bulk memory while it waits
+as it arrives and opened from there in the same way. An open holds no section working memory while it waits
 for state-read memory. A stored window's input and argument sections declare their shares, and the
 window takes both as one charge before it opens either section. Memory pressure therefore delays a
 snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
@@ -2299,13 +2299,13 @@ failure beneath. None of these failures silently selects another resource versio
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
 failure, execution refusal and inspection timeout. Execution refusal
 retains the bounded executor's report beneath the inferencer context; it does not classify an uninspected model as
-malformed. The thirty-second inspection bound begins before the bulk-memory reservation and ends
+malformed. The thirty-second inspection bound begins before the Commands reservation and ends
 after release of the temporary session. A cancelled image read preserves the executor's ordinary
 `Cancelled` outcome beneath its inspection context; the awaiting request still receives its timeout
 or ends with its caller. Advisory image-read failures leave native image selection and load errors
 to ONNX Runtime. Debug events record memory admission, submission, job entry, native-image
-preparation, builder initialization, model loading and session release. A timeout also records bulk
-memory capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
+preparation, builder initialization, model loading and session release. A timeout also records
+Commands capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
 jobs, so an operator can distinguish memory waiting, permit waiting and dependency work. These are
 observations of the run; a successful later inspection does not identify the cause of an earlier
 timeout.

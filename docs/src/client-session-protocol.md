@@ -255,7 +255,7 @@ truncated, and it can never mix two reads of the server's state. Parts of one re
 but other replies and unsolicited frames may arrive between them, which is why a client keeps one
 reassembly per request identity. A reply above the transfer limit is not sent at all: the request
 receives the typed rejection `ReplyTooLarge` instead. A reply that carries an impact report is
-encoded through the bounded executor under the bulk memory class, inline while its charge is at most
+encoded through the bounded executor under Commands, inline while its charge is at most
 64 KiB and behind the control semaphore above it. Held control permits hold the reply back until
 one frees; the request receives `ServerBusy` only when the executor does not run the encoding,
 because the node is stopping or the job failed, which is safe to repeat because such a

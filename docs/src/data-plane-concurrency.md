@@ -699,14 +699,13 @@ capture admits its bounded row-view metadata before allocation. Archive conversi
 identity/Arrow group at a time. Native loading bounds row-view metadata by Data. Its row metadata and the decoded columns it retains through installation are drawn from one
 State Read share, which it waits for while it holds nothing of that class; a load that outgrows its
 share gives everything back and reads the container again within the share it needed, so it never
-waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
-bulk charge, taken while the load holds nothing else of the bulk class. A container another node
+waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are
+admitted together against the node's total. A container another node
 transferred is written to disk as it arrives, and its load reads it from there like any stored
 container. A load's first share is an estimate from the container's size, or, for a container
 already in memory, a bound from its section lengths. Each group's branch keys are charged by what
 they keep once decoded, and the load returns the unused part of its share when the snapshot is
-open. A load holds no bulk memory while it waits for State Read, so work that holds State Read and
-waits for the bulk class never waits for it. A pinned database reader retains one snapshot and one
+open. A load waits for State Read before it takes any section working memory. A pinned database reader retains one snapshot and one
 stored chunk through all section reads. Replica installation checks monotonic revision under the
 existing exclusive assignment barrier before replacing any entry.
 
@@ -4047,11 +4046,10 @@ at EOF, before local verification or Arrow decoding. Those local operations reta
 and memory admission; they do not keep Snapshot request or connection-stream permits while waiting
 for executor work.
 
-Metadata and Arrow decoding retain encoded input charged to the bulk pool. Additional scratch
-admission cannot wait behind those inputs: it refuses without queueing and releases the input,
-so concurrent reads can free room for one another. Framing input is released before the next read
+Metadata and Arrow decoding of a stored snapshot admit a section's encoded input and working
+scratch together against the node's total. Framing input is released before the next read
 to avoid retaining a stored reader's working charge across another admission. A generator reports
-the typed refusal and retries a complete read on its next occurrence. The bounded memory owner
+an impossible admission and retries a complete read on its next occurrence. The bounded memory owner
 tests and the public relocated-generator contention scenario exercise this progress contract;
 these async admission waits remain outside Deloxide's tracked locks.
 
@@ -5694,9 +5692,9 @@ The save runs on a task of its own, so that even a large lifecycle does not hold
 reads and commands. The unit also goes on taking its other keys' input until more input of installed
 claims waits than their bound allows. One save runs at a time. It covers every claim that installed
 before it started, and a claim that installs while it runs waits for the next one. The save takes
-its working set from the bulk memory class and waits for room there. A save that fails is reported
+its working set against the node's total as Quiesce work. A save that fails is reported
 and not repeated: its claims wait for the unit's next periodic snapshot, or for the save of a claim
-that installs before that. A lifecycle that needs more memory than the whole class has cannot be
+that installs before that. A lifecycle that exceeds the node's Quiesce admission limit cannot be
 saved this way, so the unit's own snapshot, which takes no charge, falls due at once and stores it.
 
 The save puts the lifecycle in the node's memory before it writes the store. A unit started again in
@@ -8042,7 +8040,7 @@ state preservation after a native failure.
 The ONNX inspection admission scenario holds the leader's control permits, sees the inspection
 behind CREATE INFERENCER wait for one, releases them and sees the same inferencer created on one
 and three nodes. Its paired stress registration reaches the occupancy holders mutex under bounded
-scheduling disturbance. It also observes the inspection's bulk-memory charge returning to zero.
+scheduling disturbance. It also observes the inspection's Commands charge returning to zero.
 The `owner.onnx-metadata-inspection` workload runs production-wrapper queue recovery in the fresh
 process the lane launches for that exact owner, then the bounded-read and cancellation regressions,
 including retaining the buffer charge while a
@@ -9213,7 +9211,7 @@ keeps one copy of each branch, which the rows' own answers tell apart.
 `just bench-state-inspection` measures a read beside the work it reads, on one host. A materialized
 relay owner holds 1,024 branches of 63 KiB rows and keeps applying records. A window branch retains
 1,024 such inputs and keeps publishing its window. Both run on an executor resolved for an 8 GiB
-node, whose bulk class holds a whole page's column charge, alone and with a concurrent reader that
+node, alone and with a concurrent reader that
 builds owner-side pages of the whole state, at the default row bound and within a tenth of the 64
 MiB session transfer bound. The benchmark prints the cost of each application or publication, with
 and without the reader. It requires the reader to complete pages during the measurement, and a page

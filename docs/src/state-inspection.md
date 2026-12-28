@@ -1105,13 +1105,13 @@ report.
 ### What A Change Costs
 
 A page keeps the published keys of its branches alive while it judges them, up to 1,024 branches at a
-time, and waits for room in the bulk memory class for the batches of the condition. A branch whose
+time, and waits for room in Commands for the batches of the condition. A branch whose
 rows do not fit into one batch is judged in several. A wait for memory has no time limit, and only
 the statement waits.
 
 An `UPDATE` computes and stores the corrected records of a page chunk by chunk. A chunk has at most
 1,024 records and 64 KiB of the fields its `SET` list reads, or one record that is larger alone. The
-values of one chunk wait for a permit for processor time and for room in the bulk memory class, again
+values of one chunk wait for a permit for processor time and for room against Data as Completion work, again
 without a time limit. Each corrected record has its new values in memory of their own and shares the
 values the list did not set with the record it was computed from, which goes once nothing reads it
 any more. The state holds the corrected record as it holds one that arrived. A larger one adds to the

@@ -193,8 +193,8 @@ assigned once, when the state is built, without per-record work or an ambient at
 Inspection](state-inspection.md#the-order-of-a-read) owns the order, the positions and the
 continuations.
 
-A page charges the bulk class for the rows it takes, before it gathers their columns, and ends where
-the free memory does ([Bounds And Memory](state-inspection.md#bounds-and-memory)). The selected
+A page counts the rows before it gathers their columns and ends at its own scratch limit
+([Bounds And Memory](state-inspection.md#bounds-and-memory)). The selected
 columns cross the interconnect as Arrow bodies, and only the session's reporting boundary converts
 them to the shared typed Row encoding: no row map and no scalar copy of a payload is made on the
 way. A unit without a live state, as in a stopped domain, is read from its stored copy, whose

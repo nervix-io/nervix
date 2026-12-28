@@ -524,13 +524,13 @@ Window checkpoints nest two Arrow containers of the shared snapshot codec, the r
 and their argument columns, behind a header that counts the rows and both containers' bytes. A
 window whose retained rows fit one 8 MiB snapshot section is encoded in memory under the window's
 complete-payload admission; replica synchronization and ownership handoff use that resident
-encoding, which refuses a window whose rows exceed the whole bulk budget before it encodes a
+encoding, which refuses a window whose rows could never fit its Quiesce admission before it encodes a
 section. A larger window persists through the same container sealed in bounded pieces: each group
 of rows is sealed and staged on quota-owned disk as soon as it is encoded, the header is placed
 first once the groups are counted, and the pieces are concatenated one 64 KiB chunk at a time and
 published as a segmented checkpoint. Each bounded typed section of delayed histogram removals is
-encoded, staged and released before the next, so the removals never hold more than one section of
-the bulk budget. The two encodings are byte-identical for the same window.
+encoded, staged and released before the next, so the removals hold at most one section's working
+memory. The two encodings are byte-identical for the same window.
 A backup restore seals an archived window the same way, one archived section at a time and a
 group's input rows before its argument columns, keeping each archived Arrow section whenever its
 rows' identities fit one identity record. A section whose sealing fails stages nothing and leaves

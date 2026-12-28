@@ -571,7 +571,7 @@ sending process:
 The coordinator fetches a domain's sections after it resumed the domain, before it cuts the next
 one. A fetch takes the bulk pool's shared stream and admission rather than the Snapshot subquota
 that materialized readers, replica checkpoint transfers and consensus snapshot transfers share. The
-cut publishes new checkpoint revisions, and a replica catching up a state above the bulk budget
+cut publishes new checkpoint revisions, and a replica catching up a large state
 holds the one Snapshot stream toward its owner for as long as that transfer takes, which on a
 loaded node can be long. A refusal for capacity alone is retried every 50 milliseconds, for as long
 as the owner lives, because the owner's stage has not been consumed; any other failure ends the
@@ -911,11 +911,10 @@ released before replacement admission and on
 quiescence or failure. They neither persist nor select a restore generation; complete publication,
 handle clearing and the installation gate remain the authority for resumption.
 
-Snapshot metadata and Arrow decoders request their scratch memory without queueing while their
-encoded input occupies the bulk pool. A refusal releases that input and preserves the typed
-admission cause; a generator tries a complete source read again on its next occurrence. It does
-not treat the refusal as absent or corrupt state. Small framing reads end before the next read,
-so a stored snapshot does not retain a preceding frame's storage working charge across it.
+An open of a stored snapshot admits one section and its decoding scratch together against the
+node's total. Retained decoded columns and their row metadata have their own State Read admission.
+If an open needs more retained space, it releases the attempt and retries with a larger reservation.
+Small framing reads release their storage working charge before the next read.
 
 ### The Installation Authority
 
@@ -1369,8 +1368,8 @@ change archive records or node-to-node messages.
 The leader logs at `info` when it assembled an archive, when a download collected one and when a
 restore completed, with the execution reference and the domains; skipped state is logged at `warn`
 on the leader. Maintenance failures are logged at `warn` on the node. There are no backup-specific
-metrics: transfers appear in the interconnect's bulk byte and subquota series, and conversions in
-the `bulk` and Data memory classes of `nervix_execution_memory_*`. Every completed
+metrics: transfers appear in the interconnect's bulk byte and subquota series. The node's total
+and extra usage appear in `nervix_held_memory_bytes` and `nervix_data_extra_bytes`. Every completed
 maintenance sweep publishes the `nervix_restore_staging_*` gauges, its count of sweeps and the
 shared checkpoint keyspaces' disk allocation; until the first sweep completes they read zero.
 `nervix_restore_staging_reclaimed_bytes_total` counts every byte maintenance reclaims: what
@@ -1388,11 +1387,11 @@ chunk sets header switches removed. Every archive retention pass publishes
 | Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, which also hold that a waiting cut lets other publishers in and keeps a guest's save out that begins after it asked, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
 | Downloads and retention | `backup.feature` and `backup_delivery.feature`, and the Shuttle checks that a download stays bounded, a lost client releases its hold once, and concurrent downloads collect an archive once. |
 | Restore progress | `restore.feature` on one and three nodes: verification refusals, a failed step, an interrupted upload, joined retries and a leader change while applying; the Shuttle checks that a resumed restore never repeats a recorded effect, an abandoned upload releases its quota once, concurrent retries join one execution, and a restore that ended releases its archive's quota once, after any read still in progress. |
-| Conversion memory | `backup_branch_state_room.feature` on one and three nodes: a keyspace that converts beside an operation waiting for the whole Data class, a keyspace and a window that convert within the bulk share each holds while the class has room for nothing else, and a keyspace the class could never hold beside its archive's description; the owner tests of `application::restore::memory_tests`, which also plan two restores that fill the class and read a section within its conversion's share; the registered keyspace property, which checks the room counted from an archive against what its conversion takes. |
+| Conversion memory | `backup_branch_state_room.feature` on one and three nodes covers conversion while other work waits for Data, conversion within the combined preparation and working reservation, and a keyspace that could never fit the node. The tests in `application::restore::memory_tests` check concurrent restore admission and reading a section from the conversion's reservation. The registered keyspace property checks the estimate against the bytes conversion needs. |
 | Complete-set publication and the gate | `backup.feature`, `backup_generation.feature`, `backup_materialized.feature`, `backup_branch_state.feature` and `backup_branch_state_large.feature`: interrupted installation through a checkpoint staging failure, durable-publication failure, each including one whose coordinator loses leadership before recording it and whose recovery under the same execution reference fails again, restart and delayed coordinators; the consensus Shuttle checks that publication and handle clearing precede resume and fence delayed publishers. |
 | Staging quota and maintenance | `backup_staging.feature`, which also observes that the node a restore's archive was streamed to retains it while the restore applies and releases it once the restore ended after a leadership change, long before its retry validity ends, the state store's storage regressions, the kept-measurement property, the consensus Shuttle check that reclamation holds its revision through queued installation, and the Shuttle checks of the store's staging announcements: a chunk set released between a round's take and its wait ends the wait, and an owed sweep is taken once whichever round sees it. |
 | Interconnect operations | The Turmoil scenarios for a fenced section fetch across a partition, window sections above the bulk budget, a bounded inventory under a held link, a restart during transfer, and a whole node restarting between a cut's confirming flush and its last look, with their committed seeds; [Deterministic Interconnect Simulation](./interconnect-simulation.md) lists them. |
-| Snapshot receive admission | `snapshot_receive_admission.feature` on one and three nodes uses archived identities of two interleaved branches to fetch actual native checkpoints over authenticated interconnect streams. A receive that finds the probe holding the node's whole Bulk capacity waits for room instead of being refused, and answers nothing while the hold lasts; once the hold ends it transfers the complete original checkpoint. |
+| Snapshot receive admission | `snapshot_receive_admission.feature` on one and three nodes fetches native checkpoints for two interleaved branches over authenticated interconnect streams. A receive waits while the probe holds Data and Transfer Extra. Releasing Transfer Extra while keeping Data full lets the complete original checkpoint arrive. |
 | Tracked locks | The restore storage owner tests and the `@restore_installation` and `@backup_wait` scenarios in the Deloxide selections, with their `stress.` twins in the stress selections; [Data-Plane Concurrency](./data-plane-concurrency.md) records what the detector does and does not see. |
 | Real processes | The external chaos soak entries for backup under load, backup cycles, backup under owner crash, leader crash and partition, a rolling restart during a backup stream, and restore into a fresh cluster; and the [restore faults](./cluster-chaos.md#restore-faults) held in staging through a SIGKILL of the coordinating leader, an isolation of that leader from its peers and the client, a SIGKILL of a state owner, and a SIGKILL of a state owner while a restore whose coordinator and client were lost awaits its failure. Each restore completes under its execution reference or fails with `START` refused and a restore under another name completes; a completed restore equals its archive, a domain resumed after its coordinator's isolation consumes exactly from its archived offset, and staging returns to zero on every node through completed sweeps. The [staging volume](./cluster-chaos.md#restore-staging-volume) entry measures three concurrent restores of guest saves above the bulk budget. [External Cluster Chaos](./cluster-chaos.md) defines them. |
 
@@ -1469,14 +1468,14 @@ restored schedule remains the restore planner's contract, exercised by the publi
   while the count change of the source domain ends after the backup.
 - The materialized one-node and three-node restore scenario re-exports the stopped domain before
   `START`, comparing every descriptor field, identity and Arrow byte, including generations larger
-  than the bulk budget. Its acknowledged materialized inputs keep an explicit event timestamp across
+  than the target node's Data limit. Its acknowledged materialized inputs keep an explicit event timestamp across
   retries, and an identical successful replay must preserve the exact revision count and every
   archived field, even when a failed earlier attempt reached only part of the relay fan-out. The
   restore resets the source ownership fence to zero in the stored checkpoint, while revisions and
   branch generations stay exact.
-- The native metadata backup scenario restores lifecycle and Kafka metadata above the bulk budget
+- The native metadata backup scenario restores more than 32 MiB of lifecycle and Kafka metadata
   stopped, interrupts its first re-export partway through a section, which publishes no archive, and
-  re-exports it again with every value identical while each node stays within its bulk budget. It
+  re-exports it again with every value identical while each node stays within its Data limit. It
   then restores that archive with `RESUME` and backs up the running domain, whose every lifecycle
   branch and partition offset is the same. The native metadata restore scenario also restarts the
   restored owner and replicas, preserves their placements and exact stored values, and checks later
@@ -1511,7 +1510,7 @@ restored schedule remains the restore planner's contract, exercised by the publi
   section only one archive holds and the first differing byte of a shared one, never the bytes.
 - The stored-branch capture outline exercises a stopped domain and a stopped restore with a keyspace
   and a window above 32 MiB beside 24 small branches, checks exact re-export, and reports sampled
-  per-node bulk and metadata reservations separately from harness allocator statistics. Mappings are
+  per-node held memory and Data limits separately from harness allocator statistics. Mappings are
   included in their admission class; jemalloc's resident figure excludes mappings outside jemalloc
   and is not the process's complete resident set.
 
