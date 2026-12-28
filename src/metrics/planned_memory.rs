@@ -106,6 +106,7 @@ impl<'plan> UnitHere<'plan> {
             return here;
         };
         let units = &placement.of(plan.node()).units;
+        // A plan has few runs however many units it is for, so each may look through all of them.
         for run in runs {
             if !run.servers.contains_key(server) {
                 continue;

@@ -89,8 +89,8 @@ pub(crate) struct GraphMemory {
     plans: BTreeMap<NodeRef, NodeMemoryPlan>,
     /// The nodes whose one unit runs on every server that runs the domain.
     everywhere: BTreeSet<NodeRef>,
-    /// Every parametrizer whose input has more partitions than its `MAX BRANCHES`, in order.
-    crowded: Vec<CrowdedParametrizer>,
+    /// Every parametrizer whose input has more partitions than its `MAX BRANCHES`.
+    crowded: BTreeMap<ParametrizerName, CrowdedParametrizer>,
 }
 
 impl GraphMemory {
@@ -179,16 +179,18 @@ impl GraphMemory {
         layouts: BTreeMap<&'graph ParametrizerName, ParametrizerLayout<'graph>>,
     ) -> error_stack::Result<Self, MemoryPlanningError> {
         nodes.sort_unstable_by(|left, right| left.identity.cmp(&right.identity));
-        let mut crowded = Vec::new();
+        let mut crowded = BTreeMap::new();
         for (parametrizer, layout) in &layouts {
             if let Some(shares) = layout.current
                 && shares.exceeds_total()
             {
-                crowded.push(CrowdedParametrizer {
-                    parametrizer: (*parametrizer).clone(),
+                let parametrizer = (*parametrizer).clone();
+                let crowding = CrowdedParametrizer {
+                    parametrizer: parametrizer.clone(),
                     partitions: shares.partitions().count(),
                     max_branches: shares.total(),
-                });
+                };
+                crowded.insert(parametrizer, crowding);
             }
         }
         let graph = GraphDeclarations::of(&nodes, layouts)?;
@@ -225,9 +227,15 @@ impl GraphMemory {
         self.plans.values()
     }
 
-    /// Every parametrizer whose input has more partitions than its `MAX BRANCHES`, in order.
-    pub(crate) fn crowded(&self) -> &[CrowdedParametrizer] {
-        &self.crowded
+    /// Every parametrizer whose input has more partitions than its `MAX BRANCHES`, in order of
+    /// their names.
+    pub(crate) fn crowded(&self) -> impl Iterator<Item = &CrowdedParametrizer> {
+        self.crowded.values()
+    }
+
+    /// What crowds `parametrizer`, when its input has more partitions than its `MAX BRANCHES`.
+    pub(crate) fn crowding(&self, parametrizer: &ParametrizerName) -> Option<&CrowdedParametrizer> {
+        self.crowded.get(parametrizer)
     }
 }
 

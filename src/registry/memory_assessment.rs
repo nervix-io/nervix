@@ -67,7 +67,7 @@ pub(crate) fn placed_memory(
     }
     Ok(PlacedMemory {
         plans,
-        crowded: memory.crowded().to_vec(),
+        crowded: memory.crowded().cloned().collect(),
     })
 }
 
@@ -382,10 +382,11 @@ impl ActiveGraph {
         }
         let mut crowded = Vec::new();
         for parametrizer in plans.crowded() {
-            let stood = added
-                .base_plans()
-                .is_some_and(|plans| plans.crowded().contains(parametrizer));
-            if !stood {
+            let before = match added.base_plans() {
+                Some(base) => base.crowding(&parametrizer.parametrizer),
+                None => None,
+            };
+            if before != Some(parametrizer) {
                 crowded.push(parametrizer.clone());
             }
         }

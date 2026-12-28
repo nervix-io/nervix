@@ -713,9 +713,9 @@ as integers, including full-width claims. Doubling both CPU and memory therefore
 independent units: 32 independent partitions on capacities 1:2:1 distribute 8:16:8.
 
 Unchanged inputs produce the same assignment, and existing live assignments remain sticky. The room
-the nodes report for new units is one of those inputs. A restarting node retains its stored assignments while publication catches up; its current run waits
-for the matching claim before activation. Eligibility restricts every new automatic or explicit
-relocation destination.
+the nodes report for new units is one of those inputs. A restarting node retains its stored
+assignments while publication catches up; its current run waits for the matching claim before
+activation. Eligibility restricts every new automatic or explicit relocation destination.
 Weighting does not override colocation, locality, explicit relocation or the independent publication
 of server listeners on every live node. Inspect the claims and negotiated receive bounds with
 `DESCRIBE CLUSTER`; [Node Settings](node-settings.md#committed-node-capabilities) owns their detection

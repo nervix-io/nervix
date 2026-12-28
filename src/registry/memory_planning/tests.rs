@@ -646,7 +646,7 @@ fn an_uneven_total_gives_the_first_partitions_one_branch_more_wherever_it_is_ser
     assert_eq!(
         served(ModelKind::Ingestor, "reader"),
         [(instances(0, 1), 10)],
-        "a record of any tenant can reach any reader"
+        "a record of any branch can reach any reader"
     );
     assert_eq!(
         served(ModelKind::Emitter, "alone"),
@@ -791,7 +791,7 @@ fn once_the_input_reports_three_partitions_each_has_its_share_of_the_same_total(
         served(ModelKind::Emitter, "two"),
         [(instances(0, 0), 2_000), (instances(1, 1), 1_000)]
     );
-    assert!(memory.crowded().is_empty());
+    assert_eq!(memory.crowded().next(), None);
 }
 
 #[test]
@@ -808,14 +808,13 @@ fn more_reported_partitions_than_max_branches_hold_one_branch_each_and_are_named
         [(PlannedUnitRange::Single, 5)],
         "whoever serves every partition serves as many branches as there are partitions"
     );
-    assert_eq!(
-        memory.crowded(),
-        [CrowdedParametrizer {
-            parametrizer: named("by_tenant"),
-            partitions: nonzero!(5u16),
-            max_branches: nonzero!(3u64),
-        }]
-    );
+    let crowded = CrowdedParametrizer {
+        parametrizer: named("by_tenant"),
+        partitions: nonzero!(5u16),
+        max_branches: nonzero!(3u64),
+    };
+    assert_eq!(memory.crowded().collect::<Vec<_>>(), [&crowded]);
+    assert_eq!(memory.crowding(&named("by_tenant")), Some(&crowded));
 }
 
 #[test]
