@@ -2888,6 +2888,7 @@ mod assignment_watch;
 #[cfg(feature = "benchmarks")]
 pub mod benchmark;
 mod branch_offers;
+pub(super) use branch_offers::BranchOfferLedger;
 mod checkpoint_announcement;
 mod checkpoint_listing;
 mod lifecycle;

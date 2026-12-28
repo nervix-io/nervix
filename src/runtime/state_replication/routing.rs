@@ -328,12 +328,14 @@ impl StateReplicationRequest {
     }
 }
 
-/// The relationship established when a state is installed. Ending it clears its intake before
-/// withdrawing the route; a retained route can never attach to a replacement, even at the same key.
+/// The relationship established when a state is installed. Ending it clears its intake and wakes
+/// its end waiters before withdrawing the route; a retained route can never attach to a
+/// replacement, even at the same key.
 pub(in crate::runtime) struct StateReplicationRoute {
     placement: RuntimeStatePlacement,
     assignment: SharedStateAssignment,
     state: ArcSwapOption<ReplicatedState>,
+    ended: nervix_primitives::sync::Notify,
 }
 
 /// The actual installed state, shared with its executing task rather than looked up in a registry.
@@ -398,16 +400,49 @@ impl StateReplicationRoute {
         Some(state)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous read of its published assignment"
+        )
+    )]
     pub(in crate::runtime) fn offer(
         &self,
         replication: &CheckpointReplication,
         lsm: u64,
-    ) -> Option<Announcer> {
-        let state = self.current_state()?;
+        replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>,
+    ) -> Vec<Announcer> {
+        let Some(state) = self.current_state() else {
+            return Vec::new();
+        };
         if !std::ptr::eq(state.replication(), replication) {
-            return None;
+            return Vec::new();
         }
-        replication.offer(lsm)
+        replication.offer(lsm, replicas)
+    }
+
+    pub(in crate::runtime) fn assignment(&self) -> SharedStateAssignment {
+        self.assignment.clone()
+    }
+
+    pub(in crate::runtime) fn is_ended(&self) -> bool {
+        self.state.load().is_none()
+    }
+
+    /// Wait until this route ends (its installed state is cleared).
+    ///
+    /// Registers for the next end signal before checking `state`, so an `end()` racing the wait is
+    /// never missed.
+    pub(in crate::runtime) async fn until_ended(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut notified = std::pin::pin!(self.ended.notified());
+            notified.as_mut().enable();
+            if self.state.load().is_none() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(in crate::runtime) fn is_current(&self) -> bool {
@@ -469,8 +504,28 @@ impl StateReplicationRoute {
         nervix_lint,
         nervix::context(lifecycle, reason = "state ending retires the exact installed route")
     )]
-    fn end(&self) {
+    fn clear_intake(&self) {
         self.state.store(None);
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "state ending wakes waiters after its intake is cleared"
+        )
+    )]
+    fn notify_ended(&self) {
+        self.ended.notify_waiters();
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "state ending retires the exact installed route")
+    )]
+    fn end(&self) {
+        self.clear_intake();
+        self.notify_ended();
     }
 }
 
@@ -524,6 +579,15 @@ impl StateReplicationRouting {
     pub(super) fn continue_checkpoint_lineages(
         &self,
         units: &std::collections::BTreeMap<nervix_models::DomainNodeUnitRef, ContinuingUnitHistory>,
+        local_node_id: &ClusterNodeName,
+    ) -> Vec<ContinuingOffer> {
+        self.continue_checkpoint_lineages_for(units, Some(local_node_id))
+    }
+
+    fn continue_checkpoint_lineages_for(
+        &self,
+        units: &std::collections::BTreeMap<nervix_models::DomainNodeUnitRef, ContinuingUnitHistory>,
+        local_node_id: Option<&ClusterNodeName>,
     ) -> Vec<ContinuingOffer> {
         // The routes are read by a read-modify-write, which orders this read against every
         // publication of a route. One that this read misses is published after it, and reads the
@@ -541,12 +605,20 @@ impl StateReplicationRouting {
                 state.replication().set_lineage(continuing.lineage);
                 continue;
             }
-            let announcer = match state.as_ref() {
+            let replicas = || {
+                let Some(local) = local_node_id else {
+                    return BTreeSet::new();
+                };
+                route.owned_replicas(local).unwrap_or_default()
+            };
+            let announcers = match state.as_ref() {
                 ReplicatedState::KafkaOffset(positions) => {
                     let lsm = ReplicatedKafkaOffsetState::read(positions).current_lsm();
-                    state
-                        .replication()
-                        .continue_lineage(continuing.lineage, (lsm > 0).then_some(lsm))
+                    state.replication().continue_lineage(
+                        continuing.lineage,
+                        (lsm > 0).then_some(lsm),
+                        replicas,
+                    )
                 }
                 ReplicatedState::MaterializedRelay(relay) => {
                     let offered = ReplicatedMaterializedRelayState::read(relay)
@@ -554,14 +626,16 @@ impl StateReplicationRouting {
                         .filter(|&lsm| lsm > 0);
                     state
                         .replication()
-                        .continue_lineage(continuing.lineage, offered)
+                        .continue_lineage(continuing.lineage, offered, replicas)
                 }
                 ReplicatedState::BranchAggregated(totals) => {
                     totals.begin_owner_run();
                     let lsm = totals.current_lsm.current();
-                    state
-                        .replication()
-                        .continue_lineage(continuing.lineage, (lsm > 0).then_some(lsm))
+                    state.replication().continue_lineage(
+                        continuing.lineage,
+                        (lsm > 0).then_some(lsm),
+                        replicas,
+                    )
                 }
                 ReplicatedState::BranchLru(_)
                 | ReplicatedState::Correlator(_)
@@ -571,10 +645,10 @@ impl StateReplicationRouting {
                 | ReplicatedState::WasmProcessor(_)
                 | ReplicatedState::WindowProcessor(_) => {
                     state.replication().set_lineage(continuing.lineage);
-                    None
+                    Vec::new()
                 }
             };
-            if let Some(announcer) = announcer {
+            for announcer in announcers {
                 offers.push(ContinuingOffer {
                     route: route.clone(),
                     announcer,
@@ -606,7 +680,7 @@ impl StateReplicationRouting {
                 )
             })
             .collect();
-        self.continue_checkpoint_lineages(&units)
+        self.continue_checkpoint_lineages_for(&units, None)
     }
 
     /// Visit the route of every state this node installed, on the caller's task in cooperative
@@ -960,6 +1034,7 @@ impl StateReplicationRouting {
             placement: placement.clone(),
             assignment,
             state: ArcSwapOption::from(Some(state.clone())),
+            ended: nervix_primitives::sync::Notify::new(),
         });
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
@@ -1162,7 +1237,9 @@ impl StateReplicationRouting {
         )
     )]
     pub(in crate::runtime) fn purge_stale(&self, domain: &DomainName) {
+        let mut ended = Vec::new();
         self.current.rcu(|current| {
+            ended.clear();
             let mut next = current.as_ref().clone();
             next.routes.retain(|placement, route| {
                 if &placement.domain != domain {
@@ -1176,7 +1253,8 @@ impl StateReplicationRouting {
                 if route.is_current() {
                     return true;
                 }
-                route.end();
+                route.clear_intake();
+                ended.push(route.clone());
                 false
             });
             for (entity, published) in next.materialized.iter() {
@@ -1186,6 +1264,9 @@ impl StateReplicationRouting {
             }
             next
         });
+        for route in ended {
+            route.notify_ended();
+        }
     }
 
     #[cfg_attr(
@@ -1197,13 +1278,16 @@ impl StateReplicationRouting {
     )]
     #[cfg(test)]
     pub(in crate::runtime) fn retire_entity(&self, entity: &DomainNodeRef) {
+        let mut ended = Vec::new();
         self.current.rcu(|current| {
+            ended.clear();
             let mut next = current.as_ref().clone();
             next.routes.retain(|placement, route| {
                 if &placement.entity() != entity {
                     return true;
                 }
-                route.end();
+                route.clear_intake();
+                ended.push(route.clone());
                 false
             });
             for (unit, published) in next.materialized.iter() {
@@ -1213,6 +1297,9 @@ impl StateReplicationRouting {
             }
             next
         });
+        for route in ended {
+            route.notify_ended();
+        }
     }
 
     #[cfg_attr(
@@ -1223,13 +1310,16 @@ impl StateReplicationRouting {
         )
     )]
     pub(in crate::runtime) fn retire_unit(&self, unit: &DomainNodeUnitRef) {
+        let mut ended = Vec::new();
         self.current.rcu(|current| {
+            ended.clear();
             let mut next = current.as_ref().clone();
             next.routes.retain(|placement, route| {
                 if &placement.unit_ref() != unit {
                     return true;
                 }
-                route.end();
+                route.clear_intake();
+                ended.push(route.clone());
                 false
             });
             if let Some(published) = next.materialized.get(unit) {
@@ -1237,6 +1327,9 @@ impl StateReplicationRouting {
             }
             next
         });
+        for route in ended {
+            route.notify_ended();
+        }
     }
 
     #[cfg_attr(
@@ -1265,13 +1358,16 @@ impl StateReplicationRouting {
         )
     )]
     pub(in crate::runtime) fn withdraw_unit(&self, unit: &DomainNodeUnitRef) {
+        let mut ended = Vec::new();
         self.current.rcu(|current| {
+            ended.clear();
             let mut next = current.as_ref().clone();
             next.routes.retain(|placement, route| {
                 if &placement.unit_ref() != unit {
                     return true;
                 }
-                route.end();
+                route.clear_intake();
+                ended.push(route.clone());
                 false
             });
             next.assignments.remove(unit);
@@ -1280,6 +1376,9 @@ impl StateReplicationRouting {
             }
             next
         });
+        for route in ended {
+            route.notify_ended();
+        }
     }
 
     #[cfg_attr(
@@ -1290,13 +1389,16 @@ impl StateReplicationRouting {
         )
     )]
     pub(in crate::runtime) fn retire_domain(&self, domain: &DomainName) {
+        let mut ended = Vec::new();
         self.current.rcu(|current| {
+            ended.clear();
             let mut next = current.as_ref().clone();
             next.routes.retain(|placement, route| {
                 if &placement.domain != domain {
                     return true;
                 }
-                route.end();
+                route.clear_intake();
+                ended.push(route.clone());
                 false
             });
             for (entity, published) in next.materialized.iter() {
@@ -1306,6 +1408,9 @@ impl StateReplicationRouting {
             }
             next
         });
+        for route in ended {
+            route.notify_ended();
+        }
     }
 
     #[cfg_attr(
@@ -1313,15 +1418,21 @@ impl StateReplicationRouting {
         nervix::context(lifecycle, reason = "node teardown ends every retained state route")
     )]
     pub(in crate::runtime) fn clear(&self) {
+        let mut ended = Vec::new();
         self.current.rcu(|current| {
+            ended.clear();
             for route in current.routes.values() {
-                route.end();
+                route.clear_intake();
+                ended.push(route.clone());
             }
             for published in current.materialized.values() {
                 published.purge_stale();
             }
             Routing::default()
         });
+        for route in ended {
+            route.notify_ended();
+        }
     }
 }
 

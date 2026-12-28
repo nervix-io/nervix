@@ -1386,7 +1386,7 @@ impl Runtime {
         let continuing_offers = self
             .inner
             .state_replication_routing
-            .continue_checkpoint_lineages(&continuing_units);
+            .continue_checkpoint_lineages(&continuing_units, local_node_id);
         if changed {
             self.announce_state_assignments();
         }

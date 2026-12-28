@@ -6,7 +6,9 @@
 #   capability-roll       restarts every node in turn, leader first, with a lower interconnect relay
 #                         receive bound, so for a while the nodes claim different values of a bound
 #                         their peers honour, and judges each step by every node's own description
-#                         of the committed claims and of the bounds it adopted
+#                         of the committed claims and of the bounds it adopted. Each node's container
+#                         has a memory limit, and the memory every node shows of every other is judged
+#                         against the kernel's own figures and through each restart
 #   parameter-return      commits a cluster parameter change while one follower is down, refuses the
 #                         follower's start that names the parameter as its own setting, and requires
 #                         the returning follower to run the record it takes from the live cluster,
@@ -39,6 +41,10 @@ node_settings_verifier="${script_dir}/verify-node-settings-evidence.sh"
 # to far less, so a batch above it slices into parts that fit and no row is refused, while the
 # deployment's default, the executor's encoded relay limit of 32 MiB, is far above it.
 capability_roll_relay_bytes=8192
+# What a survivor's DESCRIBE CLUSTER says of each node's run and of the run whose memory it shows, and
+# how long it may be sampled in one step: longer than the step's own bounds allow it to last.
+capability_roll_memory_lines='^node: |^  incarnation: |^  memory room: not available|^    read: incarnation '
+capability_roll_sampler_seconds=900
 # The deployment's Raft heartbeat, and the one the refused process starts with: four times longer,
 # outside the factor of two within which two nodes' timings may differ.
 prerequisite_refusal_deployed_heartbeat=250ms
@@ -121,6 +127,67 @@ node_settings_describe() {
     ((status == 0)) || return 1
     "${node_settings_verifier}" describe --transcript "${prefix}.txt" --node "node-${host##*-}" \
         --output "${prefix}.json"
+}
+
+# Writes what the kernel says of the memory of HOST's container and of its server to OUTPUT: the
+# files of the container's own control group, which it sees at the root of the hierarchy.
+node_settings_kernel_memory() {
+    local host="$1"
+    local output="$2"
+    local container_id
+    container_id="$(owned_service_container "${host}")" || return 1
+    # The dollars belong to the shell of the container.
+    # shellcheck disable=SC2016
+    run_bounded 20 docker exec "${container_id}" /bin/sh -c '
+        for name in memory.max memory.current memory.stat; do
+            printf "=== %s\n" "${name}"
+            cat "/sys/fs/cgroup/${name}" || exit 1
+        done
+        printf "=== meminfo\n"
+        cat /proc/meminfo' >"${output}" 2>"${output%.txt}.stderr"
+}
+
+# True when every node's own SHOW NODES shows every node's memory as the kernel gives it for the
+# node's container right before and right after the answers. Keeps both and the verdict in
+# OUTPUT_DIR.
+node_settings_memory_agrees() {
+    local output_dir="$1"
+    mkdir -p "${output_dir}"
+    local evidence=()
+    local host node
+    for host in "${node_hosts[@]}"; do
+        node_settings_kernel_memory "${host}" "${output_dir}/kernel-before-${host}.txt" || return 1
+    done
+    for host in "${node_hosts[@]}"; do
+        local status=0
+        cli_host="${host}"
+        compose_call_timeout=30 cli_command 'SHOW NODES FORMAT JSON;' "${output_dir}/nodes-${host}.stderr" \
+            >"${output_dir}/nodes-${host}.json" || status=$?
+        cli_host="${node_hosts[0]}"
+        ((status == 0)) || return 1
+    done
+    for host in "${node_hosts[@]}"; do
+        node_settings_kernel_memory "${host}" "${output_dir}/kernel-after-${host}.txt" || return 1
+        node="node-${host##*-}"
+        evidence+=(--kernel-before "${node}=${output_dir}/kernel-before-${host}.txt"
+            --kernel-after "${node}=${output_dir}/kernel-after-${host}.txt"
+            --answer "${node}=${output_dir}/nodes-${host}.json")
+    done
+    "${node_settings_verifier}" memory "${evidence[@]}" --output "${output_dir}/memory.json" \
+        >"${output_dir}/memory.txt" 2>&1
+}
+
+# Judges the memory every node shows of every node, within the description bound, and leaves its
+# verdict in OUTPUT_DIR/memory.json. WHEN names the moment in the finding of a disagreement.
+node_settings_judge_memory() {
+    local case_dir="$1"
+    local output_dir="$2"
+    local when="$3"
+    if ! wait_for "every node shows every node's memory as the kernel gives it ${when}" \
+        "${node_settings_description_bound}" node_settings_memory_agrees "${output_dir}"; then
+        recovery_finding "${case_dir}" "the nodes did not show their containers' memory as the kernel gives it ${when}: $(jq -r '.problems | join("; ")' "${output_dir}/memory.json" 2>/dev/null)"
+    fi
+    node_settings_verdict_or_unjudged "${output_dir}/memory.json"
 }
 
 # Reads the description of every HOST, a space-separated list, into OUTPUT_DIR/describe-HOST.
@@ -399,6 +466,16 @@ capability_roll_step() {
     local output_before
     output_before="$(topic_end_offset chaos_output)"
     [[ "${output_before}" =~ ^[0-9]+$ ]] || node_settings_fail setup 'the output offset was unavailable before the stop'
+    # A survivor is asked for every node's memory from before the stop until the new run has answered.
+    local survivor
+    for survivor in "${node_hosts[@]}"; do
+        [[ "${survivor}" == "${target}" ]] || break
+    done
+    node_settings_start_sampler "${step_dir}/memory-runs.log" description "${survivor}" \
+        "${capability_roll_sampler_seconds}" 'DESCRIBE CLUSTER;' "${capability_roll_memory_lines}"
+    wait_for "${survivor} shows the memory of ${target} before its stop" "${node_settings_description_bound}" \
+        grep -Fq "    read: incarnation ${incarnation_before} at " "${step_dir}/memory-runs.log" \
+        || recovery_finding "${case_dir}" "${survivor} showed no memory reading of ${target} before its stop"
     local stop_started_ms
     stop_started_ms="$(epoch_ms)"
     node_fault_stop_inject "${step_dir}" "${target}" 0 "" true
@@ -441,6 +518,24 @@ capability_roll_step() {
     local converged_ms
     converged_ms="$(epoch_ms)"
     node_settings_verdict_or_unjudged "${step_dir}/claims/claims.json"
+
+    phase "capability roll ${ordinal}/${node_count}: memory after ${target} restarted"
+    local incarnation_after
+    incarnation_after="$(jq -r --arg node "${target_node}" '(.incarnations // {})[$node] | strings' \
+        "${step_dir}/claims/claims.json")"
+    if [[ "${incarnation_after}" =~ ^[0-9]+$ ]]; then
+        wait_for "${survivor} showed the memory of both runs of ${target}" "${node_settings_description_bound}" \
+            capability_roll_runs_matched "${step_dir}" "${target_node}" "${incarnation_before}" "${incarnation_after}" \
+            || true
+    fi
+    node_settings_stop_sampler
+    # The verdict over every answer, the ones that arrived after both runs were seen included.
+    if [[ ! "${incarnation_after}" =~ ^[0-9]+$ ]] \
+        || ! capability_roll_runs_matched "${step_dir}" "${target_node}" "${incarnation_before}" "${incarnation_after}"; then
+        recovery_finding "${case_dir}" "${survivor} did not show the memory of ${target} by the run that read it: $(jq -r '.problems | join("; ")' "${step_dir}/memory-runs.json" 2>/dev/null)"
+    fi
+    node_settings_verdict_or_unjudged "${step_dir}/memory-runs.json"
+    node_settings_judge_memory "${case_dir}" "${step_dir}/memory" "after ${target} restarted"
     jq -nc \
         --arg node "${target_node}" \
         --arg host "${target}" \
@@ -451,14 +546,31 @@ capability_roll_step() {
         --argjson converged_ms "$((converged_ms - start_ms))" \
         --argjson whole_ms "$((converged_ms - stop_started_ms))" \
         --slurpfile claims "${step_dir}/claims/claims.json" \
+        --slurpfile memory "${step_dir}/memory/memory.json" \
+        --slurpfile memory_runs "${step_dir}/memory-runs.json" \
         '{node: $node, host: $host, incarnation_before: $incarnation_before,
           incarnation_after: ($claims[0].incarnations // {})[$node],
           stop_duration_ms: $stop_ms, settled_recovery_ms: $settled_ms,
           claims_converged_ms: $converged_ms, step_ms: $whole_ms,
           verdict: $claims[0].verdict, expected: $claims[0].expected,
           effective: $claims[0].effective,
-          claims: "capability-roll/\($directory)/claims/claims.json"}' \
+          claims: "capability-roll/\($directory)/claims/claims.json",
+          memory: {verdict: $memory[0].verdict, evidence: "capability-roll/\($directory)/memory/memory.json"},
+          memory_runs: {verdict: $memory_runs[0].verdict, answers: $memory_runs[0].answers,
+                        evidence: "capability-roll/\($directory)/memory-runs.json"}}' \
         >>"${case_dir}/steps.ndjson"
+}
+
+# True when every answer sampled during a step shows each memory reading for the run that took it,
+# and both runs of NODE had one shown.
+capability_roll_runs_matched() {
+    local step_dir="$1"
+    local node="$2"
+    local former="$3"
+    local current="$4"
+    "${node_settings_verifier}" memory-runs --transcript "${step_dir}/memory-runs.log" --node "${node}" \
+        --former "${former}" --current "${current}" --output "${step_dir}/memory-runs.json" \
+        >"${step_dir}/memory-runs.txt" 2>&1
 }
 
 run_capability_roll() {
@@ -495,6 +607,7 @@ run_capability_roll() {
     wait_for 'every node adopted every committed claim before the roll' "${node_settings_description_bound}" \
         node_settings_claims_converged "${case_dir}/before/claims" "${expectations[@]}" \
         || node_settings_fail product "the nodes did not agree on the relay receive bounds before the roll; see capability-roll/before/claims/claims.json"
+    node_settings_judge_memory "${case_dir}" "${case_dir}/before/memory" 'before the roll'
     record_node_volumes "${case_dir}/volumes-before.json"
     local roll_since roll_since_ns
     roll_since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
@@ -559,9 +672,11 @@ run_capability_roll() {
         --argjson refused "${refused_peers}" \
         --slurpfile steps "${case_dir}/steps.ndjson" \
         --slurpfile final "${case_dir}/final-claims.json" \
+        --slurpfile memory "${case_dir}/before/memory/memory.json" \
         '{evidence_class: "graceful rolling restart: every node stopped with a completed drain and started again from its own container, image, volume and address with a lower interconnect relay receive bound",
           setting: "NERVIX_INTERCONNECT_RELAY_BATCH_BYTES", deployed_relay_batch_bytes: $deployed,
           rolled_relay_batch_bytes: $rolled, leader_before: $leader, order: $order, roll_since: $roll_since,
+          memory_before: {verdict: $memory[0].verdict, evidence: "capability-roll/before/memory/memory.json"},
           steps: $steps, final: {verdict: $final[0].verdict, claims: $final[0].claims,
                                  effective: $final[0].effective},
           prerequisite_refusals: $refused,
@@ -572,32 +687,38 @@ run_capability_roll() {
     recovery_final_boundary
 }
 
-# Samples HOST's own SHOW CLUSTER STATUS from one administration container several times a second
-# for at most SECONDS, stamping each answer when it arrives with the container's clock, which is the
-# host's. It runs in the background, so sampling is already running when the node starts; the exit
-# trap ends it like the cluster restart's sampler.
-parameter_return_start_sampler() {
+# Samples HOST's own answers to STATEMENT from one administration container several times a second
+# for at most SECONDS, keeping the lines of each that match the extended regular expression KEPT, or
+# all of them without it. A "=== LABEL HOST NS" header stamps each answer when it arrives with the
+# container's clock, which is the host's. It runs in the background, so sampling is already running
+# when a node stops or starts; the exit trap ends it like the cluster restart's sampler.
+node_settings_start_sampler() {
     local transcript="$1"
-    local host="$2"
-    local seconds="$3"
-    cluster_restart_sampler_name="${project_name}-return-sampler"
+    local label="$2"
+    local host="$3"
+    local seconds="$4"
+    local statement="$5"
+    local kept="${6:-^}"
+    cluster_restart_sampler_name="${project_name}-node-sampler"
     timeout --kill-after=5s "$((seconds + 60))s" \
         docker compose "${compose_args[@]}" run --rm --no-deps -T \
         --name "${cluster_restart_sampler_name}" admin \
         sh -c '
-            host="$1"
-            end=$(( $(date +%s) + $2 ))
+            label="$1"
+            host="$2"
+            end=$(( $(date +%s) + $3 ))
             while [ "$(date +%s)" -lt "${end}" ]; do
                 answer="$(timeout 5 nervix-cli --server "http://${host}:47391" \
-                    --password "${NERVIX_PASSWORD}" --command "SHOW CLUSTER STATUS;" 2>&1)"
-                printf "=== status %s %s\n%s\n" "${host}" "$(date +%s%N)" "${answer}"
+                    --password "${NERVIX_PASSWORD}" --command "$4" 2>&1 | grep -E -- "$5")"
+                printf "=== %s %s %s\n%s\n" "${label}" "${host}" "$(date +%s%N)" "${answer}"
                 sleep 0.2
             done
-        ' sh "${host}" "${seconds}" </dev/null >"${transcript}" 2>"${transcript%.log}.stderr" &
+        ' sh "${label}" "${host}" "${seconds}" "${statement}" "${kept}" \
+        </dev/null >"${transcript}" 2>"${transcript%.log}.stderr" &
     cluster_restart_sampler_pid=$!
 }
 
-parameter_return_stop_sampler() {
+node_settings_stop_sampler() {
     if [[ -n "${cluster_restart_sampler_pid:-}" ]]; then
         kill "${cluster_restart_sampler_pid}" 2>/dev/null || true
         wait "${cluster_restart_sampler_pid}" 2>/dev/null || true
@@ -706,7 +827,8 @@ run_parameter_return() {
 
     phase "parameter return: ${follower_host} returns with the deployment settings"
     node_launch_settings "${follower_host}"
-    parameter_return_start_sampler "${case_dir}/samples.log" "${follower_host}" "${node_settings_sampler_seconds}"
+    node_settings_start_sampler "${case_dir}/samples.log" status "${follower_host}" \
+        "${node_settings_sampler_seconds}" 'SHOW CLUSTER STATUS;'
     local restarted_at start_ms start_since
     restarted_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     start_since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
@@ -724,7 +846,7 @@ run_parameter_return() {
     # The sampler keeps answering for two seconds more, so its last answers show the node keeps the
     # record it adopted; it then ends with its transcript complete.
     sleep 2
-    parameter_return_stop_sampler
+    node_settings_stop_sampler
     local sample_expectations=()
     local assignment
     for assignment in "${parameter_return_assignments[@]}"; do
