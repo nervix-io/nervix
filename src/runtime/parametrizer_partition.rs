@@ -112,6 +112,8 @@ pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView, OwnersTab
 pub(super) use test_fixtures::{TestBranchPartition, tenant_order, test_table_view};
 pub(super) use walk::{BranchWalk, WalkedBranch};
 
+#[cfg(all(test, feature = "shuttle"))]
+pub(super) use self::moving_branches::shuttle_tests::{Beginning, FollowingNode, News, moving_key};
 use self::{
     confirmation::TableConfirmation,
     followers::{FollowerNews as _, PartitionFollowers},
@@ -120,7 +122,7 @@ use self::{
     transition::OwnerTransition,
 };
 pub(super) use self::{
-    confirmation::{FollowedTables, UnitTables},
+    confirmation::{ChangeConfirmation, FollowedTables, UnitTables},
     transition::AnnouncedTable,
 };
 use super::{

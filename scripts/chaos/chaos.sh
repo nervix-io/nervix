@@ -57,6 +57,7 @@ Usage:
   just chaos run full-staging --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-inherited-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run missed-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -347,6 +348,8 @@ missed-move  Branches that a partition count change moves while the node that ke
 missed-inherited-move  Branches that their producer writes to other partitions once their Kafka topic
                        has grown, while the node that keeps their windows is cut off from the
                        cluster, and that node's return, judged by exact result ledgers (three-node)
+missed-rows  A SHOW and a DELETE of a relay's materialized rows while the node with the rows has not
+             heard where a branch went, judged by the exact rows shown, deleted and left (three-node)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
@@ -599,7 +602,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | password-rotation \
-                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move)
+                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move | missed-rows)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers | stopped-timers | unplaced-reader | prometheus-exposition)

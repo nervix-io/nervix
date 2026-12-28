@@ -39,6 +39,7 @@ fi
 "${script_dir}/observation-helpers-self-test.sh"
 "${script_dir}/backup-fixture-self-test.sh"
 bash "${script_dir}/bigquery-fixture-self-test.sh"
+bash "${script_dir}/elasticsearch-fixture-self-test.sh"
 "${script_dir}/verifier-self-check-self-test.sh"
 bash "${script_dir}/binding-image-self-test.sh"
 
@@ -1162,6 +1163,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/full-staging-self-test.sh"
 "${script_dir}/missed-move-self-test.sh"
 "${script_dir}/missed-inherited-move-self-test.sh"
+"${script_dir}/missed-rows-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
