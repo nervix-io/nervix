@@ -5,8 +5,9 @@
 //! - **Owns.** The assignment policy: how many slots a model needs, which cluster nodes a unit's
 //!   node rules admit, the order candidates are ranked in, upstream locality, and the
 //!   deterministic test mode that replaces the ranking but keeps the admission.
-//! - **Depends on.** The active graph it reads, the placement plan that constrains it and the
-//!   committed record of every candidate node.
+//! - **Depends on.** The active graph it reads, the placement plan that constrains it, the
+//!   committed record of every candidate node and, for a change to a domain, the units that stay
+//!   where they run and the memory the change adds to each node.
 //! - **Must not know.** How an assignment is applied or executed.
 
 #![cfg_attr(
@@ -17,7 +18,7 @@
 use std::{cmp::Reverse, collections::BTreeMap};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt;
 #[cfg(test)]
 use nervix_models::NodeCapabilities;
@@ -33,9 +34,13 @@ use sorted_vec::SortedSet;
 use crate::registry::{
     RegistryError,
     graph::{ActiveGraph, ActiveNode, EdgeKind, is_schedulable_model, schedulable_depth},
+    memory_fit::{AddedMemory, MemoryFit, MemoryLedger, PlannedFit, RequestFit, ServerMemory},
+    memory_planning::GraphMemory,
     node_rules::{NodeRuleMatches, NodeRules},
     partition_epochs::PartitionEpochs,
-    placement::{PlacementPair, PlacementTopology, ResolvedPlacementPair},
+    placement::{EffectivePlacementPlan, PlacementPair, PlacementTopology, ResolvedPlacementPair},
+    standing_units::StandingUnits,
+    unit_placement::UnitPlacementGroups,
 };
 
 /// Server intakes follow live membership even when a node cannot receive placed work.
@@ -65,6 +70,7 @@ pub enum SchedulerMode {
 }
 
 /// Captured cluster placement inputs shared by topology resolution and unit assignment.
+#[derive(Clone, Copy)]
 pub(crate) struct DomainSchedulingInputs<'a> {
     pub domain: &'a DomainName,
     pub cluster_nodes: &'a [ClusterNodeName],
@@ -73,22 +79,96 @@ pub(crate) struct DomainSchedulingInputs<'a> {
     /// The committed record of every live node the plan may read, which supplies both the
     /// capacity claim the load tier weighs and the facts node rules select by.
     pub records: &'a BTreeMap<ClusterNodeName, CommittedNodeRecord>,
+    /// For a change to a domain, what its new units are placed around: the units that stay where
+    /// they run, and the memory of the nodes. Without it every unit is ranked as if none ran.
+    pub memory: Option<MemoryPlacement<'a>>,
+}
+
+/// The memory a change is placed by.
+#[derive(Clone, Copy)]
+pub(crate) struct MemoryPlacement<'a> {
+    pub servers: ServerMemory<'a>,
+    /// Whether the plan is a preview, which a later plan of the same committed inputs repeats. A
+    /// reading is none of those inputs, so it then has no say in where a unit goes that takes over
+    /// work, which the preview names.
+    pub previewed: bool,
 }
 
 /// How well one cluster node suits the entity being placed. Only a node every winning node rule
 /// requirement admits is a candidate at all. The field order is the order the candidates are
-/// ranked in: node preferences first, then the colocation policy, then upstream locality, then the
-/// lightest load, then how far the node sits from the round-robin cursor, with the node name
+/// ranked in: node preferences first, then the colocation policy, then room for the memory the
+/// entity requests, then upstream locality, then the lightest load, then room for the most the
+/// entity can hold, then how far the node sits from the round-robin cursor, with the node name
 /// breaking ties.
+///
+/// A written request is what its author expects, so it can part the entity from what it reads. The
+/// most an entity can hold is a worst case, so it only decides between nodes that suit it alike.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct AssignmentCandidate {
     node_preference: usize,
     placement_order: isize,
+    request_fit: Option<RequestFit>,
     preferred_order: usize,
     unit_primaries: Reverse<Ratio<u128>>,
     load: Reverse<Ratio<u128>>,
+    planned_fit: Option<PlannedFit>,
     round_robin_distance: Reverse<usize>,
     node_id: ClusterNodeName,
+}
+
+/// What a change to a domain is placed around.
+struct Surroundings<'a> {
+    standing: &'a StandingUnits<'a>,
+    /// What the change adds to the memory of each node so far. None while a preview decides where
+    /// the units go that take over work, which no reading has a say in.
+    memory: Option<MemoryLedger<'a>>,
+}
+
+impl<'a> Surroundings<'a> {
+    fn without_memory(standing: &'a StandingUnits<'a>) -> Self {
+        Self {
+            standing,
+            memory: None,
+        }
+    }
+
+    /// Counts what is added to a node wherever the rest is placed: by those of `units` that have a
+    /// node already, and by those every one of `live_nodes` runs.
+    fn with_memory(
+        standing: &'a StandingUnits<'a>,
+        mut memory: MemoryLedger<'a>,
+        live_nodes: &[ClusterNodeName],
+        units: &[NodeUnitRef],
+    ) -> Self {
+        for unit in units {
+            if memory.runs_everywhere(&unit.node) {
+                for node in live_nodes {
+                    memory.settle(unit, node);
+                }
+            } else if let Some(owner) = standing.owner(unit) {
+                memory.settle(unit, owner);
+            }
+        }
+        Self {
+            standing,
+            memory: Some(memory),
+        }
+    }
+}
+
+/// What the partitions and the rules of one graph resolve to, for every pass that places its units.
+struct ResolvedUnits {
+    epochs: PartitionEpochs,
+    node_matches: NodeRuleMatches,
+    placement: EffectivePlacementPlan,
+    groups: UnitPlacementGroups,
+}
+
+/// The units of a graph with the nodes one pass gave them.
+struct PlacedUnits {
+    nodes: Vec<NodeSchedule>,
+    /// The node that runs each unit that got one.
+    owners: HashMap<NodeUnitRef, ClusterNodeName>,
 }
 
 /// One graph node awaiting placement, ordered by how deep in the dataflow it sits so upstream
@@ -254,6 +334,9 @@ struct AssignmentPlanner<'a> {
     unit_primaries: &'a HashMap<ClusterNodeName, usize>,
     next_assignment: &'a mut usize,
     assignment_slots: usize,
+    /// What the change adds to the memory of each node so far, for units that have yet to be
+    /// placed. A unit that stays where it runs is ranked only for the replicas it lacks.
+    memory: Option<&'a MemoryLedger<'a>>,
 }
 
 #[cfg(feature = "testing")]
@@ -390,17 +473,22 @@ impl<'a> RandomAssignmentPlanner<'a> {
 }
 
 impl AssignmentPlanner<'_> {
-    /// Ranks the nodes the node rules of every runtime node in `subjects` admit and fills the
-    /// assignment slots from the best of them. A unit nothing admits gets no node.
-    fn ranked_assignment<'n>(
+    /// Ranks the nodes the node rules of every one of `units` admit, which are placed together, and
+    /// fills the assignment slots from the best of them. A unit nothing admits gets no node.
+    fn ranked_assignment(
         &mut self,
         preferred_order: &HashMap<ClusterNodeName, usize>,
         placement_order: &HashMap<ClusterNodeName, isize>,
-        subjects: impl IntoIterator<Item = &'n NodeRef> + Clone,
+        units: &[NodeUnitRef],
     ) -> Vec<ClusterNodeName> {
+        let subjects = units
+            .iter()
+            .map(|unit| &unit.node)
+            .collect::<std::collections::BTreeSet<_>>();
         let admitted = self
             .node_rules
-            .admitted_by_all(self.node_matches, subjects.clone());
+            .admitted_by_all(self.node_matches, subjects.iter().copied());
+        let suitability = self.memory.map(|memory| memory.suitability(units));
         let mut ordered_nodes = self
             .cluster_nodes
             .iter()
@@ -410,24 +498,32 @@ impl AssignmentPlanner<'_> {
                     .as_ref()
                     .is_none_or(|admitted| admitted.contains(*node_id))
             })
-            .map(|(position, node_id)| AssignmentCandidate {
-                node_preference: self.node_preference(subjects.clone(), node_id),
-                placement_order: placement_order.get(node_id).copied().unwrap_or(0),
-                preferred_order: preferred_order.get(node_id).copied().unwrap_or(0),
-                unit_primaries: Reverse(self.capacities.load(
-                    node_id,
-                    self.unit_primaries.get(node_id).copied().unwrap_or(0),
-                )),
-                load: Reverse(
-                    self.capacities
-                        .load(node_id, self.node_load.get(node_id).copied().unwrap_or(0)),
-                ),
-                round_robin_distance: Reverse(
-                    (position + self.cluster_nodes.len()
-                        - (*self.next_assignment % self.cluster_nodes.len()))
-                        % self.cluster_nodes.len(),
-                ),
-                node_id: node_id.clone(),
+            .map(|(position, node_id)| {
+                let MemoryFit { request, planned } = match &suitability {
+                    Some(suitability) => suitability.of(node_id),
+                    None => MemoryFit::default(),
+                };
+                AssignmentCandidate {
+                    node_preference: self.node_preference(subjects.iter().copied(), node_id),
+                    placement_order: placement_order.get(node_id).copied().unwrap_or(0),
+                    request_fit: request,
+                    preferred_order: preferred_order.get(node_id).copied().unwrap_or(0),
+                    unit_primaries: Reverse(self.capacities.load(
+                        node_id,
+                        self.unit_primaries.get(node_id).copied().unwrap_or(0),
+                    )),
+                    load: Reverse(
+                        self.capacities
+                            .load(node_id, self.node_load.get(node_id).copied().unwrap_or(0)),
+                    ),
+                    planned_fit: planned,
+                    round_robin_distance: Reverse(
+                        (position + self.cluster_nodes.len()
+                            - (*self.next_assignment % self.cluster_nodes.len()))
+                            % self.cluster_nodes.len(),
+                    ),
+                    node_id: node_id.clone(),
+                }
             })
             .collect::<Vec<_>>();
         ordered_nodes.sort_unstable();
@@ -500,19 +596,14 @@ impl AssignmentPlanner<'_> {
                 *placement_order.entry(node_id).or_insert(0) += score;
             }
         }
-        let subjects = members
-            .iter()
-            .map(|member| &member.node)
-            .collect::<std::collections::BTreeSet<_>>();
-        self.ranked_assignment(&preferred_order, &placement_order, subjects)
+        self.ranked_assignment(&preferred_order, &placement_order, members)
     }
 
     fn for_model(
         &mut self,
         index: NodeIndex,
-        key: &NodeRef,
+        unit: &NodeUnitRef,
         model: &Model,
-        unit: Unit,
     ) -> Vec<ClusterNodeName> {
         if self.cluster_nodes.is_empty() {
             return Vec::new();
@@ -523,16 +614,20 @@ impl AssignmentPlanner<'_> {
                 let preferred_order = parametrizer_partition_affinity(
                     self.graph,
                     &parametrizer.name,
-                    unit,
+                    unit.unit,
                     self.assigned_by_unit,
                 );
                 let placement_order = placement_unit_affinity_scores(
-                    &NodeUnitRef::new(key.clone(), unit),
+                    unit,
                     self.placement_pairs,
                     self.placement_topology,
                     self.assigned_by_unit,
                 );
-                self.ranked_assignment(&preferred_order, &placement_order, std::iter::once(key))
+                self.ranked_assignment(
+                    &preferred_order,
+                    &placement_order,
+                    std::slice::from_ref(unit),
+                )
             }
             Model::Ingestor(_) if model.executes_on_every_cluster_node() => {
                 self.cluster_nodes.to_vec()
@@ -553,29 +648,20 @@ impl AssignmentPlanner<'_> {
                 let preferred_order =
                     locality_affinity_scores(self.graph, index, self.assigned_by_key);
                 let placement_order = placement_unit_affinity_scores(
-                    &NodeUnitRef::new(key.clone(), unit),
+                    unit,
                     self.placement_pairs,
                     self.placement_topology,
                     self.assigned_by_unit,
                 );
-                self.ranked_assignment(&preferred_order, &placement_order, std::iter::once(key))
+                self.ranked_assignment(
+                    &preferred_order,
+                    &placement_order,
+                    std::slice::from_ref(unit),
+                )
             }
             _ => Vec::new(),
         }
     }
-}
-
-fn assignment_for_model(
-    planner: &mut AssignmentPlanner<'_>,
-    index: NodeIndex,
-    key: &NodeRef,
-    model: &Model,
-    unit: Unit,
-) -> Vec<ClusterNodeName> {
-    if planner.cluster_nodes.is_empty() {
-        return Vec::new();
-    }
-    planner.for_model(index, key, model, unit)
 }
 
 fn placement_unit_affinity_scores(
@@ -755,6 +841,7 @@ impl ActiveGraph {
                 replica_count,
                 existing,
                 records,
+                memory: None,
             },
             #[cfg(feature = "testing")]
             scheduler_mode,
@@ -787,19 +874,18 @@ impl ActiveGraph {
             domain, &specs, topology, models,
         )?;
         let graph = self.resolve_partition_topology(domain, topology, existing, restored)?;
+        let partitions = graph.parametrizer_partitions(topology, models);
         let epochs = match restored {
-            Some(snapshot) => PartitionEpochs::restored(
-                snapshot,
-                &graph.parametrizer_partitions(topology, models),
-            )
-            .ok_or_else(|| {
-                Report::new(RegistryError::PartitionTopology {
-                    domain: domain.clone(),
-                })
-            })?,
+            Some(snapshot) => {
+                PartitionEpochs::restored(snapshot, &partitions).ok_or_else(|| {
+                    Report::new(RegistryError::PartitionTopology {
+                        domain: domain.clone(),
+                    })
+                })?
+            }
             None => PartitionEpochs::decide(
                 existing,
-                &graph.parametrizer_partitions(topology, models),
+                &partitions,
                 topology,
                 &changed_sources,
                 &graph.parametrizers_with_keyed_state(),
@@ -811,33 +897,114 @@ impl ActiveGraph {
         } else {
             graph.placement.node_rules().evaluate(domain, &candidates)?
         };
-        Ok(graph.schedule_resolved_for_domain(
-            inputs,
-            #[cfg(feature = "testing")]
-            scheduler_mode,
-            topology,
+        // The random test scheduler replaces the ranking, and with it everything placed around.
+        #[cfg(feature = "testing")]
+        let memory = match scheduler_mode {
+            SchedulerMode::Sticky => inputs.memory,
+            SchedulerMode::Random => None,
+        };
+        #[cfg(not(feature = "testing"))]
+        let memory = inputs.memory;
+        let placement = graph.placement.effective();
+        let groups = UnitPlacementGroups::decide(&graph, &placement);
+        let resolved = ResolvedUnits {
             epochs,
-            restored.is_some(),
-            &node_matches,
-        ))
+            node_matches,
+            placement,
+            groups,
+        };
+        let place = |surroundings: Option<Surroundings<'_>>| {
+            graph.place_units(
+                inputs,
+                #[cfg(feature = "testing")]
+                scheduler_mode,
+                &resolved,
+                surroundings,
+            )
+        };
+        let placed = match memory {
+            Some(MemoryPlacement { servers, previewed }) => {
+                let units = graph.scheduled_units(&resolved.epochs);
+                let mut standing = StandingUnits::decide(
+                    existing.map(|existing| &existing.placement),
+                    servers.live_nodes,
+                    &resolved.groups,
+                    graph.placement.node_rules(),
+                    &resolved.node_matches,
+                );
+                if previewed {
+                    let moves = standing.unsettled_moves(&units);
+                    if !moves.is_empty() {
+                        let placed = place(Some(Surroundings::without_memory(&standing)));
+                        standing.settle_moves(&moves, &placed.owners);
+                    }
+                }
+                let refused = || RegistryError::MemoryPlan {
+                    domain: domain.clone(),
+                };
+                let plans = GraphMemory::of_graph(&graph, &partitions, &resolved.epochs)
+                    .change_context_lazy(refused)?;
+                let added = AddedMemory::new(&plans, servers.base).change_context_lazy(refused)?;
+                let ledger = MemoryLedger::new(added, servers.rooms);
+                place(Some(Surroundings::with_memory(
+                    &standing,
+                    ledger,
+                    servers.live_nodes,
+                    &units,
+                )))
+            }
+            None => place(None),
+        };
+        let placement_groups = resolved
+            .groups
+            .groups
+            .into_iter()
+            .map(|members| PlacementGroup { members })
+            .collect();
+        let mut scheduled = ScheduledDomain::new(domain.clone(), placed.nodes, placement_groups)
+            .with_partition_epochs(resolved.epochs.into_map())
+            .with_partition_topology(topology.clone());
+        if restored.is_none() {
+            super::partition_topology::continue_source_epochs(&mut scheduled, existing);
+        }
+        Ok(scheduled)
     }
 
-    fn schedule_resolved_for_domain(
+    /// Every unit the graph's nodes are scheduled as.
+    fn scheduled_units(&self, epochs: &PartitionEpochs) -> Vec<NodeUnitRef> {
+        let mut units = Vec::new();
+        for node in self.graph.node_weights() {
+            let identity = node.node_ref();
+            for unit in epochs.scheduled_units(node) {
+                units.push(NodeUnitRef::new(identity.clone(), unit));
+            }
+        }
+        units
+    }
+
+    /// Gives every unit its nodes, one after another from the top of the dataflow, around what the
+    /// domain already runs when `surroundings` has it.
+    fn place_units(
         &self,
         inputs: DomainSchedulingInputs<'_>,
         #[cfg(feature = "testing")] scheduler_mode: SchedulerMode,
-        topology: &PartitionTopology,
-        epochs: PartitionEpochs,
-        restored: bool,
-        node_matches: &NodeRuleMatches,
-    ) -> ScheduledDomain {
+        resolved: &ResolvedUnits,
+        mut surroundings: Option<Surroundings<'_>>,
+    ) -> PlacedUnits {
         let DomainSchedulingInputs {
-            domain,
+            domain: _,
             cluster_nodes,
             replica_count,
             existing,
             records,
+            memory: _,
         } = inputs;
+        let ResolvedUnits {
+            epochs,
+            node_matches,
+            placement,
+            groups: unit_groups,
+        } = resolved;
         let cluster_nodes = SortedSet::from_unsorted(
             cluster_nodes
                 .iter()
@@ -852,8 +1019,6 @@ impl ActiveGraph {
             .collect::<BTreeMap<_, _>>();
         let capacities = super::node_capacity::CapacityWeights::new(&cluster_nodes, &capabilities);
         let node_rules = self.placement.node_rules();
-        let placement = self.placement.effective();
-        let unit_groups = super::unit_placement::UnitPlacementGroups::decide(self, &placement);
         let assignment_slots = replica_count
             .min(cluster_nodes.len())
             .checked_add(1)
@@ -861,7 +1026,7 @@ impl ActiveGraph {
         #[cfg(feature = "testing")]
         let random_assignment_planner = if let SchedulerMode::Random = scheduler_mode {
             Some(RandomAssignmentPlanner::new(
-                domain,
+                inputs.domain,
                 &cluster_nodes,
                 assignment_slots,
                 node_rules,
@@ -906,7 +1071,6 @@ impl ActiveGraph {
             .iter()
             .map(|candidate| (candidate.node.node_ref(), candidate.index))
             .collect::<HashMap<_, _>>();
-
         let mut scheduled_nodes = Vec::with_capacity(nodes.len());
         for PlacementCandidate { index, node, .. } in nodes {
             let key = node.node_ref();
@@ -922,6 +1086,12 @@ impl ActiveGraph {
                 let cached = group_index
                     .and_then(|group| group_assignments.get(&group))
                     .cloned();
+                let stays_on = match &surroundings {
+                    Some(surroundings) if !node.config.executes_on_every_cluster_node() => {
+                        surroundings.standing.owner(&member)
+                    }
+                    Some(_) | None => None,
+                };
                 let nodes = if let Some(cached) = cached {
                     cached
                 } else {
@@ -939,6 +1109,10 @@ impl ActiveGraph {
                         unit_primaries: &unit_primaries,
                         next_assignment: &mut next_assignment,
                         assignment_slots,
+                        memory: match (&surroundings, stays_on) {
+                            (Some(surroundings), None) => surroundings.memory.as_ref(),
+                            (Some(_) | None, _) => None,
+                        },
                     };
                     let nodes = if let Some(group) = group_index {
                         #[cfg(feature = "testing")]
@@ -1022,39 +1196,45 @@ impl ActiveGraph {
                             planner.ranked_assignment(
                                 &unit_affinity,
                                 &placement_order,
-                                std::iter::once(&key),
+                                std::slice::from_ref(&member),
                             )
                         }
                         #[cfg(not(feature = "testing"))]
                         planner.ranked_assignment(
                             &unit_affinity,
                             &placement_order,
-                            std::iter::once(&key),
+                            std::slice::from_ref(&member),
                         )
                     } else {
                         #[cfg(feature = "testing")]
                         if let Some(random) = &random_assignment_planner {
                             random.for_model(&key, node.config.as_ref())
                         } else {
-                            assignment_for_model(
-                                &mut planner,
-                                index,
-                                &key,
-                                node.config.as_ref(),
-                                unit,
-                            )
+                            planner.for_model(index, &member, node.config.as_ref())
                         }
                         #[cfg(not(feature = "testing"))]
-                        assignment_for_model(&mut planner, index, &key, node.config.as_ref(), unit)
+                        planner.for_model(index, &member, node.config.as_ref())
                     };
+                    if stays_on.is_none()
+                        && let Some(surroundings) = &mut surroundings
+                        && let Some(memory) = &mut surroundings.memory
+                        && let Some(owner) = nodes.first()
+                    {
+                        let together = match group_index {
+                            Some(group) => unit_groups.groups[group].as_slice(),
+                            None => std::slice::from_ref(&member),
+                        };
+                        memory.place(together, owner);
+                    }
                     if let Some(group) = group_index {
                         group_assignments.insert(group, nodes.clone());
                     }
                     nodes
                 };
-                // A unit no candidate's record satisfies keeps its last assignment, which the data
-                // plane treats as an unavailable owner, and is reported waiting until a node
-                // qualifies. A unit nothing constrains keeps today's empty assignment.
+                // A unit that has its node before the ranking keeps it. A unit no candidate's
+                // record satisfies keeps its last assignment, which the data plane treats as an
+                // unavailable owner, and is reported waiting until a node qualifies. A unit nothing
+                // constrains keeps today's empty assignment.
                 let constrained = match group_index {
                     Some(group) => node_rules
                         .admitted_by_all(
@@ -1064,10 +1244,14 @@ impl ActiveGraph {
                         .is_some(),
                     None => node_rules.admitted(node_matches, &key).is_some(),
                 };
-                let nodes = if nodes.is_empty() && constrained {
-                    last_assignment(existing, &member)
-                } else {
-                    nodes
+                let nodes = match (stays_on, &surroundings) {
+                    (Some(owner), Some(surroundings)) => {
+                        surroundings
+                            .standing
+                            .assignment(&member, owner, &nodes, assignment_slots)
+                    }
+                    _ if nodes.is_empty() && constrained => last_assignment(existing, &member),
+                    _ => nodes,
                 };
                 if let Some(primary) = nodes.first() {
                     *unit_primaries.entry(primary.clone()).or_insert(0) += 1;
@@ -1094,18 +1278,10 @@ impl ActiveGraph {
             }
             scheduled_nodes.push(scheduled_node);
         }
-        let placement_groups = unit_groups
-            .groups
-            .into_iter()
-            .map(|members| PlacementGroup { members })
-            .collect();
-        let mut scheduled = ScheduledDomain::new(domain.clone(), scheduled_nodes, placement_groups)
-            .with_partition_epochs(epochs.into_map())
-            .with_partition_topology(topology.clone());
-        if !restored {
-            super::partition_topology::continue_source_epochs(&mut scheduled, existing);
+        PlacedUnits {
+            nodes: scheduled_nodes,
+            owners: assigned_by_unit,
         }
-        scheduled
     }
 }
 
@@ -1497,6 +1673,7 @@ mod tests {
                     ingestor("ing_c", "source_c", "event_codec", "broker_c"),
                     Model::Junction(CreateJunction {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("join"),
                         from: ProcessorInputs::new(
                             vec![named("source_a"), named("source_b"), named("source_c")],
@@ -2189,6 +2366,7 @@ mod tests {
                     relay("notifications", "event_schema"),
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: IngestorName::parse("http_ing").expect("valid identifier"),
                         output_routes: unparametrized_transforming_outputs("notifications"),
                         input: nervix_models::IngestorInput::Transport(
@@ -2307,6 +2485,7 @@ mod tests {
                     relay("notifications", "event_schema"),
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: IngestorName::parse("ws_ing").expect("valid identifier"),
                         output_routes: unparametrized_transforming_outputs("notifications"),
                         input: nervix_models::IngestorInput::Transport(

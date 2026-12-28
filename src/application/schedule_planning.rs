@@ -2,10 +2,11 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Capturing one membership, liveness, eligibility and scheduler-policy snapshot, and
-//!   the graph of the committed Models such a plan reads.
-//! - **Depends on.** Cluster observation, consensus topology, the registry view of the runtime
-//!   admission and the registry scheduler decision.
+//! - **Owns.** Capturing one membership, liveness, eligibility and scheduler-policy snapshot, the
+//!   room each server has for a change that is planned by it, and the graph of the committed Models
+//!   such a plan reads.
+//! - **Depends on.** Cluster observation, consensus topology, the servers' readings of their memory,
+//!   the registry view of the runtime admission and the registry scheduler decision.
 //! - **Must not know.** Transaction syntax, persistence, runtime activation or commit progress.
 
 #![cfg_attr(
@@ -16,7 +17,7 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
@@ -26,7 +27,7 @@ use nervix_consensus::{
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName, DomainSchedule,
-    ScheduledDomain,
+    InspectedNodeMemory, MemoryAssessment, PlannedServerRoom, ScheduledDomain,
 };
 use sorted_vec::SortedSet;
 use thiserror::Error;
@@ -40,7 +41,9 @@ use super::{
 };
 use crate::{
     cluster::RunEvidence,
-    registry::{ActiveGraph, RegistryError, StandingNodeRules},
+    registry::{
+        ActiveGraph, MemoryPlacement, PlannedChange, RegistryError, ServerMemory, StandingNodeRules,
+    },
 };
 
 /// A domain schedule computed from a candidate graph, with how many runtime nodes it moves off
@@ -123,6 +126,9 @@ pub(in crate::application) struct DomainSchedulePlanningSnapshot {
     /// How the committed schedule stands against the node rules of the committed graph: a breach it
     /// already holds refuses no change, which did not cause it.
     standing_rules: StandingNodeRules,
+    /// The room every live voter reported, once it was asked for. A change planned with it places
+    /// what it adds by the memory it needs, and can be assessed by what it adds to each server.
+    server_rooms: Option<BTreeMap<ClusterNodeName, PlannedServerRoom>>,
 }
 
 /// Where a domain's units can run, as the committed topology and the member runs placement counts
@@ -209,6 +215,7 @@ impl DomainSchedulePlanningSnapshot {
             (None, None) => &empty,
         };
         let mut judged = BTreeSet::new();
+        let unread = BTreeMap::new();
         let schedule = match graph {
             Some(graph) => {
                 let mut schedule = graph.schedule_for_domain_with_topology(
@@ -218,6 +225,17 @@ impl DomainSchedulePlanningSnapshot {
                         replica_count: self.replica_count,
                         existing: current,
                         records: &self.records,
+                        // What an input observed is published without a preview. Every other change
+                        // is planned again from the same committed inputs, by the statement that
+                        // was queued, by its inspection and by its commit.
+                        memory: Some(MemoryPlacement {
+                            servers: ServerMemory {
+                                rooms: self.server_rooms.as_ref().unwrap_or(&unread),
+                                base: inputs.scheduled(),
+                                live_nodes: &self.live_voters,
+                            },
+                            previewed: observed.is_none(),
+                        }),
                     },
                     #[cfg(feature = "testing")]
                     self.mode.scheduler_mode(),
@@ -232,12 +250,11 @@ impl DomainSchedulePlanningSnapshot {
                 prefer_former_owners_as_replicas(current, &mut schedule, &self.live_voters);
                 leave_lost_owners_to_failover(current, &mut schedule, &self.live_voters);
                 if self.executing {
-                    let candidates = self.cluster_nodes.iter().cloned().collect();
                     let judgement = graph.judge_node_rules(
                         domain,
                         &schedule,
                         &self.records,
-                        &candidates,
+                        &self.cluster_nodes.iter().cloned().collect(),
                         crate::registry::ScheduleActivity::Executing,
                     )?;
                     if let Some(refusal) = judgement.new_breach(domain, &self.standing_rules) {
@@ -259,6 +276,49 @@ impl DomainSchedulePlanningSnapshot {
             inputs: inputs.clone(),
             planning: self.clone(),
         })
+    }
+
+    /// This snapshot with the `rooms` its servers had for graph data when they were asked.
+    pub(in crate::application) fn with_server_rooms(
+        mut self,
+        rooms: BTreeMap<ClusterNodeName, PlannedServerRoom>,
+    ) -> Self {
+        self.server_rooms = Some(rooms);
+        self
+    }
+
+    /// What a change of the schedule `base` that leaves `graph` and `schedule` adds to the memory
+    /// of the servers. Absent when their room was not read.
+    pub(in crate::application) fn assess_memory(
+        &self,
+        base: Option<&ScheduledDomain>,
+        graph: Option<&ActiveGraph>,
+        schedule: Option<&ScheduledDomain>,
+    ) -> Result<Option<MemoryAssessment>, Report<RegistryError>> {
+        let Some(rooms) = &self.server_rooms else {
+            return Ok(None);
+        };
+        let (Some(graph), Some(scheduled)) = (graph, schedule) else {
+            return Ok(Some(MemoryAssessment {
+                nodes: Vec::new(),
+                servers: rooms.clone(),
+                crowded: Vec::new(),
+            }));
+        };
+        let assessment = graph.assess_memory(
+            &self.domain,
+            PlannedChange {
+                scheduled,
+                memory: ServerMemory {
+                    rooms,
+                    base,
+                    live_nodes: &self.live_voters,
+                },
+                candidates: &self.cluster_nodes.iter().cloned().collect(),
+                records: &self.records,
+            },
+        )?;
+        Ok(Some(assessment))
     }
 
     pub(in crate::application) fn live_voters(&self) -> &[ClusterNodeName] {
@@ -439,7 +499,51 @@ impl SessionServiceImpl {
             mode,
             executing,
             standing_rules,
+            server_rooms: None,
         }
+    }
+
+    /// Asks every live voter of `planning` for the room its memory has now, so that the change it
+    /// plans is placed and assessed by it.
+    pub(in crate::application) async fn read_server_rooms(
+        &self,
+        planning: &mut DomainSchedulePlanningSnapshot,
+    ) {
+        let rooms = self.server_rooms(&planning.live_identities).await;
+        planning.server_rooms = Some(rooms);
+    }
+
+    /// The memory of each of the `live` runs now. Every one of them is asked at once, and the wait
+    /// for an answer ends with the run that owes it.
+    pub(in crate::application) async fn server_memory(
+        &self,
+        live: &BTreeSet<ClusterNodeIdentity>,
+    ) -> BTreeMap<ClusterNodeName, InspectedNodeMemory> {
+        let nodes = live.iter().map(|identity| identity.node_id().clone());
+        let answers = self
+            .inner
+            .node_memory
+            .ask(nodes, &self.inner.interconnect)
+            .await;
+        answers.of_live_runs(live.iter().cloned())
+    }
+
+    /// The room the memory of each of the `live` runs has now.
+    pub(in crate::application) async fn server_rooms(
+        &self,
+        live: &BTreeSet<ClusterNodeIdentity>,
+    ) -> BTreeMap<ClusterNodeName, PlannedServerRoom> {
+        let mut rooms = BTreeMap::new();
+        for (node, memory) in self.server_memory(live).await {
+            let room = match memory {
+                InspectedNodeMemory::Reported(reading) => PlannedServerRoom::Read(reading.room()),
+                InspectedNodeMemory::Unavailable { reason } => {
+                    PlannedServerRoom::NotRead { reason }
+                }
+            };
+            rooms.insert(node, room);
+        }
+        rooms
     }
 
     /// What `inputs`' node rules are judged against: the committed record of each live voter and

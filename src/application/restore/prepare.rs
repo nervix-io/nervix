@@ -44,8 +44,8 @@ use nervix_execution::{
 use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
-    RestoreArchive, RestoreStep, ScheduledDomain, Statement, Timestamp, TransactionImpactReport,
-    UserName,
+    RestoreArchive, RestoreMode, RestoreStep, ScheduledDomain, Statement, Timestamp,
+    TransactionImpactReport, UserName,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement_sources};
 use nervix_primitives::sync::Arc;
@@ -63,7 +63,8 @@ use super::{
 };
 use crate::{
     application::{
-        session_service::SessionServiceImpl, transaction::restored::RestoredDomainInputs,
+        session_service::SessionServiceImpl,
+        transaction::{MemoryCheck, restored::RestoredDomainInputs},
     },
     registry::{
         ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan, deduplicator_skip_reason,
@@ -595,7 +596,7 @@ impl SessionServiceImpl {
                 .plan_restore(restore, &archive, &BTreeSet::new())
                 .await?;
             let planned = self
-                .plan_model_runs(&plan, owner, &archive, restore.state, conversions)
+                .plan_model_runs(&plan, owner, &archive, restore, conversions)
                 .await;
             let refusal = match planned {
                 Ok(model_runs) => {
@@ -626,9 +627,15 @@ impl SessionServiceImpl {
         plan: &RestorePlan,
         owner: &UserName,
         archive: &VerifiedArchive,
-        state: nervix_models::RestoreState,
+        restore: &Restore,
         conversions: Executor,
     ) -> Result<Vec<Option<TransactionImpactReport>>, Report<RestoreRefusal>> {
+        // Only a dry run shows these reports. A restore that applies looks for its refusals here,
+        // and checks the memory once it knows where its graph nodes went.
+        let memory = match restore.mode {
+            RestoreMode::DryRun => MemoryCheck::Made,
+            RestoreMode::Apply => MemoryCheck::Skipped,
+        };
         let room = archive.conversion_room(conversions, plan.domains.values());
         let mut reports = Vec::with_capacity(plan.domains.len());
         for domain in plan.domains.values() {
@@ -656,11 +663,12 @@ impl SessionServiceImpl {
                         partitions: domain.partitions.as_ref(),
                     },
                     &statements,
+                    memory,
                 )
                 .await
                 .change_context_lazy(refusal)?;
             let report = planned.report().change_context_lazy(refusal)?;
-            if state != nervix_models::RestoreState::ConfigurationOnly {
+            if restore.state != nervix_models::RestoreState::ConfigurationOnly {
                 let scheduled = planned
                     .steps()
                     .iter()

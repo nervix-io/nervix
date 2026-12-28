@@ -53,6 +53,7 @@ pub(super) fn reported_nothing() -> CommandOutcome {
         drop_report: None,
         stop_report: None,
         state_change: None,
+        memory_warnings: None,
         cluster_status: None,
         user_inspection: None,
     }

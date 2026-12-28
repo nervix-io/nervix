@@ -242,6 +242,9 @@ impl WireValues<'_> {
             command.state_change = Some(Box::new(self.arbitrary.state_change_report()));
         }
         if self.arbitrary.entropy().flag() {
+            command.memory_warnings = Some(Box::new(self.arbitrary.memory_warnings()));
+        }
+        if self.arbitrary.entropy().flag() {
             command.cluster_status = Some(Box::new(self.arbitrary.cluster_status()));
         }
     }

@@ -76,6 +76,7 @@ mod interconnection;
 mod maintenance;
 mod node_loss;
 mod physical_memory;
+mod planned_memory;
 mod restore_staging;
 mod session;
 mod state_changes;
@@ -95,6 +96,7 @@ use maintenance::MaintenanceMetrics;
 use node_loss::NodeLossMetrics;
 pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
 pub(crate) use physical_memory::PhysicalMemorySeries;
+pub(crate) use planned_memory::{DomainMemoryPlans, PlannedMemorySeries};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -5726,9 +5728,16 @@ impl RuntimeMetrics {
         self.series.prometheus.text(Vec::new())
     }
 
-    /// [`Self::prometheus_text`] with the memory this node read for the scrape it answers.
-    pub(crate) fn prometheus_text_with_memory(&self, memory: &PhysicalMemorySeries<'_>) -> String {
-        self.series.prometheus.text(memory.families())
+    /// [`Self::prometheus_text`] with the memory this node read, and the memory planned for what it
+    /// runs, for the scrape it answers.
+    pub(crate) fn prometheus_text_with_memory(
+        &self,
+        physical: &PhysicalMemorySeries<'_>,
+        planned: &PlannedMemorySeries<'_>,
+    ) -> String {
+        let mut families = physical.families();
+        families.append(&mut planned.families());
+        self.series.prometheus.text(families)
     }
 
     /// Composition installs an independent observation collector on the node's shared registry.

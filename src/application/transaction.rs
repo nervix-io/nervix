@@ -29,11 +29,11 @@ use nervix_consensus::{
 };
 use nervix_models::{
     CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState,
-    DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis, Model,
-    ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName, ResourceUploads, ScheduledDomain,
-    StateChangeOperation, Statement, Timestamp, TransactionOperationAdmission,
-    TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
-    UserName,
+    DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis,
+    MemoryWarnings, Model, ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName,
+    ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
+    TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
+    TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
@@ -309,6 +309,17 @@ impl TransactionModelStepContext<'_> {
         )));
     }
 }
+
+/// Whether a plan is checked against the memory of the servers, which asks each live one of them
+/// for the room it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::application) enum MemoryCheck {
+    /// The plan is shown or carried out, so it says what it adds to each server.
+    Made,
+    /// The plan only tells whether its statements can be accepted, or what they leave.
+    Skipped,
+}
+
 pub(in crate::application) struct CapturedTransactionPlan {
     pub(in crate::application) plan: PlannedTransaction,
     pub(in crate::application) inputs: DomainPlanningInputs,
@@ -604,6 +615,23 @@ pub(in crate::application) fn transaction_commit_result(
         transaction: Some(transaction_status(transaction)),
         ..CommandResult::new(disposition, message)
     }
+    .with_memory_warnings(applied_memory_warnings(transaction))
+}
+
+/// What the operator is warned about for the memory of what a commit applied. The check a step was
+/// admitted with covers the change from its start up to that step, so the last applied one that
+/// made it answers for all of them.
+fn applied_memory_warnings(transaction: &ReplicatedTransaction) -> Option<MemoryWarnings> {
+    for step in transaction.commit_results().iter().rev() {
+        if !step.result.success {
+            continue;
+        }
+        if let Some(assessment) = step.impact.memory() {
+            let warnings = assessment.warnings();
+            return (!warnings.is_empty()).then_some(warnings);
+        }
+    }
+    None
 }
 
 /// The attachment a finished transaction answers with: it stays unattached, and its final status
@@ -1112,8 +1140,8 @@ impl SessionServiceImpl {
         domain: &DomainName,
         statements: &[Statement],
         operation_references: &[CommandExecutionReference],
-        first_operation_index: usize,
         allow_incomplete_final_model_run: bool,
+        memory: MemoryCheck,
     ) -> Result<CapturedTransactionPlan, Report<TransactionPlanningError>> {
         let mutates_domain = statements
             .iter()
@@ -1134,8 +1162,8 @@ impl SessionServiceImpl {
             .plan_transaction_statements_against(
                 statements,
                 operation_references,
-                first_operation_index,
                 allow_incomplete_final_model_run,
+                memory,
                 control,
                 |_, _| (),
             )
@@ -1177,8 +1205,8 @@ impl SessionServiceImpl {
         &self,
         statements: &[Statement],
         operation_references: &[CommandExecutionReference],
-        first_operation_index: usize,
         allow_incomplete_final_model_run: bool,
+        memory: MemoryCheck,
         control: nervix_consensus::TransactionControlSnapshot,
         inspect: impl FnOnce(&ModelIndex, &BTreeMap<ResourceName, nervix_models::EntityLabels>) -> T,
     ) -> Result<(CapturedTransactionPlan, T), Report<TransactionPlanningError>> {
@@ -1191,7 +1219,7 @@ impl SessionServiceImpl {
                 .collect(),
             None => Default::default(),
         };
-        let schedule_inputs = self
+        let mut schedule_inputs = self
             .capture_domain_schedule_planning_snapshot(&control.planning_inputs)
             .await;
         let domain_state = control.planning_inputs.state().cloned().ok_or_else(|| {
@@ -1225,11 +1253,16 @@ impl SessionServiceImpl {
             operation_references: operation_references.to_vec(),
             hostname_owners: control.hostname_owners.clone(),
         };
+        // The room of the servers is no part of the basis above: it changes with every batch, and
+        // decides nothing that the plan's report names.
+        if memory == MemoryCheck::Made && statements.iter().any(Statement::can_add_memory) {
+            self.read_server_rooms(&mut schedule_inputs).await;
+        }
         let planning_domain = domain.clone();
         let (plan, inspected) = Registry::plan_transaction_captured(
             snapshot,
             statements,
-            first_operation_index,
+            0,
             allow_incomplete_final_model_run,
             |graph, current, attribution| {
                 let prepared = schedule_inputs.prepare(
@@ -1255,6 +1288,9 @@ impl SessionServiceImpl {
             },
             inspect,
         )?;
+        let plan = plan.with_assessed_memory(|graph, schedule| {
+            schedule_inputs.assess_memory(control.planning_inputs.scheduled(), graph, schedule)
+        })?;
         Ok((
             CapturedTransactionPlan {
                 plan,
@@ -1376,8 +1412,8 @@ impl SessionServiceImpl {
                 &transaction.domain,
                 &statements,
                 &operation_references,
-                0,
                 true,
+                MemoryCheck::Skipped,
             )
             .await
             .change_context(TransactionPreflightError::Plan)?;
@@ -1420,8 +1456,8 @@ impl SessionServiceImpl {
                 &transaction.domain,
                 &statements,
                 &operation_references,
-                0,
                 false,
+                MemoryCheck::Made,
             )
             .await
             .change_context(TransactionCommitError::PreparePlan {
@@ -1497,8 +1533,8 @@ impl SessionServiceImpl {
                 &transaction.domain,
                 &statements,
                 &operation_references,
-                0,
                 true,
+                MemoryCheck::Skipped,
             )
             .await
         {

@@ -598,6 +598,7 @@ mod tests {
                 NodeSchedule::new(
                     Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("events"),
                         schema: named("event"),
                         buffer: capacity,
@@ -623,6 +624,7 @@ mod tests {
                 NodeSchedule::new(
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("event_source"),
                         output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
                             relay: named("events"),
@@ -669,6 +671,7 @@ mod tests {
                 NodeSchedule::new(
                     Model::WasmProcessor(CreateWasmProcessor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("counting_guest"),
                         from: ProcessorInputs::single(named("events")),
                         output_routes: ProcessorOutputs::single(named("counted_events")),
@@ -914,6 +917,7 @@ mod tests {
     fn junction_filter_is_dynamic_and_attachment_changes_swap_the_entity() {
         let junction = CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named("route_events"),
             from: ProcessorInputs::single(named("incoming")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
@@ -1006,6 +1010,7 @@ mod tests {
     fn emitter_flush_is_dynamic_and_client_changes_swap_despite_fingerprint_changes() {
         let emitter = CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: nervix_models::EmitterInstances::ONE,
             name: named("event_emitter"),
             from: nervix_models::ProcessorInputs::single(named("events")),
@@ -1114,6 +1119,7 @@ mod tests {
         };
         let reorderer = nervix_models::CreateReorderer {
             labels: Default::default(),
+            memory_request: None,
             name: named("order_events"),
             from: ProcessorInputs::single(named("incoming")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
@@ -1182,6 +1188,7 @@ mod tests {
         };
         let correlator = nervix_models::CreateCorrelator {
             labels: Default::default(),
+            memory_request: None,
             name: named("match_events"),
             left: ProcessorInputs::single(named("orders")),
             right: ProcessorInputs::single(named("payments")),
@@ -1532,6 +1539,7 @@ mod tests {
             NodeSchedule::new(
                 Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(name),
                     schema: named("event"),
                     buffer: nonzero!(8usize),

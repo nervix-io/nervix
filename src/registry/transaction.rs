@@ -23,11 +23,11 @@ use nervix_models::{
     EntityLabelLimits, EntityLabelTarget, EntityLabels, ExecutionStepImpactReport,
     ForceFlushImpact, HostnameOwners, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind,
     ImpactEffects, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
-    ImpactReportError, ImpactTopology, ImpactTopologyEdge, ModelChangeAspect, ModelIndex,
-    MutateEntityLabels, NodeRef, NodeUnitRef, OperationImpactReason, OperationImpactReport,
-    OwnershipMoveImpact, ParametrizerName, ParametrizerPartitions, PauseRequirement,
-    PlannedExecutionStepImpact, QuiesceLevel, QuiesceSubgraph, RebuildImpact, RebuildReason,
-    RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
+    ImpactReportError, ImpactTopology, ImpactTopologyEdge, MemoryAssessment, ModelChangeAspect,
+    ModelIndex, MutateEntityLabels, NodeRef, NodeUnitRef, OperationImpactReason,
+    OperationImpactReport, OwnershipMoveImpact, ParametrizerName, ParametrizerPartitions,
+    PauseRequirement, PlannedExecutionStepImpact, QuiesceLevel, QuiesceSubgraph, RebuildImpact,
+    RebuildReason, RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
     ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact, ResourceName,
     ResourceUploads, ResourceVersionResolutionError, ScheduledDomain, StateBranchSelectionError,
     StateResetImpact, Statement, TransactionCommitPlanStep, TransactionCommitStepKind,
@@ -142,6 +142,34 @@ impl PlannedTransaction {
         self.steps.first()
     }
 
+    /// The plan with what the transaction adds to the memory of the servers up to and including
+    /// each step that changes its graph, as `assess` finds it for the graph and the schedule the
+    /// step leaves. A step whose Models are incomplete leaves neither.
+    pub(crate) fn with_assessed_memory<F>(
+        mut self,
+        assess: F,
+    ) -> Result<Self, Report<TransactionPlanningError>>
+    where
+        F: Fn(
+            Option<&ActiveGraph>,
+            Option<&ScheduledDomain>,
+        ) -> Result<Option<MemoryAssessment>, Report<super::RegistryError>>,
+    {
+        let mut steps = Vec::with_capacity(self.steps.len());
+        for PlannedTransactionStep { mut impact, kind } in self.steps {
+            if let PlannedTransactionStepKind::Models { plan } = &kind
+                && let Some(planned) = &plan.planned
+            {
+                let memory = assess(planned.candidate_graph(), plan.schedule.as_ref())
+                    .change_context(TransactionPlanningError::MemoryAssessment)?;
+                impact = impact.with_memory(memory);
+            }
+            steps.push(PlannedTransactionStep { impact, kind });
+        }
+        self.steps = steps;
+        Ok(self)
+    }
+
     pub(crate) fn operations(&self) -> &[OperationImpactReport] {
         &self.operations
     }
@@ -178,6 +206,8 @@ pub(crate) enum TransactionPlanningError {
     ClusterParametersUnseeded,
     #[error("domain '{domain}' schedule could not resolve its partition topology")]
     Schedule { domain: DomainName },
+    #[error("cannot tell what the change adds to the memory of the servers")]
+    MemoryAssessment,
     #[error("domain '{domain}' does not exist")]
     DomainNotFound { domain: DomainName },
     #[error("domain '{domain}' is paused by a model alteration")]
@@ -288,6 +318,7 @@ impl TransactionPlanningError {
             | Self::ParametrizerPartitionsStillMoving { operation, .. } => Some(*operation),
             Self::ResetIdentityMissing { operation } => Some(*operation),
             Self::Schedule { .. }
+            | Self::MemoryAssessment
             | Self::ClusterParametersUnseeded
             | Self::DomainNotFound { .. }
             | Self::DomainPaused { .. }
@@ -1125,7 +1156,7 @@ where
             ));
         }
         let decision = schedule(
-            planned.candidate_graph(),
+            planned.candidate_graph().cloned(),
             current_schedule.as_ref(),
             attribution,
         )

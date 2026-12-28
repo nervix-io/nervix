@@ -169,6 +169,26 @@ impl Statement {
         }
     }
 
+    /// Whether the statement can leave a server with more to hold: another graph node, more of one,
+    /// more branches or partitions, or a node it did not run before.
+    pub fn can_add_memory(&self) -> bool {
+        match self {
+            Self::Create(create) => {
+                let kind = create.body.kind();
+                kind.is_schedulable() || kind == ModelKind::Placement
+            }
+            Self::MutateEntityLabels(_)
+            | Self::Drop(_)
+            | Self::AlterClient(_)
+            | Self::AlterSchema(_)
+            | Self::AlterWireJsonSchema(_)
+            | Self::AlterWireCborSchema(_)
+            | Self::AlterWireAvroSchema(_)
+            | Self::RebindResource(_) => false,
+            _ => self.is_model_mutation(),
+        }
+    }
+
     pub fn is_model_mutation(&self) -> bool {
         match self {
             Self::MutateEntityLabels(edit) => {
@@ -1470,11 +1490,15 @@ macro_rules! declare_models {
                 match self { $(Self::$Variant(model) => &mut model.labels,)+ }
             }
 
-            /// Borrow ordinary configuration without allocation; metadata is stripped at the plan boundary.
+            /// Borrow ordinary configuration without allocation; metadata and the memory request,
+            /// which only planning reads, are stripped at the plan boundary.
             pub fn execution_configuration(&self) -> std::borrow::Cow<'_, Self> where Version: Clone {
-                if self.labels().is_empty() { return std::borrow::Cow::Borrowed(self); }
+                if self.labels().is_empty() && self.memory_request().is_none() {
+                    return std::borrow::Cow::Borrowed(self);
+                }
                 let mut configuration = self.clone();
                 *configuration.labels_mut() = crate::EntityLabels::default();
+                if let Some(request) = configuration.memory_request_mut() { *request = None; }
                 std::borrow::Cow::Owned(configuration)
             }
 
@@ -2023,6 +2047,9 @@ pub struct CodecProtobufConfig<Version = u64> {
 )]
 pub struct CreateGenerator {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: GeneratorName,
     pub materialized_relay: RelayName,
     pub parametrized_by: NodeParametrization,
@@ -2065,6 +2092,10 @@ pub enum AlterGeneratorOperation {
     AlterRouteErrorArms {
         relay: RelayName,
         alteration: crate::ErrorArmsAlteration,
+    },
+    /// `SET MEMORY REQUEST <bytes>` or `DROP MEMORY REQUEST`.
+    AlterMemoryRequest {
+        alteration: crate::MemoryRequestAlteration,
     },
 }
 
@@ -2132,6 +2163,9 @@ impl CreateGenerator {
                             relay: relay.clone(),
                         })?;
                 }
+                AlterGeneratorOperation::AlterMemoryRequest { alteration } => {
+                    candidate.memory_request = alteration.request();
+                }
             }
         }
         *self = candidate;
@@ -2171,8 +2205,8 @@ pub struct CreateParametrizer {
     pub schema: SchemaName,
     pub ttl: String,
     pub partitions: ParametrizerPartitions,
-    /// The maximum live branches in each partition. A full partition evicts its least recently
-    /// used branch.
+    /// The most live branches of all partitions together. [`crate::BranchShares`] divides them, and
+    /// a partition that holds its share evicts its least recently used branch.
     pub max_branches: NonZeroU64,
 }
 
@@ -2348,6 +2382,9 @@ pub enum ResolvedParametrization {
 )]
 pub struct CreateIngestor {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: IngestorName,
     pub output_routes: ProcessorOutputs,
     /// What the ingestor reads, and how what it reads becomes records of its input schema.
@@ -2438,6 +2475,10 @@ pub enum AlterIngestorOperation<Source: crate::IngestorEntityModel> {
     /// change to the ingestor's own error arms where they stand.
     AlterErrorArms {
         alteration: crate::ErrorArmsAlteration,
+    },
+    /// `SET MEMORY REQUEST <bytes>` or `DROP MEMORY REQUEST`.
+    AlterMemoryRequest {
+        alteration: crate::MemoryRequestAlteration,
     },
 }
 

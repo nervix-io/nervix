@@ -235,6 +235,7 @@ impl<'model> RelayAccess<'model> {
     fn of_correlator(correlator: &'model CreateCorrelator) -> Self {
         let CreateCorrelator {
             labels: _,
+            memory_request: _,
             name: _,
             left,
             right,
@@ -271,6 +272,7 @@ impl<'model> RelayAccess<'model> {
     fn of_emitter(emitter: &'model CreateEmitter) -> Self {
         let CreateEmitter {
             labels: _,
+            memory_request: _,
             name: _,
             from,
             instances: _,
@@ -297,6 +299,7 @@ impl<'model> RelayAccess<'model> {
     fn of_generator(generator: &'model CreateGenerator) -> Self {
         let CreateGenerator {
             labels: _,
+            memory_request: _,
             name: _,
             materialized_relay,
             parametrized_by: _,
@@ -320,6 +323,7 @@ impl<'model> RelayAccess<'model> {
     fn of_ingestor(ingestor: &'model CreateIngestor) -> Self {
         let CreateIngestor {
             labels: _,
+            memory_request: _,
             name: _,
             output_routes,
             input: _,
@@ -367,6 +371,7 @@ impl<Version> Model<Version> {
             Self::Emitter(emitter) => RelayAccess::of_emitter(emitter),
             Self::Reingestor(CreateReingestor {
                 labels: _,
+                memory_request: _,
                 name: _,
                 from,
                 output_routes,
@@ -377,6 +382,7 @@ impl<Version> Model<Version> {
             })
             | Self::Junction(CreateJunction {
                 labels: _,
+                memory_request: _,
                 name: _,
                 from,
                 output_routes,
@@ -388,6 +394,7 @@ impl<Version> Model<Version> {
             })
             | Self::Deduplicator(CreateDeduplicator {
                 labels: _,
+                memory_request: _,
                 name: _,
                 from,
                 output_routes,
@@ -401,6 +408,7 @@ impl<Version> Model<Version> {
             })
             | Self::Reorderer(CreateReorderer {
                 labels: _,
+                memory_request: _,
                 name: _,
                 from,
                 output_routes,
@@ -432,6 +440,7 @@ impl<Version> Model<Version> {
             })
             | Self::WasmProcessor(CreateWasmProcessor {
                 labels: _,
+                memory_request: _,
                 name: _,
                 from,
                 output_routes,
@@ -454,6 +463,7 @@ impl<Version> Model<Version> {
             ),
             Self::WindowProcessor(CreateWindowProcessor {
                 labels: _,
+                memory_request: _,
                 name: _,
                 from,
                 output_routes,
@@ -474,6 +484,7 @@ impl<Version> Model<Version> {
             ),
             Self::Relay(CreateRelay {
                 labels: _,
+                memory_request: _,
                 name: _,
                 schema: _,
                 buffer: _,

@@ -19,6 +19,9 @@ use std::{
     num::NonZeroUsize,
 };
 
+mod branch_counts;
+#[cfg(test)]
+mod branch_counts_tests;
 mod confirmation;
 pub(super) mod copy_home;
 #[cfg(test)]

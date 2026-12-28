@@ -53,6 +53,7 @@ mod frame;
 pub mod grpc;
 mod impact;
 mod limits;
+mod memory_plan;
 mod operation;
 mod producer;
 mod progress;

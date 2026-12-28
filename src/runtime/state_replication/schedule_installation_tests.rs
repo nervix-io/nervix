@@ -45,6 +45,7 @@ impl InstallationFixture {
         let relay = NodeSchedule::new(
             nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("events"),
                 schema,
                 buffer: nonzero!(4usize),
@@ -783,6 +784,7 @@ async fn forced_recovery_prepares_destination_and_source_lagging_behind_unrelate
     let unrelated = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("unrelated_events"),
             schema: named("event"),
             buffer: nonzero!(4usize),
@@ -878,6 +880,7 @@ async fn forced_recovery_hold_survives_unrelated_graph_change_installation() {
     let unrelated = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("unrelated_events"),
             schema: named("event"),
             buffer: nonzero!(4usize),

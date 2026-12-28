@@ -20,7 +20,7 @@
 use std::{fmt, num::NonZeroU64};
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::{ClusterNodeIncarnation, HeldMemoryReport, Timestamp};
 
@@ -35,6 +35,7 @@ use crate::{ClusterNodeIncarnation, HeldMemoryReport, Timestamp};
     Ord,
     Hash,
     Serialize,
+    Deserialize,
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
@@ -98,6 +99,7 @@ impl<T> Measured<T> {
     Ord,
     Hash,
     Serialize,
+    Deserialize,
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
@@ -131,6 +133,7 @@ impl fmt::Display for ControlGroupHierarchy {
     Ord,
     Hash,
     Serialize,
+    Deserialize,
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
@@ -211,7 +214,9 @@ impl Serialize for ControlGroupMemory {
 }
 
 /// What bounds the room for more memory on a node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
 pub enum MemoryRoomBound {
     /// Data, the limit on what the node's graphs hold.
     Data,
@@ -232,7 +237,9 @@ impl fmt::Display for MemoryRoomBound {
 }
 
 /// A figure the room depends on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
 pub enum MemoryFigure {
     AvailableRam,
     /// Which control groups limit the node's memory.
@@ -257,14 +264,18 @@ impl fmt::Display for MemoryFigure {
 }
 
 /// A figure the reading has no value for, and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
 pub struct MissingMemoryFigure {
     pub figure: MemoryFigure,
     pub reason: UnmeasuredReason,
 }
 
 /// The room a reading leaves for more memory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
 pub struct MemoryRoom {
     /// The smallest room any known bound leaves.
     pub bytes: u64,

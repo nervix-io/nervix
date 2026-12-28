@@ -53,6 +53,7 @@ pub(in crate::application) fn command_outcome(
         drop_report,
         stop_report,
         state_change,
+        memory_warnings,
         cluster_status,
         user_inspection,
     } = result;
@@ -79,6 +80,7 @@ pub(in crate::application) fn command_outcome(
         drop_report,
         stop_report,
         state_change,
+        memory_warnings,
         cluster_status,
         user_inspection: user_inspection.map(|rendered| Box::new(rendered.inspection)),
     }

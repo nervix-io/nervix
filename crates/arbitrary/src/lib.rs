@@ -40,6 +40,7 @@ mod external_name;
 mod impact;
 mod infrastructure;
 mod ingestor;
+mod memory_plan;
 mod model;
 mod node_operations;
 mod prerequisites;

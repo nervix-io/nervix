@@ -22,6 +22,8 @@ use nervix_models::{
     TransactionOperationRange,
 };
 
+use crate::application::memory_report::MemoryAssessmentText;
+
 /// Whether an operation's own contribution is rendered beside its identity and reasons.
 ///
 /// Execution steps already render the effects every step applies, so a whole-transaction view
@@ -71,6 +73,7 @@ impl<'a> InspectionRendering<'a> {
         match self.inspection.operation {
             None => {
                 lines.extend(self.summary_lines());
+                lines.extend(self.memory_lines());
                 for operation in report.operations() {
                     lines.extend(operation_lines(operation, Contribution::Omitted));
                 }
@@ -88,6 +91,7 @@ impl<'a> InspectionRendering<'a> {
                 lines.extend(operation_lines(operation, Contribution::Shown));
                 lines.extend(step_lines(step));
                 lines.extend(self.summary_lines());
+                lines.extend(self.memory_lines());
                 for other in report.operations() {
                     if other.number != selected {
                         lines.extend(operation_lines(other, Contribution::Omitted));
@@ -159,6 +163,21 @@ impl<'a> InspectionRendering<'a> {
         let mut lines = vec![format!("quiesce level: {}", pause.level().as_str())];
         lines.push(format!("pause: {}", pause_text(pause)));
         lines.extend(pause_scope_lines(pause, "  "));
+        lines
+    }
+
+    /// What the whole transaction is planned to add to the memory of its servers.
+    fn memory_lines(&self) -> Vec<String> {
+        let Some(assessment) = self.inspection.report.memory() else {
+            return Vec::new();
+        };
+        if assessment.nodes.is_empty() && assessment.crowded.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = vec!["memory plan:".to_string()];
+        for line in (MemoryAssessmentText { assessment }).lines() {
+            lines.push(format!("  {line}"));
+        }
         lines
     }
 }

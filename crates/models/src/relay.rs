@@ -27,6 +27,9 @@ use crate::{ParametrizerName, RelayName, SchemaName};
 )]
 pub struct CreateRelay {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: RelayName,
     pub schema: SchemaName,
     #[serde(default = "default_relay_buffer")]
@@ -76,6 +79,9 @@ impl CreateRelay {
                     return Err(Report::new(AlterRelayError::MaterializedStateNotConfigured));
                 }
             }
+            AlterRelayOperation::AlterMemoryRequest { alteration } => {
+                self.memory_request = alteration.request();
+            }
         }
         Ok(())
     }
@@ -105,6 +111,10 @@ pub enum AlterRelayOperation {
     },
     SetMaterializedState,
     DropMaterializedState,
+    /// `SET MEMORY REQUEST <bytes>` or `DROP MEMORY REQUEST`.
+    AlterMemoryRequest {
+        alteration: crate::MemoryRequestAlteration,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

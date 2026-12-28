@@ -1580,6 +1580,7 @@ impl EntrypointTestDomain<'_> {
                 NodeSchedule::new(
                     nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named(relay),
                         schema: named("entrypoint_payload"),
                         buffer: nonzero_capacity(2),
@@ -1747,6 +1748,7 @@ pub(super) fn test_junction(name: &str, input: &str, output: &str) -> NodeSchedu
     scheduled_model(nervix_models::Model::Junction(
         nervix_models::CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             from: nervix_models::ProcessorInputs::single(named(input)),
             output_routes,
@@ -1778,6 +1780,7 @@ pub(super) fn test_event_relays(relays: &[&str]) -> Vec<NodeSchedule> {
         nodes.push(scheduled_model(nervix_models::Model::Relay(
             nervix_models::CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named(relay),
                 schema: named("event"),
                 buffer: NonZeroUsize::new(2).assured("two is not zero"),
@@ -2081,6 +2084,7 @@ pub(super) fn test_tenant_relay(
 ) -> nervix_models::Model {
     nervix_models::Model::Relay(nervix_models::CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         schema: named("event"),
         buffer: NonZeroUsize::new(2).assured("two is not zero"),

@@ -49,8 +49,8 @@ use crate::{
         alter_ingestor_route_body, alter_op_separator, altered_route, boxed_choice, client_ref,
         codec_for, construction_alteration, error_arms, error_arms_alteration, field_ref,
         filter_where_clause, flushed_ingestor_outputs, if_not_exists_clause, ingestor_name,
-        into_parse_error, kw, kw_phrase2, lex_input, relay_ref, suggest_from, tok,
-        where_expression,
+        into_parse_error, kw, kw_phrase2, lex_input, memory_request, memory_request_alteration,
+        relay_ref, suggest_from, tok, where_expression,
     },
 };
 
@@ -182,16 +182,24 @@ pub fn create_ingestor_parser<'src>()
             .then(timestamp_source().or_not())
             .then(filter_where_clause().or_not())
             .boxed()
+            .then(memory_request())
             .then(error_arms())
             .then(flushed_ingestor_outputs())
             .map(
                 |(
-                    ((((if_not_exists, declared), timestamp_source), filter_where), error_arms),
+                    (
+                        (
+                            (((if_not_exists, declared), timestamp_source), filter_where),
+                            memory_request,
+                        ),
+                        error_arms,
+                    ),
                     output_routes,
                 )| {
                     CreateStatement::new(
                         CreateIngestor {
                             labels: Default::default(),
+                            memory_request,
                             name: declared.name,
                             output_routes,
                             input: declared.input,
@@ -208,7 +216,8 @@ pub fn create_ingestor_parser<'src>()
 }
 
 /// The operations every ingestor accepts whatever it reads: a quiesce mode its entity declares, the
-/// client where it reads through one, its timestamp, filter, routes and its own error arms.
+/// client where it reads through one, its timestamp, filter, routes, its own error arms and its
+/// memory request.
 fn shared_operation<'src, S>()
 -> impl Parser<'src, &'src [Token], AlterIngestorOperation<S>, extra::Err<ParseError<'src>>> + Clone
 where
@@ -260,6 +269,8 @@ where
             );
     let alter_error_arms = error_arms_alteration()
         .map(|alteration| AlterIngestorOperation::AlterErrorArms { alteration });
+    let alter_memory_request = memory_request_alteration()
+        .map(|alteration| AlterIngestorOperation::AlterMemoryRequest { alteration });
     let rate_limit_operations = rate_limit_operations::<S>();
 
     let mut operations = vec![
@@ -274,6 +285,7 @@ where
         alter_route.boxed(),
         alter_route_error_arms.boxed(),
         alter_error_arms.boxed(),
+        alter_memory_request.boxed(),
     ];
     operations.extend(rate_limit_operations);
     if let IngestorReferenceKind::Client(_) = capabilities.reference {

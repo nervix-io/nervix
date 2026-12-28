@@ -489,6 +489,7 @@ mod tests {
         let mut raw = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: EntityLabels::default(),
+                memory_request: None,
                 name: RelayName::parse("raw").assured("valid"),
                 schema: SchemaName::parse("row").assured("valid"),
                 buffer: nonzero!(64usize),
@@ -503,6 +504,7 @@ mod tests {
         let mut latest = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: EntityLabels::default(),
+                memory_request: None,
                 name: RelayName::parse("latest").assured("valid"),
                 schema: SchemaName::parse("row").assured("valid"),
                 buffer: nonzero!(64usize),
@@ -518,6 +520,7 @@ mod tests {
         let mut dedup = NodeSchedule::new(
             Model::Deduplicator(CreateDeduplicator {
                 labels: EntityLabels::default(),
+                memory_request: None,
                 name: DeduplicatorName::parse("ledger").assured("valid"),
                 from: ProcessorInputs::new(
                     vec![RelayName::parse("raw").assured("valid")],

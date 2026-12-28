@@ -160,6 +160,7 @@ mod continuation_secret;
 mod describe_output;
 mod domain_clock;
 mod domain_lifecycle;
+mod domain_memory;
 mod domain_start;
 mod domain_stop;
 mod entity_drop;
@@ -184,6 +185,7 @@ mod maintenance;
 mod member_probes;
 mod member_runs;
 mod membership_reconciliation;
+mod memory_report;
 mod model_mutation;
 mod model_validation;
 mod node_detection;
@@ -2102,6 +2104,8 @@ impl Application {
                 async move { node_memory.answer().await }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
+
+        service.register_branch_count_handler()?;
 
         let describe_lookup_service = service.clone();
         interconnect

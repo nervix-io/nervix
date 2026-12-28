@@ -56,7 +56,7 @@ use super::{
         requires_existing_domain, requires_leader, requires_request_domain, waits_for_admitted_view,
     },
     transaction::{
-        InspectingSession, TransactionCommitError, TransactionModelStepContext,
+        InspectingSession, MemoryCheck, TransactionCommitError, TransactionModelStepContext,
         TransactionStepImpactRecorder, transaction_planning_error_message,
     },
 };
@@ -295,11 +295,13 @@ pub(in crate::application) fn command_batch_result(
     };
     let message = command_results_message(&previous_results);
     let drop_report = CommandResult::statement_drops(&previous_results);
+    let memory_warnings = CommandResult::statement_memory_warnings(&previous_results);
     CommandResult {
         diagnostics,
         statements: previous_results,
         transaction,
         drop_report,
+        memory_warnings,
         ..CommandResult::new(disposition, message)
     }
 }
@@ -311,10 +313,12 @@ pub(in crate::application) fn completed_batch_result(
 ) -> CommandResult {
     let message = command_results_message(&statements);
     let drop_report = CommandResult::statement_drops(&statements);
+    let memory_warnings = CommandResult::statement_memory_warnings(&statements);
     CommandResult {
         statements,
         transaction,
         drop_report,
+        memory_warnings,
         ..command_ok(message)
     }
 }
@@ -880,8 +884,8 @@ impl SessionServiceImpl {
                 &domain,
                 &statements,
                 &[],
-                0,
                 false,
+                MemoryCheck::Skipped,
             ))
             .await
             {
@@ -1246,13 +1250,14 @@ impl SessionServiceImpl {
                     .take()
                     .verified("a direct model plan carries the inputs it validated");
                 let prepared = {
-                    let snapshot = self
+                    let mut snapshot = self
                         .capture_domain_schedule_planning_snapshot(&inputs)
                         .await;
+                    Box::pin(self.read_server_rooms(&mut snapshot)).await;
                     snapshot.prepare_restored(
                         &inputs,
                         &domain,
-                        planned.candidate_graph(),
+                        planned.candidate_graph().cloned(),
                         inputs.scheduled(),
                         restored_partitions,
                     )

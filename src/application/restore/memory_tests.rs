@@ -54,7 +54,7 @@ use crate::{
     application::{
         session_service::SessionServiceImpl,
         test_fixtures::{TestService, build_test_service_with_executor},
-        transaction::restored::RestoredDomainInputs,
+        transaction::{MemoryCheck, restored::RestoredDomainInputs},
     },
     registry::{PlannedTransactionStepKind, RestorePlan},
     runtime::{Runtime, StagedArtifact},
@@ -373,6 +373,7 @@ impl Node {
                     partitions: domain.partitions.as_ref(),
                 },
                 &create_statements(domain),
+                MemoryCheck::Skipped,
             )
             .await
             .assured("the archived models form a valid configuration");

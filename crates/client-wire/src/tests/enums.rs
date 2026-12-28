@@ -25,6 +25,7 @@ use crate::{
         ALL_MODEL_CHANGE_ASPECTS, ALL_REBUILD_REASONS, ALL_RESOURCE_CATALOG_ACTIONS,
         ALL_STATE_PURGES,
     },
+    memory_plan::ALL_PLAN_BASES,
     operation::ALL_WAITING_OPERATION_KINDS,
     producer::{
         ALL_OUTCOME_UNCERTAINTIES, ALL_PRODUCER_ADMISSIONS, ALL_PRODUCER_CREDIT_REFUSALS,
@@ -134,6 +135,7 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
         ALL_STATE_CHANGE_FAILURES,
         wire::StateChangeFailure::ENUM_VALUES,
     );
+    assert_exact_mapping(ALL_PLAN_BASES, wire::PlanBasis::ENUM_VALUES);
     assert_exact_mapping(ALL_DOMAIN_STATUSES, wire::DomainStatus::ENUM_VALUES);
     assert_exact_mapping(
         ALL_WAITING_OPERATION_KINDS,

@@ -493,6 +493,8 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         emitter: nervix_models::EmitterName,
     },
+    #[error("cannot plan the memory of domain '{domain}'")]
+    MemoryPlan { domain: DomainName },
     #[error("{parameter} limit {maximum} is below {actual} required by resource {resource:?}")]
     ResourceParameterLimit {
         resource: nervix_models::ResourceId,

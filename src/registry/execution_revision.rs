@@ -1238,6 +1238,7 @@ mod tests {
         let relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("events"),
                 schema: named("event"),
                 buffer: capacity,
@@ -1863,6 +1864,7 @@ mod tests {
         let unrelated_node = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("unrelated"),
                 schema: named("event"),
                 buffer: nonzero!(4usize),

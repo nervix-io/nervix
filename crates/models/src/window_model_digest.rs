@@ -37,10 +37,13 @@ impl WindowModelDigest {
 
 impl CreateWindowProcessor {
     /// The digest of this model's canonical Plexus, which changes with any change to the window's
-    /// inputs, bounds, state limit, branch, routes or aggregates.
+    /// inputs, bounds, state limit, branch, routes or aggregates. The memory the window is planned
+    /// with says nothing about its state, so a change of its memory request keeps the digest.
     /// Non-security BLAKE3: identifies admitted window configuration for state matching.
     pub fn model_digest(&self) -> error_stack::Result<WindowModelDigest, CanonicalPlexusError> {
-        let text = self.configuration_to_canonical_plexus()?;
+        let mut configuration = self.clone();
+        configuration.memory_request = None;
+        let text = configuration.configuration_to_canonical_plexus()?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/window-processor-model");
         hasher.update(text.as_bytes());
@@ -86,6 +89,7 @@ mod tests {
     fn window() -> CreateWindowProcessor {
         CreateWindowProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named("latency_window"),
             from: ProcessorInputs::single(named("metrics")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
@@ -130,6 +134,17 @@ mod tests {
                 digest
             );
         }
+        let mut requested = window();
+        requested.memory_request = Some(crate::MemoryRequest::new(
+            NonZeroU64::new(1024).assured("1024 is positive"),
+        ));
+        assert_eq!(
+            requested
+                .model_digest()
+                .assured("a window with a memory request renders"),
+            digest,
+            "how much memory is planned for a window says nothing about the state it retains"
+        );
         assert_eq!(format!("{digest}").len(), 64);
         assert!(format!("{digest:?}").starts_with("WindowModelDigest("));
         assert_eq!(

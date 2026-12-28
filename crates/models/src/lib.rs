@@ -24,6 +24,7 @@ mod archived_count;
 #[cfg(feature = "arrow")]
 mod arrow_types;
 mod backup;
+mod byte_size;
 mod canonical;
 mod client_consumer;
 mod client_producer;
@@ -61,7 +62,9 @@ mod json_path;
 mod listener_bounds;
 mod local_database;
 pub use local_database::*;
+mod memory_plan;
 mod memory_reading;
+mod memory_request;
 mod message_error;
 mod model_index;
 mod name_spelling;
@@ -138,6 +141,7 @@ pub use backup::{
     ArchiveDigest, Backup, BackupArchiveSummary, BackupCapture, BackupCut, BackupCutKind,
     BackupDomainSummary, BackupQuiesceCounters, BackupResources, BackupScope, DescribeBackup,
 };
+pub use byte_size::ByteSize;
 pub use canonical::{
     CanonicalPlexusError, EmitterPayloadContainer, EmitterPayloadPresentation, EntityPresentation,
     PLEXUS_LANGUAGE_VERSION, alter_avro_wire_schema_to_canonical_plexus,
@@ -404,11 +408,19 @@ pub use inferencer_state_summary::{InferencerReplicaProgress, InferencerStateSum
 pub use ingestor_input::{IngestorInput, TransportIngestorInput};
 pub use json_path::{JsonPath, JsonPathError, JsonPathStep};
 pub use listener_bounds::ListenerBounds;
+pub use memory_plan::{
+    AddedUnits, AssessedNode, AwaitingMemory, CrowdedParametrizer, HeldPer, HoldingLimit,
+    MemoryAssessment, MemoryPlanError, MemoryWarnings, NodeMemoryPlan, NodeMemoryPlanParts,
+    NodeShortfall, PlanBasis, PlannedHolding, PlannedHoldingKind, PlannedMemory, PlannedServerRoom,
+    PlannedUnitRange, PlannedUnitRun, PlannedUnits, RunningCopies, ServerShortfall, UnitsOnServer,
+    UnlimitedHolding,
+};
 pub use memory_reading::{
     ControlGroup, ControlGroupHierarchy, ControlGroupMemory, InspectedNodeMemory, Measured,
     MemoryFigure, MemoryRoom, MemoryRoomBound, MissingMemoryFigure, NodeMemoryReading,
     UnmeasuredReason,
 };
+pub use memory_request::{MemoryRequest, MemoryRequestAlteration};
 pub use message_error::{
     ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorClass, MessageErrorClassGroup,
     MessageErrorOperation, RaisedMessageError, RejectedErrorClass, ReportedError,
@@ -476,20 +488,21 @@ pub use prerequisites::{
 };
 pub use processor::{
     AlterCorrelator, AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation,
-    AlterErrorArmsError, AlterErrorArmsOperation, AlterInferencer, AlterJunction,
-    AlterJunctionError, AlterProcessorError, AlterProcessorOperation, AlterReingestor,
-    AlterReingestorError, AlterReorderer, AlterReordererError, AlterReordererOperation,
-    AlterWasmProcessor, AlterWindowProcessor, CorrelationKey, CorrelationTimeoutAction,
-    CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CorrelatorSide, CreateCorrelator,
-    CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
-    CreateWasmProcessor, CreateWindowProcessor, DescribeInferencer, DescribeWasmProcessor,
-    FlushPolicy, InferencerExecutionMode, InferencerInputSource, InferencerStateDeclaration,
-    InferencerStateInitial, InferencerStateInitialization, InferencerStateSave,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
-    InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
-    InferencerTensorSchemaError, InferencerWorkingMemory, InputCollectPolicy, KeyConstruction,
-    ProcessorInputWhere, ProcessorInputs, ProcessorKey, ProcessorOutput, ProcessorOutputs,
-    WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound, WindowStateLimit,
+    AlterErrorArmsError, AlterErrorArmsOperation, AlterHostProcessorOperation, AlterInferencer,
+    AlterJunction, AlterJunctionError, AlterProcessorError, AlterProcessorOperation,
+    AlterReingestor, AlterReingestorError, AlterReorderer, AlterReordererError,
+    AlterReordererOperation, AlterWasmProcessor, AlterWindowProcessor, CorrelationKey,
+    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CorrelatorSide,
+    CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor,
+    CreateReorderer, CreateWasmProcessor, CreateWindowProcessor, DescribeInferencer,
+    DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode, InferencerInputSource,
+    InferencerStateDeclaration, InferencerStateInitial, InferencerStateInitialization,
+    InferencerStateSave, InferencerTensorDeclaration, InferencerTensorDimension,
+    InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
+    InferencerTensorSchema, InferencerTensorSchemaError, InferencerWorkingMemory,
+    InputCollectPolicy, KeyConstruction, ProcessorInputWhere, ProcessorInputs, ProcessorKey,
+    ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
+    WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,

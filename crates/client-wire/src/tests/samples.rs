@@ -390,6 +390,7 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
         drop_report: None,
         stop_report: None,
         state_change: None,
+        memory_warnings: None,
         cluster_status: None,
     }
 }
@@ -716,7 +717,8 @@ fn operation_report(
     }
 }
 
-/// A report that holds every union member and every set of the impact vocabulary.
+/// A report that holds every union member and every set of the impact vocabulary and of a memory
+/// plan.
 pub(crate) fn impact_report() -> TransactionImpactReport {
     let tenant = || name("tenant");
     let first_step = range(1, 2);
@@ -863,7 +865,8 @@ pub(crate) fn impact_report() -> TransactionImpactReport {
                 quiescence: Vec::new(),
                 effects: ImpactEffects::default(),
             },
-        ),
+        )
+        .with_memory(Some(crate::memory_plan::tests::assessment_example())),
         ExecutionStepImpactReport::new(
             range(4, 7),
             PlannedExecutionStepImpact {

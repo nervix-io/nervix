@@ -3,8 +3,8 @@
 use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
-    BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    RestoreReport, StateChangeReport, StopReport, TransactionInspection,
+    BackupArchiveSummary, CommandExecutionReference, DropReport, MemoryWarnings,
+    ResourceDescription, RestoreReport, StateChangeReport, StopReport, TransactionInspection,
     TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
 };
 
@@ -357,6 +357,9 @@ pub struct CommandOutcome {
     pub stop_report: Option<Box<StopReport>>,
     /// What a statement that changes a state table changed, whether or not it finished.
     pub state_change: Option<Box<StateChangeReport>>,
+    /// Where the graph a command changed is planned to hold more memory than its servers have room
+    /// for, or not known to. The command succeeded all the same.
+    pub memory_warnings: Option<Box<MemoryWarnings>>,
     /// What `SHOW CLUSTER STATUS` says of the node that answered it.
     pub cluster_status: Option<Box<nervix_models::ClusterStatus>>,
     /// Typed cluster user directory, current login, single-user description, redacted creation
@@ -440,6 +443,7 @@ impl CommandOutcome {
                 drop_report: reports.drop_report,
                 stop_report: reports.stop_report,
                 state_change: reports.state_change,
+                memory_warnings: reports.memory_warnings,
                 cluster_status: reads.cluster_status,
                 user_inspection: reads.user_inspection,
             },
@@ -519,6 +523,7 @@ impl CommandOutcome {
             drop_report: reports.drop_report,
             stop_report: reports.stop_report,
             state_change: reports.state_change,
+            memory_warnings: reports.memory_warnings,
             cluster_status: reads.cluster_status,
             user_inspection: reads.user_inspection,
         })

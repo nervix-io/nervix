@@ -28,7 +28,7 @@ use nervix_models::{
     OwnershipMoveImpact, ResourceName, ResourceUploads, Statement,
 };
 
-use super::{TransactionPlanningBasisSource, transaction_planning_basis};
+use super::{MemoryCheck, TransactionPlanningBasisSource, transaction_planning_basis};
 use crate::{
     application::{
         ownership_handoff::planned_ownership_moves, session_service::SessionServiceImpl,
@@ -52,11 +52,13 @@ pub(in crate::application) struct RestoredDomainInputs<'a> {
 
 impl SessionServiceImpl {
     /// Plans creating `statements`, in order, in the domain `inputs` describes, with the
-    /// transaction planner, and applies nothing.
+    /// transaction planner, and applies nothing. `memory` tells whether the plan reports what the
+    /// domain adds to the memory of the servers.
     pub(in crate::application) async fn plan_restored_model_run(
         &self,
         inputs: RestoredDomainInputs<'_>,
         statements: &[Statement],
+        memory: MemoryCheck,
     ) -> Result<PlannedTransaction, Report<TransactionPlanningError>> {
         let domain = inputs.state.id.clone();
         let control = self
@@ -67,7 +69,7 @@ impl SessionServiceImpl {
         let planning_inputs = control
             .planning_inputs
             .after_domain_recreation(inputs.state.clone());
-        let schedule_inputs = self
+        let mut schedule_inputs = self
             .capture_domain_schedule_planning_snapshot(&planning_inputs)
             .await;
         let models = ModelIndex::new();
@@ -94,7 +96,10 @@ impl SessionServiceImpl {
             operation_references: Vec::new(),
             hostname_owners: control.hostname_owners,
         };
-        Registry::plan_transaction(
+        if memory == MemoryCheck::Made {
+            self.read_server_rooms(&mut schedule_inputs).await;
+        }
+        let plan = Registry::plan_transaction(
             snapshot,
             statements,
             0,
@@ -122,6 +127,9 @@ impl SessionServiceImpl {
                     depends_on: prepared.depends_on,
                 })
             },
-        )
+        )?;
+        plan.with_assessed_memory(|graph, schedule| {
+            schedule_inputs.assess_memory(planning_inputs.scheduled(), graph, schedule)
+        })
     }
 }

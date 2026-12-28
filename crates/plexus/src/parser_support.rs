@@ -52,6 +52,7 @@ use crate::{
 
 mod error_arms;
 mod http_responses;
+mod memory_request;
 mod processor_key;
 mod reference_role;
 
@@ -59,6 +60,9 @@ pub(crate) use error_arms::{
     alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
 };
 pub(crate) use http_responses::response_arms;
+pub(crate) use memory_request::{
+    alter_host_processor_operations, memory_request, memory_request_alteration,
+};
 pub(crate) use processor_key::{
     ProcessorKeyCompletion, key_construction, processor_key, processor_key_completion,
 };
@@ -1553,6 +1557,8 @@ where
             );
     let alter_error_arms = error_arms_alteration()
         .map(|alteration| AlterProcessorOperation::AlterErrorArms { alteration });
+    let alter_memory_request = memory_request_alteration()
+        .map(|alteration| AlterProcessorOperation::AlterMemoryRequest { alteration });
 
     let common = choice((
         add_from,
@@ -1571,6 +1577,7 @@ where
         replace_route,
         alter_route_error_arms,
         alter_error_arms,
+        alter_memory_request,
     ))
     .boxed();
 

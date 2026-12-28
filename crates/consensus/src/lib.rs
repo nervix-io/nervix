@@ -156,6 +156,8 @@ mod partition_topology;
 mod planning_parameter_fence_tests;
 mod raft_record;
 mod records;
+#[cfg(test)]
+mod repeated_preview_tests;
 mod replication;
 mod restore;
 mod user_directory;
@@ -8091,10 +8093,12 @@ fn apply_consensus_command_at(
                 preview: current_preview.clone(),
                 step_count: decision.steps.len(),
             };
+            // A repeated request joins the commit the first one admitted, whose plan stays. Its own
+            // plan of the same preview can still place a new unit on another server: which one is
+            // chosen follows the runs and the memory it saw, and the preview names neither.
             if transaction.has_commit_admission(&plan_header) {
                 if expected_preview == current_preview
                     && state.transaction_reports.matches_admitted_archive(report)
-                    && state.transaction_commit_plans.matches_admission(plan)
                 {
                     return AppliedConsensusCommand::transaction(Ok(transaction), changes);
                 }
@@ -8433,8 +8437,10 @@ fn apply_consensus_command_at(
                         );
                     }
                 };
-            if admitted_step.decision.impact.operations() != result.impact.operations()
-                || admitted_step.decision.impact.planned() != result.impact.planned()
+            let admitted_impact = &admitted_step.decision.impact;
+            if admitted_impact.operations() != result.impact.operations()
+                || admitted_impact.planned() != result.impact.planned()
+                || admitted_impact.memory() != result.impact.memory()
                 || !admitted_step.matches_effect(result.result.success, effect.as_deref())
             {
                 return AppliedConsensusCommand::transaction(
@@ -9908,6 +9914,7 @@ mod tests {
                     restore: None,
                     drop_report: None,
                     stop_report: None,
+                    memory_warnings: None,
                 }),
             },
         );
@@ -12017,6 +12024,7 @@ mod tests {
         };
         let ingestor = Model::Ingestor(CreateIngestor {
             labels: nervix_models::EntityLabels::default(),
+            memory_request: None,
             name: "events".try_into().assured("a valid ingestor name"),
             output_routes: ProcessorOutputs::new(Vec::new()),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
@@ -12277,6 +12285,7 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            memory_warnings: None,
         };
         for terminal in [result.clone(), result.clone()] {
             let response = apply_consensus_command(
@@ -12563,6 +12572,7 @@ mod tests {
                     restore: None,
                     drop_report: None,
                     stop_report: None,
+                    memory_warnings: None,
                 }),
             },
         );
@@ -12847,6 +12857,7 @@ mod tests {
     fn relay_schedule(raw: &str, owner: &str) -> ScheduledDomain {
         let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: nervix_models::RelayName::parse("events")
                 .assured("the test relay is an identifier-shaped literal"),
             schema: nervix_models::SchemaName::parse("event")

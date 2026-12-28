@@ -48,13 +48,14 @@ use meticulous::OptionExt as _;
 use nervix_backup::DescribedRuntimeState;
 use nervix_consensus::{CommandExecution, RestoreExecution};
 use nervix_models::{
-    ClusterSchedule, CommandExecutionReference, DomainName, DomainStatus, DomainStopCause,
-    LicensingStopReason, ModelKind, NodeRef, PlacedNode, Restore, RestoreArchive, RestoreLifecycle,
-    RestoreMode, RestoreReport, RestoreScope, RestoreState, RestoreStep, RestoreStepOutcome,
-    RestoreStepReport, RestoredDomain, RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
+    ClusterNodeName, ClusterSchedule, CommandExecutionReference, DomainName, DomainStatus,
+    DomainStopCause, LicensingStopReason, MemoryAssessment, ModelKind, NodeRef, PlacedNode,
+    PlannedServerRoom, Restore, RestoreArchive, RestoreLifecycle, RestoreMode, RestoreReport,
+    RestoreScope, RestoreState, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
+    RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
 };
 use nervix_primitives::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub(in crate::application) use self::{
     archives::{RestoreArchives, RestoreStreamPart, StagingRefusal},
@@ -74,12 +75,13 @@ use super::{
     },
     domain_clock::current_timestamp,
     maintenance::StepFailure,
+    memory_report::MemoryWarningText,
     model_mutation::{command_error, command_ok},
     session_service::SessionServiceImpl,
     subscription::SessionSubscriptions,
 };
 use crate::{
-    registry::{RestorePlan, WindowStateSkip, deduplicator_skip_reason},
+    registry::{RegistryError, RestorePlan, WindowStateSkip, deduplicator_skip_reason},
     runtime::StagedArtifact,
 };
 
@@ -158,6 +160,7 @@ impl SessionServiceImpl {
             Ok(report) => {
                 let message = dry_run_message(&request.restore, &report);
                 CommandResult {
+                    diagnostics: planned_memory_warnings(&report),
                     restore: Some(Box::new(report)),
                     ..command_ok(message)
                 }
@@ -549,6 +552,9 @@ impl SessionServiceImpl {
                 Err(refusal) => return restore_failed_before_steps(format!("{refusal:#}")),
             },
         };
+        // What the servers have left before this run changes anything.
+        let live = self.member_runs().await.voter_identities();
+        let rooms = self.server_rooms(&live).await;
         let mut recorded = restore.completed_steps().clone();
         let mut resumption = StepResumption::default();
         let applied = loop {
@@ -617,7 +623,9 @@ impl SessionServiceImpl {
         let stopped = self.restored_domains_stopped_by_licensing(&report).await;
         settle_licensing_stops(&mut report, &stopped);
         let schedule = self.inner.consensus.current_schedule().await;
-        let warnings = restore_state_warnings(&plan, &archive, &schedule, restore.restore.state);
+        let mut warnings =
+            restore_state_warnings(&plan, &archive, &schedule, restore.restore.state);
+        warnings.extend(self.restored_memory_warnings(&plan, &rooms).await);
         let message = restore_message(&restore.restore, &report, &stopped);
         info!(
             execution_reference = %execution.reference,
@@ -629,6 +637,51 @@ impl SessionServiceImpl {
             diagnostics: warnings,
             ..command_ok(message)
         }
+    }
+
+    /// What the servers, with the `rooms` they had before the restore, lack of the memory planned
+    /// for each domain of `plan`. The plans are those of the committed schedule, so a resumed
+    /// restore also warns of a domain that an earlier run of it restored.
+    async fn restored_memory_warnings(
+        &self,
+        plan: &RestorePlan,
+        rooms: &BTreeMap<ClusterNodeName, PlannedServerRoom>,
+    ) -> Vec<CommandDiagnostic> {
+        let mut warnings = Vec::new();
+        for domain in plan.domains.values() {
+            nervix_primitives::task::consume_budget().await;
+            match self.assess_restored_memory(&domain.target, rooms).await {
+                Ok(Some(assessment)) => {
+                    warnings.extend(memory_diagnostics(&domain.target, &assessment));
+                }
+                Ok(None) => {}
+                Err(error) => warn!(
+                    domain = domain.target.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "failed to plan the memory of a restored domain"
+                ),
+            }
+        }
+        warnings
+    }
+
+    /// What the committed schedule of `domain`, which had none before the restore, adds to servers
+    /// with these `rooms`.
+    async fn assess_restored_memory(
+        &self,
+        domain: &DomainName,
+        rooms: &BTreeMap<ClusterNodeName, PlannedServerRoom>,
+    ) -> Result<Option<MemoryAssessment>, Report<RegistryError>> {
+        let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
+        let Some(scheduled) = inputs.scheduled() else {
+            return Ok(None);
+        };
+        let graph = self.committed_graph(&scheduled.schedule)?;
+        let planning = self
+            .capture_domain_schedule_planning_snapshot(&inputs)
+            .await
+            .with_server_rooms(rooms.clone());
+        planning.assess_memory(None, Some(&graph), Some(scheduled))
     }
 
     /// The restored domains a licensing stop left stopped, with its reason, read from their
@@ -854,6 +907,34 @@ fn restore_state_warnings(
     warnings
 }
 
+/// What the servers lack of the memory planned for each domain of a dry run.
+fn planned_memory_warnings(report: &RestoreReport) -> Vec<CommandDiagnostic> {
+    let mut warnings = Vec::new();
+    for domain in &report.domains {
+        if let Some(planned) = &domain.planned_models
+            && let Some(assessment) = planned.memory()
+        {
+            warnings.extend(memory_diagnostics(&domain.domain, assessment));
+        }
+    }
+    warnings
+}
+
+/// The warnings `assessment` raises for the restored `domain`.
+fn memory_diagnostics(
+    domain: &DomainName,
+    assessment: &MemoryAssessment,
+) -> Vec<CommandDiagnostic> {
+    let text = MemoryWarningText {
+        warnings: &assessment.warnings(),
+        domain: Some(domain),
+    };
+    text.messages()
+        .into_iter()
+        .map(CommandDiagnostic::unlocated)
+        .collect()
+}
+
 /// The schema fingerprint under which the restored schedule installs state archived for `node` in
 /// `unit`: none when it installs no state archived there.
 fn restored_state_schema(node: Option<PlacedNode<'_>>, unit: Unit) -> Option<SchemaFingerprint> {
@@ -1040,6 +1121,7 @@ mod backup_state_warning_tests {
             ParametrizerName::parse("by_tenant").assured("the test parametrizer name is valid");
         let relay = CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::parse("events").assured("the test relay name is valid"),
             schema: SchemaName::parse("event").assured("the test schema name is valid"),
             buffer: NonZeroUsize::MIN,

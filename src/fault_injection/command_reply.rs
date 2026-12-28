@@ -286,6 +286,7 @@ impl CommandReplyScript {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
             cluster_status: None,
         }
     }
