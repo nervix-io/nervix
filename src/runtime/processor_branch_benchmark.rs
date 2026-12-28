@@ -562,7 +562,7 @@ impl ProcessorBranchFixture {
         )
         .await
         .assured("the fixture branch builds")
-        .start(std::collections::VecDeque::new());
+        .start(std::collections::VecDeque::new(), None);
         let counters = runtime.node_quiesce_counters(&domain, node.clone());
         Self {
             runtime,

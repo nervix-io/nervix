@@ -6347,6 +6347,11 @@ test-chaos-relocated-chain:
 test-chaos-moved-timers:
     exec bash scripts/chaos/tests/moved-timers-self-test.sh
 
+# Run the claimed-timers option checks, its load generator, its expected results and its strict
+# verdict without the other external harness checks.
+test-chaos-claimed-timers:
+    exec bash scripts/chaos/tests/claimed-timers-self-test.sh
+
 # Run the stopped-timers option checks, its load generator, its node placement, its target STOP
 # timing, its expected results, its count of windows due during round STOPs and its strict verdict
 # without the other external harness checks.

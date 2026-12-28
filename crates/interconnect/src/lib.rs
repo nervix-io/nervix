@@ -141,11 +141,11 @@ pub use partition_transition::{
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
     PartitionHoldingsResponse, PartitionKeyDemandRequest, PartitionKeyDemandResponse,
     PartitionKeyLocation, PartitionKeyOfferEnd, PartitionKeyOfferRequest,
-    PartitionKeyOfferResponse, PartitionReleaseTime, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest, ReleasedBranch,
-    ReleasedCheckpoint, ReleasedKey, ReleasedRow, StateClaimRequest, UnitHoldingsRevision,
-    UnitPartitionHoldings,
+    PartitionKeyOfferResponse, PartitionKeyTakeover, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
