@@ -21,7 +21,8 @@ use std::{collections::BTreeMap, num::NonZeroU16};
 use nervix_branches::BranchSnapshotEntry;
 use nervix_interconnect::{
     EntityDrainRequest, EntityDrainStep, EntityGatePurpose, PartitionClaimOutcome,
-    PartitionKeyOfferEnd, PartitionReleaseTime, RemoteOperationFailure, RemoteOperationSubject,
+    PartitionForgetConfirmation, PartitionKeyOfferEnd, PartitionReleaseTime,
+    RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{
     CheckpointLineage, DataPlaneSettingOverrides, DataPlaneSettings, DomainNodeRef,
@@ -627,7 +628,12 @@ async fn a_called_off_move_keeps_a_released_key_quiet_and_lets_unclaimed_keys_se
 
     // Call off the move: HOLDER thaws and stays on RunsOn.
     cluster.lift_freeze().await;
-    let forgotten = holder.answer_claimant(&beta, HolderStep::Forget).await;
+    let forgotten = holder
+        .answer_claimant(&beta, |reply| HolderStep::Forget {
+            confirmation: PartitionForgetConfirmation::Replicated,
+            reply,
+        })
+        .await;
     assert!(
         forgotten.is_ok(),
         "the thawed holder accepts the forget after the move is called off"
@@ -777,7 +783,12 @@ async fn a_restored_misplaced_branch_rests_until_claimant_answers_and_stays_quie
     .assured("zeta wakes via ClaimStatus -> Absent and emits its due window without a record");
 
     // Now Forget(beta) arrives late: beta stops cleanly without emitting.
-    let forgotten = holder.answer_claimant(&beta, HolderStep::Forget).await;
+    let forgotten = holder
+        .answer_claimant(&beta, |reply| HolderStep::Forget {
+            confirmation: PartitionForgetConfirmation::Replicated,
+            reply,
+        })
+        .await;
     assert!(
         forgotten.is_ok(),
         "late forget removes the quiet resting branch"
