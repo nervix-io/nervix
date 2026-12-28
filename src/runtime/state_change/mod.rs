@@ -412,7 +412,8 @@ impl StateChangeUnit {
     ///
     /// `confirmed` is what [`Self::confirm_branch_tables`] came to for this statement last. While it
     /// does not let the page go by the tables on this node, the page visits no branch and ends with
-    /// [`NextPage::Unconfirmed`].
+    /// [`NextPage::Unconfirmed`]. A statement that has yet to ask the owners learns that at once: it
+    /// can ask them while other statements have their turn.
     ///
     /// Once `stop` is cancelled the page begins no further branch, and ends when the branches it
     /// began are done.
@@ -424,6 +425,9 @@ impl StateChangeUnit {
         confirmed: Option<&ConfirmedBranchTables>,
         stop: &CancellationToken,
     ) -> ChangedPage {
+        if self.lacks_confirmation(confirmed) {
+            return ChangedPage::unconfirmed();
+        }
         let _turn = match self.take_turn(stop).await {
             Ok(turn) => turn,
             Err(cut) => {

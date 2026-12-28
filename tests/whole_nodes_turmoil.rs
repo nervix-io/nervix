@@ -990,8 +990,9 @@ fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or
         ),
         (
             StateChangeFault::LostLists,
-            "break the same link while the node a client asked also keeps the branch lists of \
-             both units, look on while nobody can confirm them, and repair the link",
+            "break the link between the units' owner and the node that keeps their branch lists, \
+             ask the leader for the statement, look on while nobody can confirm the lists, and \
+             repair the link",
         ),
         (
             StateChangeFault::OwnerRestart,

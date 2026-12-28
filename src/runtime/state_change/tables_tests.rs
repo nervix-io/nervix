@@ -342,6 +342,37 @@ async fn a_statement_asks_the_owner_once_for_all_its_pages() {
     assert_eq!(next_statement.next, NextPage::Unconfirmed);
 }
 
+/// Statements that change the same unit take turns. A statement that has yet to ask the owner does so
+/// while another one has its turn, and waits for its own only with the answer.
+#[nervix_primitives::test]
+async fn a_statement_asks_the_owner_while_another_one_has_its_turn() {
+    let keys = two_branches();
+    let (following, _own) = FollowingUnit::knowing(&keys).await;
+    let unit = &following.played.unit;
+    let stop = CancellationToken::new();
+    let visits = Arc::new(RangeVisits::default());
+    let _turn_of_another = unit.turn.take().await;
+
+    let unasked = unit.change_placed_page(&SelectedRows::Every, &EVERYTHING, &visits, None, &stop);
+    let unasked = timeout(WAIT, unasked)
+        .await
+        .expect("the statement asks before its turn comes");
+    let confirmed = following.confirm_beside(std::future::ready(())).await;
+    let mut asked = pin!(unit.change_placed_page(
+        &SelectedRows::Every,
+        &EVERYTHING,
+        &visits,
+        Some(&confirmed),
+        &stop,
+    ));
+
+    assert_eq!(unasked.next, NextPage::Unconfirmed);
+    assert!(
+        poll!(&mut asked).is_pending(),
+        "the other statement still has its turn"
+    );
+}
+
 /// While the count changes, one answer of each owner does not suffice: a branch can move between two
 /// of them. So the statement asks each owner twice, and no more than that.
 #[nervix_primitives::test]

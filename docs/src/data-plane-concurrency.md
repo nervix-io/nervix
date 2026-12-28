@@ -5930,7 +5930,9 @@ the drain sees it.
 of the change, and the branches that these [note as gone from their
 partition](#partition-transitions-and-key-claims) as well. So it also comes to a branch that moved
 after the owners' second answers, although no table of the node may name it. Where a transport places
-them, a unit's own table alone tells which branches a record gave it, and the page walks that one.
+them, a unit's own table alone tells which branches a record gave it, and the page walks that one. It
+[misses a branch](./state-inspection.md#while-the-partition-count-changes) there that the table's
+owner lost and has yet to take over again.
 
 A key's state is then found under one of five conditions, which the unit's task decides for each key
 from its own records and from what the units that held the key before told the statement:

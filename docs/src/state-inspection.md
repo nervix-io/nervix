@@ -1079,8 +1079,11 @@ and the old unit's forgetting, the branch can be skipped. With inherited partiti
 happen to a branch that two units have, when one of them starts anew between its two turns. It can
 also happen to a branch that has just moved when the node that keeps its new partition's table is
 lost for good and no replica had the branch yet. The next owner of that table takes the branch over
-again within moments, but a statement that comes to the partition before that skips it. Once the
-partition count has finished changing, a `SHOW` with the same condition lists what is left.
+again with the key's next record, or when it looks through what the other partitions gave it. It does
+that at the shorter of `--runtime-branch-expiration-scan` and `RUNTIME_STATE_SNAPSHOT_INTERVAL`, by
+default every 30 seconds. A statement that comes to the partition before that skips the branch.
+[State Tables 12](https://app.clickup.com/t/1k5v1m79dzb) closes this gap. Once the partition count
+has finished changing, a `SHOW` with the same condition lists what is left.
 
 ### Ending A Change Early
 

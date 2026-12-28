@@ -33,8 +33,9 @@ use super::{
 pub(super) enum StateChangeFault {
     /// The link between the two nodes is broken from before the units are changed until after.
     LostLink,
-    /// The same while the node that was asked also keeps the branch lists of both partitions. The
-    /// units have yet to have them confirmed, so none is changed before the link is back.
+    /// The link between the units' node and the one that keeps the branch lists of both partitions
+    /// is broken from before the statement comes to the units until after. It comes to them through
+    /// the leader, and changes neither before somebody can confirm the lists.
     LostLists,
     /// The units' node crashes before it changes them, and starts again with its own files.
     OwnerRestart,
@@ -99,7 +100,8 @@ struct Hosts<'a> {
     leader: Host<'a>,
     /// The follower that runs both units of the deduplicator.
     owner: Host<'a>,
-    /// The other follower, which the client asks to delete the keys.
+    /// The other follower, which the client asks to delete the keys. Where this one keeps the branch
+    /// lists, the client asks the leader.
     asked: Host<'a>,
 }
 
@@ -264,6 +266,22 @@ impl<'a> HeldUnits<'a> {
         Ok(())
     }
 
+    /// Looks on for `duration`. No page may begin meanwhile, so none may come to its hold.
+    async fn must_not_begin_within(&self, duration: Duration) -> io::Result<()> {
+        let begun = async {
+            nervix_primitives::select! {
+                () = self.holds.wait_for_state_change(&self.first) => &self.first,
+                () = self.holds.wait_for_state_change(&self.second) => &self.second,
+            }
+        };
+        if let Ok(unit) = timeout(duration, begun).await {
+            return Err(io::Error::other(format!(
+                "a page of {unit:?} began although nobody could confirm its branch list"
+            )));
+        }
+        Ok(())
+    }
+
     /// Waits until the held page of the second partition gave up its hold by itself.
     async fn second_gave_up(&self) -> io::Result<()> {
         timeout(READY, self.holds.wait_until_state_change_left(&self.second))
@@ -288,33 +306,89 @@ impl<'a> HeldDelete<'a> {
         holds: &'a ConfiguredFaultInjection,
         trace: &'a SemanticTrace,
     ) -> io::Result<Self> {
-        let units = HeldUnits::hold(holds);
-        let deleting = RunningDelete::begin(hosts.asked.session);
-        units.reached().await?;
-        trace.record(
+        let held = Self::ask(&hosts.asked, hosts, faults, holds, trace);
+        held.units.reached().await?;
+        held.trace.record(
             "observer",
             format!(
                 "{} asked {} to change both partitions, and neither is changed yet",
                 hosts.asked.name, hosts.owner.name
             ),
         );
-        Ok(Self {
+        Ok(held)
+    }
+
+    /// The same while the owner can't reach the node that keeps the lists of its units. No page
+    /// begins before the link is back, since a list could lack a branch that the owner has not heard
+    /// of. The leader still reaches both nodes, so the statement comes to the units, and neither
+    /// node leaves the cluster.
+    async fn begin_without_lists(
+        hosts: &'a Hosts<'a>,
+        faults: &'a mpsc::Sender<FaultRequest>,
+        holds: &'a ConfiguredFaultInjection,
+        trace: &'a SemanticTrace,
+    ) -> io::Result<Self> {
+        let Hosts {
+            leader,
+            owner,
+            asked: keeper,
+        } = hosts;
+        request(faults, Fault::Sever(keeper.name, owner.name)).await?;
+        let held = Self::ask(leader, hosts, faults, holds, trace);
+        held.units.must_not_begin_within(UNCONFIRMED).await?;
+        held.deleting.must_still_run()?;
+        trace.record(
+            "observer",
+            format!(
+                "neither partition was begun while {} could not ask {} about the lists",
+                owner.name, keeper.name
+            ),
+        );
+        request(faults, Fault::Mend(keeper.name, owner.name)).await?;
+        held.units.reached().await?;
+        trace.record(
+            "observer",
+            format!(
+                "{} could ask {} again, and neither partition is changed yet",
+                owner.name, keeper.name
+            ),
+        );
+        Ok(held)
+    }
+
+    fn ask(
+        node: &Host<'_>,
+        hosts: &'a Hosts<'a>,
+        faults: &'a mpsc::Sender<FaultRequest>,
+        holds: &'a ConfiguredFaultInjection,
+        trace: &'a SemanticTrace,
+    ) -> Self {
+        Self {
             hosts,
-            units,
-            deleting,
+            units: HeldUnits::hold(holds),
+            deleting: RunningDelete::begin(node.session),
             faults,
             trace,
-        })
+        }
     }
 
     /// Has `fault` meet the statement, and leaves nothing of the fault behind.
     async fn meet(&self, fault: StateChangeFault) -> io::Result<()> {
         match fault {
             StateChangeFault::LostLink => self.lose_the_link().await,
-            StateChangeFault::LostLists => self.lose_the_lists().await,
+            // It met the statement before the first page, and is over.
+            StateChangeFault::LostLists => {
+                self.let_both_be_changed();
+                Ok(())
+            }
             StateChangeFault::OwnerRestart => self.restart_the_owner().await,
             StateChangeFault::Move => self.move_the_units().await,
         }
+    }
+
+    fn let_both_be_changed(&self) {
+        self.units.holds.release_state_change(&self.units.first);
+        self.units.holds.release_state_change(&self.units.second);
     }
 
     /// Both partitions are changed while nothing the owner says reaches the node that asked.
@@ -325,38 +399,12 @@ impl<'a> HeldDelete<'a> {
             asked,
         } = self.hosts;
         request(self.faults, Fault::Sever(asked.name, owner.name)).await?;
-        self.units.holds.release_state_change(&self.units.first);
-        self.units.holds.release_state_change(&self.units.second);
+        self.let_both_be_changed();
         wait_for_held_rows(leader.session, DEDUPLICATOR, "keys", KEYS_AFTER).await?;
         self.deleting.must_still_run()?;
         self.trace.record(
             "observer",
             format!("the keys went while nothing reached {}", asked.name),
-        );
-        request(self.faults, Fault::Mend(asked.name, owner.name)).await
-    }
-
-    /// Neither partition is changed while the owner can't reach the node that keeps their lists,
-    /// since a list could lack a branch that the owner has not heard of. The leader still reaches
-    /// both nodes, so neither leaves the cluster.
-    async fn lose_the_lists(&self) -> io::Result<()> {
-        let Hosts {
-            leader,
-            owner,
-            asked,
-        } = self.hosts;
-        request(self.faults, Fault::Sever(asked.name, owner.name)).await?;
-        self.units.holds.release_state_change(&self.units.first);
-        self.units.holds.release_state_change(&self.units.second);
-        sleep(UNCONFIRMED).await;
-        wait_for_held_rows(leader.session, DEDUPLICATOR, "keys", KEYS_BEFORE).await?;
-        self.deleting.must_still_run()?;
-        self.trace.record(
-            "observer",
-            format!(
-                "no key went while {} could not ask {} about the lists",
-                owner.name, asked.name
-            ),
         );
         request(self.faults, Fault::Mend(asked.name, owner.name)).await
     }
@@ -431,7 +479,14 @@ pub(super) async fn state_change_plan(
         hosts.outlast_a_crash().await?;
     }
 
-    let held = HeldDelete::begin(&hosts, faults, holds, &trace).await?;
+    let held = match fault {
+        StateChangeFault::LostLists => {
+            HeldDelete::begin_without_lists(&hosts, faults, holds, &trace).await?
+        }
+        StateChangeFault::LostLink | StateChangeFault::OwnerRestart | StateChangeFault::Move => {
+            HeldDelete::begin(&hosts, faults, holds, &trace).await?
+        }
+    };
     held.meet(fault).await?;
     let outcome = held.deleting.outcome().await?;
     check_applied(&outcome, [ONE_KEY, ONE_KEY])?;

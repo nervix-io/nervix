@@ -62,6 +62,7 @@ impl TestBranchPartition {
     }
 }
 
+#[cfg(not(any(feature = "shuttle", feature = "turmoil", feature = "loom")))]
 impl BranchTableView {
     /// This table on a node that heard in `transition` that the branches of `left` left the
     /// partition, and not where they went.

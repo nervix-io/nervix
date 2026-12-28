@@ -89,6 +89,25 @@ impl StateChangeUnit {
         Ok(ConfirmedPartitions::Own)
     }
 
+    /// Whether the statement has yet to have the tables confirmed in the unit's present task, going
+    /// by `confirmed`, what their owners confirmed for it last. A unit without branches needs none.
+    pub(super) fn lacks_confirmation(&self, confirmed: Option<&ConfirmedBranchTables>) -> bool {
+        self.parametrizer.is_some() && self.confirmed_in_task(confirmed).is_none()
+    }
+
+    /// Of which partitions the owners confirmed their tables while the unit's present task ran.
+    /// What they confirmed under another task says nothing about the tables here.
+    fn confirmed_in_task(
+        &self,
+        confirmed: Option<&ConfirmedBranchTables>,
+    ) -> Option<ConfirmedPartitions> {
+        let confirmed = confirmed?;
+        if confirmed.task != self.turn.task() {
+            return None;
+        }
+        Some(confirmed.partitions)
+    }
+
     /// The tables that name the unit's branches, as this node knows them now, or nothing while a
     /// page cannot go by them: `confirmed` does not cover them, or this node learned since that one
     /// of them may lack a branch.
@@ -96,19 +115,17 @@ impl StateChangeUnit {
     /// Until a key's entry has moved to its partition, the table of the partition the previous
     /// count placed it in names it. A key whose external partition was inherited has its partition
     /// decided by the records that arrive: until one does, only the unit that holds the key can
-    /// answer for it, so its own table names every branch a unit has under such a count.
+    /// answer for it, so its own table names every branch a unit has under such a count. It lacks one
+    /// only while its owner, who replaced a lost one, has yet to take that branch over again.
     pub(super) fn confirmed_tables(
         &self,
         parametrizer: &ParametrizerName,
         confirmed: Option<&ConfirmedBranchTables>,
     ) -> Option<UnitTables<'_>> {
-        let confirmed = confirmed?;
-        if confirmed.task != self.turn.task() {
-            return None;
-        }
+        let confirmed = self.confirmed_in_task(confirmed)?;
         let domain = &self.unit.entity.domain;
         let own = self.unit.unit;
-        let transition = match confirmed.partitions {
+        let transition = match confirmed {
             ConfirmedPartitions::Own => {
                 let table = self
                     .runtime
