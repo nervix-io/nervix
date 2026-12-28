@@ -1707,11 +1707,11 @@ acknowledged.
 
 A correlator saves copies of the records it holds, so a pair can still form after the loss of the
 server that held one of its records. For example, an order of `acme` and an order of `beta` wait for
-their payments when their server is lost. With `RUNTIME_STATE_REPLICA_COUNT` of at least 1, another
-server has a copy and continues with both orders. Each payment pairs with its order when it arrives,
-and an order whose payment never comes gets its `ON CORRELATION TIMEOUT` action. The default is no
-replica: another server that takes over then starts without the orders, while a single server that
-crashed and runs again continues from the copy on its own disk.
+their payments when their server is lost. With `RUNTIME_STATE_REPLICA_COUNT` of at least 1, which is
+the default, another server has a copy and continues with both orders. Each payment pairs with its
+order when it arrives, and an order whose payment never comes gets its `ON CORRELATION TIMEOUT`
+action. Without a replica another server that takes over starts without the orders, while a single
+server that crashed and runs again continues from the copy on its own disk.
 
 Each branch saves its own copy, and only when what it holds changed. A replica is at most about one
 [`--runtime-state-publication-interval`](node-settings.md#data-plane-runtime-policy-and-capacity)

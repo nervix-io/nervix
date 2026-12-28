@@ -5,17 +5,16 @@
 //!   it, how many branches one unit serves, which nodes every server holds, and the memory plan of
 //!   every node that follows.
 //! - **Depends on.** The Models and units of a validated graph, its partition layouts, the
-//!   vocabulary of memory plans and the WASM host's charge for a table slot.
+//!   vocabulary of memory plans, which emitters construct their records and the WASM host's charge
+//!   for a table slot.
 //! - **Must not know.** What memory a server has, where a unit is placed, how a plan is shown or how
 //!   a node runs.
 //!
 //! Nothing here is measured or reserved. Something a node holds without a declared limit stays in
 //! its plan with the reason, so the node's figure reads as the least it is planned to hold.
 //!
-//! A plan counts what a node keeps between the batches it works on. It leaves out the batch in work,
-//! including one that waits for required state, what a connector's own client holds, a loaded model,
-//! rows staged on disk and the branches a parametrizer lists. A buffer flushes once it reaches its
-//! size, so the batch that fills it can take it past the declared one.
+//! A plan counts what a node keeps from one batch to the next, and leaves out the work in motion.
+//! `docs/src/memory-planning.md` lists what each kind of node keeps and all that a plan leaves out.
 
 #![cfg_attr(
     nervix_lint,
@@ -34,19 +33,32 @@ use nervix_models::{
     BranchShares, CreateCorrelator, CreateDeduplicator, CreateEmitter, CreateGenerator,
     CreateInferencer, CreateIngestor, CreateJunction, CreateLookup, CreateParametrizer,
     CreateReingestor, CreateRelay, CreateReorderer, CreateWasmProcessor, CreateWindowProcessor,
-    CrowdedParametrizer, EmitterInstances, FlushPolicy, HeldPer, HoldingLimit, IngestQuiesceMode,
-    IngestorInstances, InputCollectPolicy, MemoryRequest, Model, ModelKind, NodeMemoryPlan,
-    NodeMemoryPlanParts, NodeParametrization, NodeRef, ParametrizerName, PlannedHolding,
-    PlannedHoldingKind, PlannedUnitRange, PlannedUnitRun, PlannedUnits, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, RelayName, RelayWrite, RelayWriteWay,
-    ResolvedParametrizerPartitions, RunningCopies, ScheduledDomain, Unit, UnitKind,
-    UnlimitedHolding, WasmProcessorLimits, WindowStateLimit,
+    CrowdedParametrizer, EmitterInstances, ErrorArms, FlushPolicy, HeldPer, HoldingLimit,
+    IngestQuiesceMode, IngestorInstances, InputCollectPolicy, MaterializedStateDependency,
+    MaterializedStatePolicy, MemoryRequest, Model, ModelKind, NodeMemoryPlan, NodeMemoryPlanParts,
+    NodeParametrization, NodeRef, ParametrizerName, PlannedHolding, PlannedHoldingKind,
+    PlannedUnitRange, PlannedUnitRun, PlannedUnits, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, RelayName, RelayWrite, ResolvedParametrizerPartitions, RunningCopies,
+    ScheduledDomain, Unit, UnitKind, UnlimitedHolding, WasmProcessorLimits, WindowStateLimit,
 };
+use nonzero_ext::nonzero;
 use thiserror::Error;
 
 use super::{
     graph::ActiveGraph, partition_epochs::PartitionEpochs, processor_plan::InferencerStatePlan,
 };
+use crate::emitter_execution_plan::EmitterExecutionPlan;
+
+/// The saves of one branch's guest that its server holds at once.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the owner of a branch's guest saves holds the newest one and at most the one it \
+                  is writing to the disk"
+    )
+)]
+const GUEST_SAVES: NonZeroU64 = nonzero!(2u64);
 
 /// A clause that writes the size of something its node holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
@@ -436,29 +448,13 @@ impl<'graph> GraphDeclarations<'graph> {
         })
     }
 
-    /// The largest batch `write` puts into its relay, when the node's statement limits it. What an
-    /// error arm or a correlation timeout sends goes out at once, as large as what caused it, and so
-    /// does what a route without a flush policy passes on.
+    /// The largest batch `write` puts into its relay, when a flush limits it. What no flush gathers
+    /// goes out at once, as large as what caused it.
     fn written_batch_bytes(
         node: &GraphNode<'_>,
         write: &RelayWrite<'_>,
     ) -> error_stack::Result<Option<u64>, MemoryPlanningError> {
-        let position = match write.way {
-            RelayWriteWay::Route { position } => position,
-            RelayWriteWay::RouteErrorArm { position: _ }
-            | RelayWriteWay::NodeErrorArm
-            | RelayWriteWay::EmitterErrorArm
-            | RelayWriteWay::CorrelationTimeout => return Ok(None),
-        };
-        let outputs = node
-            .model
-            .output_routes()
-            .assured("only a Model with routes writes into a relay through one");
-        let route = outputs
-            .routes
-            .get(position)
-            .assured("a write names the route of the same Model by its position");
-        match &route.flush_policy {
+        match write.flush_policy {
             Some(FlushPolicy::Each {
                 interval: _,
                 max_batch_size,
@@ -719,7 +715,7 @@ impl<'graph> GraphDeclarations<'graph> {
             | IngestQuiesceMode::Drop
             | IngestQuiesceMode::Reject { retry_after: _ } => {}
         }
-        holdings.add_routes(output_routes)?;
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         let served = match input.instances() {
             Some(IngestorInstances::PerTransportPartition) => {
                 ServedBranches::OfTheTransportPartitionsItReads
@@ -750,9 +746,15 @@ impl<'graph> GraphDeclarations<'graph> {
             filter_where: _,
             error_arms: _,
         } = reingestor;
+        // Each input relay has a task that gathers what it sends along a route, and the route's
+        // entry to its relay gathers what those tasks hand it.
+        let input_relays: u64 = from.from.len().arch_into();
+        let buffers = NonZeroU64::MIN
+            .checked_add(input_relays)
+            .assured("a statement names fewer relays than 64 bits count");
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from)?;
-        holdings.add_routes(output_routes)?;
+        holdings.add_routes(output_routes, buffers)?;
         Ok(NodeDeclaration {
             request: *memory_request,
             copies: self.copies_of_routes(node, output_routes)?,
@@ -775,12 +777,13 @@ impl<'graph> GraphDeclarations<'graph> {
             parametrized_by,
             mode: _,
             filter_where: _,
-            materialized_state: _,
+            materialized_state,
             error_arms: _,
         } = junction;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from)?;
-        holdings.add_routes(output_routes)?;
+        holdings.add_waiting_input(materialized_state, parametrized_by);
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
     }
 
@@ -800,20 +803,23 @@ impl<'graph> GraphDeclarations<'graph> {
             max_time: _,
             mode: _,
             filter_where: _,
-            materialized_state: _,
+            materialized_state,
             error_arms: _,
         } = deduplicator;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from)?;
+        holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add(
             PlannedHoldingKind::RememberedKeys,
             held_per(parametrized_by.parametrizer()),
             without_limit(UnlimitedHolding::NoLimitToDeclare),
         );
-        holdings.add_routes(output_routes)?;
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
     }
 
+    /// The rows a reorderer holds back wait in the buffers of its routes, and the flush of a route
+    /// releases them. It keeps one set of their keys beside them for all of its routes.
     fn of_reorderer(
         &self,
         node: &NodeRef,
@@ -830,17 +836,18 @@ impl<'graph> GraphDeclarations<'graph> {
             max_time: _,
             mode: _,
             filter_where: _,
-            materialized_state: _,
+            materialized_state,
             error_arms: _,
         } = reorderer;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from)?;
+        holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add(
-            PlannedHoldingKind::HeldBackRows,
+            PlannedHoldingKind::OrderingKeys,
             held_per(parametrized_by.parametrizer()),
             without_limit(UnlimitedHolding::NoLimitToDeclare),
         );
-        holdings.add_routes(output_routes)?;
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
     }
 
@@ -863,18 +870,19 @@ impl<'graph> GraphDeclarations<'graph> {
             timeout_policy: _,
             mode: _,
             filter_where: _,
-            materialized_state: _,
+            materialized_state,
             error_arms: _,
         } = correlator;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(left)?;
         holdings.add_inputs(right)?;
+        holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add(
             PlannedHoldingKind::WaitingRecords,
             held_per(parametrized_by.parametrizer()),
             without_limit(UnlimitedHolding::NoLimitToDeclare),
         );
-        holdings.add_routes(output_routes)?;
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
     }
 
@@ -895,7 +903,7 @@ impl<'graph> GraphDeclarations<'graph> {
             state_limit,
             mode: _,
             filter_where: _,
-            materialized_state: _,
+            materialized_state,
             error_arms: _,
         } = window;
         let limit = match state_limit {
@@ -904,12 +912,13 @@ impl<'graph> GraphDeclarations<'graph> {
         };
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from)?;
+        holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add(
             PlannedHoldingKind::WindowState,
             held_per(parametrized_by.parametrizer()),
             limit,
         );
-        holdings.add_routes(output_routes)?;
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
     }
 
@@ -933,11 +942,12 @@ impl<'graph> GraphDeclarations<'graph> {
             output_schema: _,
             mode: _,
             filter_where: _,
-            materialized_state: _,
+            materialized_state,
             error_arms: _,
         } = inferencer;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from)?;
+        holdings.add_waiting_input(materialized_state, parametrized_by);
         if state.is_some() {
             holdings.add(
                 PlannedHoldingKind::CarriedState,
@@ -945,7 +955,7 @@ impl<'graph> GraphDeclarations<'graph> {
                 HoldingLimit::Bytes(InferencerStatePlan::bytes_from_validated(state.as_ref())),
             );
         }
-        holdings.add_routes(output_routes)?;
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(None, parametrized_by))
     }
 
@@ -968,7 +978,7 @@ impl<'graph> GraphDeclarations<'graph> {
             rejected_state_policy: _,
             mode: _,
             filter_where: _,
-            materialized_state: _,
+            materialized_state,
             error_arms: _,
         } = processor;
         let WasmProcessorLimits {
@@ -978,7 +988,15 @@ impl<'graph> GraphDeclarations<'graph> {
         } = limits;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from)?;
+        holdings.add_waiting_input(materialized_state, parametrized_by);
         let per = held_per(parametrized_by.parametrizer());
+        // The guest names each row it is done with, whenever it likes. A batch stays as long as one
+        // of its rows waits for that.
+        holdings.add(
+            PlannedHoldingKind::UndecidedInput,
+            per.clone(),
+            without_limit(UnlimitedHolding::NoLimitToDeclare),
+        );
         holdings.add(
             PlannedHoldingKind::GuestMemory,
             per.clone(),
@@ -989,11 +1007,17 @@ impl<'graph> GraphDeclarations<'graph> {
                 PlannedHoldingKind::GuestTables {
                     elements: *max_table_elements,
                 },
-                per,
+                per.clone(),
                 HoldingLimit::Bytes(nervix_wasm::TABLE_SLOT_BYTES.arch_into()),
             );
         }
-        holdings.add_routes(output_routes)?;
+        // The guest returns a save out of its own memory, so none is larger than that.
+        holdings.add(
+            PlannedHoldingKind::GuestSaves { saves: GUEST_SAVES },
+            per,
+            HoldingLimit::Bytes(max_memory_bytes.get()),
+        );
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
     }
 
@@ -1012,7 +1036,7 @@ impl<'graph> GraphDeclarations<'graph> {
             output_routes,
         } = generator;
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_routes(output_routes)?;
+        holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
     }
 
@@ -1032,15 +1056,27 @@ impl<'graph> GraphDeclarations<'graph> {
             connector: _,
             batch: _,
             flush_policy,
-            error_arms: _,
+            error_arms,
             mode: _,
             construction: _,
-            materialized_state: _,
+            materialized_state,
         } = emitter;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from)?;
         let limit = holdings.flush_limit(flush_policy)?;
-        holdings.add(PlannedHoldingKind::Emission, HeldPer::Unit, limit);
+        holdings.add(PlannedHoldingKind::Emission, HeldPer::Unit, limit.clone());
+        // An arm reads the row a record was made from, and the state it was made with. The records
+        // hold neither, so the emitter keeps them until the records are sent.
+        let records_lack_their_origin =
+            EmitterExecutionPlan::constructs_output(emitter) || !materialized_state.is_empty();
+        if records_lack_their_origin && error_arms.read_rows() {
+            holdings.add(
+                PlannedHoldingKind::EmittedRows,
+                HeldPer::Unit,
+                limit.clone(),
+            );
+        }
+        holdings.add_error_arms(error_arms, &limit)?;
         let served = match instances {
             EmitterInstances::PerPartition => ServedBranches::OfThePartitionItNumbers,
             EmitterInstances::Count(instances) if instances.get() > 1 => {
@@ -1161,11 +1197,37 @@ impl<'a, 'graph> NodeHoldings<'a, 'graph> {
         Ok(())
     }
 
-    /// Adds what the routes hold until their flush: one buffer for each branch of the relay a route
-    /// leads to. A route without a flush policy passes on what its node hands it and holds nothing.
+    /// Adds the batches a processor holds until the state is there that a `REQUIRED WAIT` names.
+    /// The processor reads on meanwhile, so nothing limits how many gather.
+    fn add_waiting_input(
+        &mut self,
+        dependencies: &[MaterializedStateDependency],
+        parametrized_by: &NodeParametrization,
+    ) {
+        let waits = dependencies
+            .iter()
+            .any(|dependency| match &dependency.policy {
+                MaterializedStatePolicy::RequiredWait => true,
+                MaterializedStatePolicy::RequiredSkip | MaterializedStatePolicy::Default(_) => {
+                    false
+                }
+            });
+        if waits {
+            self.add(
+                PlannedHoldingKind::WaitingInput,
+                held_per(parametrized_by.parametrizer()),
+                without_limit(UnlimitedHolding::NoLimitToDeclare),
+            );
+        }
+    }
+
+    /// Adds what the routes hold until their flush: `buffers` buffers for each branch of the relay a
+    /// route leads to, and what its error arms gather. A route without a flush policy passes on what
+    /// its node hands it, its errors included, and holds nothing.
     fn add_routes(
         &mut self,
         outputs: &ProcessorOutputs,
+        buffers: NonZeroU64,
     ) -> error_stack::Result<(), MemoryPlanningError> {
         let ProcessorOutputs { routes } = outputs;
         for route in routes {
@@ -1173,7 +1235,7 @@ impl<'a, 'graph> NodeHoldings<'a, 'graph> {
                 relay,
                 construction: _,
                 flush_policy,
-                error_arms: _,
+                error_arms,
                 parametrization: _,
             } = route;
             let Some(flush_policy) = flush_policy else {
@@ -1184,9 +1246,42 @@ impl<'a, 'graph> NodeHoldings<'a, 'graph> {
             self.add(
                 PlannedHoldingKind::RouteOutput {
                     relay: relay.clone(),
+                    buffers,
                 },
                 held_per(parametrizer),
-                limit,
+                limit.clone(),
+            );
+            self.add_error_arms(error_arms, &limit)?;
+        }
+        Ok(())
+    }
+
+    /// Adds what `error_arms` gather until the flush that `limit` belongs to sends it: a buffer of
+    /// its own for each `SEND TO` the arms write and each branch of the relay it names. The arms a
+    /// node writes before its routes gather nothing, since they send at once.
+    fn add_error_arms(
+        &mut self,
+        error_arms: &ErrorArms,
+        limit: &HoldingLimit,
+    ) -> error_stack::Result<(), MemoryPlanningError> {
+        let mut buffers_by_relay = BTreeMap::new();
+        for relay in error_arms.sends() {
+            let buffers = match buffers_by_relay.get(relay) {
+                Some(counted) => NonZeroU64::checked_add(*counted, 1)
+                    .assured("a statement writes fewer actions than 64 bits count"),
+                None => NonZeroU64::MIN,
+            };
+            buffers_by_relay.insert(relay, buffers);
+        }
+        for (relay, buffers) in buffers_by_relay {
+            let parametrizer = self.graph.relay(self.node, relay)?.parametrizer;
+            self.add(
+                PlannedHoldingKind::ErrorOutput {
+                    relay: relay.clone(),
+                    buffers,
+                },
+                held_per(parametrizer),
+                limit.clone(),
             );
         }
         Ok(())

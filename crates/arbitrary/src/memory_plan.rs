@@ -201,24 +201,37 @@ impl Arbitrary<'_> {
     }
 
     fn planned_holding_kind(&mut self) -> PlannedHoldingKind {
-        match self.entropy.byte() % 14 {
-            0 => PlannedHoldingKind::RouteOutput { relay: self.name() },
-            1 => PlannedHoldingKind::CollectedInput { relay: self.name() },
-            2 => PlannedHoldingKind::Emission,
-            3 => PlannedHoldingKind::RelayBatches {
+        match self.entropy.byte() % 19 {
+            0 => PlannedHoldingKind::RouteOutput {
+                relay: self.name(),
+                buffers: self.positive_u64(),
+            },
+            1 => PlannedHoldingKind::ErrorOutput {
+                relay: self.name(),
+                buffers: self.positive_u64(),
+            },
+            2 => PlannedHoldingKind::CollectedInput { relay: self.name() },
+            3 => PlannedHoldingKind::WaitingInput,
+            4 => PlannedHoldingKind::Emission,
+            5 => PlannedHoldingKind::EmittedRows,
+            6 => PlannedHoldingKind::RelayBatches {
                 capacity: self.positive_u64(),
             },
-            4 => PlannedHoldingKind::MaterializedRow,
-            5 => PlannedHoldingKind::RememberedKeys,
-            6 => PlannedHoldingKind::HeldBackRows,
-            7 => PlannedHoldingKind::WaitingRecords,
-            8 => PlannedHoldingKind::WindowState,
-            9 => PlannedHoldingKind::CarriedState,
-            10 => PlannedHoldingKind::GuestMemory,
-            11 => PlannedHoldingKind::GuestTables {
+            7 => PlannedHoldingKind::MaterializedRow,
+            8 => PlannedHoldingKind::RememberedKeys,
+            9 => PlannedHoldingKind::OrderingKeys,
+            10 => PlannedHoldingKind::WaitingRecords,
+            11 => PlannedHoldingKind::WindowState,
+            12 => PlannedHoldingKind::CarriedState,
+            13 => PlannedHoldingKind::GuestMemory,
+            14 => PlannedHoldingKind::GuestTables {
                 elements: self.entropy.any_u64(),
             },
-            12 => PlannedHoldingKind::PausedInput,
+            15 => PlannedHoldingKind::GuestSaves {
+                saves: self.positive_u64(),
+            },
+            16 => PlannedHoldingKind::UndecidedInput,
+            17 => PlannedHoldingKind::PausedInput,
             _ => PlannedHoldingKind::HashMapRows,
         }
     }

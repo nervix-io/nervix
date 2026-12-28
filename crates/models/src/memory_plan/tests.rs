@@ -38,6 +38,7 @@ fn output(per: HeldPer) -> PlannedHolding {
     PlannedHolding {
         kind: PlannedHoldingKind::RouteOutput {
             relay: relay("first_notifications"),
+            buffers: nonzero!(1u64),
         },
         per,
         limit: HoldingLimit::Bytes(MIB),
@@ -280,6 +281,36 @@ fn a_relay_holds_as_many_of_its_largest_batches_as_its_capacity() {
         PlannedMemory::AtLeast(u64::MAX),
         "a capacity past what 64 bits hold is a lower bound, never a wrapped number"
     );
+}
+
+#[test]
+fn a_limit_counts_for_each_buffer_and_each_save() {
+    let relay = relay("first_notifications");
+    for kind in [
+        PlannedHoldingKind::RouteOutput {
+            relay: relay.clone(),
+            buffers: nonzero!(3u64),
+        },
+        PlannedHoldingKind::ErrorOutput {
+            relay,
+            buffers: nonzero!(3u64),
+        },
+        PlannedHoldingKind::GuestSaves {
+            saves: nonzero!(3u64),
+        },
+    ] {
+        let holding = PlannedHolding {
+            kind,
+            per: per_branch(),
+            limit: HoldingLimit::Bytes(MIB),
+        };
+        assert_eq!(
+            holding.maximum(),
+            PlannedMemory::Exactly(3 * MIB),
+            "{:?}",
+            holding.kind
+        );
+    }
 }
 
 #[test]

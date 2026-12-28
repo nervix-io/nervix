@@ -97,7 +97,10 @@ fn first_seen(request: Option<MemoryRequest>) -> NodeMemoryPlan {
                 },
             },
             PlannedHolding {
-                kind: PlannedHoldingKind::RouteOutput { relay },
+                kind: PlannedHoldingKind::RouteOutput {
+                    relay,
+                    buffers: nonzero!(1u64),
+                },
                 per,
                 limit: HoldingLimit::Bytes(MIB / 2),
             },
@@ -124,7 +127,10 @@ fn http_orders() -> NodeMemoryPlan {
             outside_branches: true,
         },
         holdings: vec![PlannedHolding {
-            kind: PlannedHoldingKind::RouteOutput { relay },
+            kind: PlannedHoldingKind::RouteOutput {
+                relay,
+                buffers: nonzero!(1u64),
+            },
             per: HeldPer::Unit,
             limit: HoldingLimit::Bytes(MIB),
         }],

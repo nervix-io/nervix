@@ -746,9 +746,10 @@ placed first, units that keep their node with a larger figure, and the server li
 every node runs. A node that gives no reading ranks below one with the room and above one without.
 
 Memory decides only where a new unit goes. A unit that runs stays where it is, also when its figure
-grows beyond the node's room, and so does a hard colocation group that runs on one live node, as long
-as its rules admit that node for a member it gains. When a change moves a running unit, such as one
-that joins a colocation group, the plan first decides that move without looking at any memory and
+grows beyond the node's room. A hard colocation group that runs on one live node stays there too, and
+a member it gains joins it. The whole group moves instead when that node is cordoned or stopping, or
+when its rules do not admit the node for the new member. When a change moves a running unit, such as
+one that joins a colocation group, the plan first decides that move without looking at any memory and
 then places the new units around it. The [preview of the
 transaction](transaction-quiescence.md#coherent-preview-and-guarded-commit) can therefore name the
 move, and `COMMIT` makes the same one although the nodes' memory has changed in between. Drain,

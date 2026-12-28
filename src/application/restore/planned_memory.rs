@@ -177,6 +177,7 @@ mod tests {
                 kind: PlannedHoldingKind::RouteOutput {
                     relay: RelayName::parse("enriched")
                         .assured("the test relay is a valid literal name"),
+                    buffers: nonzero!(1u64),
                 },
                 per: HeldPer::Unit,
                 limit: HoldingLimit::Bytes(bytes),

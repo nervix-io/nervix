@@ -162,12 +162,26 @@ impl From<PlannedBytes> for PlannedMemory {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum PlannedHoldingKind {
-    /// Rows a route holds until its flush sends them to `relay`.
-    RouteOutput { relay: RelayName },
+    /// Rows a route holds until its flush sends them to `relay`, in as many buffers as fill side by
+    /// side. Its limit is for one buffer.
+    RouteOutput {
+        relay: RelayName,
+        buffers: NonZeroU64,
+    },
+    /// Records the error arms of a route or of an emitter hold until its flush sends them to
+    /// `relay`, in a buffer for each `SEND TO` they write. Its limit is for one buffer.
+    ErrorOutput {
+        relay: RelayName,
+        buffers: NonZeroU64,
+    },
     /// Rows of `relay` an input collects until the node takes them.
     CollectedInput { relay: RelayName },
+    /// Input a processor holds until the state is there that a `REQUIRED WAIT` of it names.
+    WaitingInput,
     /// Records an emitter holds until its flush sends them.
     Emission,
+    /// The rows an emitter made its records from, which its error arms can still read.
+    EmittedRows,
     /// The batches a relay keeps for its consumers, as many as its `CAPACITY`. Its limit is for one
     /// batch.
     RelayBatches { capacity: NonZeroU64 },
@@ -175,8 +189,9 @@ pub enum PlannedHoldingKind {
     MaterializedRow,
     /// The keys a deduplicator remembers.
     RememberedKeys,
-    /// The rows a reorderer holds back until their turn.
-    HeldBackRows,
+    /// The key of each row a reorderer holds, which says when the row's turn comes. The rows
+    /// themselves wait in the buffers of its routes.
+    OrderingKeys,
     /// The records a correlator holds until their partner arrives.
     WaitingRecords,
     /// The rows a window retains, with what it keeps to aggregate them.
@@ -188,6 +203,10 @@ pub enum PlannedHoldingKind {
     /// The tables of a WASM guest, with as many elements as `MAX TABLE ELEMENTS` allows. Its limit
     /// is for one element.
     GuestTables { elements: u64 },
+    /// The saves of a WASM guest's state. Its limit is for one save.
+    GuestSaves { saves: NonZeroU64 },
+    /// Input that still has rows a WASM guest has not decided.
+    UndecidedInput,
     /// The input an ingestor keeps while its domain or relay is paused.
     PausedInput,
     /// The rows of a hash map.
@@ -198,18 +217,24 @@ impl PlannedHoldingKind {
     /// How many pieces the holding consists of. Its limit is for one of them.
     pub const fn pieces(&self) -> u64 {
         match self {
+            Self::RouteOutput { relay: _, buffers } | Self::ErrorOutput { relay: _, buffers } => {
+                buffers.get()
+            }
             Self::RelayBatches { capacity } => capacity.get(),
             Self::GuestTables { elements } => *elements,
-            Self::RouteOutput { relay: _ }
-            | Self::CollectedInput { relay: _ }
+            Self::GuestSaves { saves } => saves.get(),
+            Self::CollectedInput { relay: _ }
+            | Self::WaitingInput
             | Self::Emission
+            | Self::EmittedRows
             | Self::MaterializedRow
             | Self::RememberedKeys
-            | Self::HeldBackRows
+            | Self::OrderingKeys
             | Self::WaitingRecords
             | Self::WindowState
             | Self::CarriedState
             | Self::GuestMemory
+            | Self::UndecidedInput
             | Self::PausedInput
             | Self::HashMapRows => 1,
         }
@@ -809,6 +834,8 @@ impl NodeMemoryPlan {
     pub fn planned_for(&self, unit: Unit) -> Option<PlannedMemory> {
         match &self.parts.units {
             PlannedUnits::Scheduled { runs } => {
+                // The runs are few, however many units there are: a run ends only where the share
+                // of one of the node's parametrizers changes.
                 let run = runs.iter().find(|run| run.range.contains(unit))?;
                 Some(self.unit_planned(&run.branches))
             }

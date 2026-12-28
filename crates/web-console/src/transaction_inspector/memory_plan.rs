@@ -216,6 +216,7 @@ mod tests {
             holdings: vec![PlannedHolding {
                 kind: PlannedHoldingKind::RouteOutput {
                     relay: RelayName::parse("sent").assured("the test relay's name is valid"),
+                    buffers: one,
                 },
                 per: HeldPer::Unit,
                 limit: HoldingLimit::Bytes(bytes),

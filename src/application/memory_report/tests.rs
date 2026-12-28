@@ -49,7 +49,10 @@ fn per_branch() -> HeldPer {
 /// A route to `to` that sends at one mebibyte.
 fn output(to: &str, per: HeldPer) -> PlannedHolding {
     PlannedHolding {
-        kind: PlannedHoldingKind::RouteOutput { relay: relay(to) },
+        kind: PlannedHoldingKind::RouteOutput {
+            relay: relay(to),
+            buffers: nonzero!(1u64),
+        },
         per,
         limit: HoldingLimit::Bytes(MIB),
     }
@@ -300,6 +303,7 @@ fn a_pending_node_that_nothing_limits_shows_no_figure() {
         holdings: vec![unlimited(
             PlannedHoldingKind::RouteOutput {
                 relay: relay("incoming"),
+                buffers: nonzero!(1u64),
             },
             per_branch(),
             UnlimitedHolding::FlushImmediate,

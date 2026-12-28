@@ -355,14 +355,31 @@ fn encode_holding_kind(
     kind: &PlannedHoldingKind,
 ) -> Result<EncodedUnion<wire::PlannedHoldingKind>, Report<WireEncodeError>> {
     let single = match kind {
-        PlannedHoldingKind::RouteOutput { relay } => {
+        PlannedHoldingKind::RouteOutput { relay, buffers } => {
             let relay = encoder.text("RouteOutputHolding.relay", relay.as_str())?;
             let output = wire::RouteOutputHolding::create(
                 encoder.fbb(),
-                &wire::RouteOutputHoldingArgs { relay: Some(relay) },
+                &wire::RouteOutputHoldingArgs {
+                    relay: Some(relay),
+                    buffers: buffers.get(),
+                },
             );
             return Ok(EncodedUnion::new(
                 wire::PlannedHoldingKind::RouteOutputHolding,
+                output,
+            ));
+        }
+        PlannedHoldingKind::ErrorOutput { relay, buffers } => {
+            let relay = encoder.text("ErrorOutputHolding.relay", relay.as_str())?;
+            let output = wire::ErrorOutputHolding::create(
+                encoder.fbb(),
+                &wire::ErrorOutputHoldingArgs {
+                    relay: Some(relay),
+                    buffers: buffers.get(),
+                },
+            );
+            return Ok(EncodedUnion::new(
+                wire::PlannedHoldingKind::ErrorOutputHolding,
                 output,
             ));
         }
@@ -401,14 +418,27 @@ fn encode_holding_kind(
                 tables,
             ));
         }
+        PlannedHoldingKind::GuestSaves { saves } => {
+            let saves = wire::GuestSavesHolding::create(
+                encoder.fbb(),
+                &wire::GuestSavesHoldingArgs { saves: saves.get() },
+            );
+            return Ok(EncodedUnion::new(
+                wire::PlannedHoldingKind::GuestSavesHolding,
+                saves,
+            ));
+        }
+        PlannedHoldingKind::WaitingInput => wire::SingleHoldingKind::WaitingInput,
         PlannedHoldingKind::Emission => wire::SingleHoldingKind::Emission,
+        PlannedHoldingKind::EmittedRows => wire::SingleHoldingKind::EmittedRows,
         PlannedHoldingKind::MaterializedRow => wire::SingleHoldingKind::MaterializedRow,
         PlannedHoldingKind::RememberedKeys => wire::SingleHoldingKind::RememberedKeys,
-        PlannedHoldingKind::HeldBackRows => wire::SingleHoldingKind::HeldBackRows,
+        PlannedHoldingKind::OrderingKeys => wire::SingleHoldingKind::OrderingKeys,
         PlannedHoldingKind::WaitingRecords => wire::SingleHoldingKind::WaitingRecords,
         PlannedHoldingKind::WindowState => wire::SingleHoldingKind::WindowState,
         PlannedHoldingKind::CarriedState => wire::SingleHoldingKind::CarriedState,
         PlannedHoldingKind::GuestMemory => wire::SingleHoldingKind::GuestMemory,
+        PlannedHoldingKind::UndecidedInput => wire::SingleHoldingKind::UndecidedInput,
         PlannedHoldingKind::PausedInput => wire::SingleHoldingKind::PausedInput,
         PlannedHoldingKind::HashMapRows => wire::SingleHoldingKind::HashMapRows,
     };
@@ -429,6 +459,13 @@ fn decode_holding_kind(
     if let Some(output) = holding.kind_as_route_output_holding() {
         return Ok(PlannedHoldingKind::RouteOutput {
             relay: decoder.name("RouteOutputHolding.relay", output.relay())?,
+            buffers: decoder.non_zero("RouteOutputHolding.buffers", output.buffers())?,
+        });
+    }
+    if let Some(output) = holding.kind_as_error_output_holding() {
+        return Ok(PlannedHoldingKind::ErrorOutput {
+            relay: decoder.name("ErrorOutputHolding.relay", output.relay())?,
+            buffers: decoder.non_zero("ErrorOutputHolding.buffers", output.buffers())?,
         });
     }
     if let Some(input) = holding.kind_as_collected_input_holding() {
@@ -446,19 +483,27 @@ fn decode_holding_kind(
             elements: tables.elements(),
         });
     }
+    if let Some(guest) = holding.kind_as_guest_saves_holding() {
+        return Ok(PlannedHoldingKind::GuestSaves {
+            saves: decoder.non_zero("GuestSavesHolding.saves", guest.saves())?,
+        });
+    }
     let Some(single) = holding.kind_as_single_holding() else {
         return Err(decoder.unknown_union("PlannedHolding.kind", holding.kind_type().0));
     };
     let field = "SingleHolding.kind";
     match decoder.required(field, single.kind())? {
+        wire::SingleHoldingKind::WaitingInput => Ok(PlannedHoldingKind::WaitingInput),
         wire::SingleHoldingKind::Emission => Ok(PlannedHoldingKind::Emission),
+        wire::SingleHoldingKind::EmittedRows => Ok(PlannedHoldingKind::EmittedRows),
         wire::SingleHoldingKind::MaterializedRow => Ok(PlannedHoldingKind::MaterializedRow),
         wire::SingleHoldingKind::RememberedKeys => Ok(PlannedHoldingKind::RememberedKeys),
-        wire::SingleHoldingKind::HeldBackRows => Ok(PlannedHoldingKind::HeldBackRows),
+        wire::SingleHoldingKind::OrderingKeys => Ok(PlannedHoldingKind::OrderingKeys),
         wire::SingleHoldingKind::WaitingRecords => Ok(PlannedHoldingKind::WaitingRecords),
         wire::SingleHoldingKind::WindowState => Ok(PlannedHoldingKind::WindowState),
         wire::SingleHoldingKind::CarriedState => Ok(PlannedHoldingKind::CarriedState),
         wire::SingleHoldingKind::GuestMemory => Ok(PlannedHoldingKind::GuestMemory),
+        wire::SingleHoldingKind::UndecidedInput => Ok(PlannedHoldingKind::UndecidedInput),
         wire::SingleHoldingKind::PausedInput => Ok(PlannedHoldingKind::PausedInput),
         wire::SingleHoldingKind::HashMapRows => Ok(PlannedHoldingKind::HashMapRows),
         undeclared => Err(undeclared_enum(field, undeclared.0)),

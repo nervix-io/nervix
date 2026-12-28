@@ -9,8 +9,8 @@
 //! - **Must not know.** Why the scheduler chose a server, where a reading comes from, or how an
 //!   assessment is stored, shown or worded.
 //!
-//! Only a unit's owner counts. The servers that keep its replicas store them and hold nothing of
-//! them in memory.
+//! Only a unit's owner counts. A replica of a relay with materialized state keeps its rows in memory
+//! too, and an assessment leaves that copy out.
 
 #![cfg_attr(
     nervix_lint,

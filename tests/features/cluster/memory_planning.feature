@@ -379,6 +379,9 @@ Feature: Nervix plans memory for every graph node before it runs
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY every_order SCHEMA orders UNPARAMETRIZED;
       CREATE RELAY joined SCHEMA orders PARAMETRIZED BY by_tenant;
+      CREATE RELAY enriched SCHEMA orders PARAMETRIZED BY by_tenant;
+      CREATE RELAY failed SCHEMA orders PARAMETRIZED BY by_tenant;
+      CREATE RELAY unsent SCHEMA orders PARAMETRIZED BY by_tenant;
       CREATE RELAY fresh SCHEMA orders PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA orders PARAMETRIZED BY by_tenant;
       CREATE RELAY paired SCHEMA orders PARAMETRIZED BY by_tenant;
@@ -401,6 +404,11 @@ Feature: Nervix plans memory for every graph node before it runs
       CREATE JUNCTION forward FROM incoming COLLECT FOR 100ms MAX BATCH SIZE 2MiB
         PARAMETRIZED BY by_tenant
         TO joined INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+      CREATE JUNCTION enrich FROM joined PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE incoming REQUIRED WAIT
+        TO enriched INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB
+          ON ANY ERROR SEND TO failed
+            SET tenant = input.tenant, id = input.id, amount = input.amount;
       CREATE DEDUPLICATOR first_seen FROM incoming DEDUPLICATE ON SCHEMA order_key INHERIT id
         MAX TIME 10m PARAMETRIZED BY by_tenant
         TO fresh INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
@@ -438,7 +446,9 @@ Feature: Nervix plans memory for every graph node before it runs
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };
       CREATE KAFKA TOPIC EMITTER sender FROM incoming COLLECT FOR 100ms MAX BATCH SIZE 2MiB
         TO broker TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 10MiB;
+        ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 10MiB
+        ON ANY ERROR SEND TO unsent
+          SET tenant = input.tenant, id = input.id, amount = input.amount;
       DESCRIBE TRANSACTION;
       """
     Then the last command output contains
@@ -469,6 +479,16 @@ Feature: Nervix plans memory for every graph node before it runs
           for each branch of by_tenant, output to joined: 1MiB
           partitions 0-3: 25 branches of by_tenant each, planned 75MiB each, on node-
       """
+    # Input goes on arriving while a processor waits for state, so nothing limits what waits. What the
+    # arms of a route send gathers until the route flushes.
+    And the last command output contains
+      """
+      junction enrich: planned at least 200MiB, the most it can hold
+          for each branch of by_tenant, input waiting for required state: no size limit
+          for each branch of by_tenant, output to enriched: 1MiB
+          for each branch of by_tenant, error records for failed: 1MiB
+          partitions 0-3: 25 branches of by_tenant each, planned at least 50MiB each, on node-
+      """
     And the last command output contains
       """
       deduplicator first_seen: planned at least 100MiB, the most it can hold
@@ -479,7 +499,7 @@ Feature: Nervix plans memory for every graph node before it runs
     And the last command output contains
       """
       reorderer release: planned at least 100MiB, the most it can hold
-          for each branch of by_tenant, rows held back: no size limit
+          for each branch of by_tenant, ordering keys: no size limit
           for each branch of by_tenant, output to ordered: 1MiB
           partitions 0-3: 25 branches of by_tenant each, planned at least 25MiB each, on node-
       """
@@ -500,10 +520,12 @@ Feature: Nervix plans memory for every graph node before it runs
       """
     And the last command output contains
       """
-      wasm processor even: planned 6403.13MiB, the most it can hold
+      wasm processor even: planned at least 18.75GiB, the most it can hold
+          for each branch of by_tenant, input the guest has not decided: no size limit
           for each branch of by_tenant, guest memory: 64MiB
           for each branch of by_tenant, guest tables with 4096 elements: 32KiB
-          partitions 0-3: 25 branches of by_tenant each, planned 1600.79MiB each, on node-
+          for each branch of by_tenant, 2 saves of guest state: 128MiB
+          partitions 0-3: 25 branches of by_tenant each, planned at least 4800.78MiB each, on node-
       """
     And the last command output contains
       """
@@ -520,17 +542,19 @@ Feature: Nervix plans memory for every graph node before it runs
       """
     And the last command output contains
       """
-      reingestor regroup: planned 250MiB, the most it can hold
+      reingestor regroup: planned 300MiB, the most it can hold
           for each branch of by_tenant, input collected from incoming: 2MiB
-          for each branch of by_order, output to regrouped: 1MiB
-          its one unit: 50 branches of by_order and 100 branches of by_tenant, planned 250MiB, on node-
+          for each branch of by_order, output to regrouped in 2 buffers: 2MiB
+          its one unit: 50 branches of by_order and 100 branches of by_tenant, planned 300MiB, on node-
       """
     And the last command output contains
       """
-      emitter sender: planned 210MiB, the most it can hold
+      emitter sender: planned 1220MiB, the most it can hold
           for each branch of by_tenant, input collected from incoming: 2MiB
           once, records before they are sent: 10MiB
-          its one unit: 100 branches of by_tenant, planned 210MiB, on node-
+          once, rows kept for its error arms: 10MiB
+          for each branch of by_tenant, error records for unsent: 10MiB
+          its one unit: 100 branches of by_tenant, planned 1220MiB, on node-
       """
     # A window can write batches of any size, so the relay it fills has no limit either.
     And the last command output contains

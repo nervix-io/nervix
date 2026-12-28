@@ -4,8 +4,8 @@
 //! - **Owns.** Which units a change leaves where they run, the server a hard colocation group keeps
 //!   when it gains a member, which units take over work from one that runs, and which servers a unit
 //!   that has one is assigned to.
-//! - **Depends on.** The schedule in force, the live servers, the graph's hard colocation groups and
-//!   its node rules.
+//! - **Depends on.** The schedule in force, the live servers and those of them that take new units,
+//!   the graph's hard colocation groups and its node rules.
 //! - **Must not know.** In which order servers are ranked, what a unit holds, or how a unit moves.
 //!
 //! A change is placed around what already runs. What it adds is ranked by where its neighbours are,
@@ -23,7 +23,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ahash::HashMap;
-use nervix_models::{ClusterNodeName, DomainPlacement, ModelKind, NodeUnitRef, ScheduledUnit};
+use nervix_models::{
+    ClusterNodeName, CommittedNodeRecord, DomainPlacement, ModelKind, NodeUnitRef, ScheduledUnit,
+};
 
 use super::{
     node_rules::{NodeRuleMatches, NodeRules},
@@ -43,9 +45,12 @@ pub(in crate::registry) struct StandingUnits<'a> {
 }
 
 impl<'a> StandingUnits<'a> {
+    /// `candidates` are the servers that take new units. A live server that is cordoned or about to
+    /// stop is none of them.
     pub fn decide(
         in_force: Option<&'a DomainPlacement>,
         live_nodes: &'a [ClusterNodeName],
+        candidates: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
         unit_groups: &'a UnitPlacementGroups,
         node_rules: &NodeRules,
         node_matches: &NodeRuleMatches,
@@ -58,7 +63,8 @@ impl<'a> StandingUnits<'a> {
             moves: BTreeMap::new(),
         };
         for (group, members) in unit_groups.groups.iter().enumerate() {
-            if let Some(owner) = standing.owner_of_group(members, node_rules, node_matches) {
+            let owner = standing.owner_of_group(members, candidates, node_rules, node_matches);
+            if let Some(owner) = owner {
                 standing.group_owners.insert(group, owner.clone());
             }
         }
@@ -66,11 +72,12 @@ impl<'a> StandingUnits<'a> {
     }
 
     /// The server a hard group stays on: the one live server that runs every member there is
-    /// already. A member the group gains joins them, unless the node rules of the group as it is now
-    /// do not admit that server.
+    /// already. A member the group gains joins them, unless that server takes no new unit or the
+    /// node rules of the group as it is now do not admit it.
     fn owner_of_group(
         &self,
         members: &[NodeUnitRef],
+        candidates: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
         node_rules: &NodeRules,
         node_matches: &NodeRuleMatches,
     ) -> Option<&'a ClusterNodeName> {
@@ -89,14 +96,17 @@ impl<'a> StandingUnits<'a> {
             }
         }
         let owner = shared?;
-        let nodes = members.iter().map(|member| &member.node);
-        if gains_member
-            && let Some(admitted) = node_rules.admitted_by_all(node_matches, nodes)
-            && !admitted.contains(owner)
-        {
+        if !gains_member {
+            return Some(owner);
+        }
+        if !candidates.contains_key(owner) {
             return None;
         }
-        Some(owner)
+        let nodes = members.iter().map(|member| &member.node);
+        match node_rules.admitted_by_all(node_matches, nodes) {
+            Some(admitted) if !admitted.contains(owner) => None,
+            Some(_) | None => Some(owner),
+        }
     }
 
     fn scheduled(&self, unit: &NodeUnitRef) -> Option<&'a ScheduledUnit> {

@@ -1,6 +1,8 @@
 //! Tests of the memory plans the statements of a graph lead to.
 
-use nervix_models::{InheritedPartitionLayout, ModelIndex, PartitionTopology, PlannedMemory};
+use nervix_models::{
+    InheritedPartitionLayout, ModelIndex, OwnershipStateComponent, PartitionTopology, PlannedMemory,
+};
 use nonzero_ext::nonzero;
 
 use super::*;
@@ -65,8 +67,20 @@ fn collected(relay: &str) -> PlannedHoldingKind {
 }
 
 fn output(relay: &str) -> PlannedHoldingKind {
+    output_in(relay, nonzero!(1u64))
+}
+
+fn output_in(relay: &str, buffers: NonZeroU64) -> PlannedHoldingKind {
     PlannedHoldingKind::RouteOutput {
         relay: named(relay),
+        buffers,
+    }
+}
+
+fn errors_for(relay: &str, buffers: NonZeroU64) -> PlannedHoldingKind {
+    PlannedHoldingKind::ErrorOutput {
+        relay: named(relay),
+        buffers,
     }
 }
 
@@ -207,6 +221,9 @@ fn every_kind_counts_each_thing_its_statement_lets_it_hold() {
     let per_tenant = || per_branch_of("by_tenant");
     let for_tenants = || copies_of(Some(&named("by_tenant")));
     let once = || copies_of(None);
+    let saves = || PlannedHoldingKind::GuestSaves {
+        saves: nonzero!(2u64),
+    };
     let expectations = [
         expected(
             ModelKind::Relay,
@@ -305,7 +322,7 @@ fn every_kind_counts_each_thing_its_statement_lets_it_hold() {
             "release",
             for_tenants(),
             vec![
-                held(PlannedHoldingKind::HeldBackRows, per_tenant(), no_limit()),
+                held(PlannedHoldingKind::OrderingKeys, per_tenant(), no_limit()),
                 held(output("ordered"), per_tenant(), mebibytes(1)),
             ],
         ),
@@ -345,23 +362,25 @@ fn every_kind_counts_each_thing_its_statement_lets_it_hold() {
             "custom",
             for_tenants(),
             vec![
+                held(PlannedHoldingKind::UndecidedInput, per_tenant(), no_limit()),
                 held(PlannedHoldingKind::GuestMemory, per_tenant(), mebibytes(64)),
                 held(
                     PlannedHoldingKind::GuestTables { elements: 4_096 },
                     per_tenant(),
                     HoldingLimit::Bytes(8),
                 ),
+                held(saves(), per_tenant(), mebibytes(64)),
             ],
         ),
         expected(
             ModelKind::WasmProcessor,
             "without_tables",
             for_tenants(),
-            vec![held(
-                PlannedHoldingKind::GuestMemory,
-                per_tenant(),
-                mebibytes(1),
-            )],
+            vec![
+                held(PlannedHoldingKind::UndecidedInput, per_tenant(), no_limit()),
+                held(PlannedHoldingKind::GuestMemory, per_tenant(), mebibytes(1)),
+                held(saves(), per_tenant(), mebibytes(1)),
+            ],
         ),
         expected(
             ModelKind::Inferencer,
@@ -397,8 +416,16 @@ fn every_kind_counts_each_thing_its_statement_lets_it_hold() {
             },
             vec![
                 held(collected("incoming"), per_tenant(), mebibytes(2)),
-                held(output("amounts"), per_branch_of("by_amount"), mebibytes(1)),
-                held(output("audit"), HeldPer::Unit, mebibytes(1)),
+                held(
+                    output_in("amounts", nonzero!(2u64)),
+                    per_branch_of("by_amount"),
+                    mebibytes(1),
+                ),
+                held(
+                    output_in("audit", nonzero!(2u64)),
+                    HeldPer::Unit,
+                    mebibytes(1),
+                ),
             ],
         ),
         expected(
@@ -466,6 +493,324 @@ fn every_kind_that_runs_has_a_plan_and_nothing_else_has() {
     );
 }
 
+/// [`EVERY_KIND`] where every node that can read materialized state reads that of `incoming` with
+/// `policy`.
+fn every_kind_reading_state(policy: &MaterializedStatePolicy) -> ActiveGraph {
+    let (domain, models) = example_graph_models("memory planning", &format!("{SHOP}{EVERY_KIND}"));
+    let mut index = ModelIndex::default();
+    for mut model in models {
+        let dependencies = match &mut model {
+            Model::Junction(junction) => Some(&mut junction.materialized_state),
+            Model::Deduplicator(deduplicator) => Some(&mut deduplicator.materialized_state),
+            Model::Reorderer(reorderer) => Some(&mut reorderer.materialized_state),
+            Model::Correlator(correlator) => Some(&mut correlator.materialized_state),
+            Model::WindowProcessor(window) => Some(&mut window.materialized_state),
+            Model::Inferencer(inferencer) => Some(&mut inferencer.materialized_state),
+            Model::WasmProcessor(processor) => Some(&mut processor.materialized_state),
+            Model::Reingestor(reingestor) => Some(&mut reingestor.materialized_state),
+            Model::Emitter(emitter) => Some(&mut emitter.materialized_state),
+            _ => None,
+        };
+        if let Some(dependencies) = dependencies {
+            dependencies.push(MaterializedStateDependency {
+                relay: named("incoming"),
+                policy: policy.clone(),
+            });
+        }
+        index.insert(model);
+    }
+    DomainState::build(&domain, &index)
+        .expect("every node may read the state of a relay with its own parametrizer")
+        .graph
+}
+
+#[test]
+fn a_required_wait_lets_a_processor_gather_input_without_a_limit() {
+    let without = memory(EVERY_KIND);
+    for (policy, waits) in [
+        (MaterializedStatePolicy::RequiredWait, true),
+        (MaterializedStatePolicy::RequiredSkip, false),
+    ] {
+        let memory = observed(
+            &every_kind_reading_state(&policy),
+            &PartitionTopology::default(),
+        )
+        .expect("every size can be read");
+        let mut waiting = BTreeSet::new();
+        for plan in memory.plans() {
+            let mut holdings = plan.holdings().to_vec();
+            let position = holdings
+                .iter()
+                .position(|holding| holding.kind == PlannedHoldingKind::WaitingInput);
+            if let Some(position) = position {
+                assert_eq!(
+                    holdings.remove(position),
+                    held(
+                        PlannedHoldingKind::WaitingInput,
+                        per_branch_of("by_tenant"),
+                        without_limit(UnlimitedHolding::NoLimitToDeclare),
+                    )
+                );
+                waiting.insert(plan.node().kind.as_str());
+            }
+            let before = without
+                .plan(plan.node())
+                .unwrap_or_else(|| panic!("{:?} has a plan", plan.node()));
+            assert_eq!(holdings, before.holdings(), "{:?}", plan.node());
+        }
+        let mut processors = BTreeSet::new();
+        if waits {
+            for kind in [
+                ModelKind::Junction,
+                ModelKind::Deduplicator,
+                ModelKind::Reorderer,
+                ModelKind::Correlator,
+                ModelKind::WindowProcessor,
+                ModelKind::Inferencer,
+                ModelKind::WasmProcessor,
+            ] {
+                processors.insert(kind.as_str());
+            }
+        }
+        assert_eq!(
+            waiting, processors,
+            "a reingestor and an emitter take no more input while a batch waits: {policy:?}"
+        );
+    }
+}
+
+/// Which holding of a node of `kind` counts `state`, or `None` for a state a plan leaves out. The
+/// match names every state, so a new one does not compile until it says.
+fn counted_by(
+    kind: ModelKind,
+    state: OwnershipStateComponent,
+) -> Option<fn(&PlannedHoldingKind) -> bool> {
+    use OwnershipStateComponent as State;
+    use PlannedHoldingKind as Kind;
+    match state {
+        State::MaterializedRelay => Some(|holding| matches!(holding, Kind::MaterializedRow)),
+        State::Deduplicator => Some(|holding| matches!(holding, Kind::RememberedKeys)),
+        State::WasmProcessor => Some(|holding| matches!(holding, Kind::GuestSaves { saves: _ })),
+        State::WindowProcessor => Some(|holding| matches!(holding, Kind::WindowState)),
+        State::Inferencer => Some(|holding| matches!(holding, Kind::CarriedState)),
+        // The rows wait in the buffers of the routes, which every other processor has too.
+        State::ReordererRows => Some(|holding| matches!(holding, Kind::OrderingKeys)),
+        State::CorrelatorRecords => Some(|holding| matches!(holding, Kind::WaitingRecords)),
+        State::RequiredWaitMessages => match kind {
+            // These take no more input while a batch waits, so it is the batch in work.
+            ModelKind::Reingestor | ModelKind::Emitter => None,
+            _ => Some(|holding| matches!(holding, Kind::WaitingInput)),
+        },
+        State::EmitterUncommittedRecords => Some(|holding| matches!(holding, Kind::Emission)),
+        // Rows staged for a commit are on the disk.
+        State::IcebergStagedRows => None,
+        // A few numbers and names for a unit or a branch, and no part of a batch.
+        State::BranchAggregated
+        | State::BranchLifecycle
+        | State::KafkaOffsets
+        | State::RateLimitAllowances => None,
+    }
+}
+
+#[test]
+fn every_state_a_node_keeps_is_counted_exactly_where_it_is_kept() {
+    let graph = every_kind_reading_state(&MaterializedStatePolicy::RequiredWait);
+    let memory = observed(&graph, &PartitionTopology::default()).expect("every size can be read");
+    let mut counted = BTreeSet::new();
+    for node in graph.graph.node_weights() {
+        let Some(plan) = memory.plan(&node.node_ref()) else {
+            continue;
+        };
+        for state in node.kind.kept_states() {
+            let Some(counts) = counted_by(node.kind, *state) else {
+                continue;
+            };
+            assert_eq!(
+                plan.holdings().iter().any(|holding| counts(&holding.kind)),
+                state.is_kept_by(&node.config),
+                "{state:?} of {node:?}"
+            );
+            counted.insert(state.as_ref());
+        }
+    }
+    assert_eq!(counted.len(), 9, "{counted:?}");
+}
+
+#[test]
+fn error_arms_gather_in_a_buffer_for_each_send_until_the_flush_of_their_route() {
+    let row = "SET tenant = input.tenant, id = input.id, amount = input.amount";
+    let memory = memory(&format!(
+        "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 10 EVICT LRU;
+         CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY joined SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY copied SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY windows SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY failed SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY refused SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY unread SCHEMA orders UNPARAMETRIZED;
+         CREATE KAFKA TOPIC INGESTOR reader FROM broker TOPIC 'orders' OFFSET BY DOMAIN
+           MODE NO ACK ON QUIESCE SUSPEND DECODE USING order_codec
+           TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+             FLUSH EACH 1s MAX BATCH SIZE 2MiB
+             ON ANY ERROR SEND TO unread {row};
+         CREATE JUNCTION forward FROM incoming PARAMETRIZED BY by_tenant
+           ON ANY ERROR SEND TO refused {row}
+           TO joined INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 3MiB
+             ON LIMIT ERROR SEND TO failed {row}
+             ON EVALUATION ERROR SEND TO refused {row} SEND TO failed {row}
+             ON ANY ERROR DROP
+           TO copied INHERIT ALL FLUSH IMMEDIATE ON ANY ERROR SEND TO failed {row};
+         CREATE WINDOW PROCESSOR summed FROM incoming WIDTH 3 MESSAGES STEP 3 MESSAGES
+           MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
+           TO windows SET tenant = FIRST(input.tenant), id = FIRST(input.id),
+             amount = FIRST(input.amount)
+             ON ANY ERROR LOG;"
+    ));
+    let per_tenant = || per_branch_of("by_tenant");
+    let immediate = || without_limit(UnlimitedHolding::FlushImmediate);
+    assert_eq!(
+        plan(&memory, ModelKind::Ingestor, "reader").holdings(),
+        [
+            held(output("incoming"), per_tenant(), mebibytes(2)),
+            held(
+                errors_for("unread", nonzero!(1u64)),
+                HeldPer::Unit,
+                mebibytes(2)
+            ),
+        ],
+        "the relay of the errors decides how often they gather, not that of the route"
+    );
+    let forward = plan(&memory, ModelKind::Junction, "forward");
+    assert_eq!(
+        forward.holdings(),
+        [
+            held(output("joined"), per_tenant(), mebibytes(3)),
+            held(
+                errors_for("failed", nonzero!(2u64)),
+                per_tenant(),
+                mebibytes(3)
+            ),
+            held(
+                errors_for("refused", nonzero!(1u64)),
+                per_tenant(),
+                mebibytes(3)
+            ),
+            held(output("copied"), per_tenant(), immediate()),
+            held(
+                errors_for("failed", nonzero!(1u64)),
+                per_tenant(),
+                immediate()
+            ),
+        ],
+        "the arms of the junction itself send at once"
+    );
+    assert_eq!(
+        forward.maximum(),
+        PlannedMemory::AtLeast(120 * MIB),
+        "ten branches with 3 MiB of output and three buffers of 3 MiB for errors"
+    );
+    assert_eq!(
+        plan(&memory, ModelKind::WindowProcessor, "summed").holdings(),
+        [held(
+            PlannedHoldingKind::WindowState,
+            per_tenant(),
+            mebibytes(1)
+        )],
+        "a window has no flush to gather anything for"
+    );
+}
+
+#[test]
+fn a_route_of_a_reingestor_gathers_for_each_input_relay_and_on_its_way_into_its_relay() {
+    let memory = memory(
+        "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 10 EVICT LRU;
+         CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY fresh SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY audit SCHEMA orders UNPARAMETRIZED;
+         CREATE RELAY failed SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE REINGESTOR regroup FROM incoming, fresh
+           TO audit INHERIT ALL UNPARAMETRIZED FLUSH EACH 1s MAX BATCH SIZE 2MiB
+             ON ANY ERROR SEND TO failed SET tenant = input.tenant, id = input.id,
+               amount = input.amount;",
+    );
+    let regroup = plan(&memory, ModelKind::Reingestor, "regroup");
+    assert_eq!(
+        regroup.holdings(),
+        [
+            held(
+                output_in("audit", nonzero!(3u64)),
+                HeldPer::Unit,
+                mebibytes(2)
+            ),
+            held(
+                errors_for("failed", nonzero!(1u64)),
+                per_branch_of("by_tenant"),
+                mebibytes(2)
+            ),
+        ],
+        "its input relays share what its arms gather"
+    );
+    assert_eq!(regroup.maximum(), PlannedMemory::Exactly(26 * MIB));
+}
+
+#[test]
+fn an_emitter_keeps_the_rows_its_arms_can_read_where_its_records_do_not_hold_them() {
+    const RECORDS: &str = "KAFKA TOPIC EMITTER sender FROM incoming {state}
+        TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 10MiB {arms};";
+    const REQUESTS: &str = "HTTP REQUEST EMITTER sender FROM incoming {state}
+        TO api METHOD 'POST' PATH '/orders' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY
+        MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        FLUSH EACH 1s MAX BATCH SIZE 10MiB {arms};";
+    const STATE: &str = "USING MATERIALIZED STATE incoming REQUIRED SKIP";
+    const LOG: &str = "ON ANY ERROR LOG";
+    const SEND: &str = "ON ANY ERROR SEND TO unsent SET tenant = input.tenant, id = input.id,
+        amount = input.amount";
+    for (emitter, state, arms, keeps_rows) in [
+        (RECORDS, "", LOG, false),
+        (RECORDS, "", SEND, true),
+        (REQUESTS, "", SEND, false),
+        (REQUESTS, STATE, SEND, true),
+        (REQUESTS, STATE, LOG, false),
+    ] {
+        let emitter = emitter.replace("{state}", state).replace("{arms}", arms);
+        let memory = memory(&format!(
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 10 EVICT LRU;
+             \
+             CREATE HTTP CLIENT api CONFIG {{ endpoint = 'http://localhost:8080',
+               timeout_ms = 5000 }};
+             CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant
+               WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+             CREATE RELAY unsent SCHEMA orders PARAMETRIZED BY by_tenant;
+             CREATE {emitter}"
+        ));
+        let mut expected = vec![held(
+            PlannedHoldingKind::Emission,
+            HeldPer::Unit,
+            mebibytes(10),
+        )];
+        if keeps_rows {
+            expected.push(held(
+                PlannedHoldingKind::EmittedRows,
+                HeldPer::Unit,
+                mebibytes(10),
+            ));
+        }
+        if arms == SEND {
+            expected.push(held(
+                errors_for("unsent", nonzero!(1u64)),
+                per_branch_of("by_tenant"),
+                mebibytes(10),
+            ));
+        }
+        assert_eq!(
+            plan(&memory, ModelKind::Emitter, "sender").holdings(),
+            expected,
+            "{emitter}"
+        );
+    }
+}
+
 #[test]
 fn a_relay_holds_the_largest_batch_of_its_writers_and_names_one_that_sets_no_limit() {
     let writers = "
@@ -474,8 +819,17 @@ fn a_relay_holds_the_largest_batch_of_its_writers_and_names_one_that_sets_no_lim
         CREATE RELAY limited SCHEMA orders PARAMETRIZED BY by_tenant CAPACITY 4;
         CREATE RELAY mixed SCHEMA orders PARAMETRIZED BY by_tenant CAPACITY 4;
         CREATE RELAY refused SCHEMA orders PARAMETRIZED BY by_tenant;
+        CREATE RELAY unsent SCHEMA orders PARAMETRIZED BY by_tenant;
+        CREATE RELAY alarms SCHEMA orders PARAMETRIZED BY by_tenant;
         CREATE RELAY windows SCHEMA orders PARAMETRIZED BY by_tenant;
+        CREATE KAFKA TOPIC EMITTER sender FROM incoming
+          TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+          ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 10MiB
+          ON ANY ERROR SEND TO unsent
+            SET tenant = input.tenant, id = input.id, amount = input.amount;
         CREATE JUNCTION large FROM incoming PARAMETRIZED BY by_tenant
+          ON ANY ERROR SEND TO alarms
+            SET tenant = input.tenant, id = input.id, amount = input.amount
           TO limited INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 3MiB
           TO mixed INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 2MiB;
         CREATE JUNCTION small FROM incoming PARAMETRIZED BY by_tenant
@@ -516,8 +870,18 @@ fn a_relay_holds_the_largest_batch_of_its_writers_and_names_one_that_sets_no_lim
     );
     assert_eq!(
         limit("refused"),
-        written_by(0, ModelKind::Junction, "small"),
-        "an error arm sends what failed at once"
+        mebibytes(1),
+        "the arms of a route send with its flush"
+    );
+    assert_eq!(
+        limit("unsent"),
+        mebibytes(10),
+        "the arms of an emitter send with its flush"
+    );
+    assert_eq!(
+        limit("alarms"),
+        written_by(0, ModelKind::Junction, "large"),
+        "the arms a node writes before its routes send what failed at once"
     );
     assert_eq!(
         limit("windows"),

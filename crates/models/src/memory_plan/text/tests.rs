@@ -41,7 +41,10 @@ fn per_branch() -> HeldPer {
 /// A route to `to` that sends at one mebibyte.
 fn output(to: &str, per: HeldPer) -> PlannedHolding {
     PlannedHolding {
-        kind: PlannedHoldingKind::RouteOutput { relay: relay(to) },
+        kind: PlannedHoldingKind::RouteOutput {
+            relay: relay(to),
+            buffers: nonzero!(1u64),
+        },
         per,
         limit: HoldingLimit::Bytes(MIB),
     }
@@ -315,6 +318,7 @@ fn a_missing_limit_names_what_would_set_one() {
         unlimited(
             PlannedHoldingKind::RouteOutput {
                 relay: relay("sent"),
+                buffers: nonzero!(2u64),
             },
             HeldPer::Unit,
             UnlimitedHolding::FlushImmediate,
@@ -363,8 +367,8 @@ fn a_missing_limit_names_what_would_set_one() {
     assert_eq!(
         mixed.details,
         [
-            "once, output to sent: no size limit, because FLUSH IMMEDIATE passes on batches of \
-             any size",
+            "once, output to sent in 2 buffers: no size limit, because FLUSH IMMEDIATE passes on \
+             batches of any size",
             "once, input collected from incoming: no size limit, because COLLECT FOR has no MAX \
              BATCH SIZE",
             "once, window state: no size limit, because it has no MAX STATE SIZE",
@@ -380,17 +384,43 @@ fn a_missing_limit_names_what_would_set_one() {
 fn everything_a_node_holds_has_words_of_its_own() {
     let mut words = BTreeSet::new();
     for kind in [
+        PlannedHoldingKind::RouteOutput {
+            relay: relay("sent"),
+            buffers: nonzero!(1u64),
+        },
+        PlannedHoldingKind::ErrorOutput {
+            relay: relay("failed"),
+            buffers: nonzero!(1u64),
+        },
+        PlannedHoldingKind::ErrorOutput {
+            relay: relay("failed"),
+            buffers: nonzero!(2u64),
+        },
+        PlannedHoldingKind::CollectedInput {
+            relay: relay("incoming"),
+        },
+        PlannedHoldingKind::WaitingInput,
         PlannedHoldingKind::Emission,
+        PlannedHoldingKind::EmittedRows,
         PlannedHoldingKind::RelayBatches {
             capacity: nonzero!(1u64),
         },
         PlannedHoldingKind::MaterializedRow,
         PlannedHoldingKind::RememberedKeys,
-        PlannedHoldingKind::HeldBackRows,
+        PlannedHoldingKind::OrderingKeys,
         PlannedHoldingKind::WaitingRecords,
+        PlannedHoldingKind::WindowState,
         PlannedHoldingKind::CarriedState,
         PlannedHoldingKind::GuestMemory,
         PlannedHoldingKind::GuestTables { elements: 64 },
+        PlannedHoldingKind::GuestSaves {
+            saves: nonzero!(1u64),
+        },
+        PlannedHoldingKind::GuestSaves {
+            saves: nonzero!(2u64),
+        },
+        PlannedHoldingKind::UndecidedInput,
+        PlannedHoldingKind::PausedInput,
         PlannedHoldingKind::HashMapRows,
     ] {
         words.insert(kind.to_string());
@@ -399,15 +429,26 @@ fn everything_a_node_holds_has_words_of_its_own() {
         words.iter().map(String::as_str).collect::<Vec<_>>(),
         [
             "1 batch for its consumers",
+            "1 save of guest state",
+            "2 saves of guest state",
             "carried state",
+            "error records for failed",
+            "error records for failed in 2 buffers",
             "guest memory",
             "guest tables with 64 elements",
+            "input collected from incoming",
+            "input kept while paused",
+            "input the guest has not decided",
+            "input waiting for required state",
             "newest row",
+            "ordering keys",
+            "output to sent",
             "records before they are sent",
             "records waiting for a match",
             "remembered keys",
             "rows",
-            "rows held back",
+            "rows kept for its error arms",
+            "window state",
         ]
     );
 }

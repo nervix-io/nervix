@@ -2184,8 +2184,9 @@ table UserInspection {
 // A plan is arithmetic over the limits the statements of a graph declare. It reserves nothing. Only
 // what a figure is worked out from travels, so the figures cannot contradict each other:
 //
-// * What a holding comes to is its limit times its pieces: the capacity of a relay's batches, the
-//   elements of guest tables, and one for every other holding.
+// * What a holding comes to is its limit times its pieces: the buffers of an output, the capacity
+//   of a relay's batches, the elements of guest tables, the saves of a guest's state, and one for
+//   every other holding.
 // * What one unit holds at most is the sum of its holdings, each counted once, or once for every
 //   branch the unit serves of the parametrizer the holding names.
 // * What is planned for one unit is its node's memory request, once for every copy the unit runs, or
@@ -2263,8 +2264,20 @@ table ServerRoomNotRead {
 }
 union PlannedServerRoom { MemoryRoom, ServerRoomNotRead }
 
-/// Rows a route holds until its flush sends them to the relay.
-table RouteOutputHolding { relay: string (required); }
+/// Rows a route holds until its flush sends them to the relay. The holding's limit is for one
+/// buffer.
+table RouteOutputHolding {
+  relay: string (required);
+  /// How many buffers fill side by side. Non-zero.
+  buffers: ulong;
+}
+/// Records the error arms of a route or of an emitter hold until its flush sends them to the relay.
+/// The holding's limit is for one buffer.
+table ErrorOutputHolding {
+  relay: string (required);
+  /// One for each SEND TO the arms write. Non-zero.
+  buffers: ulong;
+}
 /// Rows of the relay an input collects until the node takes them.
 table CollectedInputHolding { relay: string (required); }
 /// The batches a relay keeps for its consumers. The holding's limit is for one batch.
@@ -2277,15 +2290,24 @@ table GuestTablesHolding {
   /// The processor's MAX TABLE ELEMENTS.
   elements: ulong;
 }
+/// The saves of a WASM guest's state. The holding's limit is for one save.
+table GuestSavesHolding {
+  /// Non-zero.
+  saves: ulong;
+}
 enum SingleHoldingKind : ubyte {
+  /// Input a processor holds until the state is there that a REQUIRED WAIT of it names.
+  WaitingInput,
   /// Records an emitter holds until its flush sends them.
   Emission,
+  /// The rows an emitter made its records from, which its error arms can still read.
+  EmittedRows,
   /// The newest row a materialized relay keeps.
   MaterializedRow,
   /// The keys a deduplicator remembers.
   RememberedKeys,
-  /// The rows a reorderer holds back until their turn.
-  HeldBackRows,
+  /// The key of each row a reorderer holds, which says when the row's turn comes.
+  OrderingKeys,
   /// The records a correlator holds until their partner arrives.
   WaitingRecords,
   /// The rows a window retains, with what it keeps to aggregate them.
@@ -2294,6 +2316,8 @@ enum SingleHoldingKind : ubyte {
   CarriedState,
   /// The linear memory of a WASM guest.
   GuestMemory,
+  /// Input that still has rows a WASM guest has not decided.
+  UndecidedInput,
   /// The input an ingestor keeps while its domain or relay is paused.
   PausedInput,
   /// The rows of a hash map.
@@ -2306,9 +2330,11 @@ table SingleHolding {
 }
 union PlannedHoldingKind {
   RouteOutputHolding,
+  ErrorOutputHolding,
   CollectedInputHolding,
   RelayBatchesHolding,
   GuestTablesHolding,
+  GuestSavesHolding,
   SingleHolding
 }
 

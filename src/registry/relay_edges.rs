@@ -85,6 +85,7 @@ impl RelayEdgeSite<'_> {
         for RelayWrite {
             relay,
             way,
+            flush_policy: _,
             carries: _,
         } in writes
         {

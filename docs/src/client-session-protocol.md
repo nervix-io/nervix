@@ -3528,10 +3528,11 @@ servers lacked for the models it applied there, and is absent when they lacked n
 run carry their whole plan instead, in the impact report of `planned_models`.
 
 The message is rendered from the same value, so a client reads the tables and shows the message. The
-receiver refuses a request, a relay capacity, a unit count, a partition count or a `max_branches` of zero, a
-union without its value and an undeclared value. In an assessment it also refuses servers, parametrizers or
-copies that are out of order or listed twice, and a plan whose parts describe none, such as a holding of a
-parametrizer its units serve no branches of. Counts and bytes use unsigned 64-bit integers.
+receiver refuses a request, a relay capacity, a number of buffers or saves, a unit count, a partition count or
+a `max_branches` of zero, a union without its value and an undeclared value. In an assessment it also refuses
+servers, parametrizers or copies that are out of order or listed twice, and a plan whose parts describe none,
+such as a holding of a parametrizer its units serve no branches of. Counts and bytes use unsigned 64-bit
+integers.
 
 ## State Inspection Envelope
 

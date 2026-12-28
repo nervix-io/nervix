@@ -33,8 +33,8 @@ use crate::{
     CreateIngestor, CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement,
     CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateSignalingProtocol,
     CreateUdf, CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema,
-    ErrorArms, MaterializedStateDependency, MaterializedStatePolicy, Model, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, RelayName,
+    ErrorArms, FlushPolicy, MaterializedStateDependency, MaterializedStatePolicy, Model,
+    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName,
 };
 
 /// The relays one node reads and writes.
@@ -111,6 +111,10 @@ pub enum RelayStateReadWay<'model> {
 pub struct RelayWrite<'model> {
     pub relay: &'model RelayName,
     pub way: RelayWriteWay,
+    /// The flush that sends the rows written this way: the route's for its own rows and for what
+    /// its error arms send, and the emitter's for what its error arms send. Without one the node
+    /// sends them as soon as it has them.
+    pub flush_policy: Option<&'model FlushPolicy>,
     /// The record inputs whose rows the node carries into `relay` this way: every one of them,
     /// except along a correlation timeout, which sends only its own side's unmatched rows. A node
     /// that reads no rows carries none.
@@ -181,7 +185,7 @@ impl<'model> RelayAccess<'model> {
             writes: Vec::new(),
         };
         access.write_routes(outputs);
-        access.write_error_arms(error_arms, RelayWriteWay::NodeErrorArm);
+        access.write_error_arms(error_arms, RelayWriteWay::NodeErrorArm, None);
         access
     }
 
@@ -192,25 +196,35 @@ impl<'model> RelayAccess<'model> {
             let ProcessorOutput {
                 relay,
                 construction: _,
-                flush_policy: _,
+                flush_policy,
                 error_arms,
                 parametrization: _,
             } = route;
+            let flush_policy = flush_policy.as_ref();
             self.writes.push(RelayWrite {
                 relay,
                 way: RelayWriteWay::Route { position },
+                flush_policy,
                 carries: self.record_inputs.clone(),
             });
-            self.write_error_arms(error_arms, RelayWriteWay::RouteErrorArm { position });
+            let way = RelayWriteWay::RouteErrorArm { position };
+            self.write_error_arms(error_arms, way, flush_policy);
         }
     }
 
-    /// Adds every relay the arms of one list send to, once each.
-    fn write_error_arms(&mut self, error_arms: &'model ErrorArms, way: RelayWriteWay) {
+    /// Adds every relay the arms of one list send to, once each, with the flush that sends what
+    /// they write.
+    fn write_error_arms(
+        &mut self,
+        error_arms: &'model ErrorArms,
+        way: RelayWriteWay,
+        flush_policy: Option<&'model FlushPolicy>,
+    ) {
         for relay in error_arms.send_relays() {
             self.writes.push(RelayWrite {
                 relay,
                 way,
+                flush_policy,
                 carries: self.record_inputs.clone(),
             });
         }
@@ -226,6 +240,7 @@ impl<'model> RelayAccess<'model> {
             CorrelationTimeoutAction::SendTo { relay } => self.writes.push(RelayWrite {
                 relay,
                 way: RelayWriteWay::CorrelationTimeout,
+                flush_policy: None,
                 carries: input_relays(side),
             }),
             CorrelationTimeoutAction::Drop => {}
@@ -265,7 +280,7 @@ impl<'model> RelayAccess<'model> {
         } = timeout_policy;
         access.write_correlation_timeout(left_timeout, left);
         access.write_correlation_timeout(right_timeout, right);
-        access.write_error_arms(error_arms, RelayWriteWay::NodeErrorArm);
+        access.write_error_arms(error_arms, RelayWriteWay::NodeErrorArm, None);
         access
     }
 
@@ -280,7 +295,7 @@ impl<'model> RelayAccess<'model> {
             envelope: _,
             connector: _,
             batch: _,
-            flush_policy: _,
+            flush_policy,
             error_arms,
             mode,
             construction: _,
@@ -292,7 +307,11 @@ impl<'model> RelayAccess<'model> {
             state_reads: dependency_reads(materialized_state),
             writes: Vec::new(),
         };
-        access.write_error_arms(error_arms, RelayWriteWay::EmitterErrorArm);
+        access.write_error_arms(
+            error_arms,
+            RelayWriteWay::EmitterErrorArm,
+            Some(flush_policy),
+        );
         access
     }
 
@@ -333,7 +352,7 @@ impl<'model> RelayAccess<'model> {
         } = ingestor;
         let mut access = Self::default();
         access.write_routes(output_routes);
-        access.write_error_arms(error_arms, RelayWriteWay::NodeErrorArm);
+        access.write_error_arms(error_arms, RelayWriteWay::NodeErrorArm, None);
         access
     }
 }

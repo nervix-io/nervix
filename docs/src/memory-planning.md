@@ -43,21 +43,39 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 | Relay with materialized state | The last row of each branch | Nothing |
 | Ingestor | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | | What `ON QUIESCE BUFFER` keeps during a pause, once for each instance | `MAX SIZE` |
-| Reingestor, processor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
+| Reingestor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
+| | What each route gathers for a branch: once for each input relay, and once more where their rows meet | The route's `MAX BATCH SIZE` |
+| Processor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
+| | The input of each branch that waits for [`REQUIRED WAIT`](processors.md#materialized-relay-state) state | Nothing |
 | | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | Generator | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | Deduplicator | The keys each branch remembers | Nothing |
-| Reorderer | The rows each branch holds back | Nothing |
+| Reorderer | The [ordering key](processors.md#reorderer) of each row a branch holds, once for all of its routes | Nothing |
 | Correlator | The records of each branch that wait for their match | Nothing |
 | Window processor | The open windows of each branch | `MAX STATE SIZE` |
 | Inferencer | The state each branch carries | The tensors of its `STATE SCHEMA`, exactly |
-| WASM processor | The linear memory of each branch's guest | `MAX MEMORY` |
+| WASM processor | The input each branch's guest has not decided yet | Nothing |
+| | The linear memory of each branch's guest | `MAX MEMORY` |
 | | The tables of each branch's guest | `MAX TABLE ELEMENTS`, one pointer for each |
+| | Two [saves](wasm-state.md#the-save) of each branch's guest: the newest, and the one being written | `MAX MEMORY` for each |
 | Emitter | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
 | | The batch it is about to publish, once for each instance | The emitter's `MAX BATCH SIZE` |
+| | The rows its error arms read, once for each instance | The emitter's `MAX BATCH SIZE` |
+| Error arms of a route or an emitter | What each `SEND TO` gathers for a branch of the relay it names | The `MAX BATCH SIZE` of the route or the emitter |
 | Hash map | Its rows, on every server that runs the domain | Nothing |
 
 A graph node that is `UNPARAMETRIZED` holds each of these once instead of once for each branch.
+
+Three of these in more detail:
+
+- The rows of a reorderer wait for their turn in the route's buffer. They leave in order after
+  `MAX TIME` or when the route flushes, whichever comes first, so the route's `MAX BATCH SIZE` limits
+  them.
+- A processor reads on while a branch waits for state, so its waiting input can grow. An emitter or a
+  reingestor stops reading instead.
+- An emitter keeps rows for its error arms only when an arm reads more than `error` and the records it
+  sends do not hold those rows already. That is so when it constructs its records, or reads
+  materialized state.
 
 ### Where A Limit Is Missing
 
@@ -69,20 +87,60 @@ Nervix never invents a number. Where nothing limits what a graph node holds, its
 | `no size limit, because FLUSH IMMEDIATE passes on batches of any size` | `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` on that route |
 | `no size limit, because COLLECT FOR has no MAX BATCH SIZE` | `MAX BATCH SIZE <bytes>` after `COLLECT FOR` |
 | `no size limit, because it has no MAX STATE SIZE` | `MAX STATE SIZE <bytes>` on the window processor |
-| `no size limit, because <graph node> can write batches of any size` | `MAX BATCH SIZE` on the route that writes the relay. A window processor, a WASM processor and the `SEND TO` of an error arm have no such clause: they pass on what they have |
+| `no size limit, because <graph node> can write batches of any size` | `MAX BATCH SIZE` on the route that writes the relay, which limits what the route's error arms send too. A window processor, a WASM processor, `ON CORRELATION TIMEOUT SEND TO` and the error arms a graph node writes before its routes have no such clause: they pass on what they have |
 | `no size limit` | No clause limits it. Write a `MEMORY REQUEST` if you know what to expect |
 
 ### What The Figure Leaves Out
 
-- The batch a graph node is working on, also while the batch waits for required materialized state.
-- What a buffer holds beyond its size. A buffer flushes once it reaches its size, so the batch that
-  fills it can take it past that.
-- What the client of a connector holds, such as the messages a Kafka consumer reads ahead. Each
-  entity's manual names those bounds, and
+A figure covers what a graph node keeps from one batch to the next. Four things come on top.
+
+**Work in motion:**
+
+- The batch a graph node is working on, such as the 1,024 messages an ingestor reads before it routes
+  them, and the batch an emitter or a reingestor holds while it waits for required materialized state.
+- The rows that take a buffer past its size. A buffer flushes once it reaches its size, with the whole
+  batch that filled it.
+- Batches that wait because the relay they go to is full, and rows on their way to another server.
+- Payloads an emitter has sent, until the destination answers.
+
+**What stays a moment longer:**
+
+- The rest of a batch while one of its rows waits. `MAX BATCH SIZE` counts the rows a buffer holds, and
+  a row can keep the whole batch it [arrived in](state-inspection.md#resident-memory) until it leaves.
+- What an ingestor, a reingestor or an error arm gathered for a branch that ended to make room for
+  another one, until the flush.
+- What a graph node's state has let go, such as a row that left a window, until the next saved copy of
+  the state replaces the one that still holds it: one second by default, set by
+  `--runtime-state-publication-interval`.
+- The branches a partition holds [beyond its share](relay.md#the-branch-maximum) while keys move to
+  another partition count.
+
+**What another server keeps:**
+
+- The rows a replica of a relay with materialized state holds. One replica is the
+  [default](sizing.md#cost-of-the-default-replica).
+- The rows a generator reads from a relay on another server, which its own server keeps a copy of.
+
+**What a graph does not declare:**
+
+- What a connector holds, such as the messages a Kafka consumer reads ahead or the series a Prometheus
+  emitter exposes. Each entity's manual names those bounds, and
   [Sizing Knobs](capacity-planning.md#sizing-knobs) shows how to add them up.
-- The [model an inferencer loads](capacity-planning.md#what-a-model-session-holds).
-- The rows an Iceberg emitter stages on disk until its commit.
-- The list of its branches that each partition of a parametrizer keeps.
+- The [model an inferencer loads](capacity-planning.md#what-a-model-session-holds), and the working
+  memory of its runs.
+- What every live branch takes for itself, such as its tasks, channels and metrics, and the list of
+  its branches that each partition of a parametrizer keeps. The `branches` line of a server's
+  [held memory](metrics-and-observability.md#interconnection-metrics) shows both.
+- The rows an Iceberg emitter stages, which are on the disk until its commit.
+
+The figure can also be too high:
+
+- Routes that pass on the same columns share them in memory. Each route is planned with all it can
+  gather.
+- Instances of one ingestor on the same server share what their error arms gather. Each instance is
+  planned with all of it.
+- A server can hold a guest's save to less than `MAX MEMORY` with `--runtime-wasm-guest-buffer-bytes`,
+  which the graph does not know.
 
 ## How Many Branches One Unit Serves
 

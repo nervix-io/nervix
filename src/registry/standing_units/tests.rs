@@ -6,6 +6,7 @@ use super::*;
 use crate::registry::{
     memory_fixtures::{MIB, ShopServers, node, server_of, shop_graph, single},
     test_fixtures::named,
+    uniform_records,
 };
 
 /// Orders pass a junction that asks for more room than the first server has.
@@ -116,6 +117,31 @@ fn a_group_moves_when_a_new_member_may_not_run_where_the_others_do() {
     let placed = first_has_room().place(&changed, Some(&base));
     assert_eq!(server_of(&placed, ModelKind::Junction, "forward"), "node-1");
     assert_eq!(server_of(&placed, ModelKind::Junction, "archive"), "node-1");
+}
+
+#[test]
+fn a_group_that_gains_a_member_leaves_a_server_that_takes_no_new_units() {
+    let mut servers = first_has_room();
+    servers.candidates.remove(&server("node-2"));
+    let together = shop_graph(&format!("{FORWARDING}{ARCHIVE}{TOGETHER}"));
+    for (what_runs, expected) in [
+        (shop_graph(FORWARDING), "node-1"),
+        (
+            shop_graph(&format!("{FORWARDING}{ARCHIVE}{TOGETHER}")),
+            "node-2",
+        ),
+    ] {
+        let base = first_is_full().place(&what_runs, None);
+        assert_eq!(server_of(&base, ModelKind::Junction, "forward"), "node-2");
+        let placed = servers.place(&together, Some(&base));
+        for name in ["forward", "archive"] {
+            assert_eq!(
+                server_of(&placed, ModelKind::Junction, name),
+                expected,
+                "{name}: only a new member needs a server that takes new units"
+            );
+        }
+    }
 }
 
 #[test]
@@ -254,6 +280,7 @@ fn a_unit_keeps_its_live_copies_and_takes_the_best_servers_for_those_it_lacks() 
         let standing = StandingUnits::decide(
             Some(&base.placement),
             &live,
+            &uniform_records(&live),
             &groups,
             &NodeRules::default(),
             &NodeRuleMatches::default(),

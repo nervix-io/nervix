@@ -149,9 +149,20 @@ impl AssessedNode {
 impl fmt::Display for PlannedHoldingKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RouteOutput { relay } => write!(formatter, "output to {relay}"),
+            Self::RouteOutput { relay, buffers } => {
+                write!(formatter, "output to {relay}{}", buffers_text(*buffers))
+            }
+            Self::ErrorOutput { relay, buffers } => {
+                write!(
+                    formatter,
+                    "error records for {relay}{}",
+                    buffers_text(*buffers)
+                )
+            }
             Self::CollectedInput { relay } => write!(formatter, "input collected from {relay}"),
+            Self::WaitingInput => formatter.write_str("input waiting for required state"),
             Self::Emission => formatter.write_str("records before they are sent"),
+            Self::EmittedRows => formatter.write_str("rows kept for its error arms"),
             Self::RelayBatches { capacity } if *capacity == NonZeroU64::MIN => {
                 formatter.write_str("1 batch for its consumers")
             }
@@ -160,7 +171,7 @@ impl fmt::Display for PlannedHoldingKind {
             }
             Self::MaterializedRow => formatter.write_str("newest row"),
             Self::RememberedKeys => formatter.write_str("remembered keys"),
-            Self::HeldBackRows => formatter.write_str("rows held back"),
+            Self::OrderingKeys => formatter.write_str("ordering keys"),
             Self::WaitingRecords => formatter.write_str("records waiting for a match"),
             Self::WindowState => formatter.write_str("window state"),
             Self::CarriedState => formatter.write_str("carried state"),
@@ -168,10 +179,23 @@ impl fmt::Display for PlannedHoldingKind {
             Self::GuestTables { elements } => {
                 write!(formatter, "guest tables with {elements} elements")
             }
+            Self::GuestSaves { saves } if *saves == NonZeroU64::MIN => {
+                formatter.write_str("1 save of guest state")
+            }
+            Self::GuestSaves { saves } => write!(formatter, "{saves} saves of guest state"),
+            Self::UndecidedInput => formatter.write_str("input the guest has not decided"),
             Self::PausedInput => formatter.write_str("input kept while paused"),
             Self::HashMapRows => formatter.write_str("rows"),
         }
     }
+}
+
+/// How many buffers an output fills, when they are more than one.
+fn buffers_text(buffers: NonZeroU64) -> String {
+    if buffers == NonZeroU64::MIN {
+        return String::new();
+    }
+    format!(" in {buffers} buffers")
 }
 
 impl PlannedMemory {

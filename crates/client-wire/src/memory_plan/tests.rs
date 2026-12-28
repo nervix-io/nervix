@@ -102,6 +102,7 @@ fn partitioned() -> AssessedNode {
             holding(
                 PlannedHoldingKind::RouteOutput {
                     relay: name("first_notifications"),
+                    buffers: non_zero(1),
                 },
                 for_each_branch(),
                 HoldingLimit::Bytes(MIB),
@@ -132,15 +133,25 @@ fn partitioned() -> AssessedNode {
 /// A graph node that runs once on `node-2` and holds everything a node can hold.
 fn unparametrized() -> AssessedNode {
     let kinds = [
+        PlannedHoldingKind::ErrorOutput {
+            relay: name("failed"),
+            buffers: NonZeroU64::MAX,
+        },
+        PlannedHoldingKind::WaitingInput,
         PlannedHoldingKind::Emission,
+        PlannedHoldingKind::EmittedRows,
         PlannedHoldingKind::MaterializedRow,
-        PlannedHoldingKind::HeldBackRows,
+        PlannedHoldingKind::OrderingKeys,
         PlannedHoldingKind::WaitingRecords,
         PlannedHoldingKind::CarriedState,
         PlannedHoldingKind::GuestMemory,
+        PlannedHoldingKind::GuestTables { elements: u64::MAX },
+        PlannedHoldingKind::GuestSaves {
+            saves: NonZeroU64::MAX,
+        },
+        PlannedHoldingKind::UndecidedInput,
         PlannedHoldingKind::PausedInput,
         PlannedHoldingKind::HashMapRows,
-        PlannedHoldingKind::GuestTables { elements: u64::MAX },
     ];
     let mut holdings = vec![
         holding(
@@ -155,6 +166,7 @@ fn unparametrized() -> AssessedNode {
         holding(
             PlannedHoldingKind::RouteOutput {
                 relay: name("incoming"),
+                buffers: NonZeroU64::MAX,
             },
             HeldPer::Unit,
             unlimited(UnlimitedHolding::FlushImmediate),
@@ -368,8 +380,9 @@ struct RawServer<'a> {
 struct RawPlan<'a> {
     request: Option<u64>,
     copies: &'a [&'a str],
-    capacity: u64,
     holding: wire::PlannedHoldingKind,
+    /// How many pieces a holding consists of that counts them.
+    pieces: u64,
     single: Option<wire::SingleHoldingKind>,
     limit: wire::HoldingLimit,
     because: wire::UnlimitedReason,
@@ -383,8 +396,8 @@ struct RawPlan<'a> {
 const VALID: RawPlan<'static> = RawPlan {
     request: Some(1),
     copies: &["by_region", "by_tenant"],
-    capacity: 1,
     holding: wire::PlannedHoldingKind::RelayBatchesHolding,
+    pieces: 1,
     single: Some(wire::SingleHoldingKind::Emission),
     limit: wire::HoldingLimit::NoDeclaredLimit,
     because: wire::UnlimitedReason::MissingLimit,
@@ -407,20 +420,42 @@ const VALID: RawPlan<'static> = RawPlan {
 
 impl RawPlan<'_> {
     fn holding(self, builder: &mut FlatBufferBuilder<'_>) -> WIPOffset<UnionWIPOffset> {
-        if self.holding == wire::PlannedHoldingKind::SingleHolding {
-            let single = wire::SingleHolding::create(
+        let relay = builder.create_string("failed");
+        match self.holding {
+            wire::PlannedHoldingKind::SingleHolding => {
+                wire::SingleHolding::create(builder, &wire::SingleHoldingArgs { kind: self.single })
+                    .as_union_value()
+            }
+            wire::PlannedHoldingKind::RouteOutputHolding => wire::RouteOutputHolding::create(
                 builder,
-                &wire::SingleHoldingArgs { kind: self.single },
-            );
-            return single.as_union_value();
+                &wire::RouteOutputHoldingArgs {
+                    relay: Some(relay),
+                    buffers: self.pieces,
+                },
+            )
+            .as_union_value(),
+            wire::PlannedHoldingKind::ErrorOutputHolding => wire::ErrorOutputHolding::create(
+                builder,
+                &wire::ErrorOutputHoldingArgs {
+                    relay: Some(relay),
+                    buffers: self.pieces,
+                },
+            )
+            .as_union_value(),
+            wire::PlannedHoldingKind::GuestSavesHolding => wire::GuestSavesHolding::create(
+                builder,
+                &wire::GuestSavesHoldingArgs { saves: self.pieces },
+            )
+            .as_union_value(),
+            // An undeclared kind carries the table of a declared one.
+            _ => wire::RelayBatchesHolding::create(
+                builder,
+                &wire::RelayBatchesHoldingArgs {
+                    capacity: self.pieces,
+                },
+            )
+            .as_union_value(),
         }
-        wire::RelayBatchesHolding::create(
-            builder,
-            &wire::RelayBatchesHoldingArgs {
-                capacity: self.capacity,
-            },
-        )
-        .as_union_value()
     }
 
     fn limit(self, builder: &mut FlatBufferBuilder<'_>) -> WIPOffset<UnionWIPOffset> {
@@ -564,11 +599,32 @@ fn a_plan_that_no_graph_node_can_have_is_refused() {
             zero("NodeMemoryPlan.request"),
         ),
         (
+            RawPlan { pieces: 0, ..VALID },
+            zero("RelayBatchesHolding.capacity"),
+        ),
+        (
             RawPlan {
-                capacity: 0,
+                holding: wire::PlannedHoldingKind::RouteOutputHolding,
+                pieces: 0,
                 ..VALID
             },
-            zero("RelayBatchesHolding.capacity"),
+            zero("RouteOutputHolding.buffers"),
+        ),
+        (
+            RawPlan {
+                holding: wire::PlannedHoldingKind::ErrorOutputHolding,
+                pieces: 0,
+                ..VALID
+            },
+            zero("ErrorOutputHolding.buffers"),
+        ),
+        (
+            RawPlan {
+                holding: wire::PlannedHoldingKind::GuestSavesHolding,
+                pieces: 0,
+                ..VALID
+            },
+            zero("GuestSavesHolding.saves"),
         ),
         (
             RawPlan {

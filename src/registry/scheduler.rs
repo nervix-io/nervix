@@ -928,6 +928,7 @@ impl ActiveGraph {
                 let mut standing = StandingUnits::decide(
                     existing.map(|existing| &existing.placement),
                     servers.live_nodes,
+                    &candidates,
                     &resolved.groups,
                     graph.placement.node_rules(),
                     &resolved.node_matches,

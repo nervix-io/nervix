@@ -315,6 +315,7 @@ fn planned_output(limit: u64) -> MemoryAssessment {
         holdings: vec![PlannedHolding {
             kind: PlannedHoldingKind::RouteOutput {
                 relay: RelayName::parse("enriched").assured("the test relay is accepted"),
+                buffers: nonzero!(1u64),
             },
             per: HeldPer::Unit,
             limit: HoldingLimit::Bytes(limit),
