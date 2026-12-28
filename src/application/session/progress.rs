@@ -6,8 +6,8 @@
 //!   at its interval, from when the session takes the request until it queues its terminal reply,
 //!   and one more as soon as the request's command begins to wait. A report names the operation
 //!   the command waits with.
-//! - **Depends on.** The session's in-flight requests, its outbound queue and the applied records
-//!   of waiting operations.
+//! - **Depends on.** The session's in-flight requests, its outbound queue, the applied records of
+//!   waiting operations and the operations this node runs itself.
 //! - **Must not know.** What a request does, how long it takes or which lane serves it.
 
 #![cfg_attr(
@@ -20,21 +20,25 @@ use std::collections::BTreeSet;
 use meticulous::ResultExt as _;
 use nervix_client_wire::{RequestProgress, WaitingOperation};
 use nervix_primitives::{
-    sync::Arc,
+    sync::{Arc, watch},
     time::{Instant, sleep_until},
 };
 
 use super::{ReportedRequest, SessionShared};
+use crate::application::domain_sync::RunningOperations;
 
-/// The operation the request's command waits with, as this node has applied it.
+/// The operation the request's command waits with: one this node has applied, or one it runs itself.
 fn waiting_operation(
     observer: &nervix_consensus::Observer,
+    running: &watch::Receiver<RunningOperations>,
     request: &ReportedRequest,
 ) -> Option<WaitingOperation> {
     let command = request.command.as_ref()?;
-    observer
-        .waiting_operation(command)
-        .map(WaitingOperation::from)
+    let waiting = match observer.waiting_operation(command) {
+        Some(applied) => applied,
+        None => running.borrow().get(command)?.clone(),
+    };
+    Some(WaitingOperation::from(waiting))
 }
 
 /// Reports every in-flight request that asked for progress at its interval until the session
@@ -43,6 +47,7 @@ fn waiting_operation(
 pub(super) async fn run_request_progress(shared: Arc<SessionShared>) {
     let observer = shared.service.inner.consensus.observer();
     let mut applied = observer.subscribe_applied();
+    let mut running = shared.service.inner.domain_syncs.subscribe();
     loop {
         nervix_primitives::task::consume_budget().await;
         // Registering for the next registration before reading the schedules makes a request
@@ -53,15 +58,16 @@ pub(super) async fn run_request_progress(shared: Arc<SessionShared>) {
         let due = shared.take_due_progress(Instant::now());
         #[cfg(feature = "testing")]
         let due = shared.withhold_faulted_progress(due);
-        // Taking the applied revision before reading what waits makes a wait that begins after the
-        // read wake this loop, so it is reported at once.
+        // Taking the applied revision and the running operations before reading what waits makes a
+        // wait that begins after the read wake this loop, so it is reported at once.
         applied.borrow_and_update();
+        running.borrow_and_update();
         let unreported = shared.unreported_commands();
-        let watches_applied = !unreported.is_empty();
+        let watches_waits = !unreported.is_empty();
         let mut reports = Vec::with_capacity(due.requests.len());
         let mut reported = BTreeSet::new();
         for request in due.requests {
-            let waiting = waiting_operation(&observer, &request);
+            let waiting = waiting_operation(&observer, &running, &request);
             reported.insert(request.request_id);
             reports.push((request.request_id, waiting));
         }
@@ -75,7 +81,7 @@ pub(super) async fn run_request_progress(shared: Arc<SessionShared>) {
             if reported.contains(&request.request_id) {
                 continue;
             }
-            if let Some(waiting) = waiting_operation(&observer, &request) {
+            if let Some(waiting) = waiting_operation(&observer, &running, &request) {
                 reports.push((request.request_id, Some(waiting)));
             }
         }
@@ -110,7 +116,14 @@ pub(super) async fn run_request_progress(shared: Arc<SessionShared>) {
             }
         };
         let wait_may_begin = async {
-            if !watches_applied || applied.changed().await.is_err() {
+            if !watches_waits {
+                return std::future::pending::<()>().await;
+            }
+            let changed = nervix_primitives::select! {
+                changed = applied.changed() => changed,
+                changed = running.changed() => changed,
+            };
+            if changed.is_err() {
                 std::future::pending::<()>().await;
             }
         };

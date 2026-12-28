@@ -188,6 +188,13 @@ declare -A scenario_verdict_symptoms=(
     [blocked-replica]='stale-rows records-stalled duplicate-records missing-records
         changed-records unexpected-records'
     [replaced-state]='window-results readings-lost deduplicator-results inferencer-results guest-results'
+    [surviving-copy]='saved-rows-lost saved-rows-changed duplicate-records missing-records
+        changed-records unexpected-records'
+    [missing-copy]='copies-missing saved-rows-lost saved-rows-changed duplicate-records missing-records
+        changed-records unexpected-records'
+    [equal-copies]='saved-rows-lost saved-rows-changed duplicate-records missing-records
+        changed-records unexpected-records'
+    [replaced-replica]='window-results readings-lost'
     [wasm-replica-loss]='guest-total-went-back records-missing-from-total records-counted-twice
         processing-paused duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
@@ -444,7 +451,10 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=180
                 overall_timeout=600
             elif [[ "${scenario}" == window-terminal || "${scenario}" == relocated-chain \
-                || "${scenario}" == backup-moving-keys || "${scenario}" == moved-rows ]]; then
+                || "${scenario}" == backup-moving-keys || "${scenario}" == moved-rows \
+                || "${scenario}" == surviving-copy \
+                || "${scenario}" == missing-copy || "${scenario}" == equal-copies \
+                || "${scenario}" == replaced-replica ]]; then
                 record_count=180
                 overall_timeout=1800
             elif [[ "${scenario}" == hostname-handover ]]; then
@@ -816,7 +826,7 @@ case "${scenario}" in
     hostname-handover) ;;
     drained-expiry) ;;
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures) ;;
-    correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) ;;
+    correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal | password-rotation) ;;
     slow-replica) ;;
     restarted-replica | blocked-replica) ;;
@@ -928,7 +938,7 @@ case "${scenario}" in
     hostname-handover) recovery_scenario=true ;;
     drained-expiry) recovery_scenario=true ;;
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) recovery_scenario=true ;;
+    correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) recovery_scenario=true ;;
     repartition | database-failure | node-file-failure | credential-renewal | password-rotation) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
     restarted-replica | blocked-replica) recovery_scenario=true ;;
@@ -1384,7 +1394,7 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing until the last statement.
         load_interval_ms=1000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1580,6 +1590,28 @@ if [[ "${scenario}" == replaced-state ]]; then
     # replaces their owner goes on from its own copies.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     export CHAOS_REPLICA_COUNT=1
+fi
+if [[ "${scenario}" == surviving-copy ]]; then
+    # Two state replicas put every state on all three nodes, and a one-second snapshot interval
+    # saves each version within the holds of the scenario. No planned outage reaches the
+    # unavailability timeout, which the scenario lowers once its owner is to be recorded lost.
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+    export CHAOS_REPLICA_COUNT=2
+    export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=2m
+fi
+if [[ "${scenario}" == missing-copy || "${scenario}" == equal-copies ]]; then
+    # Two state replicas promise a copy of every state on both other nodes, and a one-second
+    # snapshot interval saves each version wherever a copy is kept within the scenario's hold.
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+    export CHAOS_REPLICA_COUNT=2
+fi
+if [[ "${scenario}" == replaced-replica ]]; then
+    # One state replica leaves a node free to take its place, and a one-second snapshot interval
+    # saves each reading on the owner and its replica within the scenario's holds. The restart of the
+    # owner stays below the unavailability timeout, which the scenario then lowers for its two losses.
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+    export CHAOS_REPLICA_COUNT=1
+    export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=2m
 fi
 if [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
     # One state replica is the copy whose server the run takes away, or the one that takes the
@@ -2667,6 +2699,8 @@ finish() {
             || "${scenario}" == hostname-handover \
             || "${scenario}" == correlator-comparison || "${scenario}" == correlator-takeover || "${scenario}" == window-result || "${scenario}" == cbor-decimal \
             || "${scenario}" == window-terminal || "${scenario}" == returning-branch || "${scenario}" == moved-branch \
+            || "${scenario}" == surviving-copy || "${scenario}" == missing-copy \
+            || "${scenario}" == equal-copies || "${scenario}" == replaced-replica \
             || "${scenario}" == relocated-chain || "${scenario}" == traded-keys || "${scenario}" == new-keys \
             || "${scenario}" == late-switch \
             || "${scenario}" == grown-topic || "${scenario}" == second-growth || "${scenario}" == twice-grown-topic || "${scenario}" == restarted-partition || "${scenario}" == reset-moving-keys \
@@ -2896,7 +2930,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake stopped-rate-limit rate-limit-skip stopped-poll alteration-handover key-failures correlator-comparison correlator-takeover window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic second-growth twice-grown-topic restarted-partition reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
+                stopped-intake stopped-rate-limit rate-limit-skip stopped-poll alteration-handover key-failures correlator-comparison correlator-takeover window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica surviving-copy missing-copy equal-copies replaced-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic second-growth twice-grown-topic restarted-partition reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
                 restarted-replica blocked-replica stopped-owner stopped-owner/link stopped-owner/stop \
                 many-rows crowded-links interrupted-copy stale-claim interrupted-takeover long-catalog missed-move missed-move/away missed-inherited-move missed-inherited-move/away missed-rows missed-rows/away \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records altered-instances resumed-owner moved-relay-order \
@@ -3892,6 +3926,10 @@ elif [[ "${scenario}" == stopped-owner ]]; then
     scenario_topics=(chaos_state_input chaos_stopped_totals)
 elif [[ "${scenario}" == replaced-state ]]; then
     scenario_topics=(chaos_state_readings chaos_state_totals chaos_state_results)
+elif [[ "${scenario}" == surviving-copy || "${scenario}" == missing-copy || "${scenario}" == equal-copies ]]; then
+    scenario_topics=(chaos_copies_profiles chaos_copies_input chaos_copies_output chaos_copies_control_output)
+elif [[ "${scenario}" == replaced-replica ]]; then
+    scenario_topics=(chaos_replaced_input chaos_replaced_totals chaos_replaced_control_totals)
 elif [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
     scenario_topics=(chaos_replica_loss_no_ack_input chaos_replica_loss_ack_input chaos_replica_loss_counted)
 elif [[ "${scenario}" == held-rows ]]; then
@@ -4538,6 +4576,22 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=replaced-state-scenario.sh
         source "${script_dir}/replaced-state-scenario.sh"
         run_replaced_state
+    elif [[ "${scenario}" == surviving-copy ]]; then
+        # shellcheck source=surviving-copy-scenario.sh
+        source "${script_dir}/surviving-copy-scenario.sh"
+        run_surviving_copy
+    elif [[ "${scenario}" == missing-copy ]]; then
+        # shellcheck source=missing-copy-scenario.sh
+        source "${script_dir}/missing-copy-scenario.sh"
+        run_missing_copy
+    elif [[ "${scenario}" == equal-copies ]]; then
+        # shellcheck source=equal-copies-scenario.sh
+        source "${script_dir}/equal-copies-scenario.sh"
+        run_equal_copies
+    elif [[ "${scenario}" == replaced-replica ]]; then
+        # shellcheck source=replaced-replica-scenario.sh
+        source "${script_dir}/replaced-replica-scenario.sh"
+        run_replaced_replica
     elif [[ "${scenario}" == wasm-replica-loss ]]; then
         # shellcheck source=wasm-replica-loss-scenario.sh
         source "${script_dir}/wasm-replica-loss-scenario.sh"

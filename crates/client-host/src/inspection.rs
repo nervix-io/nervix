@@ -19,17 +19,19 @@ pub use nervix_client_core::wire::{
     StateInspectionRejection as InspectionRejection, StateInspectionStage as InspectionStage,
     StateTableColumnScope as InspectionColumnScope,
 };
-use nervix_models::UnitKind;
+use nervix_models::{Unit, UnitKind};
 use nervix_primitives::sync::Arc;
 
 use crate::{Failure, FailureKind, Schema};
 
-/// The kind of an inspected execution unit; its index stays in the existing unit identity.
+/// The kind of an execution unit an inspection or a sync report shows, with the stable values every
+/// host binding reads. Its index stays in the existing unit identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
 pub enum InspectionUnitKind {
-    Single,
-    Partition,
-    Instance,
+    Single = 1,
+    Partition = 2,
+    Instance = 3,
 }
 
 impl From<UnitKind> for InspectionUnitKind {
@@ -39,6 +41,15 @@ impl From<UnitKind> for InspectionUnitKind {
             UnitKind::Partition(_) => Self::Partition,
             UnitKind::Instance(_) => Self::Instance,
         }
+    }
+}
+
+/// The number of `unit` among its entity's partitions or instances, or nothing for the single unit.
+pub(crate) fn unit_index(unit: Unit) -> Option<u64> {
+    match unit.kind() {
+        UnitKind::Single => None,
+        UnitKind::Partition(index) => Some(u64::from(index)),
+        UnitKind::Instance(index) => Some(index),
     }
 }
 
@@ -192,11 +203,7 @@ impl Inspection {
         Ok(InspectionUnitKind::from(self.unit(index)?.unit.kind()))
     }
     pub fn unit_index(&self, index: usize) -> Result<Option<u64>, Failure> {
-        match self.unit(index)?.unit.kind() {
-            UnitKind::Single => Ok(None),
-            UnitKind::Partition(index) => Ok(Some(u64::from(index))),
-            UnitKind::Instance(index) => Ok(Some(index)),
-        }
+        Ok(unit_index(self.unit(index)?.unit))
     }
     pub fn json(&self) -> &str {
         &self.json

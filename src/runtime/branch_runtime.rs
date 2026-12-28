@@ -244,6 +244,9 @@ pub(super) struct BranchExecutionRuntime {
     pub(super) sender: mpsc::Sender<Box<BranchHandOver>>,
     pub(super) checkpoints:
         mpsc::Sender<oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>>,
+    /// Where a sync asks for a save of the branch list this entry point keeps. The list of a
+    /// parametrized entry point belongs to its parametrizer's partition, so it has no such place.
+    pub(super) list_saves: Option<UnitSaves>,
     /// What the branch lifecycle task was told about its end.
     ending: watch::Sender<RouteEnding>,
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<JoinHandle<()>>>,
@@ -1440,12 +1443,15 @@ impl BranchRuntime {
 mod carried_route;
 mod entrypoint;
 mod held_memory;
+mod list_saves;
 mod lru_snapshot;
 mod owner_question;
 mod table_following;
 
 pub(in crate::runtime) use carried_route::{CarriedRouteItem, CarriedRouteKey};
 use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
+use list_saves::wait_for_asked_list_save;
+pub(super) use list_saves::{save_branch_list, save_restored_branch_list};
 use lru_snapshot::checkpoint_branch_lru_snapshot;
 pub(super) use lru_snapshot::{
     branch_lru_placement, branch_lru_snapshot, handoff_branch_lru_snapshot,
@@ -2031,12 +2037,19 @@ impl BranchExecutionRuntime {
         // input from ingestor/re-ingestor
         let (sender, mut input) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
         let (checkpoints, mut checkpoint_requests) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
+        let list_saves = match template.parametrizer {
+            Some(_) => None,
+            None => Some(UnitSaves::default()),
+        };
+        // The task takes part before a sync can find the entry point, so no sync asks it in vain.
+        let mut list_share = list_saves.as_ref().map(UnitSaves::join);
         let (ending, mut ending_rx) = watch::channel(RouteEnding::Running);
         let runtime = Arc::new(Self {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
             sender,
             checkpoints,
+            list_saves,
             ending,
             task: nervix_primitives::sync::blocking::Mutex::new(None),
         });
@@ -2288,6 +2301,16 @@ impl BranchExecutionRuntime {
                             );
                         }
                     }
+                    asked = wait_for_asked_list_save(&mut list_share) => {
+                        Self::answer_asked_list_save(
+                            &runtime_handle,
+                            &domain,
+                            &template,
+                            &instances,
+                            &mut last_persisted_lru_lsm,
+                            asked,
+                        );
+                    }
                     completion = lanes.pending.next(), if !lanes.is_empty() => {
                         let Some(completion) = completion else {
                             continue;
@@ -2393,25 +2416,15 @@ impl BranchExecutionRuntime {
                 }
             }
 
-            if template.parametrizer.is_none()
-                && let Err(error) = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "explicit checkpoint cadence or terminal teardown captures one branch \
-                     lifecycle generation; the record path does not invoke it",
-                    persist_branch_lru_snapshot(
-                        &runtime_handle,
-                        &domain,
-                        &template,
-                        &instances,
-                        &mut last_persisted_lru_lsm,
-                    )
-                )
-            {
-                warn!(
-                    domain = domain.as_str(),
-                    ingestor = ingestor.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "failed to persist final branch lru snapshot"
+            // An entry point with a share in the saves of a branch list keeps that list itself.
+            if let Some(list_share) = list_share {
+                Self::leave_list_saves(
+                    &runtime_handle,
+                    &domain,
+                    &template,
+                    &instances,
+                    &mut last_persisted_lru_lsm,
+                    list_share,
                 );
             }
             nervix_primitives::expect_lint!(

@@ -24,6 +24,8 @@ use crate::common::{
     snapshot_receive_memory::try_hold_snapshot_receive_memory,
 };
 
+mod new_replica;
+
 /// The list of branches a parametrizer partition, or a processor's own unit, kept at a backup's
 /// cut, as the archive names it.
 #[derive(Debug)]

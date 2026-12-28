@@ -1,8 +1,9 @@
 //! Operations an operator requested that wait, and what can end their wait by hand.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** The identity, kind, domain, age and clause of a waiting operation as a domain record
-//!   shows it, and the statements that call one off, force one through and list them.
+//! - **Owns.** The identity, kind, domain, age and clause of a waiting operation, as a domain record
+//!   or the server that runs it shows it, whether it can be forced through, and the statements that
+//!   call one off, force one through and list them.
 //! - **Depends on.** Execution references, domain records, the wait limit clause and serialization.
 //! - **Must not know.** How an operation drains, how consensus resolves one, or how clients show it.
 
@@ -36,6 +37,8 @@ use crate::{
 pub enum WaitingOperationKind {
     /// A domain `STOP`.
     Stop,
+    /// A `SYNC` of a domain. No record shows it: only the server that runs it knows of it.
+    Sync,
 }
 
 impl WaitingOperationKind {
@@ -47,6 +50,16 @@ impl WaitingOperationKind {
     pub fn statement(self) -> &'static str {
         match self {
             Self::Stop => "STOP",
+            Self::Sync => "SYNC",
+        }
+    }
+
+    /// Whether `ENFORCE '<id>'` forces such an operation through. A `STOP` is, by cutting the work in
+    /// its way. A `SYNC` waits for copies to be made, and none can be forced into being.
+    pub fn can_be_enforced(self) -> bool {
+        match self {
+            Self::Stop => true,
+            Self::Sync => false,
         }
     }
 }

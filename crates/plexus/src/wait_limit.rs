@@ -53,5 +53,8 @@ fn wait_limit_duration<'src>()
     })
 }
 
+/// The clause completion offers where a statement can still say when it is called off.
+pub(crate) const CANCEL_AFTER_CLAUSE: &str = "CANCEL AFTER";
+
 /// The clauses completion offers where a statement can still take a wait limit, in sorted order.
-pub(crate) const WAIT_LIMIT_CLAUSES: [&str; 2] = ["CANCEL AFTER", "ENFORCE AFTER"];
+pub(crate) const WAIT_LIMIT_CLAUSES: [&str; 2] = [CANCEL_AFTER_CLAUSE, "ENFORCE AFTER"];

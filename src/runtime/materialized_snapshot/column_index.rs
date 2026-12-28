@@ -172,7 +172,6 @@ impl ColumnarCheckpointIndex {
             Ok::<_, Report<MaterializedSnapshotError>>(Self {
                 summary: SealedSnapshotSummary {
                     revision: header.revision,
-                    fence: header.fence,
                     branch_generation: header.branch_generation,
                     records: header.records,
                     groups: header.groups,

@@ -571,15 +571,19 @@ mod tests {
     use std::time::Duration;
 
     use meticulous::ResultExt as _;
+    use nervix_checkpoint_replication::SaveAnswer;
     use nervix_models::{
         CheckpointLineage, HeldMemoryHolder, ModelKind, ModelName, SchemaFingerprint, Unit,
         WasmStateGenerations, WasmStateResetScope,
     };
-    use nervix_primitives::publication::ArcSwapOption;
+    use nervix_primitives::{
+        publication::ArcSwapOption,
+        sync::{mpsc, watch},
+    };
 
     use super::*;
     use crate::runtime::{
-        ScheduledStateIdentity,
+        PublishedBranchState, ScheduledStateIdentity, UnitSaves,
         state_assignment::ScheduledStateAssignment,
         test_fixtures::{domain, named, string_branch_key},
     };
@@ -882,6 +886,90 @@ mod tests {
             .assured("the store is open");
         assert_eq!(on_disk(&runtime), Some(stored_copy(5, vec![5])));
         assert!(!state.saves.generations.holds_unsaved_publication());
+    }
+
+    /// The rows of a callback leave before the guest saves what the callback changed. A sync that
+    /// asks once somebody has seen those rows waits until the branch is between two callbacks, and
+    /// the store holds the save the guest has made by then. A writer that stored the newest save at
+    /// once would have the sync report the callback as saved while a crash could still undo it.
+    #[nervix_primitives::test]
+    async fn a_sync_stores_the_save_of_the_callback_it_finds_running() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        let state = Arc::new(fresh());
+        state.save(vec![1]);
+        let (stop, _) = watch::channel(false);
+        let (requests, mut branch) = mpsc::channel(1);
+        let saves = UnitSaves::default();
+        let writer = runtime
+            .spawn_published_branch_state_snapshot_task(
+                &stop,
+                PublishedBranchState::WasmProcessor(state.clone()),
+                requests,
+                (),
+                &saves,
+            )
+            .assured("a runtime with a state store starts the branch's writer");
+
+        let asked = saves.ask();
+        let mut answered = std::pin::pin!(asked.answer());
+        let after_the_callback = nervix_primitives::select! {
+            biased;
+            answer = &mut answered => {
+                panic!("the sync is told {answer:?} while the callback still runs")
+            }
+            request = branch.recv() => request.assured("the writer runs until its branch stops"),
+        };
+        // What the guest had saved until then does not wait for the callback.
+        assert_eq!(on_disk(&runtime), Some(stored_copy(1, vec![1])));
+        state.save(vec![2]);
+        after_the_callback
+            .send(Ok(()))
+            .assured("the writer waits for its branch to answer");
+
+        assert_eq!(answered.await, SaveAnswer::Saved);
+        assert_eq!(on_disk(&runtime), Some(stored_copy(2, vec![2])));
+        stop.send_replace(true);
+        writer
+            .await
+            .assured("nothing cancels the writer of a branch that stops");
+    }
+
+    /// An enforced stop cuts a branch off wherever it is, in the middle of a callback whose rows
+    /// have left as well. Nothing the writer can see shows that, and it still stores the newest
+    /// save. It does not tell the sync that the branch's state was saved, though, because the
+    /// change of that callback never will be.
+    #[nervix_primitives::test]
+    async fn a_branch_cut_off_in_a_callback_answers_no_sync() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        let state = Arc::new(fresh());
+        state.save(vec![1]);
+        let (stop, _) = watch::channel(false);
+        let (requests, mut branch) = mpsc::channel(1);
+        let saves = UnitSaves::default();
+        let writer = runtime
+            .spawn_published_branch_state_snapshot_task(
+                &stop,
+                PublishedBranchState::WasmProcessor(state.clone()),
+                requests,
+                (),
+                &saves,
+            )
+            .assured("a runtime with a state store starts the branch's writer");
+
+        let asked = saves.ask();
+        let cut_off = async {
+            let request = branch.recv().await;
+            drop((branch, request, stop));
+        };
+        let (answer, ()) = tokio::join!(asked.answer(), cut_off);
+
+        assert_eq!(answer, SaveAnswer::Interrupted);
+        writer
+            .await
+            .assured("nothing cancels the writer of a branch that was cut off");
+        assert_eq!(on_disk(&runtime), Some(stored_copy(1, vec![1])));
     }
 
     /// An owner that starts again begins a checkpoint history of its own. The copy on its disk, and

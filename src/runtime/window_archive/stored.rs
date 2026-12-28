@@ -279,7 +279,6 @@ impl StoredWindowState {
         }
         let generation = MaterializedGeneration::new(
             self.revision,
-            0,
             self.incarnation(),
             StdArc::clone(schema),
             records,

@@ -68,7 +68,6 @@ impl SessionServiceImpl {
                 unit: placement.unit,
                 schema: node.node.schema_fingerprint,
                 revision: header.revision,
-                fence: header.fence,
                 branch_generation: header.branch_generation,
                 record_count: header.records,
                 groups: header.groups,

@@ -1661,7 +1661,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let schema = rows[0].row.arrow_schema();
-        let generation = MaterializedGeneration::new(80, 0, 80, schema.clone(), rows);
+        let generation = MaterializedGeneration::new(80, 80, schema.clone(), rows);
         let sealing = nervix_execution::Executor::default();
         let sealed = generation
             .seal(&sealing, &runtime.inner.snapshot_staging)

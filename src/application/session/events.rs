@@ -12,7 +12,8 @@
 //! - **Must not know.** How a transport carries frames, or anything about requests.
 //!
 //! Every session receives leadership first, then the domain list, then both again whenever they
-//! change. Observations of one domain are opt-in: a session that selected a domain receives its
+//! change. The list names the operations that wait on each domain. A running `SYNC` is one of them
+//! only on the leader, which runs it. Observations of one domain are opt-in: a session that selected a domain receives its
 //! cluster summary and snapshot at once and then periodically, and a session that selected none
 //! receives neither.
 
@@ -21,7 +22,7 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use std::num::NonZeroU64;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 use arch_into::ArchInto as _;
 use error_stack::ResultExt as _;
@@ -30,7 +31,7 @@ use nervix_client_wire::{
     ClusterObserved, DomainEntity, DomainInfo, DomainSnapshotObserved, DomainsObserved,
     EncodedFrame, LeaderRedirect as WireLeaderRedirect, LeaderWriteReady, Leadership,
     LeadershipObserved, NoticeKind, NoticeLevel, ServerFrame, ServerNotice, SessionEndReason,
-    SessionLimits,
+    SessionLimits, WaitingOperation,
 };
 use nervix_dataflow_graph::DataflowGraph;
 use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
@@ -57,6 +58,7 @@ pub(super) async fn run_session_events(
     let mut notices = service.inner.events.subscribe();
     let mut runtime_events = service.inner.runtime.subscribe_events();
     let mut domains = service.inner.consensus.subscribe_domains();
+    let mut syncs = service.inner.domain_syncs.subscribe();
     let mut selection = shared.selection.subscribe();
     let mut leadership = service.inner.leadership.follow();
     let native = shared.transport == SessionTransport::Grpc;
@@ -141,6 +143,16 @@ pub(super) async fn run_session_events(
                     return;
                 }
                 shared.forget_vanished_selection().await;
+            }
+            // The list names every operation a domain waits for, and a running sync is committed
+            // nowhere, so no change of the domains announces it.
+            changed = syncs.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                if !shared.send_domains().await {
+                    return;
+                }
             }
             changed = selection.changed() => {
                 if changed.is_err() {
@@ -325,14 +337,23 @@ impl ToldLeadership {
 }
 
 impl SessionServiceImpl {
-    /// Every domain as this node's replica of the cluster state describes it.
+    /// Every domain as this node's replica of the cluster state describes it, with the syncs this
+    /// node runs on it.
     pub(in crate::application) async fn domain_infos(&self) -> Vec<DomainInfo> {
         let domains = self.inner.consensus.current_domains().await;
+        let mut syncs: BTreeMap<DomainName, Vec<WaitingOperation>> = BTreeMap::new();
+        for operation in self.inner.domain_syncs.operations().into_values() {
+            let of_domain = syncs.entry(operation.domain.clone()).or_default();
+            of_domain.push(operation.into());
+        }
         let mut infos = Vec::with_capacity(domains.len());
         for (domain, state) in domains {
             let mut waiting = Vec::new();
             for operation in state.waiting_operations() {
                 waiting.push(operation.into());
+            }
+            if let Some(running) = syncs.remove(&domain) {
+                waiting.extend(running);
             }
             infos.push(DomainInfo {
                 waiting,

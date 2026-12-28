@@ -2,7 +2,8 @@
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
-//! - **Owns.** Starting, killing and restarting every persisted voter, signalling, freezing and
+//! - **Owns.** Starting every persisted voter with the options the members share and the ones
+//!   named for a single member, killing and restarting all of them, signalling, freezing and
 //!   restarting one of them, holding the first registry view build of one member's next start, the
 //!   address joining members dial the bootstrap member on, having another socket hold a member's
 //!   ports, the budget its members have to converge before a scenario sends commands, and, in a
@@ -33,7 +34,8 @@ use nix::sys::signal::Signal;
 use tempfile::TempDir;
 
 use super::{
-    cluster::{InterconnectTestCa, TestSession},
+    cluster::{AcknowledgedHttpPublisher, InterconnectTestCa, TestSession},
+    http_intake::HttpIntake,
     node_startup::StartupPorts,
     phase_deadline::PhaseDeadline,
     process_cluster_convergence::{ClusterConvergence, ConvergenceError},
@@ -46,6 +48,31 @@ const NODE_COUNT: usize = 3;
 #[cfg(feature = "deloxide")]
 const DEADLOCK_EVIDENCE_DIRECTORY: &str = "deadlock-evidence";
 const CLUSTER_READY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an endpoint that answers once the graph completed a payload may take to answer.
+const ACKNOWLEDGEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the members of a cluster start with.
+#[derive(Debug, Default)]
+pub(crate) struct ProcessClusterStart {
+    /// What every member starts with.
+    pub(crate) options: Vec<ServerProcessOption>,
+    /// What a single member starts with beside that, by the member's name.
+    pub(crate) member_options: BTreeMap<String, Vec<ServerProcessOption>>,
+    /// The listeners of the bootstrap member whose ports another socket holds from the moment
+    /// they are drawn, before that member can bind them.
+    pub(crate) bootstrap_held: Option<StartupPorts>,
+}
+
+impl ProcessClusterStart {
+    /// What member `node_id` starts with, at its first launch and at every restart.
+    fn options_of(&self, node_id: &str) -> Vec<ServerProcessOption> {
+        let mut options = self.options.clone();
+        if let Some(own) = self.member_options.get(node_id) {
+            options.extend_from_slice(own);
+        }
+        options
+    }
+}
 
 /// A whole real-process cluster. Each member retains its ports and database across a restart.
 #[derive(Debug)]
@@ -67,10 +94,34 @@ impl ServerProcessCluster {
         node_count: usize,
         options: &[ServerProcessOption],
     ) -> io::Result<Self> {
+        let start = ProcessClusterStart {
+            options: options.to_vec(),
+            ..ProcessClusterStart::default()
+        };
+        Self::start_members_with(node_count, start).await
+    }
+
+    /// Starts a one- or three-node cluster whose members need not start alike. Options named for
+    /// a node that is no member are an error, because nothing would read them.
+    pub(crate) async fn start_members_with(
+        node_count: usize,
+        start: ProcessClusterStart,
+    ) -> io::Result<Self> {
+        let mut members = BTreeSet::new();
+        for index in 1..=node_count {
+            members.insert(format!("node-{index}"));
+        }
+        for node_id in start.member_options.keys() {
+            if !members.contains(node_id) {
+                return Err(io::Error::other(format!(
+                    "options are named for {node_id:?}, and the members are {members:?}"
+                )));
+            }
+        }
         let root = tempfile::Builder::new()
             .prefix("nervix-server-process-cluster-")
             .tempdir()?;
-        Self::start_in(root, node_count, options).await
+        Self::start_with(root, node_count, start).await
     }
 
     /// Starts isolated node processes whose native certificate paths contain no trust anchors.
@@ -343,31 +394,22 @@ impl ServerProcessCluster {
         launched
     }
 
-    /// Starts a three-node cluster whose bootstrap member finds the ports of the listeners `held`
-    /// names held by another socket from the moment they are drawn, before it can bind them.
-    pub(crate) async fn start_holding_bootstrap_ports(
-        options: &[ServerProcessOption],
-        held: StartupPorts,
-    ) -> io::Result<Self> {
-        let root = tempfile::Builder::new()
-            .prefix("nervix-server-process-cluster-")
-            .tempdir()?;
-        Self::start_in_holding(root, NODE_COUNT, options, Some(held)).await
-    }
-
     async fn start_in(
         root: TempDir,
         node_count: usize,
         options: &[ServerProcessOption],
     ) -> io::Result<Self> {
-        Self::start_in_holding(root, node_count, options, None).await
+        let start = ProcessClusterStart {
+            options: options.to_vec(),
+            ..ProcessClusterStart::default()
+        };
+        Self::start_with(root, node_count, start).await
     }
 
-    async fn start_in_holding(
+    async fn start_with(
         root: TempDir,
         node_count: usize,
-        options: &[ServerProcessOption],
-        bootstrap_held: Option<StartupPorts>,
+        start: ProcessClusterStart,
     ) -> io::Result<Self> {
         assert!(matches!(node_count, 1 | NODE_COUNT));
         let certificate_authority = InterconnectTestCa::new(&root)?;
@@ -377,9 +419,7 @@ impl ServerProcessCluster {
             certificate_authority,
             _root: root,
         };
-        let started = cluster
-            .start_members(node_count, options, bootstrap_held)
-            .await;
+        let started = cluster.start_members(node_count, start).await;
         match started {
             Ok(()) => Ok(cluster),
             #[cfg(feature = "deloxide")]
@@ -395,8 +435,7 @@ impl ServerProcessCluster {
     async fn start_members(
         &mut self,
         node_count: usize,
-        options: &[ServerProcessOption],
-        bootstrap_held: Option<StartupPorts>,
+        start: ProcessClusterStart,
     ) -> io::Result<()> {
         let bootstrap_root = tempfile::Builder::new()
             .prefix("node-1-")
@@ -407,8 +446,8 @@ impl ServerProcessCluster {
             "node-1",
             None,
             ServerProcessLaunch::Direct,
-            options,
-            bootstrap_held,
+            &start.options_of("node-1"),
+            start.bootstrap_held,
         )
         .await?;
         self.nodes.insert("node-1".to_string(), bootstrap);
@@ -429,7 +468,7 @@ impl ServerProcessCluster {
                 &node_id,
                 Some(&bootstrap_host),
                 ServerProcessLaunch::Direct,
-                options,
+                &start.options_of(&node_id),
                 None,
             )
             .await?;
@@ -552,6 +591,40 @@ impl ServerProcessCluster {
     ) -> io::Result<()> {
         self.member(node_id)?
             .publish_http(host, path, payload)
+            .await
+    }
+
+    /// The address of `path` on the HTTP listener of `node_id`.
+    pub(crate) fn http_uri(&self, node_id: &str, path: &str) -> io::Result<String> {
+        Ok(self.member(node_id)?.http_uri(path))
+    }
+
+    /// The endpoint `node_id` serves under `host` and `path`, which answers a payload once the
+    /// graph completed it.
+    pub(crate) fn acknowledging_intake(
+        &self,
+        node_id: &str,
+        host: &str,
+        path: &str,
+    ) -> io::Result<HttpIntake> {
+        let uri = self.http_uri(node_id, path)?;
+        Ok(HttpIntake::Acknowledging(AcknowledgedHttpPublisher::new(
+            uri,
+            host,
+            ACKNOWLEDGEMENT_TIMEOUT,
+        )))
+    }
+
+    /// Posts `payload` to `intake`, an endpoint `node_id` serves, until the endpoint takes it, as
+    /// it does once the member has installed it.
+    pub(crate) async fn post_until_taken(
+        &mut self,
+        node_id: &str,
+        intake: &HttpIntake,
+        payload: &str,
+    ) -> io::Result<()> {
+        self.member_mut(node_id)?
+            .post_until_taken(intake, payload)
             .await
     }
 
