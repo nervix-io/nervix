@@ -605,10 +605,10 @@ Published checkpoint data is outside this quota; leftover receipts remain stagin
 Lowering the allowance on restart preserves retained installations that already exceed it and
 refuses additional staging until usage fits or those attempts end.
 A quota refusal reports the limit, used bytes and requested bytes and leaves the target stopped
-with its installation gate closed. After terminal failure, maintenance reclaims the attempt. An
-uncertain applying restore is recovered by sending it again under its execution reference, as the
-Rust client's `restore_with_reference` does; `nervix-cli restore` starts every restore under a
-fresh reference. A terminal failed restore requires a fresh target domain for another restore.
+with its installation gate closed. After terminal failure, maintenance reclaims the attempt. To
+recover a restore whose outcome is uncertain, send it again under its execution reference with
+the Rust client's `restore_with_reference` or `nervix-cli restore --execution-reference`.
+A terminal failed restore requires a fresh target domain for another restore.
 
 Maintenance runs no sweep on a timer. A node sweeps once at startup, when a domain's committed
 restore installation changes or a restore that installs state stops applying, and when it stages or
@@ -793,10 +793,15 @@ nervix-cli restore cluster --input cluster.nvxb --on-existing-user replace --for
 | `--resume` | Makes the complete restored domain running at its archived generation and clock mapping. |
 | `--without-state` | Installs configuration without runtime checkpoints. |
 | `--without-source-offsets` | Installs WASM, branch and materialized state, and leaves Kafka ingestor positions unset. |
+| `--execution-reference REFERENCE` | Recovers a restore the CLI previously reported as uncertain. Use the same archive and restore options. |
 | `--format text` or `--format json` | How the report is printed. Text is the default. |
 
 While the archive streams, the command shows how much of it was sent on standard error, when
-standard error is a terminal. It exits with a nonzero status whenever the restore did not complete.
+standard error is a terminal. Exit status 0 confirms completion. If Nervix may have applied the
+restore and the result did not arrive, the CLI exits with status 3 and prints its execution
+reference. If the restore replaced the signed-in account's password, sign in with the installed
+password and run the restore again with that reference, archive and options. The server recovers
+the existing result.
 With `--format json` the report is one JSON document:
 
 ```json
@@ -839,9 +844,10 @@ warnings after the steps.
 
 A failure prints `{"error": {"code": "...", "message": "..."}}` instead. The codes are
 `INVALID_ARGUMENTS`, `CONNECTION_FAILED`, `RESTORE_FAILED` for a failure between client and server,
-`RESTORE_REFUSED` for a restore refused before it changed anything, and `RESTORE_INCOMPLETE` for a
-restore that failed at a step. A `RESTORE_INCOMPLETE` error carries the restore's report as
-`report`, in the shape above.
+`RESTORE_REFUSED` for a restore refused before it changed anything, `RESTORE_INCOMPLETE` for a
+restore that failed at a step, and `RESTORE_OUTCOME_UNKNOWN` when the outcome could not be learned.
+A `RESTORE_INCOMPLETE` error carries the restore's report as `report`, in the shape above.
+A `RESTORE_OUTCOME_UNKNOWN` error carries the original `execution_reference` inside `error`.
 
 ## From The Web Console
 

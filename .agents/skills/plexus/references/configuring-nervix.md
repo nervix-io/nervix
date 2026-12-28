@@ -970,12 +970,10 @@ Choose checks relevant to the configured graph:
   `nervix_restore_staging_limit_bytes` and `nervix_restore_staging_reclaimed_bytes_total` at
   `/metrics`, and the staged restore archives a node still retains as
   `nervix_restore_archive_bytes`; the backup chapter distinguishes logical usage from SST allocation
-  and says when a node releases a restore's archive. Recover an uncertain applying restore by
-  sending it again under its exact execution reference, as the Rust client's
-  `restore_with_reference` does; `nervix-cli restore` starts every run under a fresh reference,
-  while a `RESTORE` statement the CLI reported as not known yet is sent again under its reference
-  when it runs again at the prompt or with `--execution-reference`. After a terminal failed restore,
-  restore into a fresh target name.
+  and says when a node releases a restore's archive. Recover an uncertain restore under its
+  original execution reference. Read [Backup And Restore](https://docs.nervix.io/backup-and-restore.html)
+  for recovery through the CLI or a fresh sign-in after an account's password was replaced.
+  After a terminal failed restore, restore into a fresh target name.
   Restore metadata preparation has a separate per-node `restore_metadata` memory grant, defaulting
   to 2 GiB and admitted before decoding or planning. Native lifecycle, Kafka, deduplicator and
   window checkpoints stream through quota-owned files and 64 KiB windows with a fixed 2 MiB bulk

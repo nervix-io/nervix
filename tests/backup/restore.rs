@@ -1390,6 +1390,29 @@ fn then_cli_restore_reference_is_saved(world: &mut ScenarioWorld, placeholder: S
         .insert(placeholder, reference.to_string());
 }
 
+#[then(expr = "the CLI reports an uncertain restore and saves the execution reference as {string}")]
+fn then_cli_restore_is_uncertain(world: &mut ScenarioWorld, placeholder: String) {
+    let output = last_cli_output(world);
+    let document = cli_json(output);
+    assert_eq!(output.status.code(), Some(3), "the CLI report: {document}");
+    assert_eq!(document["error"]["code"], "RESTORE_OUTCOME_UNKNOWN");
+    let reference = document["error"]["execution_reference"]
+        .as_str()
+        .assured("the uncertain restore report carries its execution reference");
+    let reference = CommandExecutionReference::parse(reference)
+        .assured("the reported reference is a valid recovery identity");
+    world
+        .placeholders
+        .insert(placeholder, reference.to_string());
+}
+
+#[then(expr = "the CLI restore report uses execution reference {string}")]
+fn then_cli_restore_report_uses_reference(world: &mut ScenarioWorld, expected: String) {
+    let expected = expand_placeholders(world, &expected);
+    let report = cli_restore_report(world);
+    assert_eq!(report["execution_reference"], expected);
+}
+
 fn succeeded_restore(world: &ScenarioWorld) -> serde_json::Value {
     let output = last_cli_output(world);
     assert!(

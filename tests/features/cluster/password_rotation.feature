@@ -110,6 +110,12 @@ Feature: Password changes end the account's earlier sessions
     And user "restored_user" with password "archived-password" is accepted by the HTTP and WebSocket listeners
     When user "restored_user" restores "users.nvxb" as a replacement with password "archived-password" and recovers the result after signing in again
     Then the held sessions for user "unaffected_user" remain usable
+    When the CLI restores "cluster --on-existing-user replace" from "users.nvxb" on node "{{leader}}" reporting JSON as user "restored_user" with password "archived-password"
+    Then the CLI reports an uncertain restore and saves the execution reference as "restore_reference"
+    When the CLI restores "cluster --on-existing-user replace --execution-reference {{restore_reference}}" from "users.nvxb" on node "{{leader}}" reporting JSON as user "restored_user" with password "archived-password"
+    Then the CLI restore succeeded with users 0 created, 0 skipped and 2 replaced
+    And the CLI restore report uses execution reference "{{restore_reference}}"
+    And the held sessions for user "unaffected_user" remain usable
 
     Examples:
       | cluster_size |

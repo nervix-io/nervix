@@ -672,8 +672,10 @@ machine to the leader, and prints the restore's report when it ends; `--command`
 status of that outcome. A restore whose outcome is not known prints its execution reference, and
 sending it again under that reference, by running the statement again in the REPL or with
 `--execution-reference`, resumes it rather than repeating it. The `restore` subcommand does
-the same with arguments instead of Plexus, shows how much of the archive was sent while it streams,
-and exits with a nonzero status whenever the restore did not complete:
+the same with arguments instead of Plexus and shows how much of the archive was sent while it
+streams. An uncertain restore exits with status 3. Run the same subcommand with the reported
+`--execution-reference` to recover its outcome. If the restore replaced the password of the
+account that ran it, sign in with the installed password to recover the result.
 
 ```bash
 nervix-cli restore cluster --input cluster.nvxb --on-existing-user skip
