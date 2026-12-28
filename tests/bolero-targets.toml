@@ -8468,3 +8468,33 @@ random_iterations = 256
 source = "src/runtime/emitter_connectors/plan_properties.rs"
 test = "runtime::emitter_connectors::plan_properties::bolero_prometheus_exposition_emitter_plan"
 test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/test-environment/src/snowflake/__fuzz__/snowflake__encoding__tests__bolero_snowflake_identifier_quote_unquote_round_trip/corpus"
+domain_version = 1
+features = []
+id = "snowflake-identifier-encoding"
+invariant = "Every bounded non-empty NUL-free Snowflake SQL identifier, including mixed case, embedded double quotes, apostrophes, spaces and Unicode, round-trips losslessly through quote and unquote."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-test-environment"
+random_iterations = 256
+source = "crates/test-environment/src/snowflake/encoding.rs"
+test = "snowflake::encoding::tests::bolero_snowflake_identifier_quote_unquote_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/test-environment/src/snowflake/__fuzz__/snowflake__encoding__tests__bolero_snowflake_timestamp_nanos_round_trip/corpus"
+domain_version = 1
+features = []
+id = "snowflake-timestamp-nanos-encoding"
+invariant = "Every full-width signed 128-bit nanosecond timestamp, including pre-epoch -1ns, zero, post-epoch nanosecond values and integer extrema, round-trips losslessly through Snowflake SQL API fractional epoch-second text encoding and decoding."
+manifest = "Cargo.toml"
+max_input_bytes = 16
+package = "nervix-test-environment"
+random_iterations = 256
+source = "crates/test-environment/src/snowflake/encoding.rs"
+test = "snowflake::encoding::tests::bolero_snowflake_timestamp_nanos_round_trip"
+test_target = "lib"

@@ -14,10 +14,12 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 combine = { workspace = true }
 error-stack = { workspace = true }
+flate2 = { workspace = true }
 futures-util = { workspace = true }
 googleapis-tonic-google-cloud-bigquery-storage-v1 = { workspace = true }
 googleapis-tonic-google-cloud-kms-v1 = { workspace = true }
 hickory-proto = { workspace = true }
+http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
@@ -32,7 +34,7 @@ redis = { workspace = true }
 reqwest = { workspace = true, features = ["json", "query", "rustls"] }
 rustls = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 sqlx = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 tempfile = { workspace = true }
@@ -50,8 +52,10 @@ tokio = { workspace = true, features = [
 tokio-rustls = { workspace = true }
 tonic = { workspace = true, features = ["server"] }
 tonic-prost = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
+bolero = { workspace = true }
 prost-reflect = { workspace = true }
 prost-types = { workspace = true }

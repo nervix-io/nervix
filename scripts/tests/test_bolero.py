@@ -704,6 +704,8 @@ class InventoryTests(unittest.TestCase):
             "described-node-memory",
             "prometheus-exposition-emitter",
             "prometheus-exposition-emitter-plan",
+            "snowflake-identifier-encoding",
+            "snowflake-timestamp-nanos-encoding",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
             "nervix-cli",
@@ -772,6 +774,7 @@ class InventoryTests(unittest.TestCase):
             "nervix-crypto",
             "nervix-crypto-policy",
             "nervix-storage-keys",
+            "nervix-test-environment",
         })
         for target in inventory.targets:
             self.assertTrue(target.source.is_file())
