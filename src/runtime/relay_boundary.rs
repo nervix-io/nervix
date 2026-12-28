@@ -37,6 +37,7 @@ use super::{
 mod channels;
 #[path = "relay_sizing_position.rs"]
 mod sizing_position;
+pub(super) use channels::SubscriptionChannels;
 use channels::{RelayBranchChannels, RelayChannels};
 pub(super) use sizing_position::UnusedRelayPosition;
 #[path = "relay_owner_routes.rs"]
@@ -49,7 +50,7 @@ use remote_consumers::RemoteDeliveryChannels;
 #[path = "relay_boundary_routed.rs"]
 mod routed;
 pub(super) use routed::{
-    RemoteRuntimeConsumer, RoutedDelivery, UnplacedRuntimeConsumers, routed_payload,
+    RemoteRuntimeConsumer, RoutedDelivery, UnplacedRuntimeConsumers, payload_branch, routed_payload,
 };
 
 #[path = "relay_boundary_delivery_channel.rs"]
@@ -1052,7 +1053,7 @@ impl RelayConsumerFanout {
         if self.subscriptions.receiver_count() == 0 {
             return;
         }
-        self.subscriptions.broadcast(batch.detached()).await;
+        self.subscriptions.broadcast(batch.for_sessions()).await;
     }
 
     pub(super) async fn fanout_subscriptions_with_turn(
@@ -1783,7 +1784,7 @@ impl RelayBoundaryServices {
         snapshot: StdArc<crate::runtime::SubscriptionInterestIndex>,
         domain: &DomainName,
         relay: &RelayName,
-    ) -> StdArc<channels::SubscriptionChannels> {
+    ) -> StdArc<SubscriptionChannels> {
         self.channels
             .bind_relay(branch, unit)
             .subscriptions(snapshot, domain, relay)
@@ -1948,8 +1949,15 @@ impl RelayBoundaryServices {
         let held_messages = self.fanout.held_messages();
         held_messages.claim_borrowed(batch);
         let held_bytes = batch.held_bytes();
+        // A session keeps no branch alive, so a batch that only sessions read is in motion no
+        // longer once the relay has it.
+        let only_sessions_read = self.only_sessions_read(unit);
         match buffer.batches.publication().try_broadcast_with(|| {
-            let mut held = batch.attached();
+            let mut held = if only_sessions_read {
+                batch.attached_for_sessions()
+            } else {
+                batch.attached()
+            };
             held.claimed = true;
             held.relay_hold =
                 RelayHeldMessages::admit_local(held_messages, held.message_count(), held_bytes);
@@ -2007,6 +2015,7 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
+        channels: &SubscriptionChannels,
         batch: &RelayRecordBatch,
     ) {
         let Some(dispatcher) = &self.remote_dispatcher else {
@@ -2019,14 +2028,7 @@ impl RelayBoundaryServices {
             .map(|consumer| consumer.node_id.clone())
             .collect::<BTreeSet<_>>();
         dispatcher
-            .dispatch_subscription_fanout(
-                self,
-                domain,
-                relay,
-                unit,
-                &batch.detached(),
-                &excluded_nodes,
-            )
+            .dispatch_subscription_fanout(channels, domain, relay, unit, batch, &excluded_nodes)
             .await;
     }
 
@@ -2230,8 +2232,22 @@ impl RelayBoundaryServices {
         self.dormant_unit_fan_in(mode, unit)
     }
 
-    /// The runtime consumers of `mode` a publication to `unit` counts on.
-    #[cfg(all(test, feature = "testing"))]
+    /// Whether only sessions read what `unit` of the relay accepts now. The caller holds the
+    /// relay's dispatch gates, behind which a swap changes the consumers.
+    pub(super) fn only_sessions_read(&self, unit: Unit) -> bool {
+        let read_here = [AckMode::Attached, AckMode::Detached]
+            .into_iter()
+            .any(|mode| self.counted_unit_runtime_consumers(mode, unit) > 0);
+        !read_here
+            && self
+                .remote_runtime_consumers
+                .load()
+                .iter()
+                .all(|consumer| consumer.mode_for(unit).is_none())
+    }
+
+    /// The runtime consumers of `mode` a publication to `unit` counts on: those of the whole
+    /// relay and those of the unit.
     pub(super) fn counted_unit_runtime_consumers(&self, mode: AckMode, unit: Unit) -> usize {
         self.counted_runtime_consumers(mode, self.unit_runtime_consumers.get(&unit))
     }
@@ -2450,8 +2466,22 @@ impl RelayBoundaryServices {
         fault_injection: &ConfiguredFaultInjection,
         orders: &watch::Receiver<RelayOwnerOrder>,
     ) -> RelayDispatchResult {
+        self.fanout_owner_batch_owned(domain, relay, unit, batch.clone(), fault_injection, orders)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn fanout_owner_batch_owned(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        batch: RelayRecordBatch,
+        fault_injection: &ConfiguredFaultInjection,
+        orders: &watch::Receiver<RelayOwnerOrder>,
+    ) -> RelayDispatchResult {
         match self
-            .fanout_owner_batch_with_stopping(
+            .fanout_owner_batch_owned_with_stopping(
                 OwnerFanoutTarget {
                     domain,
                     relay,
@@ -2480,6 +2510,25 @@ impl RelayBoundaryServices {
         orders: &watch::Receiver<RelayOwnerOrder>,
         domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
     ) -> OwnerFanoutOutcome {
+        self.fanout_owner_batch_owned_with_stopping(
+            target,
+            batch.clone(),
+            fault_injection,
+            orders,
+            domain_stopping,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn fanout_owner_batch_owned_with_stopping(
+        &self,
+        target: OwnerFanoutTarget<'_>,
+        batch: RelayRecordBatch,
+        fault_injection: &ConfiguredFaultInjection,
+        orders: &watch::Receiver<RelayOwnerOrder>,
+        domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+    ) -> OwnerFanoutOutcome {
         let executor = self
             .remote_dispatcher
             .as_deref()
@@ -2491,7 +2540,7 @@ impl RelayBoundaryServices {
             tenure: &tenure,
             executor: &executor,
         };
-        let batch = hand_on::RowsToHandOn::Batch(batch.clone());
+        let batch = hand_on::RowsToHandOn::Batch(batch);
         let hand_on = self
             .hand_owner_batch_on_with_stopping(
                 target,
@@ -2504,17 +2553,14 @@ impl RelayBoundaryServices {
         if matches!(hand_on.part, hand_on::PartHandOn::HoldWhileStopping(_)) {
             return OwnerFanoutOutcome::HoldWhileStopping;
         }
-        OwnerFanoutOutcome::Completed(
-            self.finish_owner_hand_on(
-                target.domain,
-                target.relay,
-                target.unit,
-                hand_on,
-                fault_injection,
-                told,
-            )
-            .await,
-        )
+        let part_target = hand_on::OwnerPartTarget {
+            domain: target.domain,
+            relay: target.relay,
+            unit: target.unit,
+            fault_injection,
+            ended: None,
+        };
+        OwnerFanoutOutcome::Completed(self.finish_owner_hand_on(part_target, hand_on, told).await)
     }
 
     /// Retains a routed batch before its transport admission is acknowledged. Creating this
@@ -2523,7 +2569,7 @@ impl RelayBoundaryServices {
     pub(super) fn inject_remote_message<'a>(
         &'a self,
         unit: Unit,
-        batch: &'a RelayRecordBatch,
+        batch: &'a mut RelayRecordBatch,
     ) -> impl std::future::Future<Output = RelayDispatchResult> + 'a {
         let received = self.begin_received_admission(unit);
         let turns = self.begin_routed_turns(unit);
@@ -2786,75 +2832,6 @@ impl Runtime {
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             unit,
         )
-    }
-
-    #[cfg(test)]
-    pub(super) async fn fanout_relay_owner_batch(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        unit: Unit,
-        services: &RelayBoundaryServices,
-        branches: &mut RelayOwnerBranchState,
-        batch: RelayRecordBatch,
-    ) -> RelayDispatchResult {
-        let hand_on = self
-            .hand_relay_owner_batch_on(domain, relay, unit, services, branches, batch)
-            .await;
-        match hand_on {
-            RelayOwnerBatchHandOn::Done(result) => result,
-            RelayOwnerBatchHandOn::Remote(remote) => remote.deliver(self, services).await,
-            RelayOwnerBatchHandOn::HoldWhileStopping(_) => {
-                unreachable!("without a domain stopping watcher, fan-out never yields to hold")
-            }
-        }
-    }
-
-    /// The part of `key`'s branch in this relay owner: the part it holds, or, on the branch's
-    /// first batch, a new part for the incarnation the table of the unit's parametrizer partition
-    /// on this node holds. Reading that table never waits for the network: a table that does not
-    /// hold the key makes the batch one of a removed branch, and a table this node cannot read
-    /// leaves the new part to learn its incarnation at the partition's next change.
-    pub(super) fn follow_relay_owner_branch(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        unit: Unit,
-        branches: &mut RelayOwnerBranchState,
-        key: &BranchKey,
-    ) -> RelayOwnerBatchBranch {
-        if let Some(part) = branches.instances.get(key) {
-            return RelayOwnerBatchBranch::Held(part.recorders.clone());
-        }
-        let incarnation = match branches.parametrizer.as_ref() {
-            Some(parametrizer) => {
-                match self.branch_partition_view_for_unit(domain, parametrizer, unit) {
-                    Ok(view) => match view.entry(key) {
-                        Some(entry) => Some(entry.incarnation),
-                        None => return RelayOwnerBatchBranch::Removed,
-                    },
-                    Err(_) => None,
-                }
-            }
-            None => None,
-        };
-        let recorders = Arc::new(self.inner.metrics.resolve_relay_metric_recorders(
-            domain,
-            relay,
-            unit,
-            branches.physical_node_id.as_ref(),
-            RELAY_BUFFER_DIRECTION_CONCRETE,
-            Some(key.fingerprint()),
-        ));
-        branches.instances.insert(
-            key.clone(),
-            RelayOwnerBranch {
-                incarnation,
-                recorders: recorders.clone(),
-                _held: self.hold_relay_owner_branch(),
-            },
-        );
-        RelayOwnerBatchBranch::Held(recorders)
     }
 
     /// Whether `key`'s branch of a relay parametrized by `parametrizer` exists, as the

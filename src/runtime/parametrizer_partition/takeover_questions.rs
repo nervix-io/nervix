@@ -107,7 +107,7 @@ impl Runtime {
         key: &BranchKey,
     ) -> Result<(), RemoteOperationFailure> {
         let subject = &service.subject;
-        if owner.table.is_draining(key) && owner.owes_forget(key) {
+        if owner.table.is_released(key) && owner.owes_forget(key) {
             // This entry is all that remembers an older copy in a third partition. The owner's
             // maintenance has that one forgotten first.
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));

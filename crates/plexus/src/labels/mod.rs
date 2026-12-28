@@ -25,7 +25,7 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         ParseError, boxed_choice, domain_ref, inspection_format, kw, kw_phrase2, model_ref,
-        resource_ref, string_lit, tok, user_name,
+        resource_ref, string_lit, tok, user_ref,
     },
 };
 
@@ -110,7 +110,7 @@ pub(crate) fn entity_labels_parser<'src>()
             .ignore_then(domain_ref())
             .map(|name| EntityLabelTarget::Administrative(AdministrativeLabelTarget::Domain(name))),
         kw(Identifier::User)
-            .ignore_then(user_name())
+            .ignore_then(user_ref())
             .map(|name| EntityLabelTarget::Administrative(AdministrativeLabelTarget::User(name))),
     );
     boxed_choice!(

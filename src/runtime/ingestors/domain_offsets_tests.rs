@@ -5,8 +5,9 @@
 //!
 //! - **Owns.** The checks that only the node originating a unit's offsets starts it, that its
 //!   connector reads and commits them through its host handle, that a registration for the next
-//!   change of its partitions completes only once a revision the node installs changes them, and
-//!   that a rebind hands exactly the unit that runs on them its next originator.
+//!   change of its partitions completes only once a revision the node installs changes them, that
+//!   a rebind hands exactly the unit that runs on them its next originator, and that a stop waits
+//!   for the replica of a unit this node owns and never for that of a unit it lost.
 //! - **Depends on.** The production composition path, the replicated offset state, a loopback
 //!   cluster of one node, the composing-node fixture and the scripted connector.
 //! - **Must not know.** Broker drivers, relays, or how a schedule places a unit.
@@ -20,19 +21,36 @@ use std::pin::pin;
 
 use futures_util::FutureExt as _;
 use nervix_connector::{DomainOffsetError, DomainOffsetPosition, DomainOffsetStart, DomainOffsets};
-use nervix_connector_fake::{FakeIngestor, FakeKafkaTopic, IngestorObservations};
-use nervix_models::ConnectorKind;
-use nervix_primitives::sync::blocking::Mutex;
+use nervix_connector_fake::{
+    FakeIngestor, FakeKafkaTopic, FakeOffsetPartition, IngestorInput, IngestorObservations,
+};
+use nervix_models::{CheckpointLineage, ConnectorKind};
+use nervix_primitives::{sync::blocking::Mutex, time::timeout};
 
 use super::super::{
     super::*,
     IngestorConnectorStartError, IngestorStartError,
     composition::BrokerLoop,
-    composition_fixture::{ComposingNode, FakeStartPlan, LOCAL_NODE, OFFSET_TOPIC},
+    composition_fixture::{
+        ComposingNode, FakeMode, FakeStartPlan, LOCAL_NODE, OFFSET_TOPIC, message,
+    },
     connector::IngestorStart,
 };
+use crate::runtime::state_replication::StateReplicationError;
 
 type Plan = FakeStartPlan<FakeKafkaTopic, BrokerLoop>;
+
+/// The history of the unit's offsets while this node owns the unit.
+const OWNED: CheckpointLineage = CheckpointLineage::new(10);
+
+/// The history that begins once another node took the unit over.
+const TAKEN_OVER: CheckpointLineage = CheckpointLineage::new(11);
+
+/// How long a check waits for something that has to happen.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a check watches that nothing happens.
+const QUIET: Duration = Duration::from_millis(200);
 
 /// A start plan whose scripted connector reads nothing.
 fn plan() -> Plan {
@@ -209,6 +227,145 @@ async fn a_rebind_hands_the_unit_that_runs_on_the_offsets_its_next_originator() 
         }
     );
     assert_eq!(bound.recorded(), Some(3));
+}
+
+/// A running unit that delivered the one record its transport had and waits for node-2 to confirm
+/// the position after it. Its transport presents a rejected record again, as Kafka's does.
+struct UnitWaitingForItsReplica {
+    node: ComposingNode,
+    observations: Arc<Mutex<IngestorObservations>>,
+}
+
+impl UnitWaitingForItsReplica {
+    async fn start() -> Self {
+        let mut node = ComposingNode::resolving().await;
+        let offsets = node.offsets();
+        offsets.learn_history(OWNED);
+        let originator = offsets.bind_confirmed_by("node-2");
+        let observations = Arc::new(Mutex::new(IngestorObservations::default()));
+        let mut connector = FakeIngestor::empty(observations.clone());
+        connector.input = IngestorInput::Queued(VecDeque::from([message(1)]));
+        connector.replay_rejected = true;
+        connector.offset_partition = Some(FakeOffsetPartition {
+            topic: OFFSET_TOPIC.to_owned(),
+            partition: 0,
+        });
+        let plan = Plan::opening(connector)
+            .in_mode(FakeMode::AckSequential)
+            .committing_through(originator);
+        node.start_copy(plan).await;
+        let delivered = timeout(PATIENCE, node.delivered(1))
+            .await
+            .expect("the unit delivers its record");
+        assert_eq!(delivered, [1]);
+        timeout(PATIENCE, async {
+            while offsets.recorded() != Some(2) {
+                nervix_primitives::task::consume_budget().await;
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the unit records the position it wants confirmed");
+        Self { node, observations }
+    }
+
+    /// Stops the unit, which this node lost. A stop that waited for the replica would keep the node
+    /// from applying any later schedule.
+    async fn ends_unconfirmed(mut self) {
+        timeout(PATIENCE, self.node.stop_copy())
+            .await
+            .expect("a stop never waits for the replica of a unit its node lost");
+
+        assert!(
+            self.node.delivered_now().is_empty(),
+            "the unit delivers nothing again beside its next owner"
+        );
+        let observations = self.observations.lock();
+        assert_eq!(observations.read, [1]);
+        assert_eq!(
+            observations.rejected,
+            [[1]],
+            "the unit gives up the position nobody confirmed"
+        );
+        assert_eq!(observations.closes, 1);
+    }
+}
+
+/// The replica of a unit another node took over follows that node, so nothing it is waited for ever
+/// comes.
+#[nervix_primitives::test]
+async fn a_stop_ends_a_unit_another_node_took_over_while_it_waits_for_its_replica() {
+    let waiting = UnitWaitingForItsReplica::start().await;
+    waiting.node.offsets().learn_history(TAKEN_OVER);
+    waiting.ends_unconfirmed().await;
+}
+
+/// The replica of a unit that has no next owner yet confirms to nobody, so nothing it is waited for
+/// ever comes either.
+#[nervix_primitives::test]
+async fn a_stop_ends_a_unit_without_a_next_owner_while_it_waits_for_its_replica() {
+    let waiting = UnitWaitingForItsReplica::start().await;
+    waiting.node.offsets().learn_no_owner();
+    waiting.ends_unconfirmed().await;
+}
+
+/// The replica of a unit this node owns confirms once it can, so a planned stop waits for it.
+#[nervix_primitives::test]
+async fn a_stop_waits_for_the_replica_of_a_unit_its_node_owns() {
+    let UnitWaitingForItsReplica { node, observations } = UnitWaitingForItsReplica::start().await;
+
+    let mut stop = pin!(node.stop_copy());
+    assert!(
+        timeout(QUIET, stop.as_mut()).await.is_err(),
+        "the stop waits for the replica to confirm the position"
+    );
+    node.offsets().confirm("node-2", 1);
+    timeout(PATIENCE, stop)
+        .await
+        .expect("the confirmation lets the unit end");
+
+    let observations = observations.lock();
+    assert_eq!(observations.acknowledged, [[1]]);
+    assert!(
+        observations.rejected.is_empty(),
+        "a confirmed position is never given up"
+    );
+}
+
+/// A connector can still commit what its routes settled while it closes.
+#[nervix_primitives::test]
+async fn a_closing_unit_another_node_took_over_commits_only_what_its_replica_holds() {
+    let node = ComposingNode::resolving().await;
+    let bound = node.offsets();
+    bound.learn_history(OWNED);
+    let originator = bound.bind_confirmed_by("node-2");
+    let start = node.compose(plan().committing_through(originator)).await;
+    let offsets = reached(&start);
+    node.run(&start);
+    bound.learn_history(TAKEN_OVER);
+    node.stop_copy().await;
+
+    let refused = timeout(PATIENCE, offsets.commit(next_offset(1)))
+        .await
+        .expect("a commit of a stopped unit waits for no replica")
+        .err()
+        .assured("no replica holds the position");
+    assert_eq!(
+        *refused.current_context(),
+        DomainOffsetError::Commit {
+            connector: ConnectorKind::ZeroMq
+        }
+    );
+    assert!(matches!(
+        refused.downcast_ref::<StateReplicationError>(),
+        Some(StateReplicationError::Superseded { .. })
+    ));
+
+    bound.confirm("node-2", 2);
+    timeout(PATIENCE, offsets.commit(next_offset(2)))
+        .await
+        .expect("the replica is not waited for")
+        .assured("the replica holds the position");
 }
 
 /// The partitions the cluster committed for the fixture's ingestor: two, observed at `epoch`.
