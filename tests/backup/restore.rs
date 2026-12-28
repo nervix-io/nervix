@@ -1331,9 +1331,9 @@ async fn when_cli_restores_with_memory_measurements(
     when_cli_restores(world, scope, file.clone(), node).await;
     let elapsed = began.elapsed();
     let sampled = sampler.finish().await;
-    sampled.assert_no_bulk_refusal("valid restored state incurs no bulk budget refusal");
+    sampled.assert_no_data_refusal("valid restored state incurs no Data refusal");
     assert_eq!(
-        sampled.bulk_peaks.len(),
+        sampled.held_peaks.len(),
         nodes,
         "each restore target was sampled"
     );

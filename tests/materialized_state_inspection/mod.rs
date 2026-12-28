@@ -956,7 +956,7 @@ async fn every_node_sees_relay_rows(
 
 /// Holds every byte of bulk memory but `room` on the node that owns the one unit of the relay the
 /// last read inspected, so the pages it sends other nodes end where that memory runs out.
-#[when(expr = "bulk memory on the owner of the last read relay keeps only {string} bytes free")]
+#[when(expr = "commands memory on the owner of the last read relay keeps only {string} bytes free")]
 async fn relay_owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
     let room = expand_placeholders(world, &room)
         .parse::<u64>()
@@ -964,7 +964,7 @@ async fn relay_owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: Stri
     let owner = last_relay_owner(world).await;
     world.fault_injection.hold_memory_leaving_room_on(
         &owner,
-        nervix_execution::MemoryClass::Bulk,
+        nervix_execution::MemoryClass::Commands,
         room,
     );
 }

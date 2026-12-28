@@ -29,8 +29,6 @@ pub struct OperationalArgs {
     pub control_plane_health_probe_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RuntimeStateRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RUNTIME_STATE_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.runtime_state_retry_interval()).to_string(), RuntimeStateRetryInterval::DERIVATION))]
     pub control_plane_runtime_state_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = RestoreStagingMemoryRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_STAGING_MEMORY_RETRY_INTERVAL", help = format!("Retry a restore staging round that bulk memory had no room for, while one is owed; {}", capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_staging_memory_retry_interval()).to_string(), RestoreStagingMemoryRetryInterval::DERIVATION)))]
-    pub control_plane_restore_staging_memory_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::COUNT, long = TransactionRecoveryConcurrency::NAME, env = "NERVIX_CONTROL_PLANE_TRANSACTION_RECOVERY_CONCURRENCY", help = capability_help(NodeOperationalCapabilities::default().control_plane.transaction_recovery_concurrency().to_string(), TransactionRecoveryConcurrency::DERIVATION))]
     pub control_plane_transaction_recovery_concurrency: Option<NonZeroU64>,
     #[arg(value_name = super::value_kind::COUNT, long = ResourceReplicationConcurrency::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_CONCURRENCY", help = capability_help(NodeOperationalCapabilities::default().control_plane.resource_replication_concurrency().to_string(), ResourceReplicationConcurrency::DERIVATION))]
@@ -124,9 +122,6 @@ impl OperationalArgs {
                 runtime_state_retry_interval: self
                     .control_plane_runtime_state_retry_interval
                     .map(|value| value.0),
-                restore_staging_memory_retry_interval: self
-                    .control_plane_restore_staging_memory_retry_interval
-                    .map(|value| value.0),
                 transaction_recovery_concurrency: self
                     .control_plane_transaction_recovery_concurrency,
                 resource_replication_concurrency: self
@@ -193,11 +188,6 @@ impl OperationalArgs {
             )),
             control_plane_runtime_state_retry_interval: Some(HumanDuration(
                 settings.control_plane.runtime_state_retry_interval(),
-            )),
-            control_plane_restore_staging_memory_retry_interval: Some(HumanDuration(
-                settings
-                    .control_plane
-                    .restore_staging_memory_retry_interval(),
             )),
             control_plane_transaction_recovery_concurrency: Some(
                 settings.control_plane.transaction_recovery_concurrency(),
@@ -275,10 +265,6 @@ impl OperationalArgs {
         command_line.optional(
             RuntimeStateRetryInterval::NAME,
             self.control_plane_runtime_state_retry_interval,
-        );
-        command_line.optional(
-            RestoreStagingMemoryRetryInterval::NAME,
-            self.control_plane_restore_staging_memory_retry_interval,
         );
         command_line.optional(
             TransactionRecoveryConcurrency::NAME,

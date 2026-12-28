@@ -23,7 +23,7 @@ use nervix_backup::{
     ArchiveReadError, BackupManifest, SectionContent, SectionEntry, SectionReader, SectionVisitor,
     read_archive, read_manifest_header,
 };
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{CancellableRead, RestoreRefusal};
@@ -66,13 +66,7 @@ pub(super) async fn reserve_metadata(
     artifact: Arc<StagedArtifact>,
 ) -> Result<Reservation, Report<RestoreRefusal>> {
     let header_artifact = artifact.clone();
-    let header_charge = executor
-        .reserve(
-            MemoryClass::Bulk,
-            executor.limits().snapshot_header_bytes.as_u64(),
-        )
-        .await
-        .change_context(RestoreRefusal::Unreadable)?;
+    let header_charge = executor.charge_nothing(nervix_execution::DataKind::Source);
     let manifest_length = executor
         .run_blocking(header_charge, move |_charge, cancellation| {
             let mut file = CancellableRead {
@@ -95,7 +89,7 @@ pub(super) async fn reserve_metadata(
         .checked_add(FIXED_WORKING_BYTES)
         .ok_or_else(|| Report::new(RestoreRefusal::MetadataAdmission))?;
     let charge = executor
-        .reserve(MemoryClass::RestoreMetadata, manifest_working)
+        .reserve(nervix_execution::DataKind::Source, manifest_working)
         .await
         .change_context(RestoreRefusal::MetadataAdmission)?;
     let bytes = executor
@@ -108,7 +102,7 @@ pub(super) async fn reserve_metadata(
     // The measuring job gave back its charge, so the restore holds nothing of the class while
     // it waits for the description's.
     executor
-        .reserve(MemoryClass::RestoreMetadata, bytes)
+        .reserve(nervix_execution::DataKind::Source, bytes)
         .await
         .change_context(RestoreRefusal::MetadataAdmission)
 }

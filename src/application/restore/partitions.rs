@@ -273,13 +273,14 @@ impl RegroupedLifecycle {
     pub(in crate::application) async fn stage(
         &self,
         runtime: &Runtime,
+        executor: &nervix_execution::Executor,
         entity: &nervix_models::ModelName,
         maximum: u64,
     ) -> Result<Arc<StagedArtifact>, Report<RestoredPartitionError>> {
         let staging = || RestoredPartitionError::Staging {
             entity: entity.clone(),
         };
-        let charge = VerifiedArchive::reserve_native_checkpoint_encoding(runtime.executor())
+        let charge = VerifiedArchive::reserve_native_checkpoint_encoding(executor)
             .await
             .change_context(RestoredPartitionError::Admission)?;
         let writer = runtime

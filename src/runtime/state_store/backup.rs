@@ -1637,7 +1637,7 @@ mod tests {
         let store = Arc::new(open_store(dir.path()));
         let executor = store.executor.clone();
         assert_eq!(
-            executor.snapshot().bulk_memory.capacity_bytes,
+            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
             32 * 1024 * 1024
         );
         let length = 40 * 1024 * 1024_u64;
@@ -1659,13 +1659,16 @@ mod tests {
         let work_store = store.clone();
         let measured_executor = executor.clone();
         let reservation = executor
-            .reserve(MemoryClass::Bulk, RESTORE_STATE_WORKING_BYTES)
+            .reserve(
+                nervix_execution::DataKind::Quiesce,
+                RESTORE_STATE_WORKING_BYTES,
+            )
             .await
             .assured("fixed work fits the default budget");
         executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 assert_eq!(
-                    measured_executor.snapshot().bulk_memory.reserved_bytes,
+                    measured_executor.data_memory().total_bytes,
                     RESTORE_STATE_WORKING_BYTES
                 );
                 let began = nervix_primitives::time::Instant::now();
@@ -1720,8 +1723,8 @@ mod tests {
             })
             .await
             .assured("the admitted storage job completes");
-        assert_eq!(store.executor.snapshot().bulk_memory.reserved_bytes, 0);
-        assert_eq!(store.executor.snapshot().bulk_memory.refused, 0);
+        assert_eq!(store.executor.data_memory().total_bytes, 0);
+        assert_eq!(store.executor.snapshot().data.refused, 0);
     }
 
     #[test]

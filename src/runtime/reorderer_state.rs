@@ -43,7 +43,7 @@ use arch_into::ArchInto as _;
 use arrow_schema::{Field as ArrowField, FieldRef, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_models::{CheckpointRevision, ParseAsType, RelayName, Timestamp};
 use nervix_primitives::sync::{Arc, StdArc};
 
@@ -298,7 +298,7 @@ impl ReordererCopy {
         let working = RuntimeStateStore::bounded_snapshot_working_bytes(sections.length()?)
             .change_context(ReordererSnapshotError::Admission)?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, working)
+            .reserve(nervix_execution::DataKind::Quiesce, working)
             .await
             .change_context(ReordererSnapshotError::Admission)?;
         Self::assembled(sections, &[], charge).await
@@ -319,37 +319,42 @@ impl ReordererCopy {
         let laid_out = portion.lay_out(generation, revision, executor).await?;
         let laid_out = &laid_out;
         executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                let rows = laid_out
-                    .rows
-                    .encode_resident_container(&bulk)
-                    .await
-                    .change_context(ReordererSnapshotError::Encode {
-                        section: ReordererSnapshotSection::Rows,
-                    })?;
-                let order = laid_out
-                    .order
-                    .encode_resident_container(&bulk)
-                    .await
-                    .change_context(ReordererSnapshotError::Encode {
-                        section: ReordererSnapshotSection::Order,
-                    })?;
-                let sections = FramedSections::of(
-                    generation,
-                    revision,
-                    laid_out.row_count,
-                    rows.len().arch_into(),
-                    order.len().arch_into(),
-                    &bulk,
-                )?;
-                let working = RuntimeStateStore::bounded_snapshot_working_bytes(sections.length()?)
-                    .change_context(ReordererSnapshotError::Admission)?;
-                let charge = bulk
-                    .reserve(MemoryClass::Bulk, working)
-                    .await
-                    .change_context(ReordererSnapshotError::Admission)?;
-                Self::assembled(sections, &[rows.as_ref(), order.as_ref()], charge).await
-            })
+            .within_allowance(
+                nervix_execution::DataKind::Quiesce,
+                share,
+                |bulk| async move {
+                    let rows = laid_out
+                        .rows
+                        .encode_resident_container(&bulk)
+                        .await
+                        .change_context(ReordererSnapshotError::Encode {
+                            section: ReordererSnapshotSection::Rows,
+                        })?;
+                    let order = laid_out
+                        .order
+                        .encode_resident_container(&bulk)
+                        .await
+                        .change_context(ReordererSnapshotError::Encode {
+                            section: ReordererSnapshotSection::Order,
+                        })?;
+                    let sections = FramedSections::of(
+                        generation,
+                        revision,
+                        laid_out.row_count,
+                        rows.len().arch_into(),
+                        order.len().arch_into(),
+                        &bulk,
+                    )?;
+                    let working =
+                        RuntimeStateStore::bounded_snapshot_working_bytes(sections.length()?)
+                            .change_context(ReordererSnapshotError::Admission)?;
+                    let charge = bulk
+                        .reserve(nervix_execution::DataKind::Quiesce, working)
+                        .await
+                        .change_context(ReordererSnapshotError::Admission)?;
+                    Self::assembled(sections, &[rows.as_ref(), order.as_ref()], charge).await
+                },
+            )
             .await
             .change_context(ReordererSnapshotError::Admission)?
     }
@@ -442,7 +447,10 @@ impl ReordererCopy {
             executor,
         )?;
         let leading = executor
-            .charge_owned(MemoryClass::Bulk, sections.leading().to_vec())
+            .charge_owned(
+                nervix_execution::DataKind::Quiesce,
+                sections.leading().to_vec(),
+            )
             .await
             .change_context(ReordererSnapshotError::Admission)?;
         let mut pieces = StagedPieces::new(staging.clone());

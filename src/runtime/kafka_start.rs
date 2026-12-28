@@ -20,7 +20,7 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore};
 use nervix_interconnect::{
     IngestorUnitSelection, KafkaStartAction, KafkaStartRequest, KafkaStartResponse,
     StateCheckpointRead, StateSnapshotEnvelope,
@@ -385,7 +385,7 @@ impl Runtime {
                         .inner
                         .executor
                         .reserve_allowance(
-                            MemoryClass::RestoreMetadata,
+                            nervix_execution::DataKind::Source,
                             start_checkpoint_share(snapshot.length).change_context_lazy(|| {
                                 StateReplicationError::Capture {
                                     placement: offered_placement.clone(),
@@ -513,7 +513,7 @@ impl Runtime {
             .checked_add(scratch)
             .ok_or_else(|| Report::new(KafkaStartError::Bounds).change_context(failure()))?;
         let reservation = executor
-            .reserve(MemoryClass::RestoreMetadata, capacity)
+            .reserve(nervix_execution::DataKind::Source, capacity)
             .await
             .change_context_lazy(failure)?;
         executor
@@ -569,7 +569,7 @@ impl Runtime {
         };
         let capacity = start_decode_bytes(length).change_context_lazy(failure)?;
         let reservation = executor
-            .reserve(MemoryClass::RestoreMetadata, capacity)
+            .reserve(nervix_execution::DataKind::Source, capacity)
             .await
             .change_context_lazy(failure)?;
         executor
@@ -702,24 +702,33 @@ impl Runtime {
             let (positions, charge) = self
                 .inner
                 .executor
-                .within_allowance(MemoryClass::RestoreMetadata, share, |metadata| async move {
-                    let (seed, charge) = self
-                        .fetch_state_checkpoint_charged(
-                            &metadata,
-                            coordinator,
-                            kept_by,
-                            described,
-                            StateCheckpointRead::KafkaStartSeed {
-                                generation: start_generation,
-                                selection,
-                            },
-                        )
-                        .await?;
-                    let positions = self
-                        .decode_kafka_start_positions(&metadata, kept_by, seed, start_generation)
-                        .await?;
-                    Ok::<_, Report<StateReplicationError>>((positions, charge))
-                })
+                .within_allowance(
+                    nervix_execution::DataKind::Source,
+                    share,
+                    |metadata| async move {
+                        let (seed, charge) = self
+                            .fetch_state_checkpoint_charged(
+                                &metadata,
+                                coordinator,
+                                kept_by,
+                                described,
+                                StateCheckpointRead::KafkaStartSeed {
+                                    generation: start_generation,
+                                    selection,
+                                },
+                            )
+                            .await?;
+                        let positions = self
+                            .decode_kafka_start_positions(
+                                &metadata,
+                                kept_by,
+                                seed,
+                                start_generation,
+                            )
+                            .await?;
+                        Ok::<_, Report<StateReplicationError>>((positions, charge))
+                    },
+                )
                 .await
                 .change_context_lazy(failure)??;
             let has_seeds = !positions.is_empty();
@@ -804,7 +813,7 @@ impl Runtime {
         let reservation = self
             .inner
             .executor
-            .reserve(MemoryClass::RestoreMetadata, capacity)
+            .reserve(nervix_execution::DataKind::Source, capacity)
             .await
             .change_context_lazy(failure)?;
         let (payload, charge) = self

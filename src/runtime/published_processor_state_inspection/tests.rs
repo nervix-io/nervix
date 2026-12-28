@@ -503,9 +503,9 @@ async fn a_window_the_page_can_go_without_opens_only_within_free_memory() {
     let metadata = WindowCheckpointLayout::metadata_share(length)
         .assured("a small window takes little metadata");
     let needs = [
-        (MemoryClass::RestoreMetadata, metadata),
+        (MemoryClass::Commands, metadata),
         (MemoryClass::StateRead, need.kept),
-        (MemoryClass::Bulk, need.working),
+        (MemoryClass::Commands, need.working),
     ];
     let idle = needs.map(|(class, _)| executor.memory(class).reserved_bytes);
 
@@ -573,7 +573,7 @@ async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never
         let opened = executor
             .within_allowance(MemoryClass::StateRead, 0, |state_read| async move {
                 state_read
-                    .within_allowance(MemoryClass::RestoreMetadata, 0, |share| async move {
+                    .within_allowance(MemoryClass::Commands, 0, |share| async move {
                         open_sealed_window(&share, generation.clone(), schemas).await
                     })
                     .await
@@ -627,7 +627,7 @@ async fn a_page_opens_the_sealed_windows_the_node_has_room_for() {
     assert_eq!(all_rows(&pages), expected);
     assert_eq!(pages.len(), 1, "an idle node opens all three for one page");
 
-    let _held = hold_all_but(executor, MemoryClass::RestoreMetadata, one_window);
+    let _held = hold_all_but(executor, MemoryClass::Commands, one_window);
     let read = windows
         .node
         .section_pages(ProcessorStateSection::Rows, &columns, usize::MAX);
@@ -643,7 +643,7 @@ async fn rows_beyond_the_bulk_memory_arrive_page_after_page() {
     const WIDTH: usize = 1024 * 1024;
     let windows = LatencyWindows::unparametrized(Runtime::default());
     let executor = windows.node.runtime.inspection_executor();
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
     let width = u64::try_from(WIDTH).assured("a payload's length fits u64");
     let held = capacity / width + 8;
     let window = windows.window(None, 0..held, WIDTH);

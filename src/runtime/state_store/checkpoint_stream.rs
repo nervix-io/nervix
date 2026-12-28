@@ -43,12 +43,34 @@ impl RuntimeStateStore {
         revision: nervix_models::CheckpointRevision,
         artifact: Arc<crate::runtime::StagedArtifact>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.write_checkpoint_artifact(placement, revision, artifact, PersistMode::SyncAll)
+            .await
+    }
+
+    /// Persist a frozen owner's sealed checkpoint with the handoff's buffered write contract.
+    pub(in crate::runtime) async fn persist_handoff_artifact(
+        &self,
+        placement: &RuntimeStatePlacement,
+        revision: nervix_models::CheckpointRevision,
+        artifact: Arc<crate::runtime::StagedArtifact>,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.write_checkpoint_artifact(placement, revision, artifact, PersistMode::Buffer)
+            .await
+    }
+
+    async fn write_checkpoint_artifact(
+        &self,
+        placement: &RuntimeStatePlacement,
+        revision: nervix_models::CheckpointRevision,
+        artifact: Arc<crate::runtime::StagedArtifact>,
+        mode: PersistMode,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
         let writer = self.checkpoint_stream_writer();
         let placement = placement.clone();
         let reservation = self
             .executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 crate::runtime::RESTORE_STATE_WORKING_BYTES,
             )
             .await
@@ -60,7 +82,7 @@ impl RuntimeStateStore {
                 let file = artifact
                     .open_at(0)
                     .change_context(RuntimePersistenceError::RestoreRead)?;
-                writer.publish_checkpoint_stream(
+                writer.write_checkpoint_stream(
                     &placement,
                     CheckpointMetadata {
                         lineage: revision.lineage,
@@ -69,6 +91,7 @@ impl RuntimeStateStore {
                         digest: artifact.digest(),
                     },
                     file,
+                    mode,
                     || {
                         cancellation
                             .check()
@@ -93,11 +116,23 @@ impl CheckpointStreamWriter {
         )
     )]
     /// Non-security BLAKE3: checks checkpoint consistency; installation authority is separate.
+    #[cfg(test)]
     pub(in crate::runtime) fn publish_checkpoint_stream(
         &self,
         placement: &RuntimeStatePlacement,
         metadata: CheckpointMetadata,
+        reader: impl Read,
+        check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.write_checkpoint_stream(placement, metadata, reader, PersistMode::SyncAll, check)
+    }
+
+    fn write_checkpoint_stream(
+        &self,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
         mut reader: impl Read,
+        mode: PersistMode,
         mut check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let writer = &self.writer;
@@ -114,6 +149,27 @@ impl CheckpointStreamWriter {
                 .is_some_and(|revision| revision >= metadata.revision())
             {
                 return Ok(());
+            }
+            let chunk_bytes = u64::try_from(RESTORE_STATE_CHUNK_BYTES)
+                .verified("a bounded checkpoint chunk fits u64");
+            if matches!(mode, PersistMode::Buffer) && metadata.length <= chunk_bytes {
+                let length = usize::try_from(metadata.length)
+                    .verified("a length bounded by the chunk fits usize");
+                let mut payload = vec![0; length];
+                reader
+                    .read_exact(&mut payload)
+                    .change_context(RuntimePersistenceError::RestoreRead)?;
+                check_checkpoint_end(&mut reader, blake3::hash(&payload), metadata)?;
+                writer.select_payload(
+                    &placement_key,
+                    current,
+                    PersistedRuntimeStateEntry {
+                        lineage: metadata.lineage,
+                        lsm: metadata.lsm,
+                        payload,
+                    },
+                )?;
+                return writer.persist(mode);
             }
             let prefix = chunk_prefix(&placement_key, &metadata);
             let mut buffer = vec![0; RESTORE_STATE_CHUNK_BYTES];
@@ -145,18 +201,10 @@ impl CheckpointStreamWriter {
                     .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
             }
             check()?;
-            let mut trailing = [0];
-            if hasher.finalize().as_bytes() != &metadata.digest
-                || reader
-                    .read(&mut trailing)
-                    .change_context(RuntimePersistenceError::RestoreRead)?
-                    != 0
-            {
-                return Err(Report::new(
-                    RuntimePersistenceError::InvalidCheckpointChunks,
-                ));
+            check_checkpoint_end(&mut reader, hasher.finalize(), metadata)?;
+            if matches!(mode, PersistMode::SyncAll) {
+                writer.persist(mode)?;
             }
-            writer.persist(PersistMode::SyncAll)?;
             writer.select_header(
                 &placement_key,
                 current,
@@ -164,9 +212,28 @@ impl CheckpointStreamWriter {
                 StoredCheckpoint::Segmented(metadata).encode()?,
                 Some(metadata),
             )?;
-            writer.persist(PersistMode::SyncAll)
+            writer.persist(mode)
         })
     }
+}
+
+/// Verify the artifact's digest and that the advertised bytes were its whole contents.
+fn check_checkpoint_end(
+    reader: &mut impl Read,
+    digest: blake3::Hash,
+    metadata: CheckpointMetadata,
+) -> error_stack::Result<(), RuntimePersistenceError> {
+    if digest.as_bytes() == &metadata.digest
+        && reader
+            .read(&mut [0])
+            .change_context(RuntimePersistenceError::RestoreRead)?
+            == 0
+    {
+        return Ok(());
+    }
+    Err(Report::new(
+        RuntimePersistenceError::InvalidCheckpointChunks,
+    ))
 }
 
 #[cfg(test)]

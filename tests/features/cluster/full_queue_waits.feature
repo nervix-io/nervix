@@ -3,7 +3,7 @@ Feature: Work no caller waits on waits for the capacity it needs
   A CPU semaphore whose permits are all held, or a memory class without room, refuses no job. Work
   the node or a peer already accepted, which no caller waits to be answered about, waits for the
   capacity it needs like every other job: checkpoints, backups, partition moves and the files they
-  write wait for Bulk memory, state inspections and the compilation of a committed change wait for
+  write wait for quiesce memory, state inspections and the compilation of a committed change wait for
   a control permit, and small encodes run at once on the async workers while every data-path
   permit is held.
   Each scenario holds the capacity the job needs, then releases it and sees the work complete once.
@@ -106,11 +106,11 @@ Feature: Work no caller waits on waits for the capacity it needs
       "id":"barrier" | "value":2
       """
 
-  # A STOP seals the final checkpoint of every state owner before it answers, in Bulk memory. With
+  # A STOP seals the final checkpoint of every state owner before it answers, in quiesce memory. With
   # the periodic snapshot ten minutes away, that final checkpoint is the only state the domain's
   # next START restores.
   @full_queue_stop_checkpoint
-  Scenario Outline: A STOP waits for Bulk memory to seal a window's final checkpoint on a <cluster_size> node cluster
+  Scenario Outline: A STOP waits for quiesce memory to seal a window's final checkpoint on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -153,14 +153,14 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       "samples":2,"total":30
       """
-    When bulk memory on every node keeps only "1" bytes free
+    When quiesce memory on every node keeps only "1" bytes free
     And these Plexus commands begin executing in the background
       """
       STOP;
       """
-    Then within "30s" a charge waits for bulk memory on node "{{window_owner}}"
+    Then within "30s" a charge waits for quiesce memory on node "{{window_owner}}"
     And the background Plexus execution is still running after "1s"
-    When bulk memory on every node is released
+    When quiesce memory on every node is released
     Then the background Plexus execution succeeds
     When these Plexus commands are executed on the leader node
       """
@@ -182,9 +182,9 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 3            |
 
   # Between two periodic snapshots a guest's newest save is only in memory, and its branch's last
-  # write brings it to the disk. That write waits for the Bulk memory it takes, and STOP with it.
+  # write brings it to the disk. That write waits for the quiesce memory it takes, and STOP with it.
   @full_queue_stop_checkpoint
-  Scenario Outline: A STOP waits for Bulk memory to write a guest's newest save on a <cluster_size> node cluster
+  Scenario Outline: A STOP waits for quiesce memory to write a guest's newest save on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -212,14 +212,14 @@ Feature: Work no caller waits on waits for the capacity it needs
       {"tenant":"alpha","sequence":3}
       """
     Then within "10s" the 1 branches of WASM PROCESSOR "counting_guest" have published revision 3
-    When bulk memory on every node keeps only "1" bytes free
+    When quiesce memory on every node keeps only "1" bytes free
     And these Plexus commands begin executing in the background
       """
       STOP;
       """
-    Then within "30s" a charge waits for bulk memory on node "{{guest_owner}}"
+    Then within "30s" a charge waits for quiesce memory on node "{{guest_owner}}"
     And the background Plexus execution is still running after "1s"
-    When bulk memory on every node is released
+    When quiesce memory on every node is released
     Then the background Plexus execution succeeds
     When these Plexus commands are executed on the leader node
       """
@@ -309,11 +309,11 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 1            |
       | 3            |
 
-  # A backup captures each primary's state on the node that owns it, in Bulk memory, and then
+  # A backup captures each primary's state on the node that owns it, in quiesce memory, and then
   # fetches every captured section from that node. With no room left in the window owner's Bulk
   # memory, the capture waits for it instead of failing the backup, which completes once room
   # frees.
-  Scenario Outline: A backup waits for Bulk memory on the window's owner and completes once it frees on a <cluster_size> node cluster
+  Scenario Outline: A backup waits for quiesce memory on the window's owner and completes once it frees on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -358,11 +358,11 @@ Feature: Work no caller waits on waits for the capacity it needs
       "samples":2,"total":30
       """
     And the current leader node is saved as placeholder "leader"
-    When bulk memory on node "{{window_owner}}" keeps only "1" bytes free
+    When quiesce memory on node "{{window_owner}}" keeps only "1" bytes free
     And the CLI begins backing up "domain {{domain}} --timeout 2m --backup-wait-timeout 3m" from node "{{leader}}" into "held-bulk.nvxb" in the background
-    Then within "30s" a charge waits for bulk memory on node "{{window_owner}}"
+    Then within "30s" a charge waits for quiesce memory on node "{{window_owner}}"
     And the background CLI backup remains pending for "1s"
-    When bulk memory on node "{{window_owner}}" is released
+    When quiesce memory on node "{{window_owner}}" is released
     Then the background CLI backup finishes
     And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     When the CLI describes backup archive "held-bulk.nvxb" as text
@@ -374,11 +374,11 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 3            |
 
   # A materialized relay's checkpoint writer seals its rows into snapshot staging files and
-  # publishes them to the owner's state store when its state changes. Hold Bulk memory before
+  # publishes them to the owner's state store when its state changes. Hold quiesce memory before
   # releasing its seal pause, so the filesystem work cannot acquire its working set yet.
   # A restarted node reads the rows back.
   @full_queue_checkpoint_files
-  Scenario Outline: A relay's checkpoint waits for Bulk memory and a restarted <cluster_size> node cluster reads its rows back
+  Scenario Outline: A relay's checkpoint waits for quiesce memory and a restarted <cluster_size> node cluster reads its rows back
     Given runtime replication is configured with replica count 0 and snapshot interval "200ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -419,10 +419,10 @@ Feature: Work no caller waits on waits for the capacity it needs
       {"tenant":"beta","tier":"silver"}
       """
     Then the checkpoint of relay "profiles" reaches its pause
-    When bulk memory on every node keeps only "0" bytes free
+    When quiesce memory on every node keeps only "0" bytes free
     And the checkpoint of relay "profiles" is released from its pause
-    Then within "30s" every node reserves only the bulk memory the scenario holds
-    When bulk memory on every node is released
+    Then within "30s" every node reserves only the quiesce memory the scenario holds
+    When quiesce memory on every node is released
     Then within "30s" node "node-1" eventually reports materialized state for relay "profiles" containing
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"silver"}}
@@ -443,10 +443,10 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 1            |
       | 3            |
 
-  # A planned move captures the unit's state on its source node, in Bulk memory, before the
+  # A planned move captures the unit's state on its source node, in quiesce memory, before the
   # destination installs it. A move needs a second node.
   @full_queue_handoff_capture
-  Scenario: A relay's move waits for Bulk memory on its source to capture its materialized state and keeps every row
+  Scenario: A relay's move waits for quiesce memory on its source to capture its materialized state and keeps every row
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "10m"
     And a 3 node nervix cluster is started
@@ -485,16 +485,18 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"silver"}}
       """
-    When bulk memory on node "node-1" keeps only "1" bytes free
+    When data memory on node "node-1" keeps only "0" bytes free
+    And quiesce memory on node "node-1" keeps only "1" bytes free
     And these Plexus commands begin executing in the background
       """
       RELOCATE RELAY profiles ONTO NODE node-2 IGNORE PREFERENCES;
       """
-    Then within "30s" a charge waits for bulk memory on node "node-1"
+    Then within "30s" a charge waits for quiesce memory on node "node-1"
     And the background Plexus execution is still running after "1s"
-    When bulk memory on every node is released
+    When quiesce memory on every node is released
     Then the background Plexus execution succeeds
-    And within "30s" node "node-2" eventually reports materialized state for relay "profiles" containing
+    When data memory on node "node-1" is released
+    Then within "30s" node "node-2" eventually reports materialized state for relay "profiles" containing
       """
       {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","tier":"gold"}}
       """
@@ -505,9 +507,9 @@ Feature: Work no caller waits on waits for the capacity it needs
 
   # Under four partitions beta lies in partition 1, and under eight in partition 5, whose unit
   # claims beta's profile from the unit that holds it as soon as the new count applies. The holder
-  # encodes the row it releases in Bulk memory, and the claimant decodes it there.
+  # encodes the row it releases in quiesce memory, and the claimant decodes it there.
   @full_queue_partition_move
-  Scenario Outline: A moved key's materialized row waits for Bulk memory at its <side> and moves once on a <cluster_size> node cluster
+  Scenario Outline: A moved key's materialized row waits for quiesce memory at its <side> and moves once on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -559,10 +561,10 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE SUBSCRIPTION repartitioned_subscription TO enriched_events;
       """
     Then the <side> of a moved row of relay "profiles" reaches its pause
-    When bulk memory on every node keeps only "1" bytes free
+    When quiesce memory on every node keeps only "1" bytes free
     And the <side> of a moved row of relay "profiles" is released from its pause
-    Then within "30s" a charge waits for bulk memory on some node
-    When bulk memory on every node is released
+    Then within "30s" a charge waits for quiesce memory on some node
+    When quiesce memory on every node is released
     And http payload is posted to node "node-1" with host "partition-move-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
@@ -581,9 +583,9 @@ Feature: Work no caller waits on waits for the capacity it needs
 
   # Beta moves from partition 1 to 5. Gamma stays in partition 1 and still uses the state
   # task that is releasing beta's row. Keep its materialized reader on the same node so the
-  # probe does not need Bulk memory to fetch the row across the network.
+  # probe does not need quiesce memory to fetch the row across the network.
   @full_queue_partition_release_sibling
-  Scenario Outline: A materialized relay still applies its other keys while a moved row waits for Bulk memory on <cluster_size> nodes
+  Scenario Outline: A materialized relay still applies its other keys while a moved row waits for quiesce memory on <cluster_size> nodes
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -633,9 +635,9 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE SUBSCRIPTION observations TO observed;
       """
     Then the holder of a moved row of relay "readings" reaches its pause
-    When bulk memory on every node keeps only "1" bytes free
+    When quiesce memory on every node keeps only "1" bytes free
     And the holder of a moved row of relay "readings" is released from its pause
-    Then within "30s" a charge waits for bulk memory on node "node-1"
+    Then within "30s" a charge waits for quiesce memory on node "node-1"
     When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"gamma","value":73}
@@ -648,7 +650,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       "tenant":"gamma" | "value":73
       """
-    When bulk memory on every node is released
+    When quiesce memory on every node is released
     Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
     When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/probes"
       """
@@ -666,11 +668,11 @@ Feature: Work no caller waits on waits for the capacity it needs
 
   # Growing the parametrizer moves beta from partition 1 to partition 5. The first record that reaches
   # partition 5 claims beta, and once beta's holder has released its window, the claiming unit
-  # reopens that window in its node's Bulk memory. With no room left there, the reopen waits
+  # reopens that window in its node's quiesce memory. With no room left there, the reopen waits
   # for room instead of being refused and the claim tried again, while the unit keeps beta's
   # record parked. The window then continues from the row beta's holder kept.
   @full_queue_window_claim
-  Scenario Outline: A moved window key's claimed branch waits for Bulk memory and continues its window once on a <cluster_size> node cluster
+  Scenario Outline: A moved window key's claimed branch waits for quiesce memory and continues its window once on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -728,10 +730,10 @@ Feature: Work no caller waits on waits for the capacity it needs
       {"tenant":"beta","value":71}
       """
     Then within "60s" the partition install of window processor "pair_window" reaches its hold
-    When bulk memory on every node keeps only "1" bytes free
+    When quiesce memory on every node keeps only "1" bytes free
     And the held partition install of window processor "pair_window" is released
-    Then within "30s" a charge waits for bulk memory on some node
-    When bulk memory on every node is released
+    Then within "30s" a charge waits for quiesce memory on some node
+    When quiesce memory on every node is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "samples":2 | "first_value":12 | "last_value":71
@@ -744,14 +746,14 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 3            |
 
   # A junction on node-3 reads the profile row of a materialized relay whose state node-2 owns, so it
-  # asks node-2 to describe and send the row, which node-2 seals for it in Bulk memory. With no
+  # asks node-2 to describe and send the row, which node-2 seals for it in quiesce memory. With no
   # room left there, the fetch waits for it instead of being refused, and only node-2's
   # liveness ends that wait: the class stays full for 40 s, and the event is held back rather than
   # dropped as an internal error. Once the class frees, the event is enriched and delivered once.
   # The periodic snapshot is ten minutes away: node-2 would answer the fetch from a generation its
   # checkpoint writer had already sealed, with no seal left to wait.
   @full_queue_remote_materialized_fetch
-  Scenario: A junction's remote materialized fetch waits for Bulk memory on the state's owner for as long as the owner lives and delivers its event once
+  Scenario: A junction's remote materialized fetch waits for quiesce memory on the state's owner for as long as the owner lives and delivers its event once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -799,14 +801,14 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"bronze"}}
       """
-    When bulk memory on every node keeps only "1" bytes free
+    When quiesce memory on every node keeps only "1" bytes free
     And http payload is posted to node "node-1" with host "remote-fetch-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
       """
-    Then within "20s" a charge waits for bulk memory on node "node-2"
+    Then within "20s" a charge waits for quiesce memory on node "node-2"
     When physical time passes for "40s"
-    And bulk memory on every node is released
+    And quiesce memory on every node is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "seq":1 | "tier":"bronze"
@@ -963,10 +965,10 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 1            |
       | 3            |
 
-  # The resource store reserves Bulk memory for chunks as they arrive. An upload remains pending
+  # The resource store reserves data memory for chunks as they arrive. An upload remains pending
   # while that memory is held, then installs one copy on every node.
   @full_queue_resource_store
-  Scenario Outline: A resource upload waits for Bulk memory and is installed once on every node of a <cluster_size> node cluster
+  Scenario Outline: A resource upload waits for data memory and is installed once on every node of a <cluster_size> node cluster
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And node "node-1" has resource directory "proto_dir" containing
@@ -985,10 +987,10 @@ Feature: Work no caller waits on waits for the capacity it needs
     Then the current leader node is saved as placeholder "leader"
     Given client "uploader" is connected to the leader node
     When client "uploader" selects domain "{{domain}}"
-    And bulk memory on every node keeps only "0" bytes free
+    And data memory on every node keeps only "0" bytes free
     And client "uploader" begins uploading resource "proto" from "{{proto_dir}}" with identity "full-store" in the background
     Then the background Plexus execution is still running after "1s"
-    When bulk memory on every node is released
+    When data memory on every node is released
     Then the background Plexus execution succeeds
     When these Plexus commands are executed on node "node-1"
       """

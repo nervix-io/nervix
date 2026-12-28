@@ -24,7 +24,7 @@ use nervix_backup::{
     MATERIALIZED_COLUMNS_BYTES, MATERIALIZED_IDENTITIES_BYTES, MaterializedIdentitiesRecord,
     MaterializedRelayDescriptor, SectionPath,
 };
-use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor};
 use nervix_models::{
     BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, RemoteRuntimeRecordMetadata, Unit,
 };
@@ -135,7 +135,7 @@ pub(super) async fn convert_materialized_checkpoint(
     schema: StdArc<arrow_schema::Schema>,
     declarations: Arc<RestoredParametrizations>,
 ) -> Result<StagedArtifact, Report<MaterializedRestoreError>> {
-    let executor = runtime.executor();
+    let executor = archive.conversions();
     let identity_bytes = groups
         .iter()
         .try_fold(0_u64, |total, group| {
@@ -155,10 +155,6 @@ pub(super) async fn convert_materialized_checkpoint(
     if identity_bytes > executor.limits().snapshot_section_bytes.as_u64() {
         return Err(Report::new(MaterializedRestoreError::MetadataTooLarge));
     }
-    let _identity_charge = executor
-        .reserve(MemoryClass::Commands, identity_bytes.max(1))
-        .await
-        .change_context(MaterializedRestoreError::Admission)?;
     // The groups convert within one share of bulk memory, which the conversion waits for while it
     // holds nothing of the class, and each group releases its charges back into the share before
     // the next. A conversion that needs more gives everything back and runs again from its first
@@ -168,23 +164,31 @@ pub(super) async fn convert_materialized_checkpoint(
         groups
             .iter()
             .map(|group| (&group.identities, &group.columns)),
-        0,
+        identity_bytes.max(1),
     );
     let schema = &schema;
     let declarations = &declarations;
     executor
-        .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-            prepare_materialized_checkpoint(
-                runtime,
-                &bulk,
-                archive,
-                descriptor,
-                groups,
-                schema,
-                declarations,
-            )
-            .await
-        })
+        .within_allowance(
+            nervix_execution::DataKind::Source,
+            share,
+            |bulk| async move {
+                let _identity_charge = bulk
+                    .reserve(nervix_execution::DataKind::Source, identity_bytes.max(1))
+                    .await
+                    .change_context(MaterializedRestoreError::Admission)?;
+                prepare_materialized_checkpoint(
+                    runtime,
+                    &bulk,
+                    archive,
+                    descriptor,
+                    groups,
+                    schema,
+                    declarations,
+                )
+                .await
+            },
+        )
         .await
         .change_context(MaterializedRestoreError::Admission)?
 }
@@ -220,7 +224,7 @@ async fn prepare_materialized_checkpoint(
     )
     .change_context(MaterializedRestoreError::Encoding)?;
     let header = executor
-        .charge_owned(MemoryClass::Bulk, header)
+        .charge_owned(nervix_execution::DataKind::Source, header)
         .await
         .change_context(MaterializedRestoreError::Admission)?;
     let mut pieces = vec![stage_piece(runtime, header).await?];
@@ -235,7 +239,10 @@ async fn prepare_materialized_checkpoint(
         .await?;
         let section = group.identities.path.clone();
         let charge = executor
-            .reserve(MemoryClass::Bulk, 4 * MATERIALIZED_IDENTITIES_BYTES)
+            .reserve(
+                nervix_execution::DataKind::Source,
+                4 * MATERIALIZED_IDENTITIES_BYTES,
+            )
             .await
             .change_context(MaterializedRestoreError::Admission)?;
         let descriptor_count = descriptor.record_count;
@@ -324,7 +331,7 @@ async fn prepare_materialized_checkpoint(
         let frame = materialized_columns_frame(columns.len())
             .change_context(MaterializedRestoreError::Encoding)?;
         let frame = executor
-            .charge_owned(MemoryClass::Bulk, frame)
+            .charge_owned(nervix_execution::DataKind::Source, frame)
             .await
             .change_context(MaterializedRestoreError::Admission)?;
         pieces.push(stage_piece(runtime, frame).await?);
@@ -372,7 +379,7 @@ fn materialized_bulk_share<'a>(
         "a first share beyond u64 bytes is capped at the class below",
         share.saturating_add(held)
     )
-    .min(executor.memory(MemoryClass::Bulk).capacity_bytes)
+    .min(executor.budget_capacity(nervix_execution::DataKind::Source))
 }
 
 /// Writes `pieces`, a checkpoint's header and sections in order, into one staged checkpoint file,
@@ -539,7 +546,7 @@ async fn inherited_row_owners(
             // drawn from the regrouping's share rather than waited for while earlier ones are held.
             let reservation = executor
                 .reserve(
-                    MemoryClass::Bulk,
+                    nervix_execution::DataKind::Source,
                     u64::try_from(bytes.len())
                         .verified("bounded identity bytes fit")
                         .checked_mul(4)
@@ -627,7 +634,7 @@ pub(super) async fn regroup_materialized_checkpoint(
     schema: StdArc<arrow_schema::Schema>,
     declarations: Arc<RestoredParametrizations>,
 ) -> Result<Option<StagedArtifact>, Report<MaterializedRestoreError>> {
-    let executor = runtime.executor();
+    let executor = archive.conversions();
     // The census of inherited owners keeps every identity group it read, about four times its
     // bytes, while the regrouping reads each group again: both are one attempt within one share of
     // bulk memory, which the conversion waits for while it holds nothing of the class. A
@@ -661,18 +668,22 @@ pub(super) async fn regroup_materialized_checkpoint(
     let schema = &schema;
     let declarations = &declarations;
     executor
-        .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-            prepare_regrouped_materialized_checkpoint(
-                runtime,
-                &bulk,
-                archive,
-                archived,
-                target,
-                schema,
-                declarations,
-            )
-            .await
-        })
+        .within_allowance(
+            nervix_execution::DataKind::Source,
+            share,
+            |bulk| async move {
+                prepare_regrouped_materialized_checkpoint(
+                    runtime,
+                    &bulk,
+                    archive,
+                    archived,
+                    target,
+                    schema,
+                    declarations,
+                )
+                .await
+            },
+        )
         .await
         .change_context(MaterializedRestoreError::Admission)?
 }
@@ -735,7 +746,10 @@ async fn prepare_regrouped_materialized_checkpoint(
             .await?;
             let section = group.identities.path.clone();
             let charge = executor
-                .reserve(MemoryClass::Bulk, 4 * MATERIALIZED_IDENTITIES_BYTES)
+                .reserve(
+                    nervix_execution::DataKind::Source,
+                    4 * MATERIALIZED_IDENTITIES_BYTES,
+                )
                 .await
                 .change_context(MaterializedRestoreError::Admission)?;
             let declarations = Arc::clone(declarations);
@@ -805,14 +819,14 @@ async fn prepare_regrouped_materialized_checkpoint(
             let identity_section = materialized_identity_section(selected.identities)
                 .change_context(MaterializedRestoreError::Encoding)?;
             let identity_section = executor
-                .charge_owned(MemoryClass::Bulk, identity_section)
+                .charge_owned(nervix_execution::DataKind::Source, identity_section)
                 .await
                 .change_context(MaterializedRestoreError::Admission)?;
             pieces.push(stage_piece(runtime, identity_section).await?);
             let frame = materialized_columns_frame(encoded.len())
                 .change_context(MaterializedRestoreError::Encoding)?;
             let frame = executor
-                .charge_owned(MemoryClass::Bulk, frame)
+                .charge_owned(nervix_execution::DataKind::Source, frame)
                 .await
                 .change_context(MaterializedRestoreError::Admission)?;
             pieces.push(stage_piece(runtime, frame).await?);
@@ -835,7 +849,7 @@ async fn prepare_regrouped_materialized_checkpoint(
     let header = materialized_container_header(revision, 0, branch_generation, records, groups)
         .change_context(MaterializedRestoreError::Encoding)?;
     let header = executor
-        .charge_owned(MemoryClass::Bulk, header)
+        .charge_owned(nervix_execution::DataKind::Source, header)
         .await
         .change_context(MaterializedRestoreError::Admission)?;
     pieces.insert(0, stage_piece(runtime, header).await?);

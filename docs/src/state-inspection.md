@@ -560,9 +560,9 @@ the continuation and for the message, and its transfer bound for the whole reply
 keeps every body of a page within its snapshot section bound, a WASM page within one Commands
 payload, and a guest render within the processor's guest limits and the host's guest buffer.
 
-A read takes the memory it needs from the bounded executor's classes, and a full class holds it
-back; a full class never refuses it. An owner reads and encodes a page within allowances of the
-state-read, restore metadata and bulk classes, taken in that order while it holds nothing of them.
+A table page uses bounded scratch on its owner, based on the snapshot-section limit. Stored
+state it opens has its own State Read and Data admissions. The reader uses Commands for a
+received page's transport and decoding buffers.
 Every step of a page that cannot yield and is larger than an inline job waits for the control
 permit, on the owner and on the reader, so a read never waits behind the data work whose state it
 reads, even while every data-path permit is held. Only a condition that calls a user-defined

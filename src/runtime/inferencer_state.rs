@@ -15,7 +15,7 @@
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_execution::{CpuForm, CpuSemaphore, Executor, Reservation};
 use nervix_models::{CheckpointRevision, ClusterNodeName};
 use nervix_primitives::sync::{Arc, StdArc};
 
@@ -318,7 +318,7 @@ impl ReplicatedInferencerState {
         let limit = executor.limits().snapshot_section_bytes.as_u64();
         let reservation = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 RuntimeStateStore::bounded_snapshot_working_bytes(bytes)?,
             )
             .await

@@ -24,7 +24,7 @@ use futures_util::StreamExt as _;
 use h2::{Reason, RecvStream, SendStream, server};
 use http::{Request, Response, StatusCode, Version};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor};
+use nervix_execution::{BudgetedBuffer, ChargeReturn, ChargedBytes, Executor, Reservation};
 use nervix_models::ClusterNodeName;
 
 use super::{
@@ -70,7 +70,7 @@ pub(super) const STREAM_WAIT_HEADER: &str = "x-nervix-stream-wait-nanos";
 pub(super) const WAIT_OVER_STATUS: StatusCode = StatusCode::REQUEST_TIMEOUT;
 
 /// A bounded, flow-controlled response body. Dropping it cancels the HTTP/2 stream and releases
-/// its bulk slot; each returned chunk holds its own memory charge until the caller drops it.
+/// its bulk slot. A bulk stream reuses one reserved copy buffer.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -93,6 +93,14 @@ pub struct IncomingByteStream {
     /// What a chunk carried past the bytes [`IncomingByteStream::read_into`] last copied, and how
     /// far into it the stream has been read.
     pending: Option<(Bytes, usize)>,
+    /// A whole frame stays backed by the window if its reader cancels a wait for chunk room.
+    pending_chunk: Option<Bytes>,
+    chunk_room: Option<ChunkRoom>,
+}
+
+enum ChunkRoom {
+    Available(Reservation),
+    InUse(ChargeReturn),
 }
 
 pub(crate) struct OutboundByteStreamRequest {
@@ -102,6 +110,7 @@ pub(crate) struct OutboundByteStreamRequest {
     pub(crate) admission: RequestAdmission,
     /// The stream the request leased before it encoded its payload.
     pub(crate) lease: StreamLease,
+    pub(crate) chunk_room: Option<Reservation>,
     /// Until when the request may wait for others at its receiver, when its caller names a time.
     pub(crate) waits_until: Option<ExchangeDeadline>,
 }
@@ -119,27 +128,32 @@ impl IncomingByteStream {
                 reason: "a stream read in exact lengths was read by chunk".to_string(),
             }));
         }
-        let Some(chunk) = self.next_data().await? else {
+        if self.pending_chunk.is_none() {
+            self.pending_chunk = self.next_data().await?;
+        }
+        let Some(chunk) = self.pending_chunk.as_ref() else {
             return Ok(None);
         };
         let chunk_bytes = u64::try_from(chunk.len())
             .verified("the chunk's length was measured when it was received");
-        let reservation = match self
-            .executor
-            .reserve(self.class.charge(), chunk_bytes)
-            .await
-        {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                self.release(chunk.len())?;
-                self.finished = true;
-                return Err(RequestError::stream_with_cause(
-                    error,
-                    self.node.clone(),
-                    self.request,
-                ));
-            }
+        let reservation = if let Some(ChunkRoom::InUse(returned)) = &mut self.chunk_room {
+            let reservation = returned.wait_for_return().await;
+            self.chunk_room = None;
+            reservation
+        } else if let Some(ChunkRoom::Available(reservation)) = self.chunk_room.take() {
+            reservation
+        } else {
+            self.executor
+                .reserve(self.class.charge(), chunk_bytes)
+                .await
+                .map_err(|error| {
+                    RequestError::stream_with_cause(error, self.node.clone(), self.request)
+                })?
         };
+        let chunk = self
+            .pending_chunk
+            .take()
+            .assured("the buffered frame is still present");
         let bytes = chunk.to_vec();
         self.release(chunk.len())?;
         self.lease.state.observations.bulk_transferred(
@@ -147,6 +161,11 @@ impl IncomingByteStream {
             TransferDirection::Received,
             chunk_bytes,
         );
+        if self.class.grants_bulk_receive_window() {
+            let (bytes, returned) = ChargedBytes::from_owned_returning(bytes, reservation);
+            self.chunk_room = Some(ChunkRoom::InUse(returned));
+            return Ok(Some(bytes));
+        }
         Ok(Some(ChargedBytes::from_owned(bytes, reservation)))
     }
 
@@ -165,7 +184,11 @@ impl IncomingByteStream {
             let (chunk, read) = match self.pending.take() {
                 Some(pending) => pending,
                 None => {
-                    let Some(chunk) = self.next_data().await? else {
+                    let chunk = match self.pending_chunk.take() {
+                        Some(chunk) => Some(chunk),
+                        None => self.next_data().await?,
+                    };
+                    let Some(chunk) = chunk else {
                         return Err(Report::new(RequestError::Stream {
                             node: self.node.clone(),
                             request: self.request,
@@ -210,7 +233,7 @@ impl IncomingByteStream {
     /// Whether the stream ends where its reader is, with no byte left unread; a stream that
     /// carries more is not consumed further.
     pub async fn ends(&mut self) -> Result<bool, Report<RequestError>> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.pending_chunk.is_some() {
             return Ok(false);
         }
         match self.next_data().await? {
@@ -433,6 +456,7 @@ impl TransportState {
             body,
             admission,
             lease,
+            chunk_room,
             waits_until,
         } = request;
         let (body, content_length) = lease
@@ -466,6 +490,8 @@ impl TransportState {
             received: 0,
             finished: false,
             pending: None,
+            pending_chunk: None,
+            chunk_room: chunk_room.map(ChunkRoom::Available),
         })
     }
 }

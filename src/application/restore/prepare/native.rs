@@ -15,7 +15,7 @@
 
 use error_stack::{Report, ResultExt as _};
 use nervix_backup::DescribedRuntimeState;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, Executor, Reservation};
 use nervix_models::DomainName;
 use nervix_primitives::sync::Arc;
 
@@ -34,7 +34,7 @@ impl VerifiedArchive {
     ) -> error_stack::Result<Reservation, AdmissionError> {
         executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Source,
                 Self::native_checkpoint_encoding_bytes(executor),
             )
             .await
@@ -88,7 +88,7 @@ impl VerifiedArchive {
         let maximum = maximum
             .checked_add(RESTORE_STATE_WORKING_BYTES)
             .ok_or_else(|| Report::new(RestoreRefusal::MetadataAdmission))?;
-        let charge = Self::reserve_native_checkpoint_encoding(runtime.executor())
+        let charge = Self::reserve_native_checkpoint_encoding(self.conversions())
             .await
             .change_context(RestoreRefusal::MetadataAdmission)?;
         let writer = runtime

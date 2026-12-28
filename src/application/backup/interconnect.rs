@@ -21,7 +21,7 @@ use error_stack::{FrameKind, Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::OptionExt as _;
 use nervix_backup::{RecordKind, SectionContent};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, DataKind, Executor};
 use nervix_interconnect::{
     HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject,
     StatePlacementEnvelope, StreamHandlerError, StreamingResponse, Transport,
@@ -244,13 +244,17 @@ impl SessionServiceImpl {
                         .await
                         .map_err(StreamHandlerError::with_cause)?;
                     let length = artifact.length();
-                    let chunk_bytes = service.inner.runtime.executor().bulk_read_batch_bytes(
-                        std::num::NonZeroU32::new(16).assured("sixteen bulk quanta are positive"),
-                    );
+                    let chunk_bytes = service
+                        .inner
+                        .runtime
+                        .executor()
+                        .limits()
+                        .bulk_chunk_bytes
+                        .as_u64();
                     let chunks =
                         stream::unfold(Some((reader, artifact)), move |state| async move {
                             let (mut reader, artifact) = state?;
-                            match reader.next_chunk(chunk_bytes).await {
+                            match reader.next_chunk_for(chunk_bytes, DataKind::Transfer).await {
                                 Ok(Some(chunk)) => Some((Ok(chunk), Some((reader, artifact)))),
                                 Ok(None) => None,
                                 Err(error) => {
@@ -299,7 +303,7 @@ impl SessionServiceImpl {
         let cut_executor = executor.clone();
         // The cut's job allocates nothing its token could be charged for: what the cut holds is
         // charged through the capture's shares.
-        let reservation = executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = executor.charge_nothing(DataKind::Quiesce);
         let read = executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 runtime.capture_backup_state(
@@ -433,11 +437,8 @@ impl SessionServiceImpl {
                         failure_context(&request.domain, "backup state section operation failed")
                     })?;
             }
-            // The cut keeps what it captured while it stages it, and staging takes more of the same
-            // classes, so the cut and its staging are one attempt within shares of restore metadata
-            // and then bulk memory, which the capture waits for while it holds nothing of either.
-            // A capture that needs more gives everything back and is cut again within larger
-            // shares, so a full class holds the capture back and never refuses it.
+            // Admit capture and staging together. The cut can hold the state while staging writes
+            // it, and a capture that needs more releases its attempt before waiting.
             self.checkpoint_cut_lifecycles(
                 &request.domain,
                 request.quiesced,
@@ -468,21 +469,13 @@ impl SessionServiceImpl {
                 };
                 let executor = self.inner.runtime.executor();
                 let domain = &request.domain;
+                let working = metadata_share.checked_add(bulk_share).ok_or_else(|| {
+                    Report::new(failure_context(domain, "state capture size overflowed"))
+                })?;
                 executor
-                    .within_allowance(
-                        MemoryClass::RestoreMetadata,
-                        metadata_share,
-                        |metadata| async move {
-                            metadata
-                                .within_allowance(MemoryClass::Bulk, bulk_share, |bulk| async move {
-                                    self.capture_and_stage(&bulk, attempt).await
-                                })
-                                .await
-                                .change_context_lazy(|| {
-                                    failure_context(domain, "state capture admission failed")
-                                })?
-                        },
-                    )
+                    .within_allowance(DataKind::Quiesce, working, |working| async move {
+                        self.capture_and_stage(&working, attempt).await
+                    })
                     .await
                     .change_context_lazy(|| {
                         failure_context(&request.domain, "state capture admission failed")
@@ -601,7 +594,7 @@ impl SessionServiceImpl {
             .change_context_lazy(|| failure_context(domain, "state staging quota is full"))?;
         if !bytes.is_empty() {
             let charge = executor
-                .reserve(MemoryClass::Bulk, length)
+                .reserve(DataKind::Quiesce, length)
                 .await
                 .change_context_lazy(|| {
                     failure_context(domain, "state section admission failed")
@@ -813,7 +806,7 @@ impl SessionServiceImpl {
                         .inner
                         .runtime
                         .executor()
-                        .reserve(MemoryClass::Bulk, length)
+                        .reserve(DataKind::Quiesce, length)
                         .await
                         .change_context_lazy(|| {
                             failure_context(

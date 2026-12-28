@@ -38,9 +38,7 @@ use nervix_backup::{
     ArchiveContents, ArchiveReadError, DescribedRuntimeState, DescribedSection, SectionPath,
     read_archive_contents,
 };
-use nervix_execution::{
-    Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
-};
+use nervix_execution::{Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
@@ -68,10 +66,7 @@ use crate::{
     registry::{
         ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan, deduplicator_skip_reason,
     },
-    runtime::{
-        Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter,
-        restored_keyspace_bytes,
-    },
+    runtime::{Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter},
 };
 
 /// Why a restore was refused before it changed anything. No variant carries archive contents.
@@ -155,6 +150,7 @@ pub(in crate::application) enum ArchiveSectionReadError {
 pub(in crate::application) struct VerifiedArchive {
     artifact: Arc<StagedArtifact>,
     data: Arc<VerifiedArchiveData>,
+    conversions: Executor,
 }
 
 struct VerifiedArchiveData {
@@ -181,45 +177,25 @@ pub(super) struct PlannedRestore {
 }
 
 impl VerifiedArchive {
-    /// The room the deduplicator keyspaces of `domains` convert in: their restore metadata is drawn
-    /// through `conversions`, and the largest of them can take as much as the archive says of it,
-    /// up to everything the class holds beside the archive's description.
-    pub(super) fn conversion_room<'plan>(
-        &self,
-        conversions: Executor,
-        domains: impl IntoIterator<Item = &'plan PlannedDomain>,
-    ) -> ConversionRoom {
-        let class = conversions.memory(MemoryClass::RestoreMetadata);
-        let beside = class
-            .capacity_bytes
+    pub(super) fn conversions(&self) -> &Executor {
+        &self.conversions
+    }
+
+    /// Keeps an archive available for another attempt without reserving its idle conversion room.
+    pub(super) fn release_conversion_room(&mut self, executor: &Executor) {
+        self.conversions =
+            executor.allowance_of(executor.charge_nothing(nervix_execution::DataKind::Source));
+    }
+
+    /// Room for conversions after accounting for the archive description that stays live.
+    pub(super) fn conversion_room(&self, conversions: Executor) -> ConversionRoom {
+        let beside = conversions
+            .data_limits()
+            .data
+            .as_u64()
             .checked_sub(self.data.description.bytes())
-            .verified("the class granted the description's charge");
-        let mut room = 0_u64;
-        for domain in domains {
-            for state in self.states_for(&domain.source) {
-                let DescribedRuntimeState::Deduplicator {
-                    descriptor, groups, ..
-                } = state
-                else {
-                    continue;
-                };
-                let Some(schema) = domain.branch_state_schemas.deduplicator(&descriptor.entity)
-                else {
-                    continue;
-                };
-                let keyspace = restored_keyspace_bytes(
-                    descriptor.keys,
-                    schema,
-                    groups.iter().map(|group| group.length),
-                );
-                let keyspace = match keyspace {
-                    Some(bytes) => bytes.min(beside),
-                    None => beside,
-                };
-                room = room.max(keyspace);
-            }
-        }
-        ConversionRoom::new(conversions, room)
+            .verified("the archive description fits Data");
+        ConversionRoom::new(conversions, beside)
     }
 
     pub(in crate::application) fn states_for(
@@ -349,16 +325,27 @@ impl RestoreStagingWriter for ServerRestoreWriter {
     type Artifact = StagedArtifact;
 
     async fn write(&mut self, bytes: Bytes) -> Result<(), Report<StagingFailure>> {
-        let length: u64 = bytes.len().arch_into();
-        let reservation = self
+        let chunk_bytes = self
             .executor
-            .reserve(MemoryClass::Bulk, length)
-            .await
-            .change_context(StagingFailure)?;
-        self.writer
-            .write_chunk(ChargedBytes::from_owned(bytes.to_vec(), reservation))
-            .await
-            .change_context(StagingFailure)
+            .limits()
+            .bulk_chunk_bytes
+            .as_u64()
+            .min(self.executor.data_limits().data.as_u64());
+        let chunk_bytes = usize::try_from(chunk_bytes).verified("a restore chunk fits usize");
+        for piece in bytes.chunks(chunk_bytes) {
+            nervix_primitives::task::consume_budget().await;
+            let length: u64 = piece.len().arch_into();
+            let reservation = self
+                .executor
+                .reserve(nervix_execution::DataKind::Source, length)
+                .await
+                .change_context(StagingFailure)?;
+            self.writer
+                .write_chunk(ChargedBytes::from_owned(piece.to_vec(), reservation))
+                .await
+                .change_context(StagingFailure)?;
+        }
+        Ok(())
     }
 
     async fn finish(self) -> Result<StagedArtifact, Report<StagingFailure>> {
@@ -426,24 +413,41 @@ impl SessionServiceImpl {
         archive: VerifiedArchive,
         room: u64,
     ) -> Result<ReopenedArchive, Report<RestoreRefusal>> {
-        let VerifiedArchive { artifact, data } = archive;
+        let VerifiedArchive {
+            artifact,
+            data,
+            conversions,
+        } = archive;
         let description = data.description.bytes();
+        let kind = nervix_execution::DataKind::Source;
+        let current = conversions.budget_capacity(kind);
+        let beside = conversions
+            .data_limits()
+            .data
+            .as_u64()
+            .checked_sub(description)
+            .verified("the admitted description fits Data");
         drop(data);
+        drop(conversions);
+        let room = current
+            .checked_mul(2)
+            .unwrap_or(beside)
+            .min(beside)
+            .max(room);
         let admitted = description
             .checked_add(room)
             .ok_or_else(|| Report::new(RestoreRefusal::MetadataAdmission))?;
         let executor = self.inner.runtime.executor();
         let held = executor
-            .reserve(MemoryClass::RestoreMetadata, admitted)
+            .reserve(kind, admitted)
             .await
             .change_context(RestoreRefusal::MetadataAdmission)?;
         let (description, room) = held
             .split(description)
             .verified("the charge holds the description beside the room");
-        let conversions = executor
-            .allowance_of(room)
-            .verified("the room was split from a charge of the restore metadata class");
-        let archive = self.open_restore_archive(artifact, description).await?;
+        let conversions = executor.allowance_of(room);
+        let mut archive = self.open_restore_archive(artifact, description).await?;
+        archive.conversions = conversions.clone();
         Ok(ReopenedArchive {
             archive,
             conversions,
@@ -517,6 +521,8 @@ impl SessionServiceImpl {
         Ok(VerifiedArchive {
             artifact,
             data: Arc::new(data),
+            conversions: executor
+                .allowance_of(executor.charge_nothing(nervix_execution::DataKind::Source)),
         })
     }
 
@@ -547,7 +553,7 @@ impl SessionServiceImpl {
         let recorded = recorded.clone();
         let label_limits = nervix_models::EntityLabelLimits::from(&self.cluster_parameters());
         let executor = self.inner.runtime.executor();
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
+        let charge = executor.charge_nothing(nervix_execution::DataKind::Source);
         executor
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
@@ -588,7 +594,7 @@ impl SessionServiceImpl {
         archive: VerifiedArchive,
     ) -> Result<PlannedRestore, Report<RestoreRefusal>> {
         let mut archive = archive;
-        let mut conversions = self.inner.runtime.executor().clone();
+        let mut conversions = archive.conversions().clone();
         loop {
             nervix_primitives::task::consume_budget().await;
             let plan = self
@@ -629,7 +635,7 @@ impl SessionServiceImpl {
         state: nervix_models::RestoreState,
         conversions: Executor,
     ) -> Result<Vec<Option<TransactionImpactReport>>, Report<RestoreRefusal>> {
-        let room = archive.conversion_room(conversions, plan.domains.values());
+        let room = archive.conversion_room(conversions);
         let mut reports = Vec::with_capacity(plan.domains.len());
         for domain in plan.domains.values() {
             nervix_primitives::task::consume_budget().await;

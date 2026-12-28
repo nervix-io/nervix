@@ -313,7 +313,7 @@ schedule changes, a replica that was offered an earlier generation can still fet
 The source describes each stored snapshot by its revision, length and digest. The
 destination fetches it through the bulk stream into its own store and verifies it, keeps it there
 as the prepared copy until activation, and restores it when the branch starts, reading it once
-under one `restore_metadata` charge of its exact length. A fetch, verification or restore failure ends the handoff before the schedule changes.
+under one Data charge of its exact length. A fetch, verification or restore failure ends the handoff before the schedule changes.
 A later handoff onto a node that previously owned the unit replaces every snapshot it stored for
 that unit, so it never resumes from tensors it held before. See [Planned Ownership Handoffs And
 Failover](./control-plane.md#planned-ownership-handoffs-and-failover).

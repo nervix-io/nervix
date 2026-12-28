@@ -741,7 +741,7 @@ fn assert_a_waiting_publish_releases_its_batch(statement: &'static str, start: P
         emitter
             .wait_until(
                 "a publish holds the batch's payload for a consumer",
-                |emitter| emitter.executor.snapshot().bulk_memory.reserved_bytes > 0,
+                |emitter| emitter.executor.data_memory().total_bytes > 0,
             )
             .await;
         let mut events = runtime.subscribe_events();
@@ -762,7 +762,7 @@ fn assert_a_waiting_publish_releases_its_batch(statement: &'static str, start: P
             );
         }
         let returned = async {
-            while executor.snapshot().bulk_memory.reserved_bytes > 0 {
+            while executor.data_memory().total_bytes > 0 {
                 nervix_primitives::task::consume_budget().await;
                 nervix_primitives::task::yield_now().await;
             }

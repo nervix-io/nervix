@@ -20,7 +20,7 @@ use arrow_array::{
     ArrayRef, RecordBatch,
     builder::{TimestampNanosecondBuilder, UInt64Builder},
 };
-use nervix_execution::{Cancellation, CooperativeUnits, CpuForm, CpuSemaphore};
+use nervix_execution::{Cancellation, CooperativeUnits, CpuForm, CpuSemaphore, MemoryClass};
 
 use super::*;
 use crate::{
@@ -172,7 +172,7 @@ impl HeldPortion {
     /// Whether the bulk class can hold everything encoding this portion in memory takes at once.
     pub(super) fn fits_in_memory(&self, executor: &Executor) -> bool {
         let section = executor.limits().snapshot_section_bytes.as_u64();
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         self.bytes <= section
             && match self.encoding_bytes(executor) {
                 Some(bytes) => bytes <= capacity,
@@ -183,7 +183,7 @@ impl HeldPortion {
     /// The share of the bulk class encoding this portion in memory starts from. An encoding that
     /// needs more gives everything back and runs again within what it needed.
     pub(super) fn resident_share(&self, executor: &Executor) -> u64 {
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         match self.encoding_bytes(executor) {
             Some(bytes) => bytes.min(capacity),
             None => capacity,

@@ -169,7 +169,11 @@ pub(super) async fn read_sent_chunk(
     let chunk = StagedArtifact::read_window(artifact, position, length)
         .await
         .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-    Ok(chunk.to_vec())
+    let (bytes, charge) = chunk
+        .try_into_parts()
+        .verified("the file reader returns one owned chunk");
+    drop(charge);
+    Ok(bytes)
 }
 
 /// The planned domain restored under `target`.
@@ -305,9 +309,9 @@ impl SessionServiceImpl {
         let StepResumption { room, installation } = std::mem::take(resumption);
         let conversions = match room {
             Some(room) => room,
-            None => self.inner.runtime.executor().clone(),
+            None => archive.conversions().clone(),
         };
-        let room = archive.conversion_room(conversions, [domain]);
+        let room = archive.conversion_room(conversions);
         let (installation, resumed_at) = match installation {
             Some(interrupted) => (interrupted.installation, Some(interrupted.next)),
             None => (
@@ -558,10 +562,13 @@ impl SessionServiceImpl {
                             )
                             .await
                             .map_err(|error| {
-                                StepFailure::Failed(format!(
-                                    "inferencer '{}': {error:#}",
-                                    descriptor.entity
-                                ))
+                                match StepFailure::converting(error) {
+                                    StepFailure::Failed(reason) => StepFailure::Failed(format!(
+                                        "inferencer '{}': {reason}",
+                                        descriptor.entity,
+                                    )),
+                                    other => other,
+                                }
                             })?,
                         );
                         let length = artifact.length();
@@ -597,7 +604,7 @@ impl SessionServiceImpl {
                                 Arc::new(declarations),
                             )
                             .await
-                            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?,
+                            .map_err(StepFailure::converting)?,
                         );
                         let length = artifact.length();
                         let digest = artifact.digest();
@@ -608,7 +615,7 @@ impl SessionServiceImpl {
                         let artifact = archive
                             .stage_native_checkpoint(&self.inner.runtime, &domain.source, index)
                             .await
-                            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
+                            .map_err(StepFailure::converting)?;
                         let length = artifact.length();
                         let digest = artifact.digest();
                         (artifact, 0, length, digest)
@@ -707,7 +714,7 @@ impl SessionServiceImpl {
                                 ),
                             )
                             .await
-                            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?,
+                            .map_err(StepFailure::converting)?,
                         );
                         let length = artifact.length();
                         let digest = artifact.digest();
@@ -858,9 +865,14 @@ impl SessionServiceImpl {
                     continue;
                 };
                 let artifact = lifecycle
-                    .stage(&self.inner.runtime, &reference.identifier, maximum)
+                    .stage(
+                        &self.inner.runtime,
+                        regrouped.archive.conversions(),
+                        &reference.identifier,
+                        maximum,
+                    )
                     .await
-                    .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
+                    .map_err(StepFailure::converting)?;
                 let checkpoint = RestoredRuntimeState {
                     placement: StatePlacementEnvelope {
                         domain: regrouped.domain.target.clone(),
@@ -943,7 +955,7 @@ impl SessionServiceImpl {
                     declarations.clone(),
                 )
                 .await
-                .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
+                .map_err(StepFailure::converting)?;
                 let Some(artifact) = artifact else {
                     continue;
                 };
@@ -1154,6 +1166,7 @@ impl SessionServiceImpl {
             nervix_primitives::task::consume_budget().await;
             let id = &version.resource.id;
             let import = ImportedResourceVersion {
+                conversions: archive.conversions(),
                 restore: &execution.reference,
                 key: restored_upload_key(owner, id),
                 resource: version.resource.clone(),
@@ -1166,6 +1179,9 @@ impl SessionServiceImpl {
                 {
                     let redirect = self.not_leader_response("", observed.clone()).await;
                     return Err(StepFailure::LeadershipLost(Box::new(redirect)));
+                }
+                if let Some(room) = BranchStateRestoreError::missing_room(&error) {
+                    return Err(StepFailure::MissingRoom { room });
                 }
                 return Err(StepFailure::Failed(format!(
                     "version {} of resource '{}' was not imported: {error:#}",

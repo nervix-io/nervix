@@ -2480,15 +2480,11 @@ names the staging file and that failure. Cleanup failures for a new staging file
 failed, for an append that could not be cut back off, or for a rejected data file are logged with
 their paths or noted on the report without replacing the original publish or commit failure.
 
-An Iceberg commit charges the bulk memory class for the staged batches it reads back. A class
-with no room for the charge now holds the commit back until it has: the commit holds nothing of the
-class while it waits, and the emitter shows the wait as its transient status until the charge is
-granted, `Iceberg commit waits for room in the bulk memory class for <bytes> staged bytes`, or
-`Iceberg commit waits for the whole bulk memory class of <capacity> bytes for a staged batch of
-<bytes> bytes` when one staged batch is larger than the class, which charges the whole class and so
-waits until all of it is free. Waiting releases no staged record's acknowledgement. Only a closed
-class, while the node stops, fails the commit: the typed `AdmissionError` stays beneath
-`EmitterWriteError::Commit`, and the emitter retries with its policy.
+An Iceberg commit admits the staged bytes it reads back against Data and the Emitting Extra. While
+it waits, the emitter reports `Iceberg commit waits for emitting memory for <bytes> staged bytes`
+and keeps its staged rows and acknowledgements. A single staged batch larger than the Emitting
+ceiling reports its size and the available ceiling. A refusal retains its typed `AdmissionError`
+beneath `EmitterWriteError::Commit`, and the emitter retries with its policy.
 
 Starting an emitter on a node returns an `EmitterStartError` report. `EmitterStartError::Start`
 names the emitter and its domain, and the step that failed stays beneath it: an input relay the
@@ -3285,7 +3281,7 @@ state, a subscription interest or a unit that is moving away from the node that 
 each means for a requester.
 
 A bulk stream that cannot back its receive window sends nothing. Waiting for a window past the
-request's deadline reports `RequestTimeout`, like waiting for a stream slot. A `bulk_window` budget
+request's deadline reports `RequestTimeout`, like waiting for a stream slot. A Transfer budget
 that refuses the reservation reports `BulkReceiveWindowRefused` naming the peer, with the typed
 `AdmissionError` beneath it. A transport whose budget cannot back even one window refuses to bind
 with `BulkReceiveWindowUnbacked`, which carries the window and the budget as numbers.
@@ -4043,9 +4039,9 @@ fields, and names no state. A cut whose schedule places an entity whose state it
 node is refused as `StateUnplaced`, which carries the domain and the entity. Owner capture failures are classified at the
 interconnect boundary without guest bytes in the failure. A branch lifecycle or Kafka offset
 section names its entity when its checkpoint does not decode, its serializer scratch or conversion
-cannot be admitted to `restore_metadata`, or its record cannot be written; the failure renders every
+cannot be admitted to Data, or its record cannot be written; the failure renders every
 context of its report. A selected WASM guest section likewise names its processor when its
-checkpoint read, `restore_metadata` admission, or staged write fails or is interrupted; no failure
+checkpoint read, Data admission, or staged write fails or is interrupted; no failure
 includes guest bytes. Stored materialized capture refuses
 malformed headers, inconsistent group or row counts, oversized identity or column frames,
 truncated checkpoints and failed stored chunk digests. These

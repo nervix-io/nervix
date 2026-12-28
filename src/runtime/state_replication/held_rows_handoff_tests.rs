@@ -160,7 +160,10 @@ impl KeepingNode {
     async fn continued(&self, copy: PersistedRuntimeStateEntry) -> Option<ReordererGeneration> {
         let executor = self.runtime.executor();
         let charge = executor
-            .reserve(MemoryClass::Bulk, copy.payload.len().arch_into())
+            .reserve(
+                nervix_execution::DataKind::Quiesce,
+                copy.payload.len().arch_into(),
+            )
             .await
             .assured("a few rows fit the bulk class");
         let next = ReplicatedReordererState::new(

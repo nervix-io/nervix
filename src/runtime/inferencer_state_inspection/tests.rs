@@ -476,7 +476,7 @@ async fn records_beyond_the_bulk_memory_arrive_page_after_page() {
         expected.push(listed(name, &record));
     }
     let executor = carrier.node.runtime.inspection_executor();
-    let _held = hold_all_but(executor, MemoryClass::Bulk, ROOM);
+    let _held = hold_all_but(executor, MemoryClass::Commands, ROOM);
     let table = carrier.node.section(ProcessorStateSection::State);
     let columns = carrier.columns(ProcessorStateSection::State);
     let read = carrier.node.read(&table, &layout(&columns));
@@ -518,7 +518,7 @@ async fn a_page_keeps_only_the_records_its_condition_is_asked_about() {
         expected.push(listed(name, &record));
     }
     let executor = carrier.node.runtime.inspection_executor();
-    let _held = hold_all_but(executor, MemoryClass::Bulk, ROOM);
+    let _held = hold_all_but(executor, MemoryClass::Commands, ROOM);
     let table = carrier.node.section(ProcessorStateSection::State);
     let columns = carrier.columns(ProcessorStateSection::State);
     for (condition, in_one_page) in [

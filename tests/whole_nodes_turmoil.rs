@@ -1550,9 +1550,6 @@ impl Fixture {
                     Some(RETIREMENT_SNAPSHOT_INTERVAL);
             }
         }
-        if check == Check::ForwardedConsumers {
-            settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
-        }
         if check == Check::Registry(RegistryFault::SnapshotCatchUp) {
             settings.raft_retention = nervix_consensus::RaftRetentionSettings::resolve(
                 nervix_consensus::RaftRetentionBounds {
@@ -3405,7 +3402,6 @@ async fn check_session_response_date(node: &str) -> io::Result<()> {
 /// The bulk pool of every node in the forwarded consumer check: the smallest whole number of
 /// mebibytes that holds a sealed snapshot section's working set beside one body chunk, which every
 /// node's startup preflight requires, and eight of its deliveries fill it.
-const FORWARDED_BULK_MIB: u64 = 17;
 /// The padding of each row, so that a delivery of one row takes two mebibytes.
 const FORWARDED_PADDING_BYTES: usize = 2 * 1024 * 1024;
 /// The rows each producer sends, more than one node's bulk pool holds deliveries of, which its

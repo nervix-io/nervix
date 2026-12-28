@@ -26,6 +26,7 @@ use std::{
 };
 
 use error_stack::{Report, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_dns::{DnsConfiguration, DnsResolver};
 use nervix_execution::{
     BlockingRuntime, ExecutionConfig, ExecutionSettings, Executor, MemoryClass,
@@ -313,6 +314,14 @@ impl Preflight<'_> {
             .settings
             .peer_receive
             .resolve(executor.limits())
+            .change_context(PreflightError::PeerReceiveLimits)?;
+        peer_receive
+            .validate_bulk_transfer_allowance(
+                executor.data_limits().transfer_extra,
+                executor.limits().bulk_chunk_bytes,
+                u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
+                    .assured("the persisted state chunk size fits u64"),
+            )
             .change_context(PreflightError::PeerReceiveLimits)?;
         let client_links = ClientLinkBounds::new(
             executor.limits().relay_encoded_bytes,

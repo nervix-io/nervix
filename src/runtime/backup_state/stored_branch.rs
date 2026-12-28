@@ -22,7 +22,7 @@ use std::io::Read as _;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, Executor, Reservation};
 
 use super::{BackupStateCaptureError, ListedCheckpoint, Runtime};
 use crate::runtime::{
@@ -66,7 +66,9 @@ impl StoredBranchCheckpoint {
         let working = working
             .checked_add(output_bytes)
             .verified("the resolved output buffer fits in the validated u32 chunk bound");
-        executor.reserve(MemoryClass::Bulk, working).await
+        executor
+            .reserve(nervix_execution::DataKind::Quiesce, working)
+            .await
     }
 
     pub(in crate::runtime) fn new(
@@ -138,7 +140,7 @@ impl StoredBranchCheckpoint {
         // ListedCheckpoint also permits inline values. Admission precedes opening either form,
         // covering the Fjall value, aligned stored header and decoded inline payload together.
         let conversion = executor
-            .reserve(MemoryClass::RestoreMetadata, conversion_bytes.max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, conversion_bytes.max(1))
             .await
             .change_context_lazy(|| BackupStateCaptureError::Admission {
                 entity: entity.clone(),

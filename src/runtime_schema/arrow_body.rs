@@ -34,7 +34,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
     Attempt, BudgetedBuffer, BufferLimitExceeded, Charge, ChargeReturn, ChargedBytes, CpuForm,
-    CpuSemaphore, DataKind, ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
+    CpuSemaphore, DataKind, ExecutionError, ExecutionFailure, Executor, Reservation,
 };
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -257,10 +257,10 @@ pub enum ArrowBodyCarriage {
 }
 
 impl ArrowBodyCarriage {
-    const fn charge(self) -> Charge {
+    fn charge(self, executor: &Executor) -> Charge {
         match self {
             Self::Relay(kind) => Charge::Data(kind),
-            Self::SnapshotSection => Charge::Class(MemoryClass::Bulk),
+            Self::SnapshotSection => Charge::Data(executor.working_data_kind(DataKind::Quiesce)),
         }
     }
 
@@ -483,7 +483,7 @@ impl RuntimeRecordBatch {
         executor
             .run_growing(
                 CpuForm::BySize(CpuSemaphore::DataPath),
-                MemoryClass::Bulk,
+                executor.working_data_kind(DataKind::Quiesce),
                 bytes.max(1),
                 project,
                 move |mut project, reservation, cancellation| {
@@ -555,7 +555,7 @@ impl RuntimeRecordBatch {
         executor
             .run_growing(
                 carriage.form(),
-                carriage.charge(),
+                carriage.charge(executor),
                 estimate.min(limit),
                 self.batch.clone(),
                 move |batch, charge, cancellation| {
@@ -1021,9 +1021,13 @@ async fn decode_body(
     // bulk share its operation holds, so a section its share cannot cover reports the shortfall its
     // operation waits for while holding nothing.
     let reservation = match contract.carriage {
-        ArrowBodyCarriage::Relay(_) => executor.reserve(contract.carriage.charge(), charge).await,
+        ArrowBodyCarriage::Relay(_) => {
+            executor
+                .reserve(contract.carriage.charge(executor), charge)
+                .await
+        }
         ArrowBodyCarriage::SnapshotSection => {
-            executor.try_reserve(contract.carriage.charge(), charge)
+            executor.try_reserve(contract.carriage.charge(executor), charge)
         }
     }
     .change_context(ArrowBodyError::Admission)?;
@@ -1184,10 +1188,13 @@ mod projection_tests {
         use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
 
         let config = nervix_execution::ExecutionConfig::default();
-        let bulk_bytes = config.budgets.bulk.as_u64();
+        let bulk_bytes = config
+            .data
+            .ceiling(DataKind::Quiesce)
+            .assured("the fixture limits fit u64");
         let executor = Executor::new(config).assured("the default executor is valid");
         let busy = executor
-            .try_reserve(MemoryClass::Bulk, bulk_bytes)
+            .try_reserve(DataKind::Quiesce, bulk_bytes)
             .assured("the test holds the bulk budget");
         let projections = StdArc::new(AtomicUsize::new(0));
         let counted = StdArc::clone(&projections);
@@ -1230,7 +1237,7 @@ mod projection_tests {
         assert!(!body.is_empty());
         assert_eq!(projections.load(Ordering::Acquire), 1);
         drop(body);
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.reserved(DataKind::Quiesce), 0);
     }
 }
 
@@ -1244,6 +1251,7 @@ mod framing_tests {
     };
     use arrow_schema::{DataType, Field};
     use futures_util::FutureExt as _;
+    use nervix_execution::MemoryClass;
 
     use super::{super::ipc_stream::CONTINUATION_MARKER, *};
 
@@ -1392,7 +1400,7 @@ mod framing_tests {
             bytes: Vec<u8>,
         ) -> Result<RuntimeRecordBatch, Report<ArrowBodyError>> {
             let section = executor
-                .charge_owned(MemoryClass::Bulk, bytes)
+                .charge_owned(DataKind::Quiesce, bytes)
                 .await
                 .assured("the bulk budget holds one small section");
             RuntimeRecordBatch::decode_arrow_snapshot_section(
@@ -1513,11 +1521,14 @@ mod framing_tests {
     #[nervix_primitives::test]
     async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_arrow_input() {
         let config = nervix_execution::ExecutionConfig::default();
-        let bulk_bytes = config.budgets.bulk.as_u64();
+        let bulk_bytes = config
+            .data
+            .ceiling(DataKind::Quiesce)
+            .assured("the fixture limits fit u64");
         let executor = Executor::new(config).assured("the default executor is valid");
         let section = SealedSection::sealed(&executor).await;
         let input = executor
-            .charge_owned(MemoryClass::Bulk, section.bytes.clone())
+            .charge_owned(DataKind::Quiesce, section.bytes.clone())
             .await
             .assured("the valid section fits the bulk budget");
         let input_bytes: u64 = input.len().arch_into();
@@ -1525,7 +1536,7 @@ mod framing_tests {
             .checked_sub(input_bytes)
             .assured("the section is smaller than the bulk budget");
         let occupied = executor
-            .try_reserve(MemoryClass::Bulk, occupied_bytes)
+            .try_reserve(DataKind::Quiesce, occupied_bytes)
             .assured("the test occupies the memory outside the decoder's input");
 
         let result = RuntimeRecordBatch::decode_arrow_snapshot_section(
@@ -1555,7 +1566,7 @@ mod framing_tests {
             })
         );
         assert_eq!(
-            executor.memory(MemoryClass::Bulk).reserved_bytes,
+            executor.reserved(DataKind::Quiesce),
             occupied.bytes(),
             "refusal releases the complete input charge"
         );
@@ -1566,7 +1577,7 @@ mod framing_tests {
             .await
             .assured("the complete section remains readable once bulk room is available");
         assert_eq!(decoded.batch, section.batch.batch);
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.reserved(DataKind::Quiesce), 0);
     }
 
     struct RecordBatchMessage {
@@ -1829,7 +1840,7 @@ mod decoding_charge_tests {
     async fn decoding_a_section_holds_at_most_its_charge() {
         let executor = Executor::default();
         for batch in batches() {
-            let mut buffer = BudgetedBuffer::new(executor.charge_nothing(MemoryClass::Bulk));
+            let mut buffer = BudgetedBuffer::new(executor.charge_nothing(DataKind::Quiesce));
             write_ipc_stream(&mut buffer, &batch).assured("a test section writes");
             let (body, _charge) = buffer.into_parts();
             let encoded = u64::try_from(body.len()).assured("a section's length fits u64");
@@ -1845,7 +1856,7 @@ mod decoding_charge_tests {
             let (held, decoded) = executor
                 .run(
                     CpuForm::Inline,
-                    executor.charge_nothing(MemoryClass::Bulk),
+                    executor.charge_nothing(DataKind::Quiesce),
                     move |_charge, cancellation| {
                         crate::test_allocator::peak_of(|| {
                             decode_sections(&body, &contract, u64::MAX, cancellation)

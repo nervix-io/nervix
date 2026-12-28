@@ -951,7 +951,7 @@ mod tests {
         native_writer
             .write_chunk(
                 executor
-                    .charge_owned(nervix_execution::MemoryClass::Bulk, native)
+                    .charge_owned(nervix_execution::DataKind::Quiesce, native)
                     .await
                     .assured("bounded native fixture bytes are admitted"),
             )
@@ -1286,7 +1286,7 @@ mod tests {
                     assert_mean_close(&from_archive, &from_native);
                     assert_mean_close(&from_archive, &before);
                 });
-                assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+                assert_eq!(executor.data_memory().total_bytes, 0);
             });
     }
 
@@ -1560,7 +1560,7 @@ mod tests {
             .await
             .expect_err("row sequences never pass u64::MAX");
         assert_eq!(error.current_context(), &WindowArchiveError::Sequence);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     /// A section refused while it was half staged leaves the checkpoint as it was and releases
@@ -1653,7 +1653,7 @@ mod tests {
         drop(input_rows);
         drop(argument_rows);
         assert_eq!(
-            executor.snapshot().bulk_memory.reserved_bytes,
+            executor.data_memory().total_bytes,
             0,
             "the refused attempt and the repeated one returned their bulk charges"
         );

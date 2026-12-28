@@ -88,7 +88,7 @@ impl RemoteStateTableReply {
     /// most half the bulk memory it has free. The decoded schema and arrays come on top, which the
     /// reader admits with the bodies once it knows their lengths.
     pub(crate) fn preferred_body_bytes(executor: &Executor) -> u32 {
-        let available = executor.memory(MemoryClass::Bulk).available_bytes();
+        let available = u64::from(StateTableReply::scratch_limit(executor));
         let per_byte = SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE
             .checked_add(1)
             .assured("one encoded byte has a bounded read charge");
@@ -165,11 +165,22 @@ impl ReplyRoom {
 }
 
 impl StateTableReply {
+    /// A read holds its page, one working section and the encoded reply. The section limits
+    /// cap the scratch independently of other reads and the node's memory classes.
+    pub(crate) fn scratch_limit(executor: &Executor) -> u32 {
+        executor
+            .limits()
+            .snapshot_section_operation_bytes()
+            .and_then(|bytes| bytes.checked_mul(2))
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .unwrap_or(u32::MAX)
+    }
+
     /// What a page begins with room for: `rows` rows of at most `bytes` together, the rows a
     /// condition judges together, and its reply. A page that needs more for its first row asks
     /// again, and one that needs more after that ends there.
     pub(crate) fn initial_share(self, executor: &Executor, rows: NonZeroUsize, bytes: u64) -> u64 {
-        let free = executor.memory(MemoryClass::Bulk).available_bytes().max(1);
+        let free = u64::from(Self::scratch_limit(executor));
         match self.seed(executor, rows, bytes) {
             Some(seed) => seed.min(free),
             None => free,
@@ -370,7 +381,7 @@ impl<S: StateTableSource> PageRows<S> {
         layout: &StdArc<Schema>,
         names_every_branch: bool,
     ) -> ReadResult<Self> {
-        let mut memory = executor.charge_nothing(MemoryClass::Bulk);
+        let mut memory = executor.charge_nothing(MemoryClass::Commands);
         let mut reply = None;
         let mut names_left = None;
         match bounds.reply {

@@ -56,7 +56,6 @@ use crate::{
     connection::{
         ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSender,
         EncodedMessage, FrameReader, OutboundByteStreamRequest, PeerProcessFence, RawDuplexRequest,
-        StreamLease,
     },
     observation::{ConnectionDirection, RequestAnswer, RequestOutcome, TransportObservations},
     settings::{StreamRequestWait, within},
@@ -144,9 +143,7 @@ impl RemoteRequestFailure {
                 return Self::MemoryBudgetClosed { class };
             }
             Some(
-                AdmissionError::BudgetExhausted { .. }
-                | AdmissionError::DifferentBudget { .. }
-                | AdmissionError::NoAllowance { .. },
+                AdmissionError::BudgetExhausted { .. } | AdmissionError::DifferentBudget { .. },
             )
             | None => {}
         }
@@ -1909,22 +1906,6 @@ impl Transport {
         Ok(())
     }
 
-    /// Leases the stream a byte-stream request `M` opens on, waiting while liveness keeps its peer
-    /// and until `deadline` when the caller names one.
-    async fn lease_byte_stream<M>(
-        &self,
-        node: &ClusterNodeName,
-        deadline: Option<crate::ExchangeDeadline>,
-    ) -> Result<StreamLease, Report<RequestError>>
-    where
-        M: InterconnectStreamRequest,
-    {
-        self.inner
-            .lease(node, M::CLASS, M::SUBQUOTA, deadline)
-            .await
-            .map_err(|error| RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME))
-    }
-
     /// Open a typed request's response stream and wait for it for as long as its peer and
     /// connection live.
     pub async fn request_stream<M>(
@@ -1935,7 +1916,24 @@ impl Transport {
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, None, || message).await
+        self.request_stream_with_buffer(node, message, 0)
+            .await
+            .map(|(body, _)| body)
+    }
+
+    /// Open a response stream with additional room for the reader's buffer.
+    /// The buffer and the window are admitted together before the request is sent.
+    pub async fn request_stream_with_buffer<M>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+        buffer_bytes: u64,
+    ) -> Result<(super::IncomingByteStream, Reservation), Report<RequestError>>
+    where
+        M: InterconnectStreamRequest,
+    {
+        self.open_request_stream(node, None, buffer_bytes, || message)
+            .await
     }
 
     /// Open the response stream of a request that waits for others no longer than `waits_until`,
@@ -1959,17 +1957,19 @@ impl Transport {
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, Some(waits_until), message)
+        self.open_request_stream(node, Some(waits_until), 0, message)
             .await
+            .map(|(body, _)| body)
     }
 
     async fn open_request_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
         waits_until: Option<crate::ExchangeDeadline>,
+        buffer_bytes: u64,
         message: impl FnOnce() -> M,
-    ) -> Result<super::IncomingByteStream, Report<RequestError>> {
-        let opening = self.open_admitted_byte_stream(node, waits_until, message);
+    ) -> Result<(super::IncomingByteStream, Reservation), Report<RequestError>> {
+        let opening = self.open_admitted_byte_stream(node, waits_until, buffer_bytes, message);
         self.open_while_target_lives(node, M::NAME, M::REQUIRES_LIVE_TARGET, opening)
             .await
     }
@@ -1978,14 +1978,21 @@ impl Transport {
         &self,
         node: &ClusterNodeName,
         waits_until: Option<crate::ExchangeDeadline>,
+        buffer_bytes: u64,
         message: impl FnOnce() -> M,
-    ) -> Result<super::IncomingByteStream, Report<RequestError>> {
+    ) -> Result<(super::IncomingByteStream, Reservation), Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         // The payload's copy goes uncharged while the envelope's encoding waits for room, so the
         // request leases its stream before it encodes its payload: the streams of its class and
         // kind on the peer's connection bound that copy, and a request finding them all held waits
         // for one until its deadline.
-        let lease = self.lease_byte_stream::<M>(node, waits_until).await?;
+        let (lease, chunk_room, buffer) = self
+            .inner
+            .lease_byte_stream(node, M::CLASS, M::SUBQUOTA, waits_until, buffer_bytes)
+            .await
+            .map_err(|error| {
+                RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME)
+            })?;
         let executor = self.inner.executor();
         let encoding = async {
             let (payload, payload_reservation) = message()
@@ -2026,10 +2033,12 @@ impl Transport {
                     body,
                     admission,
                     lease,
+                    chunk_room,
                     waits_until,
                 },
             )
             .await
+            .map(|body| (body, buffer))
             .map_err(|error| RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME))
     }
 

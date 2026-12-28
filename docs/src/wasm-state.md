@@ -84,7 +84,7 @@ identity and the live branches: those the active lifecycle names, and those whos
 before a lifecycle names them. The saves of TTL or LRU evicted branches are omitted; they remain
 available for local branch reappearance without preventing a backup of the current lifecycle. The
 owner checks the committed generation before it selects a save, and stages one save at a time. It
-reads a stored one from the cut's database view under an admitted `restore_metadata` charge
+reads a stored one from the cut's database view under an admitted Data charge
 for the inline checkpoint and a bulk charge of two 64 KiB buffers beside the staged writer's output
 buffer of one resolved bulk chunk, so an accepted guest save can exceed the node's bulk budget. A
 save taken from memory needs no charge to read, because the node's state memory already counts it;
@@ -1198,7 +1198,7 @@ every write back and a replica that declines every offer are harness-only faults
 | Recovery budget | `wasm_state_recovery.feature`: preserve, recover once, and a failed fresh initialization that spends the attempt across a restart |
 | Restart | `wasm_processor.feature`: guest state restored after a cluster restart and not resurrected by a returning former owner; `wasm_state_qualification.feature`: a reset committed but not usable across a cluster restart |
 | Large backup and restore | `backup_guest_saves.feature`: two 40 MiB branch saves on one and three nodes, bounded bulk capture, interrupted capture cleanup, exact restored bytes and the next guest callback |
-| Large saves reach their replicas | `large_wasm_state_replication.feature`: 40 MiB saves of interleaved branches reach the replica on three nodes with one replica; the interconnect check that a bulk response puts one whole bulk receive window in flight before its reader reads, backed by exactly one `bulk_window` reservation |
+| Large saves reach their replicas | `large_wasm_state_replication.feature`: 40 MiB saves of interleaved branches reach the replica on three nodes with one replica; the interconnect check that a bulk response puts one whole bulk receive window in flight before its reader reads, backed by exactly one Transfer reservation |
 
 The [WASM state qualification ledger](https://github.com/nervix-io/nervix/blob/main/tests/wasm-state-qualification-ledger.md)
 names the executable evidence for every guarantee and what each failure leaves of a branch's state.

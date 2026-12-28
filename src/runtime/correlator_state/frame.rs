@@ -21,8 +21,7 @@
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    BudgetedBuffer, ChargedBytes, CooperativeUnits, Executor, HeldBytes, HeldLine, MemoryClass,
-    Reservation,
+    BudgetedBuffer, ChargedBytes, CooperativeUnits, Executor, HeldBytes, HeldLine, Reservation,
 };
 use nervix_models::CorrelatorSide;
 use nervix_primitives::sync::StdArc;
@@ -295,7 +294,7 @@ impl SavedCopy {
                 .ok_or_else(|| Report::new(CorrelatorSnapshotError::Admission))?;
         }
         let charge = executor
-            .reserve(MemoryClass::Bulk, length)
+            .reserve(nervix_execution::DataKind::Quiesce, length)
             .await
             .change_context(CorrelatorSnapshotError::Admission)?;
         let mut buffer = BudgetedBuffer::with_limit(charge, length);
@@ -374,7 +373,7 @@ impl SavedCopy {
         executor: &Executor,
     ) -> Result<(), Report<CorrelatorSnapshotError>> {
         let framing = executor
-            .charge_owned(MemoryClass::Bulk, framing)
+            .charge_owned(nervix_execution::DataKind::Quiesce, framing)
             .await
             .change_context(CorrelatorSnapshotError::Admission)?;
         pieces
@@ -423,7 +422,7 @@ pub(super) async fn stage_sealed(
     for chunk in copy.chunks(chunk_bytes) {
         nervix_primitives::task::consume_budget().await;
         let charge = executor
-            .reserve(MemoryClass::Bulk, chunk.len().arch_into())
+            .reserve(nervix_execution::DataKind::Quiesce, chunk.len().arch_into())
             .await
             .change_context(CorrelatorSnapshotError::Admission)?;
         let chunk = copy_in_units(chunk, charge, SavedPart::Sections).await?;

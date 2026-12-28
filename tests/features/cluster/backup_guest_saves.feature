@@ -72,7 +72,7 @@ Feature: Guest saves above the bulk budget
     And the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-first.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    And the measured backup kept every node within its bulk budget without a bulk refusal
+    And the measured backup kept every node within its graph memory limit without a Data refusal
     Given the next guest save capture of "filter_even_rows" in domain "{{domain}}" is interrupted after 2 chunks
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-interrupted.nvxb" reporting JSON
     Then the CLI backup failed with JSON error code "BACKUP_REFUSED"
@@ -80,7 +80,7 @@ Feature: Guest saves above the bulk budget
     And backup archive "guest-interrupted.nvxb" does not exist
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-retry.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    And the measured backup kept every node within its bulk budget without a bulk refusal
+    And the measured backup kept every node within its graph memory limit without a Data refusal
     And backup archives "guest-first.nvxb" and "guest-retry.nvxb" have identical guest saves above 32 MiB
     # A cut that asked a guest to save again would have published another revision.
     And within "30s" the 2 branches of WASM PROCESSOR "filter_even_rows" have published revision 3
@@ -99,7 +99,7 @@ Feature: Guest saves above the bulk budget
       """
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-restored.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    And the measured backup kept every node within its bulk budget without a bulk refusal
+    And the measured backup kept every node within its graph memory limit without a Data refusal
     And backup archives "guest-retry.nvxb" and "guest-restored.nvxb" have identical guest saves above 32 MiB
     When round 4 of Kafka messages for 2 restore tenants is published to topic "backup_guest_in_{{test_id}}"
     Then within "300s" the restore subscription receives one isolated even row for each of 2 tenants

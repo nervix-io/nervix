@@ -15,7 +15,6 @@ Feature: State copies larger than a node's restore pool
   Scenario: A single node restarts with a deduplicator state larger than its restore pool
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with execution-restore-metadata-memory-bytes = 2MiB
     And a 1 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -95,7 +94,6 @@ Feature: State copies larger than a node's restore pool
   Scenario: A replica takes over a deduplicator state larger than its former owner's restore pool
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-2 starts with execution-restore-metadata-memory-bytes = 2MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -198,7 +196,6 @@ Feature: State copies larger than a node's restore pool
   Scenario: A deduplicator state larger than its owner's restore pool moves with a relocation
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-2 starts with execution-restore-metadata-memory-bytes = 2MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -288,7 +285,6 @@ Feature: State copies larger than a node's restore pool
   Scenario: A relocation onto a node whose restore pool is smaller than the deduplicator state is refused before it commits
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-3 starts with execution-restore-metadata-memory-bytes = 2MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

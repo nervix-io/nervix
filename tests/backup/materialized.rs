@@ -453,7 +453,7 @@ async fn capture_missing_materialized_state(
 /// its working set, so the maintenance meets a fetch that holds part of the free room.
 #[when(
     expr = "node {string} holds its next materialized snapshot fetch on its first chunk until \
-            restore maintenance asks for bulk memory"
+            restore maintenance completes"
 )]
 async fn when_node_holds_its_next_materialized_snapshot_fetch(
     world: &mut ScenarioWorld,
@@ -467,7 +467,7 @@ async fn when_node_holds_its_next_materialized_snapshot_fetch(
 
 #[then(
     expr = "within {string} node {string} resumes its held materialized snapshot fetch after \
-            restore maintenance asked for bulk memory"
+            restore maintenance completed"
 )]
 async fn then_held_materialized_snapshot_fetch_resumes(
     world: &mut ScenarioWorld,

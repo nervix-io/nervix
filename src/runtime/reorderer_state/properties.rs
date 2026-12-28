@@ -81,7 +81,7 @@ fn bolero_reorderer_copies_restore_every_held_row_and_route() {
                     }
                 );
             });
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, 0);
         });
 }
 
@@ -126,7 +126,7 @@ fn bolero_malformed_reorderer_copies_fail_typed() {
                     .await;
                 copies.assert_opens_typed_or_canonically(&framed).await;
             });
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, 0);
         });
 }
 

@@ -68,7 +68,7 @@ impl RuntimeStateStore {
         };
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, working_bytes)
+            .reserve(nervix_execution::DataKind::Quiesce, working_bytes)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor

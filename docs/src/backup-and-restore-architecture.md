@@ -503,26 +503,17 @@ need not describe one quiesced moment. Capture then runs as one storage job:
    [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22).
 7. Each selected state becomes archive sections in node staging, one checkpoint at a time.
 
-The cut keeps what it captured while it stages it, and staging takes more of the same memory
-classes, so the cut and its staging are one attempt within an owner's shares of `restore_metadata`
-and then `bulk`. The owner starts with the largest known conversion charge for its scheduled
-primary units' stored branch lifecycle and Kafka offset checkpoints. It reads their sizes without
-opening their bodies. Each of these checkpoints converts on its own, so their charges do not add
-together. The bulk share starts from the fresh materialized generations the cut would capture now,
-beside the staging working set. Every charge of the attempt, the stored views it maps and the
-readers it opens included, is drawn from these shares.
-
-A changed checkpoint or a later reader can reveal a larger working set. The attempt releases its
-charges and staged sections before retrying within a larger share. The owner waits for room in the
-class whose share it needs to grow after releasing that share. The lifecycle checkpoints a quiesced
-cut asks its entities for run before the owner takes its shares, on tasks that take charges of
-their own.
+An owner admits the capture and its staging together in Data or the Quiesce Extra before it
+takes the cut. It starts with the sizes announced by stored checkpoints and the bounded
+staging buffers. A new checkpoint or a larger reader can reveal a shortfall. The attempt drops
+its temporary sections and releases its memory before waiting for a larger reservation. The
+lifecycle saves the cut needs run before its own admission.
 
 | State | How it becomes sections |
 | --- | --- |
 | Inferencer tensors | Current inference routes provide immutable published generations. The cut freezes one generation per active lifecycle key, superseding its stored checkpoint. Quiesced and live captures request the scheduled primary's branch checkpoint, publishing its current session and lifecycle without running the model; live capture keeps intake running and retains crash-consistent semantics. Stopped cuts read the selected native checkpoint under bounded admission. Capture projects shapes and streams exact F32 bits into `state.bin`; its descriptor records the same publication revision and incarnation with the staged length/digest. The archive exposes no native snapshot frame. |
-| WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to `restore_metadata`, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. A save the cut kept from memory streams from there under the bulk working charge alone, and the cut lets go of it once its section is staged; a branch that saves again meanwhile holds one more save until then. |
-| Kafka offsets and branch lifecycle | The checkpoint is read once into an aligned allocation charged to `restore_metadata`, its entries convert one at a time, and the record streams through the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, into a staged file that seals its exact length and digest. Serializer scratch of one resolver per entry is charged beside it. Each section reserves the 64 MiB record limit of node staging while it is written. |
+| WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to Data, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. A save the cut kept from memory streams from there under the bulk working charge alone, and the cut lets go of it once its section is staged; a branch that saves again meanwhile holds one more save until then. |
+| Kafka offsets and branch lifecycle | The checkpoint is read once into an aligned allocation charged to Data, its entries convert one at a time, and the record streams through the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, into a staged file that seals its exact length and digest. Serializer scratch of one resolver per entry is charged beside it. Each section reserves the 64 MiB record limit of node staging while it is written. |
 | Materialized relay | Shared Arrow row views, typed branch keys, per-row watermarks, revision, ownership fence and branch generation, taken under the relay's assignment barrier with at most 8 MiB of row metadata charged first. Capture reads the entries current at the cut, including updates since the periodic snapshot, and never waits for that interval; a live capture takes the same complete generation under the barrier. An empty relay contributes an explicit empty generation. A stopped relay is read from its stored checkpoint view, one bounded group at a time, retaining the original Arrow bytes. |
 | Deduplicator keyspace and window | Every key with its first-seen time and the branch incarnation the keys belong to, or every retained row with its aggregate arguments, admission sequence, watermarks and branch incarnation, every linear histogram's pending delayed removals and the window's copy kind, written as an rkyv descriptor beside bounded Arrow groups. A branch with no live publication on its owner, an inactive window with a sealed publication included, contributes its stored checkpoint. |
 
@@ -640,23 +631,22 @@ the statement, which must be exactly one `RESTORE`, and the archive's declared s
 digest; every later frame is a chunk. A follower answers with the leader before it reads a chunk,
 for a dry run too. The leader reserves the archive's whole declared size in node staging before it
 writes a byte, refusing rather than waiting when one archive would exceed the node's whole staging
-quota or the node cannot hold it now, charges each chunk to bulk memory, and refuses a stream that carries more or fewer
+quota or the node cannot hold it now, admits each configured piece in Data, and refuses a stream that carries more or fewer
 bytes, or other bytes, than it declared. Staging runs inside the request, so a stream the client
 abandons drops its writer and returns its quota, and nothing is admitted. Once the whole archive
 arrived, the restore runs in a task of its own, and a client that disconnects no longer stops it.
 
 Preparation then verifies and describes the archive under admitted memory, on worker threads:
 
-1. **Manifest preflight.** A 512-byte read, charged to bulk memory, validates the first tar header
+1. **Manifest preflight.** A bounded 512-byte read, validates the first tar header
    as the regular `manifest.rkyv` entry within the record limit. The manifest then decodes under a
-   `restore_metadata` charge of sixteen times its length plus 2 MiB.
+   Data reservation of sixteen times its length plus 2 MiB.
 2. **Measuring pass.** One verifying read of the whole archive sizes the retained preparation
    reservation: sixteen times every record's bytes, the manifest included, sixty-four times every
    model text's bytes, and 2 MiB of fixed overhead. Resource uploads, guest saves and Arrow groups
    stay on disk and are charged separately when they convert. The measuring pass gives its own
-   charge back first, and the reservation is then waited for in the `restore_metadata` class, 2 GiB
-   per node by default, while the restore holds nothing of it: a full class holds the restore back,
-   and a description larger than the whole class is refused at once, before anything changes.
+   charge back first, and the reservation is then waited for in Data while the restore holds none of the preparation memory. A full node holds the
+   restore back. A description larger than Data is refused before anything changes.
 3. **Description.** A second read decodes every record into the archive description under that
    reservation, with each domain's model text, at most 64 MiB.
 4. **Parsing.** Each domain's text is parsed behind the node's control semaphore. Every statement must create
@@ -666,7 +656,7 @@ Preparation then verifies and describes the archive under admitted memory, on wo
 The description, the parsed Models and the reservation share one lifetime, and every later
 conversion job retains that owner through cancellation. Later reads of a verified archive open
 sections at their recorded offsets without digesting them again. A section read whole is read in one
-storage job, in blocks of the node's bulk chunk, under a bulk charge of exactly its bytes, taken from
+storage job, in blocks of the node's bulk chunk, under a Data charge of exactly its bytes, taken from
 the share its conversion holds.
 
 Unless the restore is `WITHOUT STATE`, preparation then converts state as installation will: every
@@ -695,9 +685,9 @@ them:
 - **Materialized relays.** Planning verifies each group's Arrow schema, row count and unique typed
   branch identities, checking every record identity's branch as it reads it. Conversion stages bounded
   native header, identity and column pieces and concatenates them into one quota-owned file through
-  a 64 KiB buffer, which the streamed publisher installs like a guest save, including a container
-  larger than the 32 MiB bulk budget; the pieces and the container briefly occupy twice its disk
-  space. Typed branch uniqueness has an independent 8 MiB commands reservation. Loading draws the
+  a configured chunk buffer. The streamed publisher can install a container larger than Data.
+  The pieces and the container briefly occupy twice its disk space. Typed branch uniqueness draws
+  from the restore's admitted conversion room. Loading draws the
   native row views and the decoded columns it keeps through installation from one `state_read`
   share, which it waits for while it holds nothing of that class; a load that outgrows its share
   gives everything back and loads again within the share it needed, rather than refusing further
@@ -705,14 +695,14 @@ them:
   control semaphore, so projected columns never wait for a second grant while retaining the first,
   and typed native identities convert only after their allocation is charged.
 - **Deduplicator keyspaces.** Every key group decodes under the exact Arrow schema the restored
-  named key schema declares, one bounded group at a time, charged to bulk memory only
-  while it converts. The restoring task admits a group's keys in cooperative units of 1,024 rows,
+  named key schema declares, one bounded group at a time from the admitted conversion room.
+  The restoring task admits a group's keys in cooperative units of 1,024 rows,
   yielding between them. The conversion holds the keyspace as the runtime holds a
   restored one, every key normalized in an expiry map, which is how a key the archive holds twice is
   found and refused; each key's entry, parts, values and serializer resolver are charged to
-  `restore_metadata` as its group is admitted. The native checkpoint then streams from the resident
+  Data as its group is admitted. The native checkpoint then streams from the resident
   keyspace into a quota-owned file one entry at a time, in exactly the encoding the runtime writes
-  for the same keys. The bulk grant covers the node's resolved writer buffer with a floor of 2 MiB.
+  for the same keys. Its working room covers the node's configured writer buffer with a floor of 2 MiB.
 - **Inferencer tensors.** Planning checks the scheduled unit, schema/model fingerprints, declaration
   shapes, exact length/digest, typed branch fingerprint and lifecycle incarnation. The restored
   parametrization checks the descriptor's key and names the branch in a refusal. The same conversion
@@ -733,8 +723,8 @@ them:
   typed sections, and the pieces are concatenated into the checkpoint file through one 64 KiB buffer,
   briefly occupying twice its disk space.
 - **Branch lifecycle and Kafka offsets.** Each converts entry by entry directly into a quota-owned
-  file. The bulk grant covers the resolved writer buffer with a floor of 2 MiB, including when
-  branch lifecycles are regrouped to match the restored partition count. The restore metadata
+  file. The working room covers the configured writer buffer with a floor of 2 MiB, including
+  when branch lifecycles are regrouped to match the restored partition count. The preparation
   charge covers one serializer resolver per entry and the largest entry's nested resolvers.
   Completed native files retain their actual length, digest and rounded disk quota until their
   last reader exits.
@@ -748,20 +738,17 @@ therefore grows with entry count, while strings and encoded checkpoint output st
 and received uploads retain their staged file and its disk quota through the storage job that reads
 them, including its cancellation.
 
-A full memory class or held CPU permits never fail a restore. Each conversion is one attempt within its
-own share of bulk memory, which it waits for while it holds nothing of the class: a keyspace's share
-for its groups and its encoding; a window's, and a materialized relay's conversion or regrouping, for
-everything. Every bulk charge the attempt takes is drawn from its share, the archived sections it
-reads and the staged pieces it copies included, so the attempt never waits for bulk memory, and each
-group gives its charges back to the share before the next. An attempt that needs more than its share
-gives everything back, its staged pieces and admitted keys included, and the conversion runs again
-from its first group within a share at least twice as large. The starting share comes from the
-largest archived group and the native encoding working set, so a conversion rarely runs twice. A full
-staging quota judged nothing of the archive either: the conversion releases what it holds and runs
+Restore waits for memory when Data is full and waits for busy CPU permits. The archive description
+and the room to convert a group or checkpoint are admitted together. A conversion draws its
+working buffers from that room and returns a group's charges before taking the next group. If it
+needs more, the restore releases the archive description and conversion room, then admits them
+together with the larger working set. Durable installation steps and the recorded resume position
+let the restore continue from the appropriate point. When staging quota is full, the conversion
+releases what it holds and runs
 again every 50 milliseconds for up to 30 seconds after the quota first refused it. A refusal that
 outlasts that wait ends the conversion and is reported as the staging quota having had no room for
-it, since what the restore itself stages can be what fills the quota. A request larger than a whole
-memory class, and content that does not fit the restored shapes, end it at once.
+it, since what the restore itself stages can be what fills the quota. A working set that can never
+fit Data, and content that does not fit the restored shapes, end it at once.
 
 A keyspace's keys take their restore metadata at once and never wait for it, because the restore
 holds its archive's description in the same class. What the class has free holds them in the ordinary
@@ -1057,12 +1044,10 @@ synchronizations. The store's storage format marker must be current: a different
 missing one beside nonempty checkpoint storage, fails with an instruction to recreate the node's
 state directory.
 
-Every installation, publication and maintenance job reserves 2 MiB of bulk memory for itself,
-independent of how many checkpoints it handles and how large they are, and the generation
-publisher has no admission limit on a set's aggregate payload. The reservation bounds the job's own
-buffers, not the database's reads, caches, memtables, snapshot retention and compaction, nor a
-branch's materialization of its state at `START`, which keep their own owners; a database size
-query, for instance, can still read and cache a value maintenance only measures.
+An installation or publication uses a fixed working set of 2 MiB and stages checkpoints in bounded
+pieces. The bound applies to the job's buffers. Database reads, caches, memtables, snapshot
+retention and compaction have their own owners, as does a branch's materialization of its state
+at `START`. A database size query can read and cache a value maintenance only measures.
 
 ## Archive Retention
 
@@ -1114,22 +1099,8 @@ Each round also reports as reclaimed the chunk sets a header switch removed when
 replaced them. A round that fails is reported, and the next of these inputs runs another; a whole
 sweep that is owed covers the released chunk sets too.
 
-A round takes its 2 MiB only from room the bulk class has free when it begins, and otherwise is
-skipped: it reclaims and measures nothing and publishes no series. It never waits in the class's
-queue. A place there takes every byte the class releases until it is satisfied, so it would hold
-every other bulk charge on the node behind it, including the next charge of an operation that holds
-part of the room it waits for. Nothing announces that room returned, so a skipped round keeps the
-work it was owed and runs again after `--control-plane-restore-staging-memory-retry-interval`, one
-second by default, a retry armed only while one is owed. Additional admission for a materialized
-snapshot's request envelope, staging operations, stored section reads and captured-group
-conversion therefore refuses without queueing while its input or reader remains charged.
-Refusal releases the operation's retained memory and preserves its typed admission cause;
-incomplete capture publishes no inventory, and a later backup can capture afresh once room
-returns. Consensus Bulk storage independently admits working sets through store-local turns,
-so a second storage working set leaves the rest of the class available for progress. Under sustained
-bulk contention, reclamation therefore waits for room instead of delaying the node's bulk work. A
-bulk class smaller than the working set refuses every round at once instead, counting the refusal
-and logging it as a warning, because no free room could ever admit one.
+A round scans and removes one bounded batch at a time. It runs through the existing storage
+worker even when Data is full. Releasing the last hold wakes reclamation directly.
 
 An admitted sweep borrows one applied consensus revision under the applied-state read guard, and
 takes the installation barrier. It retains the selected publication, the exact generation of an
@@ -1322,10 +1293,9 @@ They hold within these limits:
   moving key where it came from](#keys-that-move-during-the-cut). The change is over once
   `DESCRIBE PARAMETRIZER` reports no previous partitions.
 - **Memory.** One record section is at most 64 MiB, and a node stages at most 128 GiB of
-  artifacts, one archive included. Restore preparation is bounded by the `restore_metadata` class, 2 GiB per node
-  by default; capture conversion charges to it as well. Individual materialized relays, keyspaces,
-  windows, guest saves and native metadata records may exceed the 32 MiB bulk budget; the
-  [Limits](./backup-and-restore.md#limits) table states each bound.
+  artifacts, one archive included. Restore preparation and conversions reserve in Data. Capture
+  may also use the Quiesce Extra. The [Limits](./backup-and-restore.md#limits) table states each
+  working bound.
 - **The applied-state guard.** A staging or publication job and a maintenance sweep hold the consensus
   applied-state read guard for their whole duration, so the node's next applied revision is
   published only after the job finishes. A large checkpoint's staging, or a sweep that measures much
@@ -1343,9 +1313,8 @@ They hold within these limits:
   chunk from its store, and the receiver writes it to its own as it arrives, so a restored keyspace,
   window or guest save larger than one replication message still reaches its replicas and new
   owners. A handoff destination keeps an entity's prepared checkpoints in its store until
-  activation, and the handoff's metadata
-  boundary admits a materialized relay's resident checkpoint entry against the bulk budget;
-  [Cluster Interconnect](./interconnect.md) defines both transfers.
+  activation. The materialized relay's frozen owner seals and writes its captured checkpoint
+  in bounded pieces. [Cluster Interconnect](./interconnect.md) defines both transfers.
 - **Dry runs.** A dry run reports no skipped-state warnings, because they are derived from the schedule
   an applied restore publishes.
 - **Faults inside publication.** The external chaos entries fault a restore while it stages, which a
@@ -1395,7 +1364,7 @@ The leader logs at `info` when it assembled an archive, when a download collecte
 restore completed, with the execution reference and the domains; skipped state is logged at `warn`
 on the leader. Maintenance failures are logged at `warn` on the node. There are no backup-specific
 metrics: transfers appear in the interconnect's bulk byte and subquota series, and conversions in
-the `bulk` and `restore_metadata` memory classes of `nervix_execution_memory_*`. Every completed
+the `bulk` and Data memory classes of `nervix_execution_memory_*`. Every completed
 maintenance sweep publishes the `nervix_restore_staging_*` gauges, its count of sweeps and the
 shared checkpoint keyspaces' disk allocation; until the first sweep completes they read zero.
 `nervix_restore_staging_reclaimed_bytes_total` counts every byte maintenance reclaims: what
@@ -1413,7 +1382,7 @@ chunk sets header switches removed. Every archive retention pass publishes
 | Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, which also hold that a waiting cut lets other publishers in and keeps a guest's save out that begins after it asked, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
 | Downloads and retention | `backup.feature` and `backup_delivery.feature`, and the Shuttle checks that a download stays bounded, a lost client releases its hold once, and concurrent downloads collect an archive once. |
 | Restore progress | `restore.feature` on one and three nodes: verification refusals, a failed step, an interrupted upload, joined retries and a leader change while applying; the Shuttle checks that a resumed restore never repeats a recorded effect, an abandoned upload releases its quota once, concurrent retries join one execution, and a restore that ended releases its archive's quota once, after any read still in progress. |
-| Conversion memory | `backup_branch_state_room.feature` on one and three nodes: a keyspace that converts beside an operation waiting for the whole `restore_metadata` class, a keyspace and a window that convert within the bulk share each holds while the class has room for nothing else, and a keyspace the class could never hold beside its archive's description; the owner tests of `application::restore::memory_tests`, which also plan two restores that fill the class and read a section within its conversion's share; the registered keyspace property, which checks the room counted from an archive against what its conversion takes. |
+| Conversion memory | `backup_branch_state_room.feature` on one and three nodes: a keyspace that converts beside an operation waiting for the whole Data class, a keyspace and a window that convert within the bulk share each holds while the class has room for nothing else, and a keyspace the class could never hold beside its archive's description; the owner tests of `application::restore::memory_tests`, which also plan two restores that fill the class and read a section within its conversion's share; the registered keyspace property, which checks the room counted from an archive against what its conversion takes. |
 | Complete-set publication and the gate | `backup.feature`, `backup_generation.feature`, `backup_materialized.feature`, `backup_branch_state.feature` and `backup_branch_state_large.feature`: interrupted installation through a checkpoint staging failure, durable-publication failure, each including one whose coordinator loses leadership before recording it and whose recovery under the same execution reference fails again, restart and delayed coordinators; the consensus Shuttle checks that publication and handle clearing precede resume and fence delayed publishers. |
 | Staging quota and maintenance | `backup_staging.feature`, which also observes that the node a restore's archive was streamed to retains it while the restore applies and releases it once the restore ended after a leadership change, long before its retry validity ends, the state store's storage regressions, the kept-measurement property, the consensus Shuttle check that reclamation holds its revision through queued installation, and the Shuttle checks of the store's staging announcements: a chunk set released between a round's take and its wait ends the wait, and an owed sweep is taken once whichever round sees it. |
 | Interconnect operations | The Turmoil scenarios for a fenced section fetch across a partition, window sections above the bulk budget, a bounded inventory under a held link, a restart during transfer, and a whole node restarting between a cut's confirming flush and its last look, with their committed seeds; [Deterministic Interconnect Simulation](./interconnect-simulation.md) lists them. |

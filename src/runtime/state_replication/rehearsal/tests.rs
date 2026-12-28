@@ -192,9 +192,9 @@ async fn a_read_takes_one_share_of_a_checkpoint_and_writes_nothing() {
     let before = synchronizations(runtime);
     let read = async {
         let executor = &runtime.inner.executor;
-        let all = executor.snapshot().bulk_memory.capacity_bytes;
+        let all = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         let _most = executor
-            .reserve(MemoryClass::Bulk, all - 1_000)
+            .reserve(nervix_execution::DataKind::Quiesce, all - 1_000)
             .await
             .assured("the class can hold nearly all of itself");
         runtime
@@ -231,8 +231,8 @@ async fn a_read_keeps_its_room_until_it_ended() {
 
     let all = executor
         .reserve(
-            MemoryClass::Bulk,
-            executor.snapshot().bulk_memory.capacity_bytes,
+            nervix_execution::DataKind::Quiesce,
+            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
         )
         .await
         .assured("the class can hold all of itself");
@@ -432,9 +432,9 @@ async fn a_copy_leaves_the_rows_a_running_branch_holds_alone() {
         let before = synchronizations(&node.runtime);
         let copy = async {
             let executor = &node.runtime.inner.executor;
-            let all = executor.snapshot().bulk_memory.capacity_bytes;
+            let all = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
             let _most = executor
-                .reserve(MemoryClass::Bulk, all - 10_000)
+                .reserve(nervix_execution::DataKind::Quiesce, all - 10_000)
                 .await
                 .assured("the class can hold nearly all of itself");
             copy_branch(&node).await;

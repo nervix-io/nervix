@@ -292,7 +292,7 @@ impl Runtime {
             (sealed.artifact, reader),
             move |(artifact, mut reader)| async move {
                 let chunk = reader
-                    .next_chunk(chunk_bytes)
+                    .next_chunk_for(chunk_bytes, nervix_execution::DataKind::Transfer)
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok::<_, Report<StreamHandlerError>>(chunk.map(|chunk| (chunk, (artifact, reader))))

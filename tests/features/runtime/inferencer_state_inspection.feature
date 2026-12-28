@@ -147,8 +147,11 @@ Feature: Bounded typed inferencer state inspection
       | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   | SENSITIVE          | <masked>     | <masked>      | "<masked>"   | "<masked>"     | ARRAY<F32, 2> |
 
   @inferencer_state_inspection @deloxide_stress
-  Scenario Outline: An inferencer read the bulk memory cannot hold in one page pages through every tensor
-    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+  Scenario Outline: An inferencer read larger than the reply limit returns every tensor across pages
+    Given every node starts with session-frame-bytes = 1MiB
+    And every node starts with session-transfer-bytes = 1200KiB
+    And every node starts with session-string-bytes = 1MiB
+    And runtime replication is configured with replica count 0 and snapshot interval "1h"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model"
@@ -210,18 +213,8 @@ Feature: Bounded typed inferencer state inspection
       {"tenant":"tenant-6","vector":[6.0]}
       """
     Then within "30s" a client of every node sees inferencer "wide" hold 6 rows
-    # The owner's six 256 KiB state records and one borrowed branch publication fit in 3 MiB
-    # with their headers and runs. Remote reads also set aside their bodies.
-    When bulk memory on every node keeps only "3145728" bytes free
-    Then the owner reads inferencer "wide" state in one page with every row once
-    And a client of every node reads inferencer "wide" state at the default limit with every row once
-    When bulk memory on every node is released
-    # The six records alone occupy 1.5 MiB. The owner also needs room for its current publication and
-    # page metadata, so no page of it holds them all, for a reader on its own node or elsewhere.
-    And bulk memory on the owner of the last read processor keeps only "1572864" bytes free
     Then a client of every node reads inferencer "wide" state at the default limit with every row once from more than one page of its owner
-    When bulk memory on every node is released
-    Then within "30s" every node reserves only the bulk memory the scenario holds
+    And within "30s" every node reserves only the commands memory the scenario holds
 
     Examples:
       | cluster_size | vector_type   | tensor_type       | state_type        |

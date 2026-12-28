@@ -960,7 +960,7 @@ mod properties {
                     assert_round_trip(&executor, awaited, answered).await;
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.management_memory.reserved_bytes, 0);
-                    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
                 });
             });
     }

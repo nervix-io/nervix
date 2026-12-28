@@ -26,7 +26,7 @@ use nervix_backup::{
     BRANCH_STATE_GROUP_BYTES, DeduplicatorStateDescriptor, DescribedSection, DescribedWindowGroup,
     WindowAccumulatorRecord, WindowCopyRecord, WindowStateDescriptor,
 };
-use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation, Shortfall};
+use nervix_execution::{ChargedBytes, Executor, Reservation, Shortfall};
 use nervix_primitives::{sync::StdArc, time::Instant};
 use thiserror::Error;
 
@@ -80,7 +80,7 @@ impl ConversionRoom {
         let Some(shortfall) = Shortfall::beneath(&failure) else {
             return failure;
         };
-        if shortfall.charge != MemoryClass::RestoreMetadata.into() {
+        if shortfall.charge != nervix_execution::DataKind::Source.into() {
             return failure;
         }
         let context = if shortfall.needed > self.largest {
@@ -89,7 +89,9 @@ impl ConversionRoom {
                 room: self.largest,
             }
         } else {
-            BranchStateRestoreError::MissingRoom { room: self.largest }
+            BranchStateRestoreError::MissingRoom {
+                room: shortfall.needed,
+            }
         };
         failure.change_context(context)
     }
@@ -144,8 +146,17 @@ impl BranchStateRestoreError {
             if let Some(Self::MissingRoom { room }) = frame.downcast_ref::<Self>() {
                 return Some(*room);
             }
+            if let Some(Self::KeyspaceTooLarge { .. }) = frame.downcast_ref::<Self>() {
+                return None;
+            }
         }
-        None
+        Self::source_shortfall(failure)
+    }
+
+    fn source_shortfall<C>(failure: &Report<C>) -> Option<u64> {
+        Shortfall::beneath(failure)
+            .filter(|shortfall| shortfall.charge == nervix_execution::DataKind::Source.into())
+            .map(|shortfall| shortfall.needed)
     }
 }
 
@@ -323,7 +334,7 @@ async fn retain_group(
 ) -> Result<Reservation, Report<BranchStateRestoreError>> {
     let bytes = batch.estimated_bytes().max(1);
     executor
-        .reserve(MemoryClass::Bulk, bytes)
+        .reserve(nervix_execution::DataKind::Source, bytes)
         .await
         .change_context(BranchStateRestoreError::Admission)
 }
@@ -347,7 +358,7 @@ fn conversion_bulk_share<'a>(
         largest.saturating_mul(3)
     )
     .max(encoding)
-    .min(executor.memory(MemoryClass::Bulk).capacity_bytes)
+    .min(executor.budget_capacity(nervix_execution::DataKind::Source))
 }
 
 /// The native keyspace checkpoint of one archived deduplicator branch, every key normalized as the
@@ -378,9 +389,14 @@ pub(super) async fn prepare_deduplicator_checkpoint(
     loop {
         nervix_primitives::task::consume_budget().await;
         let converted = executor
-            .within_allowance(MemoryClass::Bulk, bulk_share, |scoped| async move {
-                convert_keyspace(runtime, &scoped, archive, descriptor, groups, key_schema).await
-            })
+            .within_allowance(
+                nervix_execution::DataKind::Source,
+                bulk_share,
+                |scoped| async move {
+                    convert_keyspace(runtime, &scoped, archive, descriptor, groups, key_schema)
+                        .await
+                },
+            )
             .await
             .change_context(BranchStateRestoreError::Admission)
             .and_then(|converted| converted);
@@ -429,7 +445,10 @@ async fn convert_keyspace(
         // The archived bytes were released by the decode; the group's charge is drawn from the
         // conversion's share.
         let charge = executor
-            .reserve(MemoryClass::Bulk, batch.estimated_bytes().max(1))
+            .reserve(
+                nervix_execution::DataKind::Source,
+                batch.estimated_bytes().max(1),
+            )
             .await
             .change_context(BranchStateRestoreError::Admission)?;
         // The conversion runs on this task in cooperative units of rows, yielding between them;
@@ -532,7 +551,7 @@ pub(super) async fn prepare_window_checkpoint(
     policy: RestoreAdmissionPolicy,
 ) -> Result<StagedArtifact, Report<BranchStateRestoreError>> {
     let mut wait = AdmissionWait::new(policy);
-    let executor = runtime.executor();
+    let executor = archive.conversions();
     let share = conversion_bulk_share(
         executor,
         groups
@@ -542,9 +561,13 @@ pub(super) async fn prepare_window_checkpoint(
     loop {
         nervix_primitives::task::consume_budget().await;
         let converted = executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                convert_window(runtime, &bulk, archive, descriptor, groups, schemas).await
-            })
+            .within_allowance(
+                nervix_execution::DataKind::Source,
+                share,
+                |bulk| async move {
+                    convert_window(runtime, &bulk, archive, descriptor, groups, schemas).await
+                },
+            )
             .await
             .change_context(BranchStateRestoreError::Admission)
             .and_then(|converted| converted);

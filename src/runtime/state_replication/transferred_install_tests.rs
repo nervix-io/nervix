@@ -117,7 +117,7 @@ async fn an_install_and_an_operation_that_holds_state_read_room_and_needs_bulk_b
     let (schema, payload) = transferred_container(&executor).await;
     let placement = received(&runtime, payload);
     let state_read = executor.memory(MemoryClass::StateRead).capacity_bytes;
-    let bulk = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let bulk = executor.budget_capacity(nervix_execution::DataKind::Transfer);
     let held = executor
         .try_reserve(MemoryClass::StateRead, state_read)
         .assured("the operation holds the state-read class");
@@ -134,16 +134,19 @@ async fn an_install_and_an_operation_that_holds_state_read_room_and_needs_bulk_b
         .await
         .assured("the install waits for state-read room");
 
-    let whole_bulk_class = timeout(PROGRESS, executor.reserve(MemoryClass::Bulk, bulk))
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "the operation gets the bulk class while the install waits for state-read room, \
-                 which holds {} bytes of it",
-                executor.memory(MemoryClass::Bulk).reserved_bytes
-            )
-        })
-        .assured("the executor grants its whole bulk class");
+    let whole_bulk_class = timeout(
+        PROGRESS,
+        executor.reserve(nervix_execution::DataKind::Transfer, bulk),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the operation gets the bulk class while the install waits for state-read room, which \
+             holds {} bytes of it",
+            executor.reserved(nervix_execution::DataKind::Transfer)
+        )
+    })
+    .assured("the executor grants its whole bulk class");
     drop(whole_bulk_class);
     drop(held);
     timeout(PROGRESS, install)
@@ -165,13 +168,8 @@ async fn an_install_and_an_operation_that_holds_state_read_room_and_needs_bulk_b
         usize::try_from(RECORDS).assured("a small record count addresses"),
         "every transferred record is restored"
     );
-    for class in [MemoryClass::StateRead, MemoryClass::Bulk] {
-        assert_eq!(
-            executor.memory(class).reserved_bytes,
-            0,
-            "the install gave back its whole {class:?} charge"
-        );
-    }
+    assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 /// A unit starting from a copy a transfer left reads exactly the copy its charge covers. When a
@@ -187,10 +185,10 @@ async fn a_takeover_charges_the_exact_length_of_the_copy_it_reads() {
     let first = vec![1_u8; 70 * 1024];
     let newer = vec![2_u8; 150 * 1024];
     let placement = received(&runtime, first);
-    let class = MemoryClass::RestoreMetadata;
+    let kind = nervix_execution::DataKind::Quiesce;
     let held = executor
-        .try_reserve(class, executor.memory(class).capacity_bytes)
-        .assured("the test holds the whole restore metadata class");
+        .try_reserve(kind, executor.budget_capacity(kind))
+        .assured("the test fills Data");
     let takeover = nervix_primitives::task::spawn({
         let runtime = runtime.clone();
         let placement = placement.clone();
@@ -222,7 +220,7 @@ async fn a_takeover_charges_the_exact_length_of_the_copy_it_reads() {
         "the takeover reads the newer copy's bytes"
     );
     assert_eq!(
-        executor.memory(class).reserved_bytes,
+        executor.data_memory().total_bytes,
         u64::try_from(newer.len()).assured("a test payload length fits u64"),
         "the charge covers exactly the copy the takeover read"
     );

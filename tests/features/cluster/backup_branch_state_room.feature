@@ -1,5 +1,5 @@
 Feature: Deduplicator and window restore conversions held back by a full node
-  A restoring node whose Bulk memory is full holds a deduplicator or window conversion back until
+  A restoring node whose data memory is full holds a deduplicator or window conversion back until
   room frees, for longer than the node's restore admission wait, which bounds only a full
   staging quota, and the restore completes instead of failing. A restore takes the memory of each
   conversion from the share it holds, or gives back everything it holds of a class before it waits
@@ -58,7 +58,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       START;
       """
 
-  Scenario Outline: A deduplicator keyspace converted while the restoring node's Bulk memory is full waits and resumes exactly on <cluster_size> nodes
+  Scenario Outline: A deduplicator keyspace converted while the restoring node's data memory is full waits and resumes exactly on <cluster_size> nodes
     Given restored-1 starts with control-plane-restore-admission-wait = 1s
     And restored-2 starts with control-plane-restore-admission-wait = 1s
     And restored-3 starts with control-plane-restore-admission-wait = 1s
@@ -102,13 +102,13 @@ Feature: Deduplicator and window restore conversions held back by a full node
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
     When restore "DOMAIN {{domain}} RESUME" of backup archive "held-keyspace.nvxb" is streamed to node "{{leader}}" under execution reference "held_keyspace" in the background with outcome recovery
     Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
-    When bulk memory on node "{{leader}}" keeps only "1" bytes free
+    When data memory on node "{{leader}}" keeps only "1" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
-    Then within "30s" a charge waits for bulk memory on node "{{leader}}"
+    Then within "30s" a charge waits for data memory on node "{{leader}}"
     # The conversion waits for room for longer than the node's one-second restore admission wait,
     # which bounds only a full staging quota: a full class holds it back and never ends it.
     When physical time passes for "3s"
-    And bulk memory on node "{{leader}}" is released
+    And data memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
     When restore coordinator "{{leader}}" yields leadership in a multi-node cluster
     And the command finalization pause on node "{{leader}}" is released
@@ -159,7 +159,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 1            | 0             | executed       |
       | 3            | 1             | recovered      |
 
-  Scenario Outline: A window converted while the restoring node's Bulk memory is full waits and resumes exactly on <cluster_size> nodes
+  Scenario Outline: A window converted while the restoring node's data memory is full waits and resumes exactly on <cluster_size> nodes
     Given restored-1 starts with control-plane-restore-admission-wait = 1s
     And restored-2 starts with control-plane-restore-admission-wait = 1s
     And restored-3 starts with control-plane-restore-admission-wait = 1s
@@ -206,13 +206,13 @@ Feature: Deduplicator and window restore conversions held back by a full node
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
     When restore "DOMAIN {{domain}} RESUME" of backup archive "held-window.nvxb" is streamed to node "{{leader}}" under execution reference "held_window" in the background with outcome recovery
     Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
-    When bulk memory on node "{{leader}}" keeps only "1" bytes free
+    When data memory on node "{{leader}}" keeps only "1" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
-    Then within "30s" a charge waits for bulk memory on node "{{leader}}"
+    Then within "30s" a charge waits for data memory on node "{{leader}}"
     # The conversion waits for room for longer than the node's one-second restore admission wait,
     # which bounds only a full staging quota: a full class holds it back and never ends it.
     When physical time passes for "3s"
-    And bulk memory on node "{{leader}}" is released
+    And data memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
     When restore coordinator "{{leader}}" yields leadership in a multi-node cluster
     And the command finalization pause on node "{{leader}}" is released
@@ -284,14 +284,14 @@ Feature: Deduplicator and window restore conversions held back by a full node
     # operation waits for. The keys the restore converts next find no room behind the operation: the
     # restore gives its description back, so the operation is granted the class, and the restore goes
     # on with its second keyspace after it.
-    When the whole restore-metadata memory of node "{{leader}}" is asked for
+    When the whole data memory of node "{{leader}}" is asked for
     And the paused restore conversion of domain "{{domain}}" is released
-    Then within "60s" node "{{leader}}" grants the restore-metadata memory it was asked for
+    Then within "60s" node "{{leader}}" grants the data memory it was asked for
     And the background restore's outcome is held on node "{{leader}}" before it is recorded
     When the command finalization pause on node "{{leader}}" is released
     Then the background restore stream's outcome is "completed" as "executed"
     And the restore stream's report shows every step applied
-    And within "30s" node "{{leader}}" grants its whole restore-metadata memory
+    And within "30s" node "{{leader}}" grants its whole data memory
     And within "60s" node "restored-1" accepts http payload for host "backup-branch-room-{{test_id}}.example.com" path "/metrics"
       """
       {"tenant":"probe","latency":1}
@@ -328,7 +328,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 1            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: A keyspace converts within its own share of a bulk class with room for nothing else on <cluster_size> nodes
+  Scenario Outline: A keyspace converts within its own share of data memory with room for nothing else on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -366,10 +366,10 @@ Feature: Deduplicator and window restore conversions held back by a full node
     Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
     # The share a keyspace's conversion starts from, which is its encoding's 2 MiB, and not one byte
     # beside it.
-    When bulk memory on node "{{leader}}" keeps only "2097152" bytes free
+    When data memory on node "{{leader}}" keeps only "2097152" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
-    When bulk memory on node "{{leader}}" is released
+    When data memory on node "{{leader}}" is released
     And the command finalization pause on node "{{leader}}" is released
     Then the background restore stream's outcome is "completed" as "executed"
     And the restore stream's report shows every step applied
@@ -408,7 +408,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 1            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: A window converts within its own share of a bulk class with room for nothing else on <cluster_size> nodes
+  Scenario Outline: A window converts within its own share of data memory with room for nothing else on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -454,10 +454,10 @@ Feature: Deduplicator and window restore conversions held back by a full node
     Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
     # The share a window's conversion grows to for its identity record, twice the 2 MiB it starts
     # from, and not one byte beside it.
-    When bulk memory on node "{{leader}}" keeps only "4194304" bytes free
+    When data memory on node "{{leader}}" keeps only "4194304" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
-    When bulk memory on node "{{leader}}" is released
+    When data memory on node "{{leader}}" is released
     And the command finalization pause on node "{{leader}}" is released
     Then the background restore stream's outcome is "completed" as "executed"
     And the restore stream's report shows every step applied
@@ -493,9 +493,24 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 3            | 1             |
 
   Scenario Outline: A keyspace the restoring node could never hold beside its archive's description is refused before anything changes on <cluster_size> nodes
-    Given restored-1 starts with execution-restore-metadata-memory-bytes = 6MiB
-    And restored-2 starts with execution-restore-metadata-memory-bytes = 6MiB
-    And restored-3 starts with execution-restore-metadata-memory-bytes = 6MiB
+    Given restored-1 starts with execution-data-memory-bytes = 6MiB
+    And restored-1 starts with execution-relay-encoded-bytes = 384KiB
+    And restored-1 starts with execution-relay-decoded-bytes = 384KiB
+    And restored-1 starts with execution-relay-scratch-bytes = 192KiB
+    And restored-1 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And restored-1 starts with public-listener-http1-buffer-bytes = 8KiB
+    And restored-2 starts with execution-data-memory-bytes = 6MiB
+    And restored-2 starts with execution-relay-encoded-bytes = 384KiB
+    And restored-2 starts with execution-relay-decoded-bytes = 384KiB
+    And restored-2 starts with execution-relay-scratch-bytes = 192KiB
+    And restored-2 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And restored-2 starts with public-listener-http1-buffer-bytes = 8KiB
+    And restored-3 starts with execution-data-memory-bytes = 6MiB
+    And restored-3 starts with execution-relay-encoded-bytes = 384KiB
+    And restored-3 starts with execution-relay-decoded-bytes = 384KiB
+    And restored-3 starts with execution-relay-scratch-bytes = 192KiB
+    And restored-3 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And restored-3 starts with public-listener-http1-buffer-bytes = 8KiB
     And runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -514,7 +529,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "archived branch state of 'unique_key_filter' in domain '{{domain}}' could not be prepared"
     When the CLI restores "domain {{domain}}" from "never-fits.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "bytes of restore metadata, and the node has room for"
-    And within "30s" node "{{leader}}" grants its whole restore-metadata memory
+    And within "30s" node "{{leader}}" grants its whole data memory
     # The refused restores created nothing, and the configuration alone needs no room for keys.
     When the CLI restores "domain {{domain}} --without-state" from "never-fits.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 22 models

@@ -1311,14 +1311,11 @@ work runs inline, cooperatively, behind a CPU semaphore or on the runtime's bloc
 memory it charges; the
 executor admits that work beside the rest of the node's, and a refusal is the connector's own typed
 failure. The Iceberg emitter appends to and reads its Arrow IPC staging files as blocking work, on
-the runtime's shared blocking threads. A staging write waits for its admission to the bulk memory
-class and for a blocking thread, and a write that fails there fails the publish, which the host
-retries as it retries any other. A commit charges the bulk memory class for every staged byte it
-reads back before it reads them, or the whole class for a single staged batch larger than the
-class. When the class has no room for that charge now, the commit waits for it in the class's
-queue, holding nothing of the class, and the emitter shows the wait as its transient status until
-the charge is granted. The charge fails the commit only when the class is closed because the node
-stops, and the commit then keeps its staged rows and acknowledgements while the host retries it.
+the runtime's shared blocking threads. A staging write waits for a blocking thread. If the write
+fails, the host retries the publish. A commit reserves memory against Data and the Emitting Extra
+for every staged byte it reads back in one group. The emitter reports the wait until the grant
+arrives. If the first staged batch alone exceeds that ceiling, the commit reports its size and
+keeps the staged rows and acknowledgements for a later attempt.
 The read itself waits for a blocking thread in the same way, because nothing could present again
 the rows the emitter already accepted.
 
@@ -5189,9 +5186,9 @@ scheduled, so a capped hint reads shorter there.
   A commit covers the batches staged when it begins and seals the staging file writes append to,
   so rows staged while it runs or waits for its retry start a file of their own and follow in a
   commit of their own instead of being acknowledged unwritten. It reads the covered batches back
-  in groups, each the run of consecutive staged batches the bulk memory class can hold together,
-  or a single staged batch larger than the class, charged with the whole class. It charges a group
-  before it reads it, as
+  in groups of consecutive staged batches sized to Data and the Emitting Extra. An individual
+  batch larger than that ceiling is reported before any of its bytes are read. It admits each
+  group before it reads it, as
   [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) describes, and
   returns the charge once the group's rows are in data files. Before it writes a group it reloads
   the table, refuses a table whose properties declare `encryption.key-id`, whatever its format

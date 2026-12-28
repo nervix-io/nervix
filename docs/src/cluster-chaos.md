@@ -1783,7 +1783,7 @@ quiesced backup, the archive holds three such saves. The run then:
    - `nervix_restore_staging_bytes`, `_keys` and `_limit_bytes`
    - `nervix_restore_staging_sweeps_total` and `nervix_restore_staging_reclaimed_bytes_total`
    - `nervix_restore_keyspaces_disk_bytes`
-   - the `bulk` and `restore_metadata` classes of `nervix_execution_memory_reserved_bytes`
+   - the `bulk` and Data classes of `nervix_execution_memory_reserved_bytes`
    - `nervix_jemalloc_resident_bytes`
 
    A node that does not answer within the interval is recorded as unavailable for that sample.

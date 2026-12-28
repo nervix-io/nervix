@@ -1861,7 +1861,7 @@ mod tests {
         let lsm = captured.lsm;
         let (maximum, scratch) = captured.bounds().assured("the native encoding is bounded");
         let mut config = ExecutionConfig::default();
-        config.budgets.bulk = ubyte::ByteUnit::Mebibyte(1);
+        config.data.quiesce_extra = ubyte::ByteUnit::Mebibyte(1);
         config.limits.snapshot_section_bytes = ubyte::ByteUnit::Kibibyte(64);
         let executor = Executor::new(config).assured("the small bulk budget is valid");
         let directory = tempfile::tempdir().assured("the staging directory opens");
@@ -1871,11 +1871,11 @@ mod tests {
             SnapshotStagingLimits::default(),
         );
         let metadata = executor
-            .reserve(MemoryClass::RestoreMetadata, scratch)
+            .reserve(nervix_execution::DataKind::Quiesce, scratch)
             .await
             .assured("serializer scratch is admitted separately");
         let working = executor
-            .reserve(MemoryClass::Bulk, 64 * 1024)
+            .reserve(nervix_execution::DataKind::Quiesce, 64 * 1024)
             .await
             .assured("bounded I/O is admitted");
         let artifact = staging

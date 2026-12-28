@@ -383,7 +383,6 @@ const MAX_DOMAIN_WRITE_LOAD_WRITES: usize = 256;
 const DOMAIN_WRITE_LOAD_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 /// The execution class a follower charges its decoded append batches to.
 const COMMANDS_MEMORY_LABEL: &str = "class=\"commands\"";
-const BULK_MEMORY_LABEL: &str = "class=\"bulk\"";
 const DEPENDENCY_LIFECYCLE_STARTED: &str = "NERVIX_DEPENDENCY_LIFECYCLE_STARTED=";
 const DEPENDENCY_LIFECYCLE_CONTAINERS: usize = 3;
 
@@ -10081,9 +10080,10 @@ async fn then_leader_purged_covered_log_and_reduced_retained_bytes(
 }
 
 #[then(
-    expr = "within {string} the leader node released its snapshot-section bulk-memory reservation"
+    expr = "within {string} the leader node released its snapshot-section checkpoint memory \
+            reservation"
 )]
-async fn then_leader_released_snapshot_bulk_memory(world: &mut ScenarioWorld, duration: String) {
+async fn then_leader_released_snapshot_memory(world: &mut ScenarioWorld, duration: String) {
     let leader = running_leader_node(world).await;
     let deadline = Instant::now()
         + parse_duration_text(&duration).expect("step duration must be a valid duration");
@@ -10095,14 +10095,10 @@ async fn then_leader_released_snapshot_bulk_memory(world: &mut ScenarioWorld, du
         nervix_primitives::task::consume_budget().await;
         let reserved = world
             .cluster()
-            .read_observability_metric(
-                &leader,
-                "nervix_execution_memory_reserved_bytes",
-                &[BULK_MEMORY_LABEL.to_string()],
-            )
+            .read_observability_metric(&leader, "nervix_held_memory_bytes", &[])
             .await
             .unwrap_or_else(|error| {
-                panic!("failed to read the leader's bulk-memory reservation: {error}")
+                panic!("failed to read the leader's checkpoint memory reservation: {error}")
             });
         if reserved < section_reservation {
             return;
@@ -27310,35 +27306,33 @@ async fn when_these_plexus_commands_are_executed_on_node_while_timing_them(
     world.active_session_has_subscription = commands_update_subscription_state(false, &commands);
 }
 
-/// Hold every byte of bulk memory on every node but `room`, and give it all back once `duration`
+/// Hold every byte of the named memory on every node but `room`, and give it all back once `duration`
 /// has passed. The scenario goes on while it is held, so a state write a stopping node makes waits
 /// out the rest of that time, and the release does not depend on the step that stops the node. The
 /// release outlives this step and the scenario's own failure, so a node always gets its memory back.
-#[when(expr = "bulk memory on every node keeps only {string} bytes free for {string}")]
-async fn when_bulk_memory_on_every_node_keeps_only_bytes_free_for(
+#[when(expr = "{word} memory on every node keeps only {string} bytes free for {string}")]
+async fn when_memory_on_every_node_keeps_only_bytes_free_for(
     world: &mut ScenarioWorld,
+    class: String,
     room: String,
     duration: String,
 ) {
-    let room = room
-        .parse::<u64>()
-        .unwrap_or_else(|error| panic!("the free bulk memory '{room}' must be bytes: {error}"));
+    let charge = crate::node_memory::memory_class(&class);
+    let room = room.parse::<u64>().unwrap_or_else(|error| {
+        panic!("the free the named memory '{room}' must be bytes: {error}")
+    });
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
     let fault_injection = world.fault_injection.clone();
     let mut node_names = Vec::new();
     for node_id in world.cluster().node_ids() {
         let node_name = crate::common::cluster::node_name(&node_id);
-        fault_injection.hold_memory_leaving_room_on(
-            &node_name,
-            nervix_execution::MemoryClass::Bulk,
-            room,
-        );
+        fault_injection.hold_memory_leaving_room_on(&node_name, charge, room);
         node_names.push(node_name);
     }
     nervix_primitives::task::spawn(async move {
         nervix_primitives::time::sleep(duration).await;
         for node_name in &node_names {
-            fault_injection.release_memory_on(node_name, nervix_execution::MemoryClass::Bulk);
+            fault_injection.release_memory_on(node_name, charge);
         }
     });
 }
@@ -27465,11 +27459,7 @@ async fn then_restoring_window_processor_receives_drained_input(
 
 /// Hold every byte of `class` memory on every node but `room`, so a charge that needs more room
 /// than that waits until the scenario releases the hold.
-fn hold_memory_on_every_node(
-    world: &ScenarioWorld,
-    class: nervix_execution::MemoryClass,
-    room: &str,
-) {
+fn hold_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::Charge, room: &str) {
     let room = expand_placeholders(world, room);
     let room = room.parse::<u64>().unwrap_or_else(|error| {
         panic!(
@@ -27487,7 +27477,7 @@ fn hold_memory_on_every_node(
 }
 
 /// Return the `class` memory the scenario held on every node.
-fn release_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::MemoryClass) {
+fn release_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::Charge) {
     for node_id in world.cluster().node_ids() {
         world
             .fault_injection
@@ -27495,98 +27485,56 @@ fn release_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::
     }
 }
 
-/// Hold every byte of bulk memory on every node but `room`, so a charge that needs more room than
-/// that waits until the scenario releases the hold.
-#[when(expr = "bulk memory on every node keeps only {string} bytes free")]
-async fn when_bulk_memory_on_every_node_keeps_only_bytes_free(
+/// Keep a named reservation busy on every node until the scenario releases it.
+#[when(expr = "{word} memory on every node keeps only {string} bytes free")]
+async fn when_memory_on_every_node_keeps_only_bytes_free(
     world: &mut ScenarioWorld,
+    class: String,
     room: String,
 ) {
-    hold_memory_on_every_node(world, nervix_execution::MemoryClass::Bulk, &room);
+    hold_memory_on_every_node(world, crate::node_memory::memory_class(&class), &room);
 }
 
-/// Return the bulk memory the scenario held on every node.
-#[when("bulk memory on every node is released")]
-async fn when_bulk_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
-    release_memory_on_every_node(world, nervix_execution::MemoryClass::Bulk);
+/// Release the named reservation on all nodes.
+#[when(expr = "{word} memory on every node is released")]
+async fn when_memory_on_every_node_is_released(world: &mut ScenarioWorld, class: String) {
+    release_memory_on_every_node(world, crate::node_memory::memory_class(&class));
 }
 
-/// Hold every byte of state-read memory on every node but `room`, the memory a WASM guest's
-/// linear memory and table are charged to, so a guest that needs more room than that waits until
-/// the scenario releases the hold.
-#[when(expr = "state-read memory on every node keeps only {string} bytes free")]
-async fn when_state_read_memory_on_every_node_keeps_only_bytes_free(
-    world: &mut ScenarioWorld,
-    room: String,
-) {
-    hold_memory_on_every_node(world, nervix_execution::MemoryClass::StateRead, &room);
-}
-
-/// Return the state-read memory the scenario held on every node.
-#[when("state-read memory on every node is released")]
-async fn when_state_read_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
-    release_memory_on_every_node(world, nervix_execution::MemoryClass::StateRead);
-}
-
-/// Waits until each node has reported its bulk memory class reserving exactly what the scenario
-/// holds there, so no charge another operation took on a node outlives that operation. A node is
-/// checked until it reports so once, because unrelated bulk work may hold memory for a moment.
-#[then(expr = "within {string} every node reserves only the bulk memory the scenario holds")]
-async fn then_every_node_reserves_only_held_bulk_memory(
+/// Wait until every node has returned the temporary memory for the completed operation.
+#[then(expr = "within {string} every node reserves only the {word} memory the scenario holds")]
+async fn then_every_node_released_scenario_memory(
     world: &mut ScenarioWorld,
     duration: String,
+    class: String,
 ) {
-    let deadline = Instant::now()
-        + parse_duration_text(&duration).expect("step duration must be a valid duration");
-    let mut unchecked = world.cluster().node_ids();
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let mut outstanding = Vec::new();
-        let mut remaining = Vec::new();
-        for node_id in unchecked {
-            let held = world.fault_injection.held_memory_on(
-                &crate::common::cluster::node_name(&node_id),
-                nervix_execution::MemoryClass::Bulk,
-            );
-            let reserved = world
-                .cluster()
-                .read_observability_metric(
-                    &node_id,
-                    "nervix_execution_memory_reserved_bytes",
-                    &[BULK_MEMORY_LABEL.to_string()],
-                )
-                .await
-                .unwrap_or_else(|error| {
-                    panic!("failed to read the bulk-memory reservation of '{node_id}': {error}")
-                });
-            let held: f64 = held.approx_into();
-            if reserved != held {
-                outstanding.push(format!(
-                    "'{node_id}' reserves {reserved} bytes of bulk memory while the scenario \
-                     holds {held}"
-                ));
-                remaining.push(node_id);
+    let charge = crate::node_memory::memory_class(&class);
+    let limit = parse_duration_text(&duration).assured("the scenario names a valid duration");
+    let mut nodes = world.cluster().node_ids();
+    let result = nervix_primitives::time::timeout(limit, async {
+        while !nodes.is_empty() {
+            nervix_primitives::task::consume_budget().await;
+            nodes.retain(|node| {
+                let node = crate::common::cluster::node_name(node);
+                let executor = world.fault_injection.executor_on(&node);
+                executor.reserved(charge) != world.fault_injection.held_memory_on(&node, charge)
+            });
+            if !nodes.is_empty() {
+                nervix_primitives::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        if remaining.is_empty() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "within {duration}: {}",
-            outstanding.join("; ")
-        );
-        unchecked = remaining;
-        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
-    }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "nodes {nodes:?} didn't return their temporary {class} reservations"
+    );
 }
 
-/// What DESCRIBE EMITTER reports while an Iceberg commit waits for room in the bulk memory class:
-/// the staged bytes the commit asked the class for.
-fn iceberg_commit_waiting_for_bulk_memory(output: &str) -> Option<u64> {
+/// The staged byte count DESCRIBE EMITTER reports while an Iceberg commit waits for memory.
+fn iceberg_commit_waiting_for_emitting_memory(output: &str) -> Option<u64> {
     let error = DescribedRetry::from_describe_output(output).transient_error?;
-    let request =
-        error.strip_prefix("Iceberg commit waits for room in the bulk memory class for ")?;
+    let request = error.strip_prefix("Iceberg commit waits for emitting memory for ")?;
     let bytes = request.strip_suffix(" staged bytes")?;
     let Ok(bytes) = bytes.parse::<u64>() else {
         panic!("DESCRIBE EMITTER reports the commit's staged bytes as a count, got '{error}'");
@@ -27594,13 +27542,13 @@ fn iceberg_commit_waiting_for_bulk_memory(output: &str) -> Option<u64> {
     Some(bytes)
 }
 
-/// Waits until DESCRIBE EMITTER reports an Iceberg commit waiting for room in the bulk memory class,
-/// and saves the staged bytes the commit asked the class for.
+/// Saves the staged byte count once DESCRIBE EMITTER reports an Iceberg commit waiting for memory.
 #[then(
     expr = "within {string} DESCRIBE EMITTER {string} on the leader node reports an Iceberg \
-            commit waiting for bulk memory, whose staged bytes are saved as placeholder {string}"
+            commit waiting for emitting memory, whose staged bytes are saved as placeholder \
+            {string}"
 )]
-async fn then_within_duration_describe_emitter_reports_iceberg_commit_waiting_for_bulk_memory(
+async fn then_within_duration_describe_emitter_reports_iceberg_commit_waiting_for_emitting_memory(
     world: &mut ScenarioWorld,
     duration: String,
     emitter: String,
@@ -27617,14 +27565,14 @@ async fn then_within_duration_describe_emitter_reports_iceberg_commit_waiting_fo
                 .await
                 .expect("describe emitter command must succeed");
         world.last_command_output = Some(output.clone());
-        if let Some(bytes) = iceberg_commit_waiting_for_bulk_memory(&output) {
+        if let Some(bytes) = iceberg_commit_waiting_for_emitting_memory(&output) {
             world.placeholders.insert(placeholder, bytes.to_string());
             return;
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for DESCRIBE EMITTER {emitter} to report an Iceberg commit waiting \
-             for bulk memory. last output: {output}"
+             for emitting memory. Last output: {output}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }

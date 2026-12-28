@@ -311,7 +311,7 @@ pub(crate) fn loaded_onnx_environment() -> &'static Environment {
     let executor = nervix_execution::Executor::default();
     let charge = executor
         .try_reserve(
-            nervix_execution::MemoryClass::Bulk,
+            nervix_execution::DataKind::Quiesce,
             executor.limits().bulk_chunk_bytes.as_u64(),
         )
         .assured("an idle bulk class admits the load's image buffer");
@@ -994,7 +994,7 @@ mod tests {
     };
 
     use nervix_crypto::provider::ModuleMode;
-    use nervix_execution::{Executor, MemoryClass};
+    use nervix_execution::Executor;
     use nervix_models::{
         InferencerTensorDimension, InferencerTensorElementType, InferencerTensorRepresentation,
         InferencerTensorSchema, ParseAsType,
@@ -1078,7 +1078,7 @@ mod tests {
     fn image_charge(executor: &Executor) -> nervix_execution::Reservation {
         executor
             .try_reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 executor.limits().bulk_chunk_bytes.as_u64(),
             )
             .expect("an idle bulk class admits one image buffer")
@@ -1122,7 +1122,7 @@ mod tests {
             assert_eq!(runtime.cuda, CudaProviderRegistration::NotInLibrary);
         }
         super::onnx_environment().expect("the load recorded the process's environment");
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     #[test]
@@ -1183,7 +1183,7 @@ mod tests {
                 image.bytes.position(),
                 u64::try_from(expected_position).expect("a bounded fixture length fits u64")
             );
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, 0);
         }
     }
 
@@ -1254,14 +1254,14 @@ mod tests {
         reading
             .await
             .expect("the read-ahead entered its first read");
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, charged);
+        assert_eq!(executor.data_memory().total_bytes, charged);
         awaiting.abort();
         assert_eq!(
             awaiting.await.err(),
             Some(nervix_primitives::task::Cancelled),
             "the awaiting task was aborted"
         );
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, charged);
+        assert_eq!(executor.data_memory().total_bytes, charged);
         release
             .send(())
             .expect("the admitted job still owns its read");
@@ -1275,7 +1275,7 @@ mod tests {
         nervix_primitives::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 nervix_primitives::task::consume_budget().await;
-                if executor.snapshot().bulk_memory.reserved_bytes == 0 {
+                if executor.data_memory().total_bytes == 0 {
                     break;
                 }
                 nervix_primitives::task::yield_now().await;
@@ -1305,7 +1305,7 @@ mod tests {
                 })
                 .await
                 .expect("the read-ahead job completes");
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, 0);
         }
     }
 
@@ -1420,7 +1420,7 @@ mod tests {
                 !onnx_runtime_mapped(),
                 "the library installed after the failed load was loaded"
             );
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, 0);
         }
     }
 

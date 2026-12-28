@@ -44,7 +44,7 @@ pub(super) fn in_admitted_job<T: Send + 'static>(
     let executor = Executor::new(ExecutionConfig::default()).assured("default limits validate");
     runtime.block_on(async {
         let charge = executor
-            .reserve(MemoryClass::RestoreMetadata, 1024 * 1024)
+            .reserve(nervix_execution::DataKind::Quiesce, 1024 * 1024)
             .await
             .assured("the bounded property fits its preparation grant");
         executor
@@ -124,7 +124,7 @@ fn bolero_streamed_lifecycle_preserves_complete_current_values() {
                 Executor::new(ExecutionConfig::default()).assured("default limits validate");
             let encoded = runtime.block_on(async {
                 let charge = executor
-                    .reserve(MemoryClass::RestoreMetadata, 1024 * 1024)
+                    .reserve(nervix_execution::DataKind::Quiesce, 1024 * 1024)
                     .await
                     .assured("the bounded property fits its preparation grant");
                 executor
@@ -265,7 +265,7 @@ fn bolero_streamed_kafka_preserves_every_partition_and_offset() {
                 Executor::new(ExecutionConfig::default()).assured("default limits validate");
             let encoded = runtime.block_on(async {
                 let charge = executor
-                    .reserve(MemoryClass::RestoreMetadata, 1024 * 1024)
+                    .reserve(nervix_execution::DataKind::Quiesce, 1024 * 1024)
                     .await
                     .assured("the bounded case is admitted");
                 executor

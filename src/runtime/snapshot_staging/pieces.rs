@@ -122,10 +122,11 @@ impl StagedPieces {
     ) -> Result<StagedArtifact, Report<SnapshotStagingError>> {
         let mut writer = self.staging.try_stage(self.length).await?;
         let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
+        let kind = executor.working_data_kind(nervix_execution::DataKind::Quiesce);
         for piece in self.pieces {
             nervix_primitives::task::consume_budget().await;
             let mut reader = piece.open_reader_with(executor).await?;
-            while let Some(chunk) = reader.next_chunk(chunk_bytes).await? {
+            while let Some(chunk) = reader.next_chunk_for(chunk_bytes, kind).await? {
                 nervix_primitives::task::consume_budget().await;
                 writer.write_chunk(chunk).await?;
             }
@@ -141,14 +142,14 @@ impl StagedPieces {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::{ExecutionConfig, MemoryClass};
+    use nervix_execution::ExecutionConfig;
 
     use super::*;
     use crate::runtime::snapshot_staging::SnapshotStagingLimits;
 
     async fn charged(executor: &Executor, bytes: Vec<u8>) -> ChargedBytes {
         executor
-            .charge_owned(MemoryClass::Bulk, bytes)
+            .charge_owned(nervix_execution::DataKind::Source, bytes)
             .await
             .assured("a small test piece is admitted")
     }
@@ -210,7 +211,7 @@ mod tests {
             std::fs::read(artifact.path()).assured("the artifact reads"),
             expected
         );
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
         drop(artifact);
         assert_eq!(
             std::fs::read_dir(directory.path())
@@ -302,15 +303,17 @@ mod tests {
             .assured("a piece larger than one chunk stages");
         let share = executor
             .reserve_allowance(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Source,
                 executor.limits().bulk_chunk_bytes.as_u64(),
             )
             .await
             .assured("an untouched class grants one chunk");
         let held = executor
             .try_reserve(
-                MemoryClass::Bulk,
-                executor.memory(MemoryClass::Bulk).available_bytes(),
+                nervix_execution::DataKind::Source,
+                executor
+                    .data_memory()
+                    .available_bytes(nervix_execution::DataKind::Source),
             )
             .assured("the test holds the class but the operation's share");
 
@@ -327,6 +330,6 @@ mod tests {
             copied
         );
         drop((share, held));
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Source), 0);
     }
 }

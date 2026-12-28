@@ -152,7 +152,7 @@ async fn observed_remote_owner(
                     _ => vec![1, 2, 3],
                 };
                 let chunk = executor
-                    .charge_owned(nervix_execution::MemoryClass::Bulk, payload)
+                    .charge_owned(nervix_execution::DataKind::Quiesce, payload)
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok(StreamingResponse::new(
@@ -499,13 +499,10 @@ async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline()
         .await;
 }
 
-/// A lifecycle's fetch, which decodes it at once, waits for its payload's restore metadata before it
-/// opens the stream, so it
-/// holds no bulk stream's slot or receive window meanwhile. Other fetches hold restore metadata
-/// while they open theirs, and a stream that waited for that class could keep them from ever opening
-/// one. The fetch opens its stream once room frees.
+/// A lifecycle fetch stages the checkpoint via Transfer and returns its window before waiting for
+/// Data to decode the payload. The window is free for other fetches while this one waits.
 #[nervix_primitives::test]
-async fn a_lifecycle_fetch_waits_for_restore_metadata_before_it_opens_its_stream() {
+async fn a_lifecycle_fetch_returns_its_window_before_waiting_for_decode_room() {
     let opened_streams = Arc::new(AtomicUsize::new(0));
     let (owner, placement, _directory) = observed_remote_owner(
         Duration::ZERO,
@@ -514,17 +511,10 @@ async fn a_lifecycle_fetch_waits_for_restore_metadata_before_it_opens_its_stream
     )
     .await;
     let executor = owner.runtime.inner.executor.clone();
-    let class = nervix_execution::MemoryClass::RestoreMetadata;
-    let capacity = executor.memory(class).capacity_bytes;
-    // One byte free, and a charge that waits for room takes every byte its class has.
+    let kind = nervix_execution::DataKind::Source;
     let held = executor
-        .try_reserve(
-            class,
-            capacity
-                .checked_sub(1)
-                .assured("the restore metadata class holds more than one byte"),
-        )
-        .assured("the test holds the restore metadata class but one byte");
+        .try_reserve(kind, executor.data_memory().available_bytes(kind))
+        .assured("the test fills Data");
     let transport = owner
         .runtime
         .inner
@@ -537,17 +527,19 @@ async fn a_lifecycle_fetch_waits_for_restore_metadata_before_it_opens_its_stream
         owner.lifecycle_after(&placement, Some(rev(6))).await
     });
     timeout(Duration::from_secs(30), async {
-        while executor.memory(class).available_bytes() != 0 {
+        while executor.data_memory().waiting_of(kind) == 0 {
             nervix_primitives::task::consume_budget().await;
             sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .assured("the fetch waits for restore metadata room");
+    .assured("the fetch waits for room to decode");
+    assert_eq!(opened_streams.load(Ordering::Acquire), 1);
     assert_eq!(
-        opened_streams.load(Ordering::Acquire),
-        0,
-        "a fetch that waits for restore metadata holds no open stream"
+        executor
+            .data_memory()
+            .extra_used(nervix_execution::DataExtra::Transfer),
+        0
     );
     drop(held);
     let (checkpoint, _charge) = timeout(Duration::from_secs(30), fetch)
@@ -576,17 +568,10 @@ async fn a_checkpoint_receive_waits_for_its_chunk_before_it_opens_its_stream() {
     )
     .await;
     let executor = owner.runtime.inner.executor.clone();
-    let class = nervix_execution::MemoryClass::Bulk;
-    let capacity = executor.memory(class).capacity_bytes;
-    // One byte free, and a charge that waits for room takes every byte its class has.
+    let kind = nervix_execution::DataKind::Transfer;
     let held = executor
-        .try_reserve(
-            class,
-            capacity
-                .checked_sub(1)
-                .assured("the bulk class holds more than one byte"),
-        )
-        .assured("the test holds the bulk class but one byte");
+        .try_reserve(kind, executor.data_memory().available_bytes(kind))
+        .assured("the test fills Data and Transfer Extra");
     let transport = owner
         .runtime
         .inner
@@ -599,7 +584,7 @@ async fn a_checkpoint_receive_waits_for_its_chunk_before_it_opens_its_stream() {
         owner.checkpoint_after(&placement, Some(rev(6))).await
     });
     timeout(Duration::from_secs(30), async {
-        while executor.memory(class).available_bytes() != 0 {
+        while executor.data_memory().waiting_of(kind) == 0 {
             nervix_primitives::task::consume_budget().await;
             sleep(Duration::from_millis(1)).await;
         }
@@ -1289,7 +1274,7 @@ async fn forced_recovery_uses_another_replicas_intact_copy_when_one_copy_is_dama
                 let mut corrupted = CheckpointServer::checkpoint();
                 corrupted[0] ^= 0xff;
                 let chunk = executor
-                    .charge_owned(nervix_execution::MemoryClass::Bulk, corrupted)
+                    .charge_owned(nervix_execution::DataKind::Quiesce, corrupted)
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok(StreamingResponse::new(

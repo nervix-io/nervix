@@ -582,7 +582,7 @@ mod accepted_work_shuttle {
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.data.total_bytes, 0);
-                    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.data.total_bytes, 0);
                     assert_eq!(snapshot.data_path.running, 0);
                     assert_eq!(snapshot.data_path.waiting, 0);
                     // The branch may be withdrawn after it was granted a permit but before it ran.

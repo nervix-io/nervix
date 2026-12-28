@@ -764,7 +764,7 @@ impl TableNode {
         read: &StateTableRead<'_>,
     ) -> StateTablePage {
         executor
-            .within_allowance(MemoryClass::Bulk, initial, |share| async move {
+            .within_allowance(MemoryClass::Commands, initial, |share| async move {
                 self.runtime
                     .read_state_table_page(&share, read, &ReadProgress::default())
                     .await
@@ -780,10 +780,10 @@ impl TableNode {
         read: &StateTableRead<'_>,
     ) -> (StateTablePage, u64) {
         let executor = self.runtime.inspection_executor();
-        let idle = executor.memory(MemoryClass::Bulk).reserved_bytes;
+        let idle = executor.memory(MemoryClass::Commands).reserved_bytes;
         let page = self.page(executor, read).await;
         let charged = executor
-            .memory(MemoryClass::Bulk)
+            .memory(MemoryClass::Commands)
             .reserved_bytes
             .checked_sub(idle)
             .assured("the page holds what it was charged");
@@ -798,7 +798,7 @@ impl TableNode {
         read.bounds.reply = StateTableReply::Remote(reply);
         let page = self.page(executor, &read).await;
         let rows = page.batches.iter().map(RecordBatch::num_rows).sum();
-        let _held = hold_all_but(executor, MemoryClass::Bulk, 0);
+        let _held = hold_all_but(executor, MemoryClass::Commands, 0);
         let sent = timeout(
             PATIENCE,
             stream_state_table_page(executor, Ok(page), u64::MAX),

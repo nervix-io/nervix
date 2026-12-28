@@ -43,7 +43,7 @@ async fn a_section_is_copied_behind_buffered_bytes_with_room_for_one_chunk() {
         .assured("the staging quota holds the section");
     for bytes in copied.chunks(chunk_length) {
         let charged = executor
-            .charge_owned(MemoryClass::Bulk, bytes.to_vec())
+            .charge_owned(nervix_execution::DataKind::Source, bytes.to_vec())
             .await
             .assured("an untouched class charges one chunk");
         section
@@ -77,10 +77,12 @@ async fn a_section_is_copied_behind_buffered_bytes_with_room_for_one_chunk() {
         .write(&header)
         .await
         .assured("a header shorter than a chunk is buffered");
-    let available = executor.memory(MemoryClass::Bulk).available_bytes();
+    let available = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Source);
     let held = executor
         .try_reserve(
-            MemoryClass::Bulk,
+            nervix_execution::DataKind::Source,
             available
                 .checked_sub(chunk)
                 .assured("the default bulk class holds more than one chunk"),
@@ -106,7 +108,7 @@ async fn a_section_is_copied_behind_buffered_bytes_with_room_for_one_chunk() {
         expected
     );
     drop((held, archive, section));
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Source), 0);
     drop(service);
     std::fs::remove_dir_all(&path).discarded("the throwaway test database may already be gone");
 }

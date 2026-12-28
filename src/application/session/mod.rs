@@ -565,7 +565,7 @@ impl SessionShared {
         // produces is bounded by the session transfer limit, which the encoder enforces as the
         // reply grows. A charge taken here would wait for room while the report holds part of the
         // same class.
-        let reservation = executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = executor.charge_nothing(MemoryClass::Commands);
         let limits = *self.limits();
         let encoded = executor
             .run(

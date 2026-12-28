@@ -807,7 +807,7 @@ and discovery keep answering on their own isolated lanes, and one more shared op
 its caller's deadline and withdraws cleanly at the stalled peer. A burst of eleven shared bulk
 requests shares one joint bulk stream while a liveness request goes ahead in the same pass; the
 requests and their answers are small, so each is encoded and decoded in the poll that handles it,
-taking no data-path permit, and every one is answered. The stalled peer's `bulk_window` budget backs
+taking no data-path permit, and every one is answered. The stalled peer's Transfer allowance backs
 two concurrent bulk transfer streams, so two unread 2 MiB resource streams fill those two transfer
 slots and stop at one bulk receive window each while a third waits for a slot until its caller's
 deadline. They keep their admission and the chunk their window refused for as long as the stalled

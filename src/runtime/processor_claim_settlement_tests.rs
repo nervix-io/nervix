@@ -395,8 +395,8 @@ impl RepartitionedUnit {
     /// The room left in the bulk class of the unit's node.
     fn free_bulk_bytes(&self) -> u64 {
         self.executor
-            .memory(nervix_execution::MemoryClass::Bulk)
-            .available_bytes()
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Quiesce)
     }
 
     fn lifecycle_placement(&self) -> RuntimeStatePlacement {
@@ -789,9 +789,9 @@ impl RepartitionedUnit {
         &self,
         processor: &RunningProcessor,
         key: &BranchKey,
-    ) -> HeldBulkMemory {
+    ) -> HeldQuiesceMemory {
         // Nothing was stored for the key, so its branch installs without room in the bulk class.
-        let held = HeldBulkMemory::hold(&self.executor);
+        let held = HeldQuiesceMemory::hold(&self.executor);
         report(processor, installed_claim(key, 4)).await;
         timeout(WAIT, async {
             while !held.has_waiter() {
@@ -2319,7 +2319,7 @@ async fn a_units_own_snapshot_settles_a_claim_whose_save_finds_no_memory() {
         ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
     )
     .await;
-    let held = HeldBulkMemory::hold(&unit.executor);
+    let held = HeldQuiesceMemory::hold(&unit.executor);
     report(&processor, installed_claim(&beta, 4)).await;
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     assert_eq!(unit.stored(), named_branches(&[&beta]));

@@ -418,7 +418,7 @@ impl RuntimeStateStore {
         let charge = self
             .executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 Self::bounded_snapshot_working_bytes(opened)?,
             )
             .await
@@ -435,6 +435,7 @@ impl RuntimeStateStore {
 
     /// Begin receiving the copy of `placement` that `metadata` describes. The copy's chunks are
     /// held from now until the returned receiver, or what it becomes, is dropped.
+    #[cfg(test)]
     pub(in crate::runtime) async fn receive_copy(
         store: &Arc<Self>,
         placement: &RuntimeStatePlacement,
@@ -443,13 +444,16 @@ impl RuntimeStateStore {
         // One chunk is all a receive holds of a copy in memory.
         let charge = store
             .executor
-            .reserve(MemoryClass::Bulk, CopyReceiver::chunk_charge(&metadata))
+            .reserve(
+                nervix_execution::DataKind::Transfer,
+                CopyReceiver::chunk_charge(&metadata),
+            )
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         Self::receive_copy_within(store, placement, metadata, charge).await
     }
 
-    /// [`Self::receive_copy`] under `charge`, which its caller took for the receiver's chunk,
+    /// Begin the receive under `charge`, which its caller took for the receiver's chunk,
     /// [`CopyReceiver::chunk_charge`] bytes, together with whatever else its operation holds.
     ///
     /// Non-security BLAKE3: checks the received copy against the description its owner sent over
@@ -465,7 +469,9 @@ impl RuntimeStateStore {
         let (held, prefix) = store
             .executor
             .run_blocking(
-                store.executor.charge_nothing(MemoryClass::Bulk),
+                store
+                    .executor
+                    .charge_nothing(nervix_execution::DataKind::Quiesce),
                 move |_charge, _cancellation| writer.hold_copy(&owned, metadata),
             )
             .await
@@ -475,7 +481,10 @@ impl RuntimeStateStore {
             placement: placement.clone(),
             held,
             prefix,
-            pending: Vec::new(),
+            pending: Vec::with_capacity(
+                usize::try_from(CopyReceiver::chunk_charge(&metadata))
+                    .verified("one stored checkpoint chunk fits usize"),
+            ),
             written: 0,
             hasher: Box::new(blake3::Hasher::new()),
             charge,
@@ -634,7 +643,8 @@ impl RuntimeStateStore {
         let selected = self
             .executor
             .run_blocking(
-                self.executor.charge_nothing(MemoryClass::Bulk),
+                self.executor
+                    .charge_nothing(nervix_execution::DataKind::Quiesce),
                 move |_charge, _cancellation| {
                     writer.select_held_copy_now(&owned, &copy_owned, when)
                 },
@@ -717,6 +727,11 @@ impl CopyReceiver {
             .assured("received bytes fit u64")
     }
 
+    fn keeps_whole(&self) -> bool {
+        self.held.length()
+            <= u64::try_from(RESTORE_STATE_CHUNK_BYTES).verified("the chunk policy fits u64")
+    }
+
     /// Take `bytes`, the next bytes of the copy, writing each chunk they complete. The caller
     /// never passes more than [`Self::remaining`].
     pub(in crate::runtime) async fn write(
@@ -736,7 +751,7 @@ impl CopyReceiver {
             let (taken, rest) = bytes.split_at(room.min(bytes.len()));
             self.pending.extend_from_slice(taken);
             bytes = rest;
-            if self.pending.len() == RESTORE_STATE_CHUNK_BYTES {
+            if self.pending.len() == RESTORE_STATE_CHUNK_BYTES && !self.keeps_whole() {
                 self.write_pending().await?;
             }
         }
@@ -752,18 +767,18 @@ impl CopyReceiver {
         let offset = self.written;
         let executor = self.store.executor.clone();
         let failures = self.store.failures.clone();
-        let mut chunk = executor
-            .run_blocking(
-                executor.charge_nothing(MemoryClass::Bulk),
-                move |_charge, _cancellation| {
-                    let _held = held;
-                    write_chunk(&failures, &chunks, &prefix, offset, &chunk).map(|()| chunk)
-                },
-            )
+        let charge = executor.charge_nothing(self.charge.charge());
+        let charge = std::mem::replace(&mut self.charge, charge);
+        let (mut chunk, charge) = executor
+            .run_blocking(charge, move |charge, _cancellation| {
+                let _held = held;
+                write_chunk(&failures, &chunks, &prefix, offset, &chunk).map(|()| (chunk, charge))
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
         chunk.clear();
         self.pending = chunk;
+        self.charge = charge;
         self.written = self
             .written
             .checked_add(length)
@@ -784,9 +799,7 @@ impl CopyReceiver {
         if self.hasher.finalize().as_bytes() != &self.held.metadata.digest {
             return Err(Report::new(CopyReceiveError::DigestMismatch));
         }
-        let whole = if self.held.length()
-            <= u64::try_from(RESTORE_STATE_CHUNK_BYTES).verified("the chunk policy fits u64")
-        {
+        let whole = if self.keeps_whole() {
             Some(std::mem::take(&mut self.pending))
         } else {
             if !self.pending.is_empty() {
@@ -820,9 +833,8 @@ pub(in crate::runtime) enum CopyReceiveError {
 
 /// A received copy whose length and digest match its description, still held.
 ///
-/// It keeps the charge of its receive until its last bytes are written. Whatever it becomes waits
-/// for memory of the same class to synchronize the store, and a copy that waited while it still held
-/// some could stand in line behind a request that waits for exactly that.
+/// It keeps the charge of its receive until its last bytes are written. Synchronizing the store
+/// takes no additional memory admission.
 pub(in crate::runtime) struct ReceivedCopy {
     store: Arc<RuntimeStateStore>,
     placement: RuntimeStatePlacement,
@@ -1019,8 +1031,8 @@ mod tests {
         })
     }
 
-    /// A receive writes each chunk as it completes and holds less than one chunk between writes,
-    /// charged to bulk, however the bytes arrive.
+    /// A receive of a larger copy writes each chunk as it completes and holds less than one
+    /// chunk between writes, however the bytes arrive.
     #[nervix_primitives::test]
     async fn a_receive_holds_at_most_one_chunk_and_writes_the_rest() {
         let directory = tempfile::tempdir().assured("the test directory opens");
@@ -1034,7 +1046,7 @@ mod tests {
             receiver.write(piece).await.assured("a piece is received");
             assert!(receiver.pending.len() < RESTORE_STATE_CHUNK_BYTES);
             assert!(
-                store.executor.snapshot().bulk_memory.reserved_bytes
+                store.executor.data_memory().total_bytes
                     <= u64::try_from(RESTORE_STATE_CHUNK_BYTES).assured("the chunk fits u64"),
                 "a receive charges one chunk, not the copy"
             );
@@ -1064,6 +1076,41 @@ mod tests {
                 payload: bytes,
             })
         );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_copy_of_exactly_one_chunk_installs_every_byte() {
+        let directory = tempfile::tempdir().assured("the test directory opens");
+        let store = store(directory.path());
+        let placement = placement();
+        let bytes = payload(1, 0);
+        let mut receiver = RuntimeStateStore::receive_copy(&store, &placement, metadata(1, &bytes))
+            .await
+            .assured("the receive begins");
+        for piece in bytes.chunks(10_007) {
+            receiver
+                .write(piece)
+                .await
+                .assured("the checkpoint piece arrives");
+        }
+        receiver
+            .finish()
+            .await
+            .assured("the whole checkpoint verifies")
+            .install_replacing()
+            .await
+            .assured("the checkpoint installs");
+        let installed = store
+            .latest_snapshot(&placement)
+            .assured("the checkpoint reads")
+            .assured("the checkpoint is selected");
+        assert_eq!(installed.payload, bytes);
+        assert_eq!(
+            chunk_keys(&store),
+            0,
+            "the whole checkpoint is stored inline"
+        );
+        assert_eq!(store.executor.data_memory().total_bytes, 0);
     }
 
     /// A copy whose bytes do not have the described digest never becomes the placement's
@@ -1211,7 +1258,9 @@ mod tests {
                 store
                     .executor
                     .run_blocking(
-                        store.executor.charge_nothing(MemoryClass::Bulk),
+                        store
+                            .executor
+                            .charge_nothing(nervix_execution::DataKind::Quiesce),
                         |_charge, _cancellation| (),
                     )
                     .await
@@ -1286,10 +1335,10 @@ mod tests {
                     .assured("the complete copy verifies");
                 let executor = store.executor.clone();
                 let request = nervix_primitives::task::spawn(async move {
-                    let all = executor.snapshot().bulk_memory.capacity_bytes;
+                    let all = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
                     drop(
                         executor
-                            .reserve(MemoryClass::Bulk, all)
+                            .reserve(nervix_execution::DataKind::Quiesce, all)
                             .await
                             .assured("the class can hold all of itself"),
                     );
@@ -1332,7 +1381,9 @@ mod tests {
                     lsm: 1,
                     payload: first.clone(),
                 },
-                store.executor.charge_nothing(MemoryClass::Bulk),
+                store
+                    .executor
+                    .charge_nothing(nervix_execution::DataKind::Quiesce),
             )
             .await
             .assured("a preparation holds the same copy");
@@ -1419,7 +1470,9 @@ mod tests {
                 .read_held_copy(
                     &placement,
                     &kept,
-                    store.executor.charge_nothing(MemoryClass::Bulk),
+                    store
+                        .executor
+                        .charge_nothing(nervix_execution::DataKind::Quiesce),
                 )
                 .await
                 .assured("the kept copy reads");

@@ -23,7 +23,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, DataKind};
 use nervix_interconnect::{
     DescribeKafkaOffsets, KafkaOffsetRevision, RemoteOperationFailure, RemoteOperationSubject,
     StreamHandlerError, StreamingResponse, SyncKafkaOffsets,
@@ -221,21 +221,21 @@ impl Runtime {
         let lineage = captured.lineage;
         tracing::debug!(%placement, lsm, "encoding native Kafka offset checkpoint");
         let (maximum, scratch) = captured.bounds().map_err(StreamHandlerError::with_cause)?;
-        let metadata = self
-            .inner
-            .executor
-            .reserve(MemoryClass::RestoreMetadata, scratch)
-            .await
-            .map_err(StreamHandlerError::with_cause)?;
-        let working = self
+        let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64();
+        let charge = self
             .inner
             .executor
             .reserve(
-                MemoryClass::Bulk,
-                self.inner.executor.limits().bulk_chunk_bytes.as_u64(),
+                DataKind::Quiesce,
+                scratch.checked_add(chunk_bytes).ok_or_else(|| {
+                    StreamHandlerError::new("Kafka offset capture size overflowed")
+                })?,
             )
             .await
             .map_err(StreamHandlerError::with_cause)?;
+        let (metadata, working) = charge
+            .split(scratch)
+            .verified("the charge includes the encoding scratch and the writer's chunk");
         let writer = self
             .inner
             .snapshot_staging
@@ -268,19 +268,18 @@ impl Runtime {
         let header = self
             .inner
             .executor
-            .charge_owned(MemoryClass::Bulk, header)
+            .charge_owned(DataKind::Transfer, header)
             .await
             .map_err(StreamHandlerError::with_cause)?;
         let reader = artifact
             .open_reader()
             .await
             .map_err(StreamHandlerError::with_cause)?;
-        let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64();
         let chunks = stream::once(async move { Ok(header) }).chain(stream::try_unfold(
             (artifact, reader),
             move |(artifact, mut reader)| async move {
                 let chunk = reader
-                    .next_chunk(chunk_bytes)
+                    .next_chunk_for(chunk_bytes, DataKind::Transfer)
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok::<_, Report<StreamHandlerError>>(chunk.map(|chunk| (chunk, (artifact, reader))))
@@ -396,7 +395,7 @@ impl Runtime {
         let charge = self
             .inner
             .executor
-            .reserve(MemoryClass::RestoreMetadata, working)
+            .reserve(DataKind::Source, working)
             .await
             .change_context_lazy(failure)?;
         let (read_charge, decode_charge) = charge

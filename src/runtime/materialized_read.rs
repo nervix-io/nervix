@@ -645,7 +645,7 @@ impl Runtime {
                 |state_read| async move {
                     state_read
                         .within_allowance(
-                            nervix_execution::MemoryClass::Bulk,
+                            nervix_execution::DataKind::Completion,
                             RESTORE_STATE_WORKING_BYTES,
                             |bulk| async move {
                                 self.open_stored_materialized_snapshot(&bulk, routing, placement)
@@ -678,7 +678,7 @@ impl Runtime {
         let selected = placement.clone();
         let charge = executor
             .reserve(
-                nervix_execution::MemoryClass::Bulk,
+                nervix_execution::DataKind::Completion,
                 RESTORE_STATE_WORKING_BYTES,
             )
             .await
@@ -1616,7 +1616,7 @@ mod tests {
     };
 
     #[nervix_primitives::test]
-    async fn stored_materialized_reads_open_containers_larger_than_the_bulk_budget() {
+    async fn stored_materialized_reads_open_containers_larger_than_the_decode_budget() {
         use meticulous::ResultExt as _;
 
         use super::super::state_store::generation::CheckpointMetadata;
@@ -1626,9 +1626,29 @@ mod tests {
         let db = fjall::Database::builder(root.path())
             .open()
             .expect("database opens");
-        let runtime =
-            Runtime::with_persistence(Some(db), nervix_models::StateSnapshotInterval::DEFAULT)
-                .expect("persistent runtime opens");
+        let config = nervix_execution::ExecutionConfig::default();
+        let reader = nervix_execution::Executor::new(nervix_execution::ExecutionConfig {
+            data: nervix_execution::DataLimits {
+                data: ubyte::ByteUnit::Mebibyte(12),
+                ..config.data
+            },
+            limits: nervix_execution::OperationLimits {
+                relay_encoded_bytes: ubyte::ByteUnit::Mebibyte(1),
+                relay_decoded_bytes: ubyte::ByteUnit::Mebibyte(1),
+                relay_scratch_bytes: ubyte::ByteUnit::Mebibyte(1),
+                ..config.limits
+            },
+            ..config
+        })
+        .assured("the reader can admit a pair of relay batches");
+        let runtime = Runtime::with_environment(
+            crate::runtime::RuntimeEnvironment {
+                db: Some(db),
+                ..crate::runtime::RuntimeEnvironment::transient(reader)
+            },
+            crate::runtime::RuntimeSettings::default(),
+        )
+        .assured("the persistent reader opens");
         let rows = (0..80)
             .map(|index| MaterializedGenerationRecord {
                 _identity: None,
@@ -1642,28 +1662,17 @@ mod tests {
             .collect::<Vec<_>>();
         let schema = rows[0].row.arrow_schema();
         let generation = MaterializedGeneration::new(80, 0, 80, schema.clone(), rows);
-        // Sealing a full section takes several times the section in bulk memory, which a node
-        // whose bulk class is this read's default does not have: the container is sealed by a
-        // node of a larger class, and read back here.
-        let sealing = nervix_execution::Executor::new(nervix_execution::ExecutionConfig {
-            budgets: nervix_execution::MemoryBudgets {
-                bulk: ubyte::ByteUnit::Mebibyte(128),
-                ..nervix_execution::MemoryBudgets::default()
-            },
-            ..nervix_execution::ExecutionConfig::default()
-        })
-        .assured("a larger bulk class is a valid configuration");
+        let sealing = nervix_execution::Executor::default();
         let sealed = generation
             .seal(&sealing, &runtime.inner.snapshot_staging)
             .await
             .assured("bounded groups seal");
-        let bulk = runtime
+        let decode_ceiling = runtime
             .executor()
-            .memory(nervix_execution::MemoryClass::Bulk)
-            .capacity_bytes;
+            .budget_capacity(nervix_execution::DataKind::Completion);
         assert!(
-            sealed.descriptor.length > bulk,
-            "the container is larger than the reading node's bulk class"
+            sealed.descriptor.length > decode_ceiling,
+            "the complete container could never fit in the reader's working set"
         );
         let placement = RuntimeStatePlacement {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
@@ -1708,7 +1717,7 @@ mod tests {
         let restored = runtime
             .open_stored_materialized_snapshot(&runtime.inner.executor, Some(&routing), &placement)
             .await
-            .assured("stored read fits the default bulk budget")
+            .assured("the stored read fits in bounded pieces")
             .expect("the persisted generation exists");
         assert_eq!(restored.revision, 80);
         assert_eq!(restored.branch_generation, 80);

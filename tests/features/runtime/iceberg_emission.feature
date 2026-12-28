@@ -737,8 +737,8 @@ Feature: Iceberg emission
       {"user_id":66,"action":"close"}
       """
     And within "30s" DESCRIBE EMITTER "iceberg_carriers" on the leader node reports "messages_total" "sent" relay "notifications" totalling "6"
-    # The commit returned every byte it charged to the bulk memory class for the staged rows.
-    And within "30s" every node reserves only the bulk memory the scenario holds
+    # The commit returned every byte it charged to the emitting memory class for the staged rows.
+    And within "30s" every node has returned its emitting extra
 
     Examples:
       | cluster_size | batch                              | files | file_rows |
@@ -1620,7 +1620,7 @@ Feature: Iceberg emission
       | 3            | 0             |
 
   @iceberg_commit_memory @deloxide_stress
-  Scenario Outline: An Iceberg commit the bulk memory class has no room for keeps its row and commits once the room is there
+  Scenario Outline: An Iceberg commit the emitting memory class has no room for keeps its row and commits once the room is there
     Given Iceberg dependencies are running
     And temporary files use a custom temp directory
     And a <cluster_size> node nervix cluster is started
@@ -1670,19 +1670,19 @@ Feature: Iceberg emission
     # The row is staged and its commit comes due 30 seconds later. Loading the staged file charges
     # every byte of it, and the commit waits for that charge, showing the wait, while the class has
     # no room for it.
-    When bulk memory on every node keeps only "64" bytes free
-    Then within "90s" DESCRIBE EMITTER "iceberg_memory" on the leader node reports an Iceberg commit waiting for bulk memory, whose staged bytes are saved as placeholder "commit_bytes"
+    When emitting memory on every node keeps only "64" bytes free
+    Then within "90s" DESCRIBE EMITTER "iceberg_memory" on the leader node reports an Iceberg commit waiting for emitting memory, whose staged bytes are saved as placeholder "commit_bytes"
     And the Iceberg table "memory_notifications_{{test_id}}" does not contain a row within "1s"
       """
       {"user_id":61,"action":"held"}
       """
-    When bulk memory on every node is released
+    When emitting memory on every node is released
     Then the Iceberg table "memory_notifications_{{test_id}}" eventually contains a row
       """
       {"user_id":61,"action":"held"}
       """
     And within "10s" DESCRIBE EMITTER "iceberg_memory" on the leader node reports "bytes_total" "sent" relay "notifications" totalling "{{commit_bytes}}"
-    And within "30s" every node reserves only the bulk memory the scenario holds
+    And within "30s" every node has returned its emitting extra
 
     Examples:
       | cluster_size |
@@ -1929,20 +1929,15 @@ Feature: Iceberg emission
       | 3            |
 
   @iceberg_commit_whole_class @slots_2
-  Scenario Outline: An Iceberg staged batch larger than the bulk memory class commits only once the whole class is free
+  Scenario Outline: An Iceberg commit waits until there is room for its complete large staged batch
     Given Iceberg dependencies are running
-    And node-1 starts with execution-bulk-memory-bytes = 32MiB
-    And node-2 starts with execution-bulk-memory-bytes = 32MiB
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
+    And temporary files use a custom temp directory
     And a <cluster_size> node nervix cluster is started
     And Iceberg table "oversized_messages_{{test_id}}" exists at "s3://nervix-iceberg/tables/oversized_messages_{{test_id}}" with columns
       """
       value I64
       message STRING
       """
-    # One small two-row input batch crosses the relay while bulk memory is held. Collection
-    # releases that whole batch; VALUES constructs both original 17 MiB messages on the emitter
-    # owner before staging, so input transfer needs no memory the commit is meant to wait for.
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -1969,25 +1964,25 @@ Feature: Iceberg emission
         };
       CREATE ICEBERG TABLE EMITTER iceberg_oversized FROM large_messages
         COLLECT FOR 1h MAX BATCH SIZE 1B
-        TO s3_main TABLE 'oversized_messages_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/oversized_messages_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 1h MAX SIZE 1B MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'value' = input.value, 'message' = repeat(input.message, 17825792) } FLUSH EACH 100ms MAX BATCH SIZE 64MiB;
+        TO s3_main TABLE 'oversized_messages_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/oversized_messages_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 30s MAX SIZE 64MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'value' = input.value, 'message' = repeat(input.message, 17825792) } FLUSH EACH 100ms MAX BATCH SIZE 64MiB;
       START;
       """
-    # The scenario holds half of every node's bulk memory class before any row arrives, so the
-    # commit can read the staged batch only once the scenario gives that half back.
-    When bulk memory on every node keeps only "16777216" bytes free
     Given client "large_app" is connected to node "node-1"
     When client "large_app" opens producer "large_input" on ingestor "large_messages_in" expecting fields "value I64, message STRING"
     And producer "large_input" submits batch "oversized_rows" with rows
       | value | message |
       | 81    | x       |
       | 82    | x       |
-    Then within "120s" DESCRIBE EMITTER "iceberg_oversized" on the leader node reports an Iceberg commit waiting for the whole bulk memory class, whose staged batch bytes are saved as placeholder "staged_bytes"
+    Then the temp directory eventually contains an Iceberg staging file
+    # The staged batch is larger than the 16 MiB left for delivery to Iceberg.
+    When emitting memory on every node keeps only "16777216" bytes free
+    Then within "120s" DESCRIBE EMITTER "iceberg_oversized" on the leader node reports an Iceberg commit waiting for emitting memory, whose staged bytes are saved as placeholder "staged_bytes"
     And the Iceberg table "oversized_messages_{{test_id}}" holds 0 rows
-    When bulk memory on every node is released
+    When emitting memory on every node is released
     Then within "120s" the Iceberg table "oversized_messages_{{test_id}}" holds 2 rows
     And within "30s" DESCRIBE EMITTER "iceberg_oversized" on the leader node reports "bytes_total" "sent" relay "large_messages" totalling "{{staged_bytes}}"
     And batch "oversized_rows" completes
-    And within "30s" every node reserves only the bulk memory the scenario holds
+    And within "30s" every node has returned its emitting extra
 
     Examples:
       | cluster_size |

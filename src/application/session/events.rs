@@ -390,7 +390,7 @@ impl SessionServiceImpl {
         let entities = self.domain_entities(view, domain).await;
         let executor = self.inner.runtime.executor();
         let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
-        let reservation = match executor.reserve(MemoryClass::Bulk, chunk_bytes).await {
+        let reservation = match executor.reserve(MemoryClass::Commands, chunk_bytes).await {
             Ok(reservation) => reservation,
             Err(error) => {
                 debug!(domain = domain.as_str(), error = %format_args!("{error:#}"), "a domain snapshot was skipped");

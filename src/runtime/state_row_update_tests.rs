@@ -266,11 +266,15 @@ fn sets<const FIELDS: usize>(fields: [(&'static str, Option<RuntimeValue>); FIEL
 /// An executor whose bulk memory holds one mebibyte.
 fn one_mebibyte_of_bulk() -> Executor {
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            bulk: ByteUnit::Mebibyte(1),
-            ..MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Byte((ByteUnit::Mebibyte(1)).as_u64() / 2),
+            completion_extra: ubyte::ByteUnit::Byte((ByteUnit::Mebibyte(1)).as_u64().div_ceil(2)),
+            ..nervix_execution::ExecutionConfig::default().data
         },
         limits: OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
             snapshot_section_bytes: ByteUnit::Kibibyte(256),
             snapshot_record_bytes: ByteUnit::Kibibyte(64),
             snapshot_header_bytes: ByteUnit::Kibibyte(16),

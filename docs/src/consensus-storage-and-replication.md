@@ -197,12 +197,10 @@ a log chunk, and the retention task measures the covered log between its passes.
 waits behind a turn its own caller holds. A Raft append that arrives while one of them holds the turn waits for it, as it waits for an
 applied range, a purge or a log chunk.
 
-Bulk storage uses independent turns under the same rule. Each operation reserves twice the
-snapshot section limit plus one bulk chunk: 16 MiB plus 64 KiB with the default limits. The
-32 MiB Bulk class admits one such working set, leaving room for snapshot transport and local
-staging. A second storage operation waits for the Bulk turn without taking the remaining Bulk
-permits. Commands and Bulk turns do not serialize each other. Both return their memory before
-passing the turn; cancellation while waiting retains neither a turn nor a memory queue place.
+Snapshot storage uses an independent turn. An operation admits one bounded section and its
+working buffers in Data, with access to the Quiesce Extra. Further snapshot sections wait for the
+storage turn without reserving memory. Commands storage keeps its own turn. Both return their
+memory before passing their turn, and a cancelled wait releases its place in the queue.
 
 Vote and committed-marker reads and writes, the check for stored Raft state and the store's idle
 barrier are management work. Each reserves four management events from the Management class,
@@ -615,7 +613,7 @@ mutations wait.
 A snapshot generation is a sequence of sections containing keyed state-machine records plus a
 manifest that names the generation, applied log position, membership, section count, and total
 bytes. The builder opens one consistent database view and seals it one section at a time. The
-default section limit is 8 MiB. Each section acquires the Bulk budget for one consensus-storage
+default section limit is 8 MiB. Each section acquires its working memory for one consensus-storage
 turn, is encoded and synchronized, and releases that reservation before the next section starts.
 Concurrent state-machine writes can proceed between sections without changing the pinned view.
 The section builder charges each key and value together with its archived record envelope, root,
@@ -728,9 +726,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_685a2a16b1b9857a_logs`,
-`raft_685a2a16b1b9857a_meta`, `raft_685a2a16b1b9857a_state` and
-`raft_685a2a16b1b9857a_snapshots`, named by the stored-shape marker `685a2a16b1b9857a` ([Keyspace
+owns exactly four current keyspaces: `raft_8ed53af3e9d68c9e_logs`,
+`raft_8ed53af3e9d68c9e_meta`, `raft_8ed53af3e9d68c9e_state` and
+`raft_8ed53af3e9d68c9e_snapshots`, named by the stored-shape marker `8ed53af3e9d68c9e` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -776,7 +774,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 120. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 122. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
@@ -1089,7 +1087,7 @@ validation and derivations, and the rest are fixed by the encoded operation and 
 | Commands memory budget | 1/32 of the node's memory, at least 24 MiB | `--execution-commands-memory-bytes` |
 | Applied command storage | 8 MiB normalized payload in a 16 MiB working reservation | fixed |
 | Vote or metadata storage | 272 KiB working reservation from the Management class | fixed: four 68 KiB management events, which `--execution-management-memory-bytes` must hold |
-| Storage working sets held at once | 1 per class, as many as each Commands or Bulk budget holds with room beside them | fixed |
+| Storage working sets held at once | One Commands turn and one snapshot storage turn | fixed |
 | Append stream setup / progress idle bound | 5 seconds / 5 seconds | `--raft-append-idle-bound` for both |
 | Snapshot section / transport chunk | 8 MiB / 64 KiB | fixed |
 | Complete snapshot transfer | 30 seconds | `--raft-snapshot-transfer-timeout` |

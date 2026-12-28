@@ -671,7 +671,7 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                                             let size = remaining.min(CHUNK_BYTES);
                                             let chunk = executor
                                                 .try_charge_owned(
-                                                    MemoryClass::Bulk,
+                                                    MemoryClass::Commands,
                                                     vec![section_byte(index); size],
                                                 )
                                                 .map_err(StreamHandlerError::with_cause);
@@ -996,7 +996,7 @@ fn exercise_backup_restart(run: ScenarioRun) -> Result<(), SimulationError> {
                             async move {
                                 let charged = executor
                                     .try_charge_owned(
-                                        MemoryClass::Bulk,
+                                        MemoryClass::Commands,
                                         vec![section_byte(0); CHUNK_BYTES],
                                     )
                                     .map_err(StreamHandlerError::with_cause)?;

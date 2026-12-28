@@ -238,7 +238,7 @@ impl Holder {
     }
 
     /// Waits until a save of the holder's list waits for room beside `memory`.
-    async fn until_a_save_waits(&self, memory: &HeldBulkMemory) {
+    async fn until_a_save_waits(&self, memory: &HeldQuiesceMemory) {
         timeout(WAIT, async {
             while !memory.has_waiter() {
                 sleep(Duration::from_millis(5)).await;
@@ -370,7 +370,7 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
             PartitionClaimOutcome::Released { .. }
         ))
     ));
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let memory = HeldQuiesceMemory::hold(&holder.unit.executor);
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
 
@@ -495,7 +495,7 @@ async fn a_holders_own_snapshot_confirms_a_forget_whose_save_finds_no_memory() {
     let holder = Holder::start(Duration::from_millis(200)).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let memory = HeldQuiesceMemory::hold(&holder.unit.executor);
     assert_eq!(
         answer_of(holder.forget(&[&beta])).await,
         Ok(PartitionTransitionAnswer::Forgotten)
@@ -513,7 +513,7 @@ async fn a_holder_that_crashes_before_its_save_brings_the_key_back_and_is_asked_
     let holder = Holder::start(SNAPSHOTS_LATER).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let memory = HeldQuiesceMemory::hold(&holder.unit.executor);
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
 
@@ -568,7 +568,7 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
     let holder = Holder::run(unit).await;
     assert_eq!(holder.runs().await, named_branches(&[&gamma]));
 
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let memory = HeldQuiesceMemory::hold(&holder.unit.executor);
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
     assert!(

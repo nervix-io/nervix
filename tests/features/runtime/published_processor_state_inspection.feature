@@ -282,8 +282,11 @@ Feature: Typed inspection of published deduplicator keys and window state
       | 3            |
 
   @published_processor_state_inspection
-  Scenario Outline: A window read the bulk memory cannot hold in one page pages through every retained row
-    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+  Scenario Outline: A window read larger than the reply limit returns every retained row across pages
+    Given every node starts with session-frame-bytes = 4MiB
+    And every node starts with session-transfer-bytes = 5MiB
+    And every node starts with session-string-bytes = 4MiB
+    And runtime replication is configured with replica count 0 and snapshot interval "1h"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -319,15 +322,8 @@ Feature: Typed inspection of published deduplicator keys and window state
     Given client "reader" is connected to node "node-1"
     Then within "30s" client "reader" sees window "retained" hold 6 rows
     And the last processor state counts 6 rows in 2 branches
-    # Each retained row carries its 512 KiB message as input and as the COUNT argument, 1 MiB.
-    # Gathering also needs selection indices, metadata columns and run records. A page for another
-    # node also sets aside the body that carries the row. With 5 MiB left on every node, a page for a
-    # reader on the owner's own node holds four rows, and one for another node fewer. The read goes on
-    # with the owner's next page until it has every row.
-    When bulk memory on every node keeps only "5242880" bytes free
     Then a client of every node reads window "retained" state at the default limit with every row once from more than one page of its owner
-    When bulk memory on every node is released
-    Then within "30s" every node reserves only the bulk memory the scenario holds
+    And within "30s" every node reserves only the commands memory the scenario holds
 
     Examples:
       | cluster_size |

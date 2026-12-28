@@ -135,7 +135,7 @@ impl Runtime {
         let _memory = self
             .inner
             .executor
-            .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
+            .reserve(nervix_execution::DataKind::Source, bytes.max(1))
             .await
             .change_context_lazy(admission)?;
         let mut candidates = Vec::new();
@@ -212,7 +212,7 @@ impl Runtime {
         let _memory = self
             .inner
             .executor
-            .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
+            .reserve(nervix_execution::DataKind::Source, bytes.max(1))
             .await
             .change_context_lazy(admission)?;
         let mut candidates: Vec<(Unit, CopyAge)> = Vec::new();

@@ -481,8 +481,8 @@ impl<'a> SliceCursor<'a> {
 }
 
 impl SealedMaterializedSnapshot {
-    /// The handoff metadata boundary accepts an admitted resident entry. Large checkpoint
-    /// transfer and persistence use the artifact directly, independently of this memory bound.
+    /// Read the sealed artifact as one payload for fixture assertions.
+    #[cfg(test)]
     pub(in crate::runtime) async fn into_persisted_entry(
         self,
         executor: &Executor,
@@ -496,11 +496,17 @@ impl SealedMaterializedSnapshot {
             .checked_add(chunk_bytes.min(length))
             .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
         let bulk = executor
-            .reserve_allowance(MemoryClass::Bulk, share)
+            .reserve_allowance(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                share,
+            )
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         let _payload_charge = bulk
-            .reserve(MemoryClass::Bulk, length)
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                length,
+            )
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         let mut reader = self
@@ -730,7 +736,10 @@ impl MaterializedGeneration {
             .checked_add(seal.section)
             .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
         let job = executor
-            .reserve(MemoryClass::Bulk, job.max(1))
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                job.max(1),
+            )
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         let records = Arc::clone(&self.records);
@@ -1016,7 +1025,11 @@ impl SealedContainerPieces {
         let frame = section_frame(section.kind, section.bytes.len())?;
         // A frame is five bytes, staged at once. It takes no charge of its own: a wait for one
         // would hold its section's charge while it waited.
-        let frame = ChargedBytes::from_owned(frame, executor.charge_nothing(MemoryClass::Bulk));
+        let frame = ChargedBytes::from_owned(
+            frame,
+            executor
+                .charge_nothing(executor.working_data_kind(nervix_execution::DataKind::Quiesce)),
+        );
         self.sections
             .stage(frame)
             .await
@@ -1052,7 +1065,10 @@ impl SealedContainerPieces {
             self.groups,
         )?;
         let header = executor
-            .charge_owned(MemoryClass::Bulk, header)
+            .charge_owned(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                header,
+            )
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         let mut pieces = self.sections;
@@ -1935,7 +1951,10 @@ impl<'a> SealedSource<'a> {
                     .checked_add(super::RESTORE_STATE_WORKING_BYTES)
                     .ok_or_else(truncated)?;
                 let charge = executor
-                    .reserve(MemoryClass::Bulk, working)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        working,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 Self::read_stored(reader, executor, length, charge).await
@@ -1950,7 +1969,10 @@ impl<'a> SealedSource<'a> {
                 let slice = bytes.get(*offset..end).ok_or_else(truncated)?;
                 *offset = end;
                 executor
-                    .charge_owned(MemoryClass::Bulk, slice.to_vec())
+                    .charge_owned(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        slice.to_vec(),
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)
             }
@@ -2102,7 +2124,10 @@ impl<'a> SealedSource<'a> {
                 let slice = bytes.get(start..end).ok_or_else(truncated)?;
                 *offset = end;
                 let held = executor
-                    .reserve(MemoryClass::Bulk, charge(length.max(1))?)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        charge(length.max(1))?,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let (body, scratch) = held
@@ -2112,7 +2137,10 @@ impl<'a> SealedSource<'a> {
             }
             Self::Staged(staged) => {
                 let held = executor
-                    .reserve(MemoryClass::Bulk, charge(length.max(1))?)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        charge(length.max(1))?,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let (body, scratch) = held
@@ -2127,7 +2155,10 @@ impl<'a> SealedSource<'a> {
             #[cfg(test)]
             Self::Artifact { reader, .. } => {
                 let scratch = executor
-                    .reserve(MemoryClass::Bulk, scratch)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        scratch,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let bytes = reader
@@ -2144,7 +2175,10 @@ impl<'a> SealedSource<'a> {
                     .checked_add(super::RESTORE_STATE_WORKING_BYTES)
                     .ok_or_else(truncated)?;
                 let held = executor
-                    .reserve(MemoryClass::Bulk, charge(working)?)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        charge(working)?,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let (body, scratch) = held
@@ -2245,7 +2279,10 @@ async fn encode_resident_container(
     sections: Vec<SealedSection>,
 ) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
     let header_charge = executor
-        .reserve(MemoryClass::Bulk, header_bytes())
+        .reserve(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            header_bytes(),
+        )
         .await
         .change_context(MaterializedSnapshotError::Admission)?;
     let header = encode_header_within(executor, header, header_charge).await?;
@@ -2268,7 +2305,10 @@ async fn encode_resident_container(
         length = next;
     }
     let reservation = executor
-        .reserve(MemoryClass::Bulk, length)
+        .reserve(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            length,
+        )
         .await
         .change_context(MaterializedSnapshotError::Admission)?;
     // The copy runs on this task in cooperative units, yielding between them, so a container of
@@ -2346,7 +2386,10 @@ where
         + RkyvDeserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     let scratch = executor
-        .try_reserve(MemoryClass::Bulk, scratch)
+        .try_reserve(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            scratch,
+        )
         .change_context(MaterializedSnapshotError::Admission)?;
     decode_rkyv_within(executor, bytes, scratch).await
 }

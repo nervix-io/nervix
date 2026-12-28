@@ -30,7 +30,7 @@
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, CooperativeUnits, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
+    AdmissionError, CooperativeUnits, CpuForm, CpuSemaphore, Executor, Reservation,
 };
 use nervix_primitives::{
     sync::{CancellationToken, StdArc},
@@ -376,7 +376,7 @@ async fn encode_lifecycle(
     }
     let working = saving_bytes(&footprint, &branches, transition.as_ref())?;
     let charge = executor
-        .reserve(MemoryClass::Bulk, working)
+        .reserve(nervix_execution::DataKind::Quiesce, working)
         .await
         .change_context(BranchLruSnapshotError::Admission { entries })?;
     executor

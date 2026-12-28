@@ -952,7 +952,7 @@ drain can reach zero while their branch tasks remain paused.
 ## Restoring A Backup
 
 Before admission, restore verification measures the manifest and obtains a separate retained
-`restore_metadata` reservation for archive descriptions, parsing, planning copies and native
+Data reservation for archive descriptions, parsing, planning copies and native
 conversion scratch. The default per-node ceiling is 2 GiB; raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
 retain until they finish, including cancellation. Parsing and the pure restore planner run behind

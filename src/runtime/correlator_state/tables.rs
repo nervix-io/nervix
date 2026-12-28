@@ -26,9 +26,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType as ArrowDataType, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{
-    ChargedBytes, CooperativeUnits, CpuSemaphore, Executor, MemoryClass, Reservation,
-};
+use nervix_execution::{ChargedBytes, CooperativeUnits, CpuSemaphore, Executor, Reservation};
 use nervix_models::{CorrelatorSide, Timestamp};
 use nervix_primitives::sync::{Arc, StdArc};
 
@@ -584,7 +582,7 @@ impl OpenedSection {
             .checked_add(encoded)
             .ok_or_else(too_large)?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, total)
+            .reserve(nervix_execution::DataKind::Quiesce, total)
             .await
             .change_context(CorrelatorSnapshotError::Admission)?;
         let (body, charge) = charge

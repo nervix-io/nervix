@@ -738,7 +738,7 @@ mod shuttle_checks {
                     .assured("a failing model participant fails the entire execution");
             }
             assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+            assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
             for (placement, _container) in placements.into_iter().flatten() {
                 let mut assignment = runtime.replicated_materialized_stream_state(
                     placement,

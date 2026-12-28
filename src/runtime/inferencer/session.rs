@@ -373,7 +373,7 @@ impl InferenceSession {
                 // takes only the admission token behind the data-path semaphore. The session counts
                 // what it holds once it is loaded.
                 let reservation = executor
-                    .reserve_admission(MemoryClass::Bulk)
+                    .reserve_admission(MemoryClass::Commands)
                     .await
                     .change_context(InferencerError::LoadExecution)?;
                 let loaded = executor

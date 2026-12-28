@@ -41,6 +41,15 @@ pub(in crate::application) enum StepFailure {
     Failed(String),
 }
 
+impl StepFailure {
+    pub(super) fn converting<C: error_stack::Context>(error: error_stack::Report<C>) -> Self {
+        match super::branch_state::BranchStateRestoreError::missing_room(&error) {
+            Some(room) => Self::MissingRoom { room },
+            None => Self::Failed(format!("{error:#}")),
+        }
+    }
+}
+
 /// Where a restore's steps take effect.
 pub(in crate::application) trait RestoreSteps {
     /// Applies `step` and records it; a step already recorded is recorded again without effect.

@@ -151,7 +151,7 @@ impl WindowCheckpointLayout {
     ) -> error_stack::Result<nervix_execution::Reservation, WindowSnapshotError> {
         let working_bytes = Self::metadata_share(native_bytes)?;
         executor
-            .reserve(MemoryClass::RestoreMetadata, working_bytes)
+            .reserve(nervix_execution::DataKind::Completion, working_bytes)
             .await
             .change_context(WindowSnapshotError::Admission)
     }

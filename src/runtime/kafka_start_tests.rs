@@ -773,13 +773,13 @@ async fn a_checkpoint_this_node_holds_is_fetched_within_the_share_its_caller_hol
         .assured("the instance persisted its start");
     let descriptor = stored_description(&fixture, &placement);
     let executor = fixture.runtime.inner.executor.clone();
-    let class = MemoryClass::RestoreMetadata;
+    let class = nervix_execution::DataKind::Source;
     let share = executor
         .reserve_allowance(class, descriptor.length)
         .await
         .assured("an untouched class grants the fetch its share");
     let held = executor
-        .try_reserve(class, executor.memory(class).available_bytes())
+        .try_reserve(class, executor.data_memory().available_bytes(class))
         .assured("the test holds the class but the fetch's share");
 
     let (fetched, charge) = nervix_primitives::time::timeout(
@@ -800,7 +800,7 @@ async fn a_checkpoint_this_node_holds_is_fetched_within_the_share_its_caller_hol
     assert_eq!(fetched.payload, stored.payload);
     assert_eq!(charge.bytes(), descriptor.length);
     drop((charge, share, held));
-    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     fixture.runtime.shutdown().await;
 }
 
@@ -822,7 +822,7 @@ async fn a_checkpoint_of_another_length_than_its_descriptor_names_is_refused_unc
     );
     descriptor.length = 1;
     let executor = fixture.runtime.inner.executor.clone();
-    let class = MemoryClass::RestoreMetadata;
+    let class = nervix_execution::DataKind::Source;
     let share = executor
         .reserve_allowance(class, descriptor.length)
         .await
@@ -846,7 +846,7 @@ async fn a_checkpoint_of_another_length_than_its_descriptor_names_is_refused_unc
         "the checkpoint is refused for its length, not for room: {failure:?}"
     );
     drop(share);
-    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     fixture.runtime.shutdown().await;
 }
 
@@ -862,13 +862,13 @@ async fn a_seed_this_node_keeps_is_captured_within_the_share_its_instance_holds(
         count: std::num::NonZeroU64::new(3).assured("the fixture has three instances"),
     };
     let executor = fixture.runtime.inner.executor.clone();
-    let class = MemoryClass::RestoreMetadata;
+    let class = nervix_execution::DataKind::Source;
     let share = executor
         .reserve_allowance(class, 1024 * 1024)
         .await
         .assured("an untouched class grants the instance its share");
     let held = executor
-        .try_reserve(class, executor.memory(class).available_bytes())
+        .try_reserve(class, executor.data_memory().available_bytes(class))
         .assured("the test holds the class but the instance's share");
     let seed = nervix_primitives::time::timeout(
         PROGRESS,
@@ -903,7 +903,7 @@ async fn a_seed_this_node_keeps_is_captured_within_the_share_its_instance_holds(
         Some(descriptor.length)
     );
     drop((charge, seed, share, held));
-    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     fixture.runtime.shutdown().await;
 }
 
@@ -927,8 +927,8 @@ async fn a_seed_this_node_keeps_is_adopted_with_room_for_its_capture_alone() {
         .assured("the small table's capture fits 64 bits");
     drop(captured);
     let executor = fixture.runtime.inner.executor.clone();
-    let class = MemoryClass::RestoreMetadata;
-    let available = executor.memory(class).available_bytes();
+    let class = nervix_execution::DataKind::Source;
+    let available = executor.data_memory().available_bytes(class);
     let held = executor
         .try_reserve(
             class,
@@ -955,6 +955,6 @@ async fn a_seed_this_node_keeps_is_adopted_with_room_for_its_capture_alone() {
     );
     assert_eq!(fixture.states[2].read().next_offset("events", 2), Some(9));
     drop(held);
-    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     fixture.runtime.shutdown().await;
 }

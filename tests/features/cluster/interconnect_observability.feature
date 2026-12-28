@@ -1,7 +1,7 @@
 Feature: Interconnection observability
 
   Scenario Outline: Interconnection series are exposed with bounded dimensions
-    Given <node_id> starts with execution-bulk-window-memory-bytes = 16MiB
+    Given <node_id> starts with execution-transfer-extra-bytes = 16MiB
     And a <cluster_size> node nervix cluster is started
     Then node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_interconnect_connections"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_interconnect_streams"
@@ -13,9 +13,9 @@ Feature: Interconnection observability
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_interconnect_stream_resets_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_memory_reserved_bytes"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_memory_rejections_total"
-    And node "<node_id>" observability metric "nervix_execution_memory_capacity_bytes" with labels eventually equals 16777216
+    And node "<node_id>" observability metric "nervix_data_extra_bytes" with labels eventually equals 16777216
       """
-      class="bulk_window"
+      extra="transfer"
       """
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_permit_wait_seconds_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_permit_work_seconds_total"
@@ -148,15 +148,10 @@ Feature: Interconnection observability
       class="bulk"
       direction="received"
       """
-    # The receiving node backed the receive window of every bulk stream it opened for the
-    # transfer, and gave each window back when its stream ended.
-    And node "node-3" observability metric "nervix_execution_memory_reservations_total" with labels eventually reaches at least 1
+    # The receiver returned the Transfer Extra after the stream completed.
+    And node "node-3" observability metric "nervix_data_extra_used_bytes" with labels eventually equals 0
       """
-      class="bulk_window"
-      """
-    And node "node-3" observability metric "nervix_execution_memory_reserved_bytes" with labels eventually equals 0
-      """
-      class="bulk_window"
+      extra="transfer"
       """
     And node "node-1" observability metric "nervix_interconnect_connection_failures_total" with labels eventually equals 0
       """

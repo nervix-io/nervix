@@ -120,9 +120,9 @@ answers during retirement, observes occupied connector permits, delivers through
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
-whole-bulk-class case sends a small two-row batch and expands both strings in the emitter after
-relay transfer. Its one-byte collection threshold releases that whole batch, and its assertions
-retain the large staged-byte charge, blocked commit and exact rows after admission is released.
+large-commit case sends a small two-row batch and expands both strings in the emitter after relay
+transfer. The scenario holds Emitting room after staging, observes the pending admission, and
+checks the exact rows after releasing the hold.
 
 A scenario retaining a background command across a leadership transfer awaits its terminal
 outcome after releasing the held owner, while its peers can still answer it. The successor's
@@ -871,16 +871,12 @@ then polls within the step's single deadline until the class can admit the 176-b
 call. It reports both last observations on timeout and allows the retirement reservation of a live
 Kafka consumer. This assertion preserves the ingestor's existing readiness and error deadlines.
 
-The measured restore and backup steps sample each node's public bulk and restore-metadata
-executor gauges every 20 milliseconds while the ordinary CLI runs. They also record the harness
-process's jemalloc allocated and resident bytes. The executor measurements separate the fixed
-checkpoint I/O and publication grant from retained archive descriptions, typed native values and
-planning allocations. Process measurements include every in-process node, dependency fixture and
-harness allocation; isolated one-node and three-node runs provide attributable comparisons.
-Sampled peaks are observations, not continuous maxima, and allocator resident bytes exclude
-mappings outside jemalloc. The scenarios also compare bulk refusal counters before and after each
-restore, and a measured backup's check compares them and every node's sampled bulk peak with that
-node's published bulk budget.
+Measured restore and backup steps sample each node's held graph memory, Data, the extras, and
+admission refusals every 20 milliseconds while the CLI runs. The sampler retains the baseline
+and sampled peak for each node and records the harness process's jemalloc allocated and resident
+bytes. Process measurements include the in-process nodes, fixtures and harness, so an isolated
+one-node or three-node run gives an attributable comparison. The sampler checks each node's
+refusal counter and compares its observed peak with its Data limit plus the extras.
 The large-native-metadata oracle stops the cluster after public restore and exact replay, then
 opens each node's database through the production snapshot reader. It compares every lifecycle
 key, timestamp, incarnation, revision and Kafka topic/partition/offset on primary and replica

@@ -227,7 +227,7 @@ impl ProbeCharges {
     /// Admits every probe in one charge, waiting for room while the bulk class has none.
     async fn admit(executor: &Executor) -> Result<Self, Report<AdmissionError>> {
         let charge = executor
-            .reserve(MemoryClass::Bulk, Self::bytes(executor))
+            .reserve(MemoryClass::Commands, Self::bytes(executor))
             .await?;
         let (cpu_model, others) = charge
             .split(Self::LIBRARY_PROBE_BYTES)
@@ -433,7 +433,7 @@ impl HostDetection {
             "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout(
                 timeout,
-                executor.reserve(MemoryClass::Bulk, ProbeCharges::onnx_bytes(executor)),
+                executor.reserve(MemoryClass::Commands, ProbeCharges::onnx_bytes(executor)),
             )
         )
         .await;
@@ -663,9 +663,9 @@ mod tests {
     /// Every byte of `executor`'s bulk memory, held until the returned charge drops, so every
     /// probe waits for the room its admission takes.
     fn held_bulk_memory(executor: &Executor) -> nervix_execution::Reservation {
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
         executor
-            .try_reserve(MemoryClass::Bulk, capacity)
+            .try_reserve(MemoryClass::Commands, capacity)
             .expect("an idle class admits its whole capacity")
     }
 
@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(properties, supplied());
         crate::runtime::onnx_environment()
             .expect("detection loaded the process's ONNX Runtime environment");
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().commands_memory.reserved_bytes, 0);
     }
 
     /// A node with supplied properties whose ONNX Runtime does not load gets no properties: the
@@ -722,7 +722,7 @@ mod tests {
             "the ONNX Runtime probe did not answer"
         );
         drop(held);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().commands_memory.reserved_bytes, 0);
     }
 
     /// A probe still running when the timeout passes may hold a lock the whole process needs, so
@@ -748,7 +748,7 @@ mod tests {
         );
         // A probe whose caller stopped waiting stops waiting for its admission without running.
         drop(held);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().commands_memory.reserved_bytes, 0);
     }
 
     /// A refusal names the probes that had not answered, in probe order, as one sentence.
@@ -976,7 +976,7 @@ mod tests {
             .expect("two small charges and one small bulk chunk have a size");
         let config = nervix_execution::ExecutionConfig {
             budgets: nervix_execution::MemoryBudgets {
-                bulk: ubyte::ByteUnit::Byte(probes_bytes - 1),
+                commands: ubyte::ByteUnit::Byte(probes_bytes - 1),
                 ..defaults.budgets
             },
             limits: nervix_execution::OperationLimits {
@@ -1001,13 +1001,13 @@ mod tests {
             ),
             "{refusal:#}"
         );
-        assert_eq!(executor.snapshot().bulk_memory.refused, 1);
+        assert_eq!(executor.snapshot().commands_memory.refused, 1);
     }
 
     /// The admission token a test job runs under.
     async fn admission(executor: &Executor) -> nervix_execution::Reservation {
         executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(MemoryClass::Commands)
             .await
             .expect("an idle bulk class admits a token")
     }
@@ -1186,14 +1186,14 @@ mod tests {
                 .checked_mul(2)
                 .expect("two small charges have a size");
             let held_bytes = executor
-                .memory(MemoryClass::Bulk)
+                .memory(MemoryClass::Commands)
                 .capacity_bytes
                 .checked_sub(room)
                 .expect("the bulk class holds two small charges");
             let held = executor
-                .try_reserve(MemoryClass::Bulk, held_bytes)
+                .try_reserve(MemoryClass::Commands, held_bytes)
                 .expect("an idle bulk class admits all but two small charges");
-            let granted_with_hold = executor.snapshot().bulk_memory.granted;
+            let granted_with_hold = executor.snapshot().commands_memory.granted;
             let (let_go, busy) = mpsc::channel::<()>();
             let path = library.path.clone();
             let probes = HostProbes {
@@ -1219,7 +1219,7 @@ mod tests {
                 // Probes admitted one by one may begin before the last of them is admitted: the
                 // stuck one enters the loader first. A waiting charge already takes the bytes that
                 // are free, so only a granted one tells that a probe was admitted.
-                if executor.snapshot().bulk_memory.granted > granted_with_hold {
+                if executor.snapshot().commands_memory.granted > granted_with_hold {
                     library.wait_until_opened().await;
                 }
                 drop(held);

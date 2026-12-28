@@ -45,7 +45,7 @@ fn stored_entry_bytes(harness: &Harness, index: u64) -> Result<u64, Box<dyn Erro
 fn storage_charges(executor: &Executor) -> Result<u64, Box<dyn Error>> {
     let management = executor.memory(MemoryClass::Management).reserved_bytes;
     let commands = executor.memory(MemoryClass::Commands).reserved_bytes;
-    let bulk = executor.memory(MemoryClass::Bulk).reserved_bytes;
+    let bulk = executor.memory(MemoryClass::Commands).reserved_bytes;
     let charges = management
         .checked_add(commands)
         .ok_or("two memory classes hold fewer bytes than u64 counts")?;

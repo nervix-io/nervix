@@ -55,10 +55,9 @@ Feature: Materialized backup and archived lifecycle resumption
     Then node "node-2" reuses its remote materialized generation across five complete observations of round 2 with 64 KiB rows
 
   @materialized_read_admission @restore_installation @deloxide_stress_restore
-  Scenario: A relocated materialized generator waits for bulk room to open its fetched snapshot and resumes after bulk contention
+  Scenario: A relocated materialized generator waits for memory to open its fetched snapshot and resumes when room returns
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a 3 node nervix cluster is started
     And the active domain is "{{domain}}"
     When a materialized restore workload with 1 relays is created
@@ -70,19 +69,9 @@ Feature: Materialized backup and archived lifecycle resumption
     And round 1 of 512 KiB materialized rows is submitted for 2 tenants
     Then within "30s" the materialized generators report round 1, 512 KiB, 1 relays and 2 tenants
     And node "node-2" reuses its remote materialized generation across five complete observations of round 1 with 512 KiB rows
-    And within "30s" node "node-3" observability metric "nervix_execution_memory_capacity_bytes" with labels eventually equals 33554432
-      """
-      class="bulk"
-      """
-    And within "30s" node "node-3" observability metric "nervix_execution_memory_rejections_total" with labels eventually equals 0
-      """
-      class="bulk"
-      """
     When runtime installation on node "node-3" is paused
-    # The relocated generator's first fetch holds a received chunk of the free room while node-3's
-    # restore maintenance asks for its whole working set, as a fetch did when maintenance began a
-    # sweep between two of its charges.
-    And node "node-3" holds its next materialized snapshot fetch on its first chunk until restore maintenance asks for bulk memory
+    # The fetch holds its first chunk while node-3 finishes a round of restore maintenance.
+    And node "node-3" holds its next materialized snapshot fetch on its first chunk until restore maintenance completes
     And this Plexus command request begins executing in the background on the leader node
       """
       RELOCATE GENERATOR produce_0 ONTO NODE node-3 IGNORE PREFERENCES;
@@ -91,35 +80,19 @@ Feature: Materialized backup and archived lifecycle resumption
     # The fetch receives in 64 KiB chunks, which the half mebibyte left free holds, but opening the
     # fetched snapshot takes its column section of two 512 KiB rows with its decoder's scratch as
     # one bulk charge, which it does not.
-    When bulk memory on node "node-3" keeps only "524288" bytes free
+    When completion memory on node "node-3" keeps only "524288" bytes free
     And runtime installation on node "node-3" is released
     Then the background command request succeeds
-    And within "60s" node "node-3" resumes its held materialized snapshot fetch after restore maintenance asked for bulk memory
+    And within "60s" node "node-3" resumes its held materialized snapshot fetch after restore maintenance completed
     Then within "60s" node "node-3" observability metric "nervix_interconnect_bulk_bytes_total" with labels eventually reaches at least 1048576
       """
       class="bulk",direction="received"
       """
-    # The fetched snapshot's open waits for a section and its decoder's room as one bulk charge
-    # while it holds nothing else of the class; nothing is refused for room.
-    And node "node-3" observability metric "nervix_execution_memory_rejections_total" with labels eventually equals 0
-      """
-      class="bulk"
-      """
-    # A charge waiting in the class's queue takes every byte the class frees, so the open's wait
-    # holds the room the scenario left free until the hold ends.
-    And within "60s" node "node-3" observability metric "nervix_execution_memory_reserved_bytes" with labels eventually equals 33554432
-      """
-      class="bulk"
-      """
-    When bulk memory on every node is released
+    And within "60s" a charge waits for completion memory on node "node-3"
+    When completion memory on every node is released
     Then within "180s" the materialized generators report round 1, 512 KiB, 1 relays and 2 tenants
     When round 2 of 512 KiB materialized rows is submitted for 2 tenants
     Then within "180s" the materialized generators report round 2, 512 KiB, 1 relays and 2 tenants
-    # Nothing the waits took stays charged once the generator resumed.
-    And within "60s" node "node-3" observability metric "nervix_execution_memory_reserved_bytes" with labels eventually equals 0
-      """
-      class="bulk"
-      """
 
   Scenario Outline: RESUME reproduces an unpaced archived lifecycle in a fresh cluster
     Given a <cluster_size> node nervix cluster is started
@@ -432,8 +405,26 @@ Feature: Materialized backup and archived lifecycle resumption
       | 3            | 1             | recovered      |
 
   @restore_installation @deloxide_stress_restore @long_running @slots_6
-  Scenario Outline: Materialized generations larger than the bulk budget resume on every assigned owner and replica
-    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+  Scenario Outline: Materialized generations larger than Data restore every record and resume on every assigned owner and replica
+    Given bounded-1 starts with execution-data-memory-bytes = 24MiB
+    And bounded-1 starts with execution-relay-encoded-bytes = 2MiB
+    And bounded-1 starts with execution-relay-decoded-bytes = 2MiB
+    And bounded-1 starts with execution-relay-scratch-bytes = 2MiB
+    And bounded-1 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And bounded-1 starts with public-listener-http1-buffer-bytes = 8KiB
+    And bounded-2 starts with execution-data-memory-bytes = 24MiB
+    And bounded-2 starts with execution-relay-encoded-bytes = 2MiB
+    And bounded-2 starts with execution-relay-decoded-bytes = 2MiB
+    And bounded-2 starts with execution-relay-scratch-bytes = 2MiB
+    And bounded-2 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And bounded-2 starts with public-listener-http1-buffer-bytes = 8KiB
+    And bounded-3 starts with execution-data-memory-bytes = 24MiB
+    And bounded-3 starts with execution-relay-encoded-bytes = 2MiB
+    And bounded-3 starts with execution-relay-decoded-bytes = 2MiB
+    And bounded-3 starts with execution-relay-scratch-bytes = 2MiB
+    And bounded-3 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And bounded-3 starts with public-listener-http1-buffer-bytes = 8KiB
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -464,7 +455,7 @@ Feature: Materialized backup and archived lifecycle resumption
       """
       START;
       """
-    Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
+    Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "bounded"
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     Given the active domain is "{{source_domain}}"

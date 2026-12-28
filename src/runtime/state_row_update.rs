@@ -24,7 +24,7 @@ use arrow_array::UInt64Array;
 use arrow_buffer::BooleanBuffer;
 use arrow_select::take::take;
 use error_stack::ResultExt as _;
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     AssignmentTarget, AssignmentTargetScope, BuiltinFunctionName, Expression, FieldName,
     FieldReference, FieldScope, SchemaField, StateAssignments, Timestamp, UdfName,
@@ -481,7 +481,7 @@ impl ComputedRows {
     /// nothing.
     ///
     /// `build` gets a row's values in memory of their own, so a row that keeps them keeps nothing
-    /// else of the chunk. The copies are charged against `MemoryClass::Bulk` until every row is
+    /// else of the chunk. The copies are charged against `nervix_execution::DataKind::Completion` until every row is
     /// built. A chunk whose copies the class can never hold is refused, and its rows can be
     /// computed in smaller chunks. One row cannot be divided, so a row whose values are larger than
     /// the class takes all of it: an update is never refused because memory is short.
@@ -491,7 +491,7 @@ impl ComputedRows {
         build: impl Fn(usize, Vec<ReplacedColumn>) -> error_stack::Result<T, E> + Send + 'static,
     ) -> error_stack::Result<Vec<Option<T>>, StateRowUpdateError> {
         let row_count = self.batch.row_count();
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.budget_capacity(nervix_execution::DataKind::Completion);
         // Values whose size Arrow cannot tell take the whole class.
         let mut bytes = match self.batch.payload_bytes() {
             Some(bytes) => bytes.max(1),
@@ -506,7 +506,7 @@ impl ComputedRows {
             CpuForm::Behind(CpuSemaphore::DataPath)
         };
         let charge = executor
-            .reserve(MemoryClass::Bulk, bytes)
+            .reserve(nervix_execution::DataKind::Completion, bytes)
             .await
             .change_context(StateRowUpdateError::Admission)?;
         let job = move |_charge: Reservation, cancellation: &Cancellation| {

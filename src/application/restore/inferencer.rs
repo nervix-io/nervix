@@ -15,7 +15,7 @@ use std::io::{BufReader, Read};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_backup::{BranchLifecycleRecord, DescribedSection, InferencerStateDescriptor};
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_models::{ModelKind, NodeRef, PlacedNode, ScheduledDomain};
 
 use super::{prepare::VerifiedArchive, steps::remote_branch_key};
@@ -125,7 +125,8 @@ pub(super) async fn prepare_inferencer_checkpoint(
         StagedSnapshotWriter::encoding_buffer_bytes(runtime.executor()).min(length),
     )
     .change_context(InferencerRestoreError::Admission)?;
-    let charge = VerifiedArchive::reserve_inferencer_encoding(runtime.executor(), maximum).await?;
+    let charge =
+        VerifiedArchive::reserve_inferencer_encoding(archive.conversions(), maximum).await?;
     let writer = runtime
         .try_stage_artifact(maximum)
         .await
@@ -187,7 +188,7 @@ impl VerifiedArchive {
             .checked_add(StagedSnapshotWriter::encoding_buffer_bytes(executor))
             .ok_or_else(|| Report::new(InferencerRestoreError::Admission))?;
         executor
-            .reserve(MemoryClass::Bulk, working)
+            .reserve(nervix_execution::DataKind::Source, working)
             .await
             .change_context(InferencerRestoreError::Admission)
     }
@@ -259,7 +260,7 @@ mod tests {
         let bytes = *b"0123456789abcdefghij";
         let requested = executor
             .run_blocking(
-                executor.charge_nothing(MemoryClass::Bulk),
+                executor.charge_nothing(nervix_execution::DataKind::Source),
                 move |_, cancellation| {
                     let mut reader = TensorSectionReader::buffered(
                         Reads {

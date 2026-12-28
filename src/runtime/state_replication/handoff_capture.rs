@@ -192,44 +192,6 @@ impl Runtime {
                 reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
             )
         )]
-        let materialized = self
-            .inner
-            .replicated_materialized_stream_states
-            .iter()
-            .filter(|state| matches_entity(state.key()))
-            .map(|state| {
-                (
-                    state.key().clone(),
-                    ReplicatedMaterializedRelayState::read(state.value()),
-                )
-            })
-            .collect::<Vec<_>>();
-        for (placement, state) in materialized {
-            nervix_primitives::task::consume_budget().await;
-            let sealed = state
-                .seal_after(&self.inner.executor, &self.inner.snapshot_staging, None)
-                .await
-                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
-                .ok_or_else(|| {
-                    OwnershipHandoffError::checkpoint(
-                        "the materialized relay state produced no checkpoint generation",
-                    )
-                })?;
-            checkpoints.push((
-                placement,
-                sealed
-                    .into_persisted_entry(&self.inner.executor)
-                    .await
-                    .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
-            ));
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
         let mut windows = Vec::new();
         for state in self.inner.replicated_window_processor_states.iter() {
             if matches_entity(state.key()) {
@@ -340,6 +302,10 @@ impl Runtime {
                 RuntimeStateKind::Inferencer => {
                     self.store_inference_handoff_checkpoint(placement).await?
                 }
+                RuntimeStateKind::MaterializedRelay => {
+                    self.store_materialized_handoff_checkpoint(placement)
+                        .await?
+                }
                 _ => None,
             };
             if let Some(stored) = stored {
@@ -426,6 +392,61 @@ impl Runtime {
                 },
             )
             .collect())
+    }
+
+    /// Seal the frozen relay to staging and copy its artifact to the state store one piece at a
+    /// time. A stopped relay already has its selected copy in the store.
+    async fn store_materialized_handoff_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> OwnershipHandoffResult<Option<nervix_interconnect::StateSnapshotEnvelope>> {
+        let store = self.inner.state_store.as_ref().ok_or_else(|| {
+            OwnershipHandoffError::checkpoint("this node has no state store to hand off from")
+        })?;
+        let live = self
+            .inner
+            .replicated_materialized_stream_states
+            .get(placement)
+            .map(|state| ReplicatedMaterializedRelayState::read(state.value()));
+        let mut captured = None;
+        if let Some(live) = live {
+            let sealed = live
+                .seal_after(&self.inner.executor, &self.inner.snapshot_staging, None)
+                .await
+                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
+                .ok_or_else(|| {
+                    OwnershipHandoffError::checkpoint(
+                        "the materialized relay state produced no checkpoint generation",
+                    )
+                })?;
+            let revision = nervix_models::CheckpointRevision::new(
+                sealed.descriptor.lineage,
+                sealed.descriptor.revision,
+            );
+            store
+                .persist_handoff_artifact(placement, revision, sealed.artifact)
+                .await
+                .change_context(OwnershipHandoffError::Persistence)?;
+            captured = Some(revision);
+        }
+        let selected = store
+            .selected_copy(placement)
+            .change_context(OwnershipHandoffError::Persistence)?;
+        if let Some(captured) = captured
+            && !selected
+                .as_ref()
+                .is_some_and(|copy| copy.metadata.revision() == captured)
+        {
+            return Err(OwnershipHandoffError::checkpoint(format!(
+                "{placement} no longer holds its captured revision {captured:?}; selected \
+                 revision is {:?}",
+                selected.map(|copy| copy.metadata.revision())
+            )));
+        }
+        Ok(selected.map(|stored| {
+            self.announce_stored_checkpoint(placement, stored.metadata.lsm);
+            crate::runtime::state_checkpoint_transfer::envelope_of(stored.metadata)
+        }))
     }
 
     /// Get the guest state a handoff carries for `placement` onto this node's store, and describe
@@ -551,5 +572,115 @@ impl Runtime {
         store
             .latest_snapshot(placement)
             .change_context(OwnershipHandoffError::Persistence)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "verifies a frozen owner's materialized checkpoint")
+)]
+mod tests {
+    use std::io::Read as _;
+
+    use nervix_execution::DataKind;
+    use nervix_primitives::time::timeout;
+
+    use super::*;
+    use crate::runtime_schema::{RuntimeValue, test_runtime_row};
+
+    #[nervix_primitives::test]
+    async fn a_full_owner_counts_its_capture_until_the_handoff_copy_is_stored() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let database = fjall::Database::builder(directory.path())
+            .open()
+            .assured("the state database opens");
+        let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3600))
+            .assured("the runtime has a state store");
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            domain: crate::runtime::domain("default"),
+            state: nervix_interconnect::RuntimeState::MaterializedRelay {
+                schema: nervix_models::SchemaFingerprint::from_digest([1; 32]),
+            },
+            kind: ModelKind::Relay,
+            identifier: crate::runtime::named("profiles"),
+            unit: nervix_models::Unit::SINGLE,
+            branch_key: None,
+        };
+        let row = test_runtime_row([(
+            "payload".to_string(),
+            RuntimeValue::String("a".repeat(96 * 1024)),
+        )]);
+        let mut owner = runtime
+            .replicated_materialized_stream_state(
+                placement.clone(),
+                row.arrow_schema(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .originator
+            .assured("the state has a local owner");
+        owner
+            .update_last_by_timestamp(&None, row)
+            .assured("the owner publishes a record");
+
+        let executor = runtime.executor();
+        let data = executor.data_limits().data.as_u64();
+        let held = executor
+            .try_reserve(
+                DataKind::Source,
+                executor.data_memory().available_bytes(DataKind::Source),
+            )
+            .assured("the rest of Data is held by the test");
+        let quiesce = executor
+            .try_reserve(
+                DataKind::Quiesce,
+                executor.data_limits().quiesce_extra.as_u64(),
+            )
+            .assured("the test also holds the Quiesce Extra");
+        let before = executor.data_memory().total_bytes;
+        let store = runtime
+            .inner
+            .state_store
+            .as_ref()
+            .assured("the owner has a store");
+        let mut capture = std::pin::pin!(runtime.store_materialized_handoff_checkpoint(&placement));
+        assert!(futures_util::poll!(capture.as_mut()).is_pending());
+        assert_eq!(executor.data_memory().waiting_of(DataKind::Quiesce), 1);
+        assert!(
+            executor.data_memory().total_bytes > before,
+            "the frozen generation is counted while the encoder waits"
+        );
+        assert!(
+            store
+                .selected_copy(&placement)
+                .assured("the store reads")
+                .is_none()
+        );
+
+        drop(quiesce);
+        let described = timeout(Duration::from_secs(30), capture)
+            .await
+            .assured("the capture can finish while Data remains full")
+            .assured("the capture succeeds")
+            .assured("the capture selects a checkpoint");
+        assert_eq!(executor.data_memory().total_bytes, data);
+        assert!(described.length > 64 * 1024);
+        let mut reader = store
+            .checkpoint_reader(&placement)
+            .assured("the store reads")
+            .assured("the captured checkpoint is present");
+        let mut payload = Vec::new();
+        reader
+            .read_to_end(&mut payload)
+            .assured("all stored pieces read");
+        assert_eq!(
+            u64::try_from(payload.len()).assured("the fixture fits u64"),
+            described.length
+        );
+        assert_eq!(blake3::hash(&payload).as_bytes(), &described.digest);
+        drop(held);
     }
 }

@@ -362,7 +362,7 @@ impl CompiledStateTableFilter {
     ) -> error_stack::Result<JudgedChunk, StateTableFilterError> {
         let chunk = self.chunk(partition, columns, row_count)?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, chunk.bytes())
+            .reserve(MemoryClass::Commands, chunk.bytes())
             .await
             .change_context(StateTableFilterError::Admission)?;
         let judged = chunk.judge(executor, charge, now).await?;

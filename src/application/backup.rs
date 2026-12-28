@@ -61,7 +61,7 @@ use nervix_backup::{
 use nervix_consensus::{
     CommandExecution, ConfigurationCapture, ConsensusError, LeadershipObservation,
 };
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, DataKind, Executor};
 use nervix_models::{
     ArchiveDigest, Backup, BackupArchiveSummary, BackupCapture, BackupCut, BackupDomainSummary,
     BackupQuiesceCounters, BackupResources, BackupScope, ClusterNodeName,
@@ -1646,7 +1646,7 @@ impl StagingEmitter {
             .change_context(BackupError::Staging)
     }
 
-    /// Writes what is buffered, which waits for its room in the bulk class.
+    /// Writes the staged portion through its admitted chunk buffer.
     async fn flush(&mut self) -> error_stack::Result<(), BackupError> {
         if self.buffer.is_empty() {
             return Ok(());
@@ -1655,7 +1655,7 @@ impl StagingEmitter {
         let length: u64 = bytes.len().arch_into();
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, length)
+            .reserve(DataKind::Source, length)
             .await
             .change_context(BackupError::Staging)?;
         self.writer

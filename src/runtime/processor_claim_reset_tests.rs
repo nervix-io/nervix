@@ -1289,7 +1289,7 @@ async fn a_claimed_branch_that_waits_for_memory_gives_way_to_a_reset() {
     let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
-    let held = HeldBulkMemory::hold(&unit.executor);
+    let held = HeldQuiesceMemory::hold(&unit.executor);
     let Some(install) = claims.progress(installed_claim(&beta, 4)).install else {
         panic!("a claim that brought its key's state asks for the key's branch");
     };

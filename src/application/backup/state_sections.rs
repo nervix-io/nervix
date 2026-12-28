@@ -19,7 +19,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_backup::{ArchiveRecord, SectionContent, SectionPath, StateField, WasmStateDescriptor};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_interconnect::{
     RemoteOperationFailure, RuntimeState, StatePlacementEnvelope, StateSchema,
 };
@@ -165,7 +165,7 @@ impl SessionServiceImpl {
         })?;
         let conversion = match conversion_bytes {
             Some(bytes) => executor
-                .reserve(MemoryClass::RestoreMetadata, bytes)
+                .reserve(nervix_execution::DataKind::Quiesce, bytes)
                 .await
                 .map_err(|error| {
                     error.change_context(failure_context(
@@ -173,10 +173,13 @@ impl SessionServiceImpl {
                         &format!("guest save of '{}' could not be admitted", entity.as_str()),
                     ))
                 })?,
-            None => executor.charge_nothing(MemoryClass::RestoreMetadata),
+            None => executor.charge_nothing(nervix_execution::DataKind::Quiesce),
         };
         let working = executor
-            .reserve(MemoryClass::Bulk, guest_writer_bytes(&executor))
+            .reserve(
+                nervix_execution::DataKind::Quiesce,
+                guest_writer_bytes(&executor),
+            )
             .await
             .map_err(|error| {
                 error.change_context(failure_context(

@@ -784,7 +784,7 @@ impl ReplicatedCorrelatorState {
     ) -> Result<Vec<u8>, Report<CorrelatorSnapshotError>> {
         // Records that retain more than the whole bulk budget can never be held whole, so they
         // are refused before a section is encoded for nothing.
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         let Some(retained) = records.retained_within(capacity).await else {
             return Err(Report::new(CorrelatorSnapshotError::Admission));
         };
@@ -792,10 +792,14 @@ impl ReplicatedCorrelatorState {
         let copy = &copy;
         let share = whole_copy_share(retained, executor);
         executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                let (payload, _charge) = copy.encode(&bulk).await?;
-                Ok(payload)
-            })
+            .within_allowance(
+                nervix_execution::DataKind::Quiesce,
+                share,
+                |bulk| async move {
+                    let (payload, _charge) = copy.encode(&bulk).await?;
+                    Ok(payload)
+                },
+            )
             .await
             .change_context(CorrelatorSnapshotError::Admission)?
     }
@@ -901,9 +905,8 @@ pub(super) fn generated_executor(entropy: &mut Entropy<'_>) -> Executor {
 
 /// Asserts that nothing a copy reserved while it was written or read is still reserved.
 pub(super) fn assert_nothing_reserved(executor: &Executor) {
-    for class in [MemoryClass::Bulk, MemoryClass::StateRead] {
-        assert_eq!(executor.memory(class).reserved_bytes, 0, "{class:?}");
-    }
+    assert_eq!(executor.data_memory().total_bytes, 0);
+    assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
 }
 
 fn assert_same_record(found: &HeldCorrelatorRecord, saved: &HeldCorrelatorRecord) {

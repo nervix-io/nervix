@@ -269,7 +269,9 @@ async fn a_page_arrives_as_its_owner_read_it() {
     let tenants = ["acme", "beta", "zeta"];
     let owner = Executor::default();
     let carried = CarriedRelay::of_texts(owner.clone(), Executor::default(), tenants, 100).await;
-    let idle = owner.memory(MemoryClass::Bulk).available_bytes();
+    let idle = owner
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Transfer);
     let mut request = first_rows();
     request.max_rows = NonZeroU64::new(2).assured("two is not zero");
 
@@ -284,13 +286,17 @@ async fn a_page_arrives_as_its_owner_read_it() {
     assert_eq!(arrived.positions, StateTableRowPositions::OnePerBranch);
     assert_eq!(arrived.reached, reached);
     assert_eq!(arrived.batches, rows);
-    let held = carried.reader.memory(MemoryClass::Bulk).reserved_bytes;
+    let held = carried
+        .reader
+        .reserved(nervix_execution::DataKind::Transfer);
     assert!(
         held > 0,
         "the rows stay charged while the reader holds them"
     );
     drop(arrived);
-    let held = carried.reader.memory(MemoryClass::Bulk).reserved_bytes;
+    let held = carried
+        .reader
+        .reserved(nervix_execution::DataKind::Transfer);
     assert_eq!(held, 0, "the reader gives back all the page took");
 
     let StateTableReach::Branch(reached) = reached else {
@@ -306,10 +312,13 @@ async fn a_page_arrives_as_its_owner_read_it() {
     assert_eq!(arrived.reached, StateTableReach::End);
 
     // The owner's side of the stream ends a moment after the reader has read all of it.
-    timeout(PATIENCE, owner.reserve(MemoryClass::Bulk, idle))
-        .await
-        .assured("a sent page frees the owner's memory")
-        .assured("the class had that much room before");
+    timeout(
+        PATIENCE,
+        owner.reserve(nervix_execution::DataKind::Transfer, idle),
+    )
+    .await
+    .assured("a sent page frees the owner's memory")
+    .assured("the class had that much room before");
     carried.close().await;
 }
 
@@ -345,7 +354,9 @@ async fn a_page_without_rows_arrives_without_a_body() {
     }
     assert_eq!(named, [Some(tenant("acme")), Some(tenant("beta"))]);
     assert!(arrived.batches.is_empty());
-    let held = carried.reader.memory(MemoryClass::Bulk).reserved_bytes;
+    let held = carried
+        .reader
+        .reserved(nervix_execution::DataKind::Transfer);
     assert_eq!(held, 0, "a page without rows holds nothing");
     carried.close().await;
 }
@@ -419,7 +430,7 @@ async fn rows_beyond_the_bytes_of_the_read_are_refused_as_too_large() {
     let carried = CarriedRelay::of_texts(owner.clone(), Executor::default(), ["acme"], 100).await;
     let mut request = first_rows();
     let page = carried.page(&request, None).await;
-    let _held = hold_all_but(&owner, MemoryClass::Bulk, 0);
+    let _held = hold_all_but(&owner, nervix_execution::DataKind::Transfer, 0);
     request.max_bytes = 10;
     let arrived = carried.carry(&request, Ok(page)).await;
     assert_eq!(
@@ -483,17 +494,19 @@ async fn bodies_beyond_what_a_page_set_aside_wait_for_a_larger_share() {
     let room = NARROW_SECTION
         .checked_add(NARROW_SECTION / 2)
         .assured("a section and a half fit u64");
-    let held = hold_all_but(&executor, MemoryClass::Bulk, room);
+    let held = hold_all_but(&executor, nervix_execution::DataKind::Transfer, room);
     let rows = &rows;
-    let mut replying = pin!(
-        executor.within_allowance(MemoryClass::Bulk, 1, |share| async move {
+    let mut replying = pin!(executor.within_allowance(
+        nervix_execution::DataKind::Transfer,
+        1,
+        |share| async move {
             let mut charges = BodyCharges {
                 remaining: None,
                 framing: share.limits().snapshot_header_bytes.as_u64(),
             };
             section_bodies(&share, vec![rows.clone()], &mut charges).await
-        })
-    );
+        }
+    ));
     until_it_waits_for_memory(&executor, replying.as_mut()).await;
     drop(held);
     let bodies = timeout(PATIENCE, replying)
@@ -585,7 +598,7 @@ impl SentBody {
             .encode_arrow_snapshot_section(executor)
             .await
             .assured("a few rows fit one section");
-        let job = executor.charge_nothing(MemoryClass::Bulk);
+        let job = executor.charge_nothing(nervix_execution::DataKind::Transfer);
         let IdentifiedBody { identity, body, .. } = identified_body(body, job)
             .await
             .assured("a body in memory has a digest");
@@ -812,7 +825,7 @@ impl Breach {
             Ok(Ok(_)) => panic!("{name}: presented as a page"),
             Ok(Err(reason)) => panic!("{name}: read as the refusal {reason:?} of the owner"),
         };
-        let held = reader.memory(MemoryClass::Bulk).reserved_bytes;
+        let held = reader.reserved(nervix_execution::DataKind::Transfer);
         assert_eq!(held, 0, "{name}: a refused page gives its memory back");
         error
     }
@@ -1078,7 +1091,11 @@ async fn until_it_waits_for_memory(executor: &Executor, mut work: Pin<&mut impl 
             polled.is_pending(),
             "the work ended without the memory it needs"
         );
-        if executor.memory(MemoryClass::Bulk).available_bytes() == 0 {
+        if executor
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Transfer)
+            == 0
+        {
             return;
         }
         nervix_primitives::task::yield_now().await;
@@ -1163,7 +1180,11 @@ async fn a_reader_without_room_waits_and_then_presents_the_page() {
     let reader = Executor::default();
     let stream = page.stream(&reader).await;
     let request = first_retained_rows();
-    let held = hold_all_but(&reader, MemoryClass::Bulk, DESCRIPTOR_ROOM);
+    let held = hold_all_but(
+        &reader,
+        nervix_execution::DataKind::Transfer,
+        DESCRIPTOR_ROOM,
+    );
     let mut receiving = pin!(received_by(&reader, stream, &request, PATIENCE));
     until_it_waits_for_memory(&reader, receiving.as_mut()).await;
     drop(held);
@@ -1191,7 +1212,7 @@ async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
     let stream = page.stream(&reader).await;
     let request = first_retained_rows();
     for room in [0, DESCRIPTOR_ROOM] {
-        let held = hold_all_but(&reader, MemoryClass::Bulk, room);
+        let held = hold_all_but(&reader, nervix_execution::DataKind::Transfer, room);
         let asked_at = Instant::now();
         let refused = received_by(&reader, stream.clone(), &request, ALLOWED)
             .await
@@ -1201,7 +1222,9 @@ async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
             Some(StateInspectionRejection::Deadline.into())
         );
         assert_eq!(asked_at.elapsed(), ALLOWED);
-        let free = reader.memory(MemoryClass::Bulk).available_bytes();
+        let free = reader
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Transfer);
         assert_eq!(
             free, room,
             "a read that goes without its page holds nothing"
@@ -1222,7 +1245,11 @@ async fn a_page_the_reader_could_never_hold_is_refused_at_once() {
     let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
     let reader = small_bulk_executor();
     let stream = page.stream(&reader).await;
-    let _held = hold_all_but(&reader, MemoryClass::Bulk, DESCRIPTOR_ROOM);
+    let _held = hold_all_but(
+        &reader,
+        nervix_execution::DataKind::Transfer,
+        DESCRIPTOR_ROOM,
+    );
     let request = first_retained_rows();
     let refused = timeout(PATIENCE, received_by(&reader, stream, &request, PATIENCE))
         .await

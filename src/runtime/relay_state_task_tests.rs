@@ -990,8 +990,8 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
 
     let memory = executor
         .reserve(
-            MemoryClass::Bulk,
-            executor.snapshot().bulk_memory.capacity_bytes,
+            nervix_execution::DataKind::Quiesce,
+            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
         )
         .await
         .assured("the fixture holds all bulk memory");
@@ -1059,8 +1059,8 @@ async fn a_retired_materialized_transition_ends_its_waiting_release() {
     let holder = start_holder(&runtime, None).await;
     let memory = executor
         .reserve(
-            MemoryClass::Bulk,
-            executor.snapshot().bulk_memory.capacity_bytes,
+            nervix_execution::DataKind::Quiesce,
+            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
         )
         .await
         .assured("the fixture holds all bulk memory");
