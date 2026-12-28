@@ -67,6 +67,7 @@ fn record(key: &BranchKey, nanos: i64) -> MaterializedGenerationRecord {
     MaterializedGenerationRecord {
         branch: Some(key.clone()),
         row,
+        standing: Default::default(),
         _identity: None,
     }
 }

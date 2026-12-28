@@ -68,6 +68,7 @@ impl TestNode {
                 last_ingestion: at(1),
                 incarnation: *incarnation,
                 wasm: nervix_models::BranchWasmStates::none(),
+                claimed_in: None,
             });
         }
         let transition = stored_during.map(StoredTransition::during);

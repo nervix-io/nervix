@@ -155,6 +155,7 @@ impl StateReplicationBenchmark {
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             });
         }
         let lifecycle = PersistedRuntimeStateEntry {
@@ -397,6 +398,7 @@ impl ReplicaCatchUpBenchmark {
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             });
         }
         let lifecycle_snapshot = PersistedRuntimeStateEntry {

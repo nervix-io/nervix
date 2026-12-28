@@ -257,6 +257,7 @@ fn handoff_and_recovery_place_a_reset_wasm_branch_in_the_newer_known_generation(
         last_ingestion: Timestamp::from_unix_nanos(1),
         incarnation: 7,
         wasm: lifecycle_gen2,
+        claimed_in: None,
     };
     assert_eq!(
         generation_of(&entry_with_lifecycle_gen2),
@@ -294,6 +295,7 @@ fn handoff_and_recovery_place_a_reset_wasm_branch_in_the_newer_known_generation(
         last_ingestion: Timestamp::from_unix_nanos(1),
         incarnation: 7,
         wasm: nervix_models::BranchWasmStates::none(),
+        claimed_in: None,
     };
     assert_eq!(
         generation_of(&stale_lifecycle_entry),
@@ -308,6 +310,7 @@ fn handoff_and_recovery_place_a_reset_wasm_branch_in_the_newer_known_generation(
         last_ingestion: Timestamp::from_unix_nanos(1),
         incarnation: 8,
         wasm: nervix_models::BranchWasmStates::none(),
+        claimed_in: None,
     };
     assert_eq!(
         generation_of(&other_incarnation_entry),

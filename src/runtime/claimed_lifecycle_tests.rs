@@ -253,6 +253,7 @@ fn lifecycle_of(count: u64) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation,
             wasm: BranchWasmStates::none(),
+            claimed_in: None,
         });
     }
     branches

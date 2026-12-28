@@ -218,6 +218,7 @@ impl TakingOver {
                 last_ingestion: received_at,
                 incarnation: left.incarnation,
                 wasm: nervix_models::BranchWasmStates::none(),
+                claimed_in: None,
             });
         }
         let list = encode_branch_lru_snapshot(&listed, None)

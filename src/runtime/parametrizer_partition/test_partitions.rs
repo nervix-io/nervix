@@ -209,7 +209,7 @@ impl Runtime {
             owner,
             RelayPartitioning::Whole,
             tenant_order(),
-            1,
+            self.next_branch_place_request(),
             freeze,
             replaced.as_deref(),
             changes,

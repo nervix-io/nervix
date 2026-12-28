@@ -2020,6 +2020,7 @@ mod tests {
             ),
             incarnation,
             wasm: nervix_models::BranchWasmStates::none(),
+            claimed_in: None,
         }
     }
 

@@ -757,6 +757,7 @@ async fn a_unit_tells_the_keys_it_claimed_from_those_it_held_before() {
         old.fingerprint(),
         MisplacedKey {
             key: old.clone(),
+            standing: nervix_models::InheritedCopyStanding::Retained,
             target: KeyPartitionTarget::Unknown,
         },
     );

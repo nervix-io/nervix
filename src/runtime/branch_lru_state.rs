@@ -51,6 +51,7 @@ struct BranchLruSnapshotEntry {
     /// the lifetime: a partition's per-processor generations and recovery budgets, or the
     /// generation a WASM unit's branch runs.
     wasm: BranchWasmStates,
+    claimed_in: Option<PartitionEpochNumber>,
 }
 
 impl From<&BranchSnapshotEntry<Option<BranchKey>>> for BranchLruSnapshotEntry {
@@ -60,6 +61,7 @@ impl From<&BranchSnapshotEntry<Option<BranchKey>>> for BranchLruSnapshotEntry {
             last_ingestion_unix_nanos: branch.last_ingestion.unix_nanos(),
             incarnation: branch.incarnation,
             wasm: branch.wasm.clone(),
+            claimed_in: branch.claimed_in,
         }
     }
 }
@@ -446,6 +448,7 @@ pub(super) fn write_branch_lru_snapshot(
             // with an unspent budget, as the restored schedule does; an empty record also needs no
             // scratch beyond the key's.
             wasm: BranchWasmStates::none(),
+            claimed_in: None,
         }
     });
     stream_branch_lru_snapshot(entries, None, nested, writer, cancellation)
@@ -838,11 +841,16 @@ impl ArchivedBranchLruSnapshotEntry {
             .change_context(BranchLruSnapshotError::BranchKey { entry: index })?;
         let wasm = rkyv::deserialize::<BranchWasmStates, rkyv::rancor::Error>(&self.wasm)
             .map_err(|error| Report::new(BranchLruSnapshotError::Decode).attach_printable(error))?;
+        let claimed_in = rkyv::deserialize::<Option<PartitionEpochNumber>, rkyv::rancor::Error>(
+            &self.claimed_in,
+        )
+        .map_err(|error| Report::new(BranchLruSnapshotError::Decode).attach_printable(error))?;
         Ok(BranchSnapshotEntry {
             key,
             last_ingestion: self.last_ingestion(),
             incarnation,
             wasm,
+            claimed_in,
         })
     }
 
@@ -975,6 +983,7 @@ fn assert_same_entries(
         assert_eq!(restored.last_ingestion, expected.last_ingestion);
         assert_eq!(restored.incarnation, expected.incarnation);
         assert_eq!(restored.wasm, expected.wasm);
+        assert_eq!(restored.claimed_in, expected.claimed_in);
     }
 }
 
@@ -1018,11 +1027,17 @@ pub(in crate::runtime) fn assert_generated_lifecycle_survives(
     // Most branches of a unit have a copy of the same state.
     let common = state(arbitrary);
     let branches = arbitrary.records(|arbitrary| {
+        let claimed_in = if arbitrary.entropy().flag() {
+            Some(PartitionEpochNumber::new(arbitrary.positive_u64()))
+        } else {
+            None
+        };
         let lifetime = BranchSnapshotEntry {
             key: BranchKey::generated_scope(arbitrary),
             last_ingestion: arbitrary.timestamp(),
             incarnation: arbitrary.positive_u64().get(),
             wasm: arbitrary.branch_wasm_states(),
+            claimed_in,
         };
         let claimed_copy = if transition.is_some() && arbitrary.entropy().flag() {
             let state = if arbitrary.entropy().flag() {
@@ -1174,6 +1189,7 @@ mod tests {
             last_ingestion: Timestamp::from_unix_nanos(42),
             incarnation: 7,
             wasm: BranchWasmStates::none(),
+            claimed_in: None,
         }];
         let encoded = encode_branch_lru_snapshot(&entries, None)
             .expect("a current lifecycle snapshot should encode");
@@ -1194,6 +1210,7 @@ mod tests {
             last_ingestion: Timestamp::from_unix_nanos(42),
             incarnation: 7,
             wasm: BranchWasmStates::none(),
+            claimed_in: Some(PartitionEpochNumber::FIRST.next()),
         }];
         let changed = PartitionEpochNumber::FIRST.next();
         for transition in [None, Some(changed), Some(changed.next())] {
@@ -1232,6 +1249,7 @@ mod tests {
                 last_ingestion: Timestamp::from_unix_nanos(42),
                 incarnation: 7,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             },
             claimed_copy,
             given: None,
@@ -1387,6 +1405,7 @@ mod tests {
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             }],
             transition: None,
         };
@@ -1447,6 +1466,7 @@ mod tests {
             last_ingestion: Timestamp::from_unix_nanos(42),
             incarnation: index + 1,
             wasm: BranchWasmStates::none(),
+            claimed_in: None,
         };
         let text = |name: &str, value: String| {
             (
@@ -1597,18 +1617,21 @@ mod tests {
                 last_ingestion: Timestamp::from_unix_nanos(7),
                 incarnation: 3,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             },
             BranchSnapshotEntry {
                 key: None,
                 last_ingestion: Timestamp::from_unix_nanos(5),
                 incarnation: 1,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             },
             BranchSnapshotEntry {
                 key: super::super::string_branch_key("tenant", "alpha"),
                 last_ingestion: Timestamp::from_unix_nanos(9),
                 incarnation: 8,
                 wasm: BranchWasmStates::none(),
+                claimed_in: Some(PartitionEpochNumber::FIRST.next()),
             },
         ];
         let payload =
@@ -1656,6 +1679,7 @@ mod tests {
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             }],
             transition: None,
         };
@@ -1668,6 +1692,7 @@ mod tests {
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             }],
             transition: None,
         };
@@ -1688,6 +1713,7 @@ mod tests {
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             }],
             transition: None,
         };
@@ -1744,6 +1770,7 @@ mod tests {
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             }],
             transition: None,
         };

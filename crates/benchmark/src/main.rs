@@ -2078,7 +2078,13 @@ impl LocalPorts {
                 arguments.push("--cluster-bootstrap-host".to_string());
                 arguments.push(bootstrap_addr.to_string());
             }
-            None => arguments.push("--allow-bootstrap".to_string()),
+            None => {
+                arguments.push("--allow-bootstrap".to_string());
+                // Benchmarks state their replica count explicitly so measurements stay comparable
+                // regardless of the server's bootstrap default.
+                arguments.push("--runtime-state-replica-count".to_string());
+                arguments.push("0".to_string());
+            }
         }
         arguments
     }
@@ -2231,7 +2237,13 @@ fn container_server_arguments(
             arguments.push("--cluster-bootstrap-host".to_string());
             arguments.push(bootstrap_addr.to_string());
         }
-        None => arguments.push("--allow-bootstrap".to_string()),
+        None => {
+            arguments.push("--allow-bootstrap".to_string());
+            // Benchmarks state their replica count explicitly so measurements stay comparable
+            // regardless of the server's bootstrap default.
+            arguments.push("--runtime-state-replica-count".to_string());
+            arguments.push("0".to_string());
+        }
     }
     arguments
 }

@@ -275,7 +275,7 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
     let held_table = next
         .take_news(
             &named("node-2"),
-            BranchPublicationRequest::ReplaceTable {
+            &BranchPublicationRequest::ReplaceTable {
                 subject: next.subject.clone(),
                 version: 1,
             },

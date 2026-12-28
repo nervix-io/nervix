@@ -322,6 +322,8 @@ pub(super) struct ProcessorBranchHandoff {
     pub(super) restored_at: Timestamp,
     pub(super) incarnation: u64,
     pub(super) wasm_generation: Option<WasmStateGeneration>,
+    /// The partition epoch in which the unit last took this branch over from another unit, if any.
+    pub(super) claimed_in: Option<nervix_models::PartitionEpochNumber>,
     /// See [`ProcessorBranchTask::claimed_copy`].
     pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
     pub(super) pending_materialized: VecDeque<PendingMaterializedBatch>,
@@ -2040,6 +2042,7 @@ async fn run_processor_branch_task(
                 restored_at,
                 incarnation,
                 wasm_generation,
+                claimed_in: None,
                 claimed_copy,
                 pending_materialized,
             };

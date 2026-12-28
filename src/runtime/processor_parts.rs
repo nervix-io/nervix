@@ -54,6 +54,7 @@ pub(super) struct HeldBranch {
     pub(super) key: Option<BranchKey>,
     pub(super) incarnation: u64,
     pub(super) last_activity: Timestamp,
+    pub(super) claimed_in: Option<nervix_models::PartitionEpochNumber>,
     pub(super) slot: Arc<ProcessorBranchSlot>,
 }
 
@@ -197,6 +198,14 @@ impl ProcessorParts {
         self.holding(key).map(|parts| parts.incarnation())
     }
 
+    /// The partition epoch in which this unit last took `key`'s branch over from another unit.
+    pub(super) fn claimed_in_of(
+        &self,
+        key: &Option<BranchKey>,
+    ) -> Option<nervix_models::PartitionEpochNumber> {
+        self.with_held(key, |_, part| part.claimed_in).flatten()
+    }
+
     /// Refresh the branch's activity at `now` and answer its slot.
     pub(super) fn touch(
         &mut self,
@@ -217,14 +226,39 @@ impl ProcessorParts {
         self.with_held(key, |_, part| part.slot = slot);
     }
 
+    /// Whether this unit's partition view currently holds parts of at least one branch without an
+    /// owner decision.
+    pub(super) fn has_undecided(&self) -> bool {
+        match &self.held {
+            HeldProcessorParts::Unparametrized(_) => false,
+            HeldProcessorParts::Parametrized { partition, .. } => {
+                partition.current().is_some_and(|view| view.has_undecided())
+            }
+        }
+    }
+
     /// Install the unit's part of `key`'s branch in the lifetime `incarnation`. A branch the
     /// partition's view does not name, because the owner's table has not reached this node or the
     /// key belongs to another partition by now, is held without a decision until the unit ends it.
+    #[cfg(test)]
     pub(super) fn install(
         &mut self,
         key: &Option<BranchKey>,
         incarnation: u64,
         last_activity: Timestamp,
+        slot: ProcessorBranchSlot,
+    ) -> Option<Arc<ProcessorBranchSlot>> {
+        self.install_claimed(key, incarnation, last_activity, None, slot)
+    }
+
+    /// Install the unit's part of `key`'s branch in `incarnation`, recording `claimed_in` when
+    /// another unit handed the branch over in that partition epoch.
+    pub(super) fn install_claimed(
+        &mut self,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+        last_activity: Timestamp,
+        claimed_in: Option<nervix_models::PartitionEpochNumber>,
         slot: ProcessorBranchSlot,
     ) -> Option<Arc<ProcessorBranchSlot>> {
         let enters = self.incarnation_of(key) != Some(incarnation);
@@ -248,6 +282,7 @@ impl ProcessorParts {
             slot: slot.clone(),
             key: key.clone(),
             last_activity,
+            claimed_in,
         };
         drop(parts.install(&self.node, NodePart::Processor(part)));
         if enters {
@@ -304,7 +339,20 @@ impl ProcessorParts {
         last_activity: Timestamp,
         slot: ProcessorBranchSlot,
     ) -> Option<Arc<ProcessorBranchSlot>> {
-        let slot = self.install(key, incarnation, last_activity, slot)?;
+        self.install_changed_claimed(key, incarnation, last_activity, None, slot)
+    }
+
+    /// Install the part of a branch that entered or resumed in the unit with `claimed_in`, as a
+    /// lifecycle change its replicas must see under a later revision than the branch's lifetime.
+    pub(super) fn install_changed_claimed(
+        &mut self,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+        last_activity: Timestamp,
+        claimed_in: Option<nervix_models::PartitionEpochNumber>,
+        slot: ProcessorBranchSlot,
+    ) -> Option<Arc<ProcessorBranchSlot>> {
+        let slot = self.install_claimed(key, incarnation, last_activity, claimed_in, slot)?;
         self.version = self.version.max(incarnation);
         self.bump_version();
         Some(slot)
@@ -366,6 +414,7 @@ impl BranchLifecycle for ProcessorParts {
                 key: branch.key,
                 last_ingestion: branch.last_activity,
                 incarnation: branch.incarnation,
+                claimed_in: branch.claimed_in,
             })
             .collect()
     }
@@ -408,6 +457,7 @@ impl ProcessorBranchesRead {
                     key: part.key.clone(),
                     incarnation: parts.incarnation(),
                     last_activity: part.last_activity,
+                    claimed_in: part.claimed_in,
                     slot: part.slot.clone(),
                 })
             })

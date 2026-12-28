@@ -145,11 +145,11 @@ impl Runtime {
                             domain,
                             Some(&owner.subject.parametrizer),
                         );
-                        for entry in owner.registry.snapshot_entries() {
+                        for key in owner.active_branches() {
                             self.observe_owned_branch_created(
                                 domain,
                                 &owner.subject.parametrizer,
-                                &entry.key,
+                                key,
                             );
                         }
                     } else if owner.has_successor {

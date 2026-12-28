@@ -19,7 +19,7 @@
 )]
 
 use meticulous::OptionExt as _;
-use nervix_models::PartitionEpochNumber;
+use nervix_models::{InheritedCopyStanding, PartitionEpochNumber};
 
 /// The lifetime of a branch key that a processor branch, or state one published, belongs to.
 ///
@@ -183,6 +183,32 @@ impl EpochLifetimes {
     /// whichever partition goes on with it, has a lower number.
     pub const fn include(self, incarnation: u64) -> bool {
         incarnation >= self.first
+    }
+}
+
+/// How a unit came to hold a branch key in `origin_epoch`, given its lifetime number `incarnation`
+/// and the epoch `claimed_in` in which this unit last took the key over from another partition.
+///
+/// Within one epoch:
+/// - a key claimed during that epoch has standing [`InheritedCopyStanding::Claimed`];
+/// - a key whose lifetime began during that epoch has standing [`InheritedCopyStanding::Begun`];
+/// - any other copy (confirmed in place from an earlier epoch, including one claimed in an earlier
+///   epoch) has standing [`InheritedCopyStanding::Retained`].
+pub fn inherited_copy_standing(
+    origin_epoch: Option<PartitionEpochNumber>,
+    incarnation: u64,
+    claimed_in: Option<PartitionEpochNumber>,
+) -> InheritedCopyStanding {
+    let Some(epoch) = origin_epoch else {
+        return InheritedCopyStanding::Retained;
+    };
+    if claimed_in == Some(epoch) {
+        return InheritedCopyStanding::Claimed;
+    }
+    if EpochLifetimes::of(epoch).include(incarnation) {
+        InheritedCopyStanding::Begun
+    } else {
+        InheritedCopyStanding::Retained
     }
 }
 

@@ -225,6 +225,7 @@ impl OwnedUnit {
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: 1,
                 wasm: nervix_models::BranchWasmStates::none(),
+                claimed_in: None,
             })
             .collect::<Vec<_>>();
         let lifecycle = PersistedRuntimeStateEntry {

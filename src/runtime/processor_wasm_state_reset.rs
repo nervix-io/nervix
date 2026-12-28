@@ -163,6 +163,7 @@ async fn restore_processor_wasm_state_reset_branches(
             restored_at,
             incarnation,
             wasm_generation,
+            claimed_in,
             claimed_copy,
             pending_materialized,
             ..
@@ -192,10 +193,11 @@ async fn restore_processor_wasm_state_reset_branches(
             "the branch creation transition registers its one metric identity",
             runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &key)
         );
-        parts.install_changed(
+        parts.install_changed_claimed(
             &key,
             incarnation,
             restored_at,
+            claimed_in,
             ProcessorBranchSlot::Live(task),
         );
     }
@@ -259,6 +261,7 @@ pub(super) struct ResetPreparationRequest {
 pub(super) struct ResetTarget {
     pub(super) key: Option<BranchKey>,
     incarnation: Option<u64>,
+    claimed_in: Option<nervix_models::PartitionEpochNumber>,
     slot: Option<Arc<ProcessorBranchSlot>>,
 }
 
@@ -270,6 +273,7 @@ impl ResetTarget {
     ) -> Self {
         Self {
             incarnation: Self::kept_incarnation(parts, published_view, &key),
+            claimed_in: parts.claimed_in_of(&key),
             slot: parts.get(&key),
             key,
         }
@@ -710,7 +714,10 @@ async fn prepare_reset_targets(
                 )
                 .await;
                 match receiver.await {
-                    Ok(handoff) => Some(handoff),
+                    Ok(mut handoff) => {
+                        handoff.claimed_in = target.claimed_in;
+                        Some(handoff)
+                    }
                     Err(error) => {
                         let error =
                             Report::new(WasmStateResetRuntimeError::StopBranch { processor })

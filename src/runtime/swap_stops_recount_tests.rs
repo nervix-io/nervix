@@ -135,6 +135,7 @@ impl RunningNode {
             last_ingestion,
             incarnation: LIFETIME,
             wasm: nervix_models::BranchWasmStates::none(),
+            claimed_in: None,
         };
         let list = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),

@@ -210,6 +210,7 @@ impl Registry {
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
                 wasm: entry.wasm,
+                claimed_in: entry.claimed_in,
             }));
         }
         Self {

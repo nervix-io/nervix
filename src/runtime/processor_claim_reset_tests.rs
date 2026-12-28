@@ -186,6 +186,7 @@ impl CountingUnit {
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation,
                 wasm: nervix_models::BranchWasmStates::none(),
+                claimed_in: None,
             });
         }
         let lifecycle = encode_branch_lru_snapshot(&lifetimes, None)

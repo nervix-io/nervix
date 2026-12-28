@@ -226,6 +226,7 @@ impl MovingPartition {
                 entry.last_ingestion,
                 entry.incarnation,
                 entry.wasm,
+                entry.claimed_in,
             );
         }
         next.registry.set_version(copied.lsm);
@@ -444,6 +445,7 @@ impl SwitchingPartition {
                 entry.last_ingestion,
                 entry.incarnation,
                 entry.wasm,
+                entry.claimed_in,
             );
         }
         next.registry.set_version(version);

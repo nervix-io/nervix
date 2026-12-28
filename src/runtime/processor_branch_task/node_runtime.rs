@@ -1024,6 +1024,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                     || reset_fence.is_some()
                     || copies_await_list
                     || !confirmation.is_settled()
+                    || parts.has_undecided()
                     || moves
                         .as_ref()
                         .is_some_and(ProcessorPartitionMoves::may_owe_forgets);
@@ -1995,7 +1996,10 @@ async fn handoff_all_processor_branches(
     let mut handoffs = Vec::new();
     let read = parts.read();
     let node = parts.node().clone();
-    for HeldBranch { key, .. } in read.held(&node) {
+    for HeldBranch {
+        key, claimed_in, ..
+    } in read.held(&node)
+    {
         let Some(entry) = parts.remove(&key) else {
             continue;
         };
@@ -2010,6 +2014,7 @@ async fn handoff_all_processor_branches(
                     restored_at: released.last_activity,
                     incarnation: released.incarnation,
                     wasm_generation: released.wasm_generation,
+                    claimed_in,
                     claimed_copy: released.claimed_copy.clone(),
                     pending_materialized: VecDeque::new(),
                 });
@@ -2029,7 +2034,8 @@ async fn handoff_all_processor_branches(
             runtime.graceful_task_stop(),
         )
         .await;
-        if let Some(handoff) = handoff {
+        if let Some(mut handoff) = handoff {
+            handoff.claimed_in = claimed_in;
             handoffs.push(handoff);
         }
     }

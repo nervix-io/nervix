@@ -150,6 +150,7 @@ impl FollowedDecisions {
                         )),
                         key: branch.clone(),
                         last_activity: created_at,
+                        claimed_in: None,
                     })
                 },
                 |_| (),

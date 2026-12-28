@@ -891,7 +891,7 @@ function entityText(entity: wire.NodeRef): string {
   return `${wire.ModelKind[member(entity.kind())]}/${entity.name()}`;
 }
 
-/** Renders the node that answered a cluster status and the graphs it loaded. */
+/** Renders the node that answered a cluster status, the graphs it loaded, and any under-replicated stateful units. */
 function clusterStatusLines(status: wire.ClusterStatus): string[] {
   const graphs = member(status.graphs());
   const lines = [`CLUSTER_STATUS node=${status.node()} loaded_revision=${graphs.loadedRevision() ?? 'none'}`];
@@ -899,6 +899,17 @@ function clusterStatusLines(status: wire.ClusterStatus): string[] {
   if (refused !== null) {
     const reason = text(bytesOf((encoding) => refused.reason(encoding)));
     lines.push(`REFUSED_GRAPHS revision=${member(refused.revision())} domain=${refused.domain()} reason=${reason}`);
+  }
+  for (let index = 0; index < status.underReplicatedUnitsLength(); index += 1) {
+    const entry = member(status.underReplicatedUnits(index));
+    const entity = entityText(member(entry.node()));
+    const placement = statePlacement(entry);
+    if (entry.replicas() >= entry.requestedReplicas()) {
+      throw new Error('an under-replicated unit must have replicas < requestedReplicas');
+    }
+    lines.push(
+      `UNDER_REPLICATED domain=${entry.domain()} entity=${entity} placement=${placement} replicas=${entry.replicas()} requested_replicas=${entry.requestedReplicas()}`,
+    );
   }
   return lines;
 }
@@ -1807,7 +1818,8 @@ function statePlacement(
     | wire.DescribeUnitRecord
     | wire.DescribeParametrizerUnit
     | wire.PartitionStateChange
-    | wire.FailedBranchChange,
+    | wire.FailedBranchChange
+    | wire.UnderReplicatedUnit,
 ): string {
   let placement = 'single';
   switch (unit.unitType()) {

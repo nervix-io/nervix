@@ -6,8 +6,9 @@
 //!   was decided for each branch, with what its lifetime records about WASM guest state, which
 //!   copies of it the owner still has to have forgotten, the number of draining branches, the parts
 //!   this node holds of each branch, and how a view takes a published change or a complete table.
-//! - **Depends on.** One table's linked branches, the containers of a branch's parts, and the change
-//!   and table records owners send their followers.
+//! - **Depends on.** One table's linked branches, the containers of a branch's parts, the change
+//!   and table records owners send their followers, and what a view notes of the branches that left
+//!   while the partition count changes.
 //! - **Must not know.** How a branch is found or sorted, what makes an owner decide about one, how a
 //!   change travels, what a read looks for, or Plexus text.
 
@@ -17,11 +18,16 @@
 )]
 
 use meticulous::OptionExt as _;
-use nervix_interconnect::{BranchDecisionKind, BranchTableEntryWire, BranchTablePublication};
+use nervix_interconnect::{
+    BranchDecisionChange, BranchDecisionKind, BranchTableEntryWire, BranchTablePublication,
+};
 use nervix_models::{BranchWasmStates, ClusterNodeName, RemoteBranchKey};
 use nervix_primitives::sync::Arc;
 
-use super::{linked_branches::LinkedBranches, owed_forgets::OwedForget, parts::BranchParts};
+use super::{
+    linked_branches::LinkedBranches, moving_branches::Departures, owed_forgets::OwedForget,
+    parts::BranchParts,
+};
 use crate::runtime::{
     BranchKey,
     branch_key_order::{BranchKeyOrder, OrderedBranchKey},
@@ -39,6 +45,10 @@ pub(in crate::runtime) struct BranchTableEntry {
     /// What the lifetime records about the guest state of each WASM processor the partition
     /// divides: its own generation and its recovery budget.
     pub(in crate::runtime) wasm: BranchWasmStates,
+    /// Whether this node owned or followed the table as the branch came into it. One that came with a
+    /// stored registry or a complete table may have been in it for long, and what happened to it
+    /// before is unknown.
+    pub(super) witnessed: bool,
 }
 
 impl BranchTableEntry {
@@ -49,6 +59,7 @@ impl BranchTableEntry {
             draining: false,
             pending_forget: None,
             wasm: BranchWasmStates::none(),
+            witnessed: false,
         }
     }
 }
@@ -81,11 +92,6 @@ impl BranchTable {
         self.branches.get(key).cloned()
     }
 
-    /// How many branches a claimant took over, so that they only wait to be forgotten.
-    pub(super) fn draining(&self) -> usize {
-        self.draining
-    }
-
     /// Whether a claimant took the branch of `key` over, so that it only waits to be forgotten.
     pub(super) fn is_draining(&self, key: &BranchKey) -> bool {
         self.draining > 0 && self.branches.get(key).is_some_and(|entry| entry.draining)
@@ -94,6 +100,11 @@ impl BranchTable {
     /// The copies of the branch of `key` that other partitions have yet to forget.
     pub(super) fn owed_forget(&self, key: &BranchKey) -> Option<&Arc<OwedForget>> {
         self.branches.get(key)?.pending_forget.as_ref()
+    }
+
+    /// Whether the owner began with the branch of `key`.
+    pub(super) fn is_restored(&self, key: &BranchKey) -> bool {
+        self.entry(key).is_some_and(|entry| !entry.witnessed)
     }
 
     /// Changes which copies of the branch of `key` other partitions have yet to forget.
@@ -123,6 +134,16 @@ impl BranchTable {
     ) {
         let mut entry = BranchTableEntry::live(incarnation);
         entry.pending_forget = pending_forget;
+        entry.witnessed = true;
+        self.enter(key, entry);
+    }
+
+    /// Adds the branch of `key` that the owner began with, in its lifetime `incarnation`.
+    pub(super) fn restore(&mut self, key: OrderedBranchKey, incarnation: u64) {
+        self.enter(key, BranchTableEntry::live(incarnation));
+    }
+
+    fn enter(&mut self, key: OrderedBranchKey, entry: BranchTableEntry) {
         let replaced = self.branches.insert(key, entry);
         self.uncount_draining(replaced.as_ref());
     }
@@ -199,6 +220,9 @@ pub(in crate::runtime) struct BranchTableView {
     /// undecided branches, so a subsequent decision that drops no held part can clone the owner's
     /// table in O(1).
     owner_aligned: bool,
+    /// The branches that left the partition and may go on in another one. Only while the partition
+    /// count changes.
+    pub(super) departures: Option<Departures>,
 }
 
 impl BranchTableView {
@@ -209,6 +233,7 @@ impl BranchTableView {
             version: 0,
             owner: None,
             owner_aligned: false,
+            departures: None,
         }
     }
 
@@ -224,6 +249,7 @@ impl BranchTableView {
             version: table.version,
             owner: Some(owner),
             owner_aligned: true,
+            departures: None,
         }
     }
 
@@ -248,13 +274,19 @@ impl BranchTableView {
         })
     }
 
-    /// This view updated to share `table` directly on the owner's node.
-    pub(super) fn sharing_owner_table(&self, table: &BranchTable) -> Self {
+    /// This view updated to share `table` directly on the owner's node, keeping what it notes of
+    /// branches that left under `publication`.
+    pub(super) fn sharing_owner_table(
+        &self,
+        table: &BranchTable,
+        publication: &BranchTablePublication,
+    ) -> Self {
         Self {
             branches: table.branches.clone(),
             version: table.version,
             owner: self.owner.clone(),
             owner_aligned: true,
+            departures: self.departures_after(publication),
         }
     }
 
@@ -344,6 +376,10 @@ impl BranchTableView {
                 BranchDecisionKind::Create => {
                     let mut created = BranchTableEntry::live(change.incarnation);
                     created.wasm = change.wasm.clone();
+                    created.witnessed = true;
+                    if let Some(departures) = &mut next.departures {
+                        departures.take_back(key.key(), change.incarnation);
+                    }
                     next.branches.insert(key, created);
                 }
                 BranchDecisionKind::Keep => {
@@ -370,15 +406,62 @@ impl BranchTableView {
                     entry.wasm = change.wasm.clone();
                 }
                 BranchDecisionKind::Remove => {
-                    let held = next.branches.get(key.key());
-                    if held.is_some_and(|entry| entry.incarnation == change.incarnation) {
-                        next.branches.release_decision(key.key());
+                    let Some(held) = next.entry(key.key()) else {
+                        continue;
+                    };
+                    if held.incarnation != change.incarnation {
+                        continue;
+                    }
+                    next.branches.release_decision(key.key());
+                    // A branch drains only where another partition may have taken it over.
+                    if held.draining
+                        && let Some(departures) = &mut next.departures
+                    {
+                        departures.note(key, held.incarnation);
                     }
                 }
             }
         }
         next.version = publication.version;
         Some(next)
+    }
+
+    /// What this view knows of the branches that left, once the owner decided `publication`, or
+    /// nothing while the partition count does not change. [`Self::apply`] finds the same. The
+    /// owner's own node needs it alone, because it shows the table that took the decision already.
+    pub(super) fn departures_after(
+        &self,
+        publication: &BranchTablePublication,
+    ) -> Option<Departures> {
+        let mut departures = self.departures.clone()?;
+        // An owner that ends a branch nobody heard drain has it drain right before.
+        let mut drained: Option<&BranchDecisionChange> = None;
+        for change in &publication.changes {
+            let key = match change.kind {
+                BranchDecisionKind::Keep | BranchDecisionKind::Record => continue,
+                BranchDecisionKind::Drain => {
+                    drained = Some(change);
+                    continue;
+                }
+                BranchDecisionKind::Create | BranchDecisionKind::Remove => self
+                    .decoded(change.key.clone())
+                    .assured("an owner publishes the keys of its own table"),
+            };
+            if change.kind == BranchDecisionKind::Create {
+                departures.take_back(key.key(), change.incarnation);
+                continue;
+            }
+            let drained_now = drained.is_some_and(|drained| {
+                drained.key == change.key && drained.incarnation == change.incarnation
+            });
+            let drained_before = self
+                .entry(key.key())
+                .is_some_and(|held| held.draining && held.incarnation == change.incarnation);
+            if drained_now || drained_before {
+                departures.note(key, change.incarnation);
+            }
+        }
+        Some(departures)
     }
 
     /// At most `count` of this table's branches after its first `start`, as the owner sends them to

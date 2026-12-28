@@ -851,12 +851,14 @@ mod tests {
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
                 wasm: record,
+                claimed_in: None,
             },
             BranchSnapshotEntry {
                 key: plain.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(2),
                 incarnation: 2,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             },
         ];
         let checkpoint = BranchLifecycleCheckpoint::new(PersistedRuntimeStateEntry {

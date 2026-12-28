@@ -317,6 +317,7 @@ impl PendingProcessorBranchRestore {
                             last_ingestion: handoff.restored_at,
                             incarnation: handoff.incarnation,
                             wasm,
+                            claimed_in: handoff.claimed_in,
                         },
                         claimed_copy: handoff.claimed_copy.clone(),
                         given: None,
@@ -607,10 +608,11 @@ impl BuiltBranches {
                 template.parametrizer.as_ref(),
                 &built.lifetime.key,
             );
-            parts.install(
+            parts.install_claimed(
                 &built.lifetime.key,
                 built.lifetime.incarnation,
                 built.lifetime.last_ingestion,
+                built.lifetime.claimed_in,
                 ProcessorBranchSlot::Live(task),
             );
         }

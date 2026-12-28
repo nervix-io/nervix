@@ -527,6 +527,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         last_ingestion: Timestamp::from_unix_nanos(42),
         incarnation: 7,
         wasm: nervix_models::BranchWasmStates::none(),
+        claimed_in: None,
     }];
     let store = runtime
         .inner
