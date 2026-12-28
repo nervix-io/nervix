@@ -39,6 +39,7 @@ fi
 "${script_dir}/observation-helpers-self-test.sh"
 "${script_dir}/backup-fixture-self-test.sh"
 bash "${script_dir}/bigquery-fixture-self-test.sh"
+bash "${script_dir}/elasticsearch-fixture-self-test.sh"
 "${script_dir}/verifier-self-check-self-test.sh"
 bash "${script_dir}/binding-image-self-test.sh"
 
