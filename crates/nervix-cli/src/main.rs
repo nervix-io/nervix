@@ -322,6 +322,9 @@ enum Command {
         /// Restore runtime state but leave source offsets empty
         #[arg(long)]
         without_source_offsets: bool,
+        /// Recover the same restore with its original archive and restore options
+        #[arg(long, value_parser = |value: &str| CommandExecutionReference::parse(value))]
+        execution_reference: Option<CommandExecutionReference>,
         /// How the restore's report is printed
         #[arg(long, value_enum, default_value_t = CliReportFormat::Text)]
         format: CliReportFormat,
@@ -506,10 +509,11 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             resume,
             without_state,
             without_source_offsets,
+            execution_reference,
             format,
         }) => {
             let connect_options = connect_options_from_args(&args)?;
-            restore::run_restore(RestoreRequest {
+            return restore::run_restore(RestoreRequest {
                 server: args.server,
                 connect_options,
                 session_domain: args.domain,
@@ -522,10 +526,10 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
                 resume,
                 without_state,
                 without_source_offsets,
+                execution_reference,
                 format,
             })
-            .await?;
-            return Ok(RunEnd::Completed);
+            .await;
         }
         None => {}
     }
@@ -1529,6 +1533,13 @@ impl EventStream {
                 line: format!(
                     "[events] notice: {stream} stopped because the session closed and no known \
                      server can reopen it"
+                ),
+                ended: true,
+            },
+            CoreClientError::AuthenticationRevoked => StreamFailure {
+                line: format!(
+                    "[events] notice: {stream} stopped because authentication ended. Sign in \
+                     again."
                 ),
                 ended: true,
             },

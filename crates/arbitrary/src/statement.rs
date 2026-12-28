@@ -29,10 +29,10 @@ use nervix_models::{
     RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
     RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
     RelocationPreferenceStrategy, RelocationSelection, ResetWasmState, ResolveOperation, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, ShowClusterStatus, ShowCreate,
-    ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState,
-    ShowRelayMaterializedState, ShowTransactions, ShowUdfs, ShowWasmProcessorState,
-    SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SetUserPassword, ShowClusterStatus,
+    ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements,
+    ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
+    ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
     StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
     SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
     TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WasmStateInspectionFormat,
@@ -114,6 +114,7 @@ pub enum StatementVariant {
     CreateDomain,
 
     CreateUser,
+    SetUserPassword,
     CreateResource,
     RebindResource,
     ResetWasmState,
@@ -214,6 +215,7 @@ impl StatementVariant {
             Statement::AlterCluster(_) => Self::AlterCluster,
             Statement::CreateDomain(_) => Self::CreateDomain,
             Statement::CreateUser(_) => Self::CreateUser,
+            Statement::SetUserPassword(_) => Self::SetUserPassword,
             Statement::CreateResource(_) => Self::CreateResource,
             Statement::RebindResource(_) => Self::RebindResource,
             Statement::ResetWasmState(_) => Self::ResetWasmState,
@@ -473,6 +475,10 @@ impl Arbitrary<'_> {
                     if_not_exists,
                 ))
             }
+            StatementVariant::SetUserPassword => Statement::SetUserPassword(SetUserPassword {
+                name: self.name(),
+                password: self.string(),
+            }),
             StatementVariant::CreateResource => {
                 let if_not_exists = self.entropy.flag();
                 Statement::CreateResource(CreateStatement::new(

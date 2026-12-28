@@ -22,7 +22,7 @@
 use std::{num::NonZeroUsize, ops::Range};
 
 use arch_into::ArchInto as _;
-use nervix_client_wire::DescribeRecord;
+use nervix_client_wire::{DescribeRecord, PasswordProfileRefusal};
 use nervix_consensus::{
     CommandExecutionDiagnostic, CommandExecutionRequestConflict, DiagnosticSpan,
     TransactionDiagnostic,
@@ -31,7 +31,7 @@ use nervix_models::{
     BackupArchiveSummary, ClusterNodeName, DomainNodeRef, DropReport, NodeServiceUrl,
     ResourceDescription, RestoreReport, StateChangeReport, StateInspectionRejection, StopReport,
     TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
-    TransactionStatus,
+    TransactionStatus, UserName,
 };
 
 use super::maintenance::ApplyingRefusal;
@@ -45,6 +45,10 @@ pub(in crate::application) enum CommandDisposition {
     },
     /// The command failed definitively; the message and diagnostics say why.
     Failed,
+    /// A password change named an account that did not exist.
+    UserNotFound(UserName),
+    /// A password change was refused before it could prepare a credential.
+    PasswordProfileRefused(PasswordProfileRefusal),
     /// The command needs the writable cluster leader, and this node cannot act as it: another
     /// node leads, no leader is known, or this node could not confirm its lease. Nothing was
     /// admitted.
