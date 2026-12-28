@@ -56,6 +56,14 @@ pub(crate) struct OpenedStream<Inbound: FrameRoot> {
 }
 
 impl<Inbound: FrameRoot> OpenedStream<Inbound> {
+    pub(crate) fn credential_revision(&self) -> Result<nervix_models::CredentialRevision, Status> {
+        nervix_client_wire::grpc::authentication::read(&self.metadata)?.ok_or_else(|| {
+            Status::failed_precondition(
+                "the server did not announce the credential that authenticated the session",
+            )
+        })
+    }
+
     pub(crate) fn into_response(self) -> tonic::Response<Streaming<VerifiedFrame<Inbound>>> {
         tonic::Response::from_parts(self.metadata, self.frames, self.extensions)
     }

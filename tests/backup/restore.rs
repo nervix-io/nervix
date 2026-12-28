@@ -1298,9 +1298,30 @@ async fn then_resource_details_are_the_same(
 
 #[when(expr = "the CLI restores {string} from {string} on node {string} reporting JSON")]
 async fn when_cli_restores(world: &mut ScenarioWorld, scope: String, file: String, node: String) {
-    let archive = archive_path(world, &file);
+    let arguments = cli_restore_arguments(world, &scope, &file);
+    run_cli(world, &node, arguments).await;
+}
+
+#[when(
+    expr = "the CLI restores {string} from {string} on node {string} reporting JSON as user \
+            {string} with password {string}"
+)]
+async fn when_cli_restores_as(
+    world: &mut ScenarioWorld,
+    scope: String,
+    file: String,
+    node: String,
+    user: String,
+    password: String,
+) {
+    let arguments = cli_restore_arguments(world, &scope, &file);
+    run_cli_as(world, &node, arguments, &user, &password).await;
+}
+
+fn cli_restore_arguments(world: &mut ScenarioWorld, scope: &str, file: &str) -> Vec<String> {
+    let archive = archive_path(world, file);
     let mut arguments = vec!["restore".to_string()];
-    for argument in expand_placeholders(world, &scope).split_whitespace() {
+    for argument in expand_placeholders(world, scope).split_whitespace() {
         arguments.push(argument.to_string());
     }
     arguments.extend([
@@ -1309,7 +1330,7 @@ async fn when_cli_restores(world: &mut ScenarioWorld, scope: String, file: Strin
         "--format".to_string(),
         "json".to_string(),
     ]);
-    run_cli(world, &node, arguments).await;
+    arguments
 }
 
 /// Samples public executor gauges and process heap statistics only while the public CLI restores.
@@ -1367,6 +1388,29 @@ fn then_cli_restore_reference_is_saved(world: &mut ScenarioWorld, placeholder: S
     world
         .placeholders
         .insert(placeholder, reference.to_string());
+}
+
+#[then(expr = "the CLI reports an uncertain restore and saves the execution reference as {string}")]
+fn then_cli_restore_is_uncertain(world: &mut ScenarioWorld, placeholder: String) {
+    let output = last_cli_output(world);
+    let document = cli_json(output);
+    assert_eq!(output.status.code(), Some(3), "the CLI report: {document}");
+    assert_eq!(document["error"]["code"], "RESTORE_OUTCOME_UNKNOWN");
+    let reference = document["error"]["execution_reference"]
+        .as_str()
+        .assured("the uncertain restore report carries its execution reference");
+    let reference = CommandExecutionReference::parse(reference)
+        .assured("the reported reference is a valid recovery identity");
+    world
+        .placeholders
+        .insert(placeholder, reference.to_string());
+}
+
+#[then(expr = "the CLI restore report uses execution reference {string}")]
+fn then_cli_restore_report_uses_reference(world: &mut ScenarioWorld, expected: String) {
+    let expected = expand_placeholders(world, &expected);
+    let report = cli_restore_report(world);
+    assert_eq!(report["execution_reference"], expected);
 }
 
 fn succeeded_restore(world: &ScenarioWorld) -> serde_json::Value {
