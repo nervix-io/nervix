@@ -317,6 +317,10 @@ memory plan:
   server node-1: planned 4000MiB, room 1012MiB limited by data, short by 2988MiB
 ```
 
+A line's amount covers everything the line names. `for each branch of by_tenant, 2 saves of guest
+state: 128MiB` is two saves of 64 MiB each, and a partition that serves 1,000 branches is planned for
+1,000 times that.
+
 When a server is short and another one has the room for a graph node, the node's last line names both:
 `node-2 has the room for it that node-1 lacks`.
 
