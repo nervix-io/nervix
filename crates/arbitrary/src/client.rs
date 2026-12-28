@@ -144,16 +144,21 @@ impl Arbitrary<'_> {
                 let candidate = match namespace {
                     ClientConfigNamespace::All => {
                         let raw = self.string();
-                        if schema.accepts_quoted_key(block, &raw) {
-                            raw
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() && schema.accepts_quoted_key(block, trimmed) {
+                            trimmed.to_string()
+                        } else if trimmed.is_empty() {
+                            "driver.opt".to_string()
                         } else {
-                            format!("driver.{raw}")
+                            format!("driver.{trimmed}")
                         }
                     }
                     ClientConfigNamespace::Prefix(prefix) => {
-                        let raw = format!("{prefix}{}", self.string());
-                        if schema.accepts_quoted_key(block, &raw) {
-                            raw
+                        let raw = self.string();
+                        let trimmed = raw.trim();
+                        let key = format!("{prefix}{trimmed}");
+                        if !trimmed.is_empty() && schema.accepts_quoted_key(block, &key) {
+                            key
                         } else {
                             format!("{prefix}opt")
                         }
@@ -165,11 +170,13 @@ impl Arbitrary<'_> {
                 let prefix = schema
                     .secret_key_prefix()
                     .assured("secret kind was chosen only when a secret prefix is declared");
-                let suffix = self.string();
-                let key = if suffix.is_empty() {
-                    format!("{prefix}token")
+                let raw = self.string();
+                let trimmed = raw.trim();
+                let key = format!("{prefix}{trimmed}");
+                let key = if !trimmed.is_empty() && schema.accepts_quoted_key(block, &key) {
+                    key
                 } else {
-                    format!("{prefix}{suffix}")
+                    format!("{prefix}token")
                 };
                 Some(key)
             }
