@@ -320,7 +320,7 @@ def render_matrix(surface, notes):
              "The tables describe the implemented surface. A connector Epic can extend a declaration and regenerate these tables in the same change. Modes below are complete bodies after `MODE`; options retain their declared order, exact value types, presence and defaults. Locator rule names identify the vocabulary's validator; see [External Names](ingestors.md#external-names).\n",
              "[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities) lists which resource each connector checks and the permission its lookup requires.\n",
              "Ingest and emit are separate contracts: consuming a broker position and publishing a record need different acknowledgements. Each mirror column compares every declared entity of the same connector on the other side and explains transport differences. An absent capability requires reviewed explanatory prose; stale or missing explanations fail validation.\n",
-             "Client CONFIG keys below come from the same declaration used by validation, completion and public inspection. Keys are lowercase and case-sensitive; every key occurs at most once. Required keys, Nervix-owned value types and TLS identity pairs validate before storage. Driver property namespaces and address query options remain intentional pass-through; undeclared driver properties are confidential in public inspection. Kafka properties and Postgres, MySQL, Redis, RabbitMQ and NATS addresses also pass network-free driver checks before commit. Authentication, connectivity and checks requiring a remote service wait for initialization. Nervix-owned file values accept resource mount templates and must resolve to readable files; driver-owned file properties retain their native interpretation. HTTPS retains the driver's built-in trust roots; MQTT requires tls_ca_file exactly for mqtts and refuses its TLS files with a plaintext address, as its keys' conditional presence declares. tls_ca_file follows the connector's documented augmentation or replacement policy, and a client certificate requires its private key.\n"]
+             "Client CONFIG keys below come from the same declaration used by validation, completion and public inspection. Nervix-owned keys whose names are Plexus words are written without quotes in exact lower case; driver-owned keys, delegated property namespaces, operator-named HTTP `secret.<name>` keys, and non-word keys (such as `oauth2-server-uri`) stay quoted. Every key occurs at most once; unknown, wrong-case, misplaced-block, repeated, and disallowed quoted keys are syntax errors at the key. Required keys, Nervix-owned value types and TLS identity pairs validate before storage. Driver property namespaces and address query options remain intentional pass-through; undeclared driver properties are confidential in public inspection. Kafka properties and Postgres, MySQL, Redis, RabbitMQ and NATS addresses also pass network-free driver checks before commit. Authentication, connectivity and checks requiring a remote service wait for initialization. Nervix-owned file values accept resource mount templates and must resolve to readable files; driver-owned file properties retain their native interpretation. HTTPS retains the driver's built-in trust roots; MQTT requires tls_ca_file exactly for mqtts and refuses its TLS files with a plaintext address, as its keys' conditional presence declares. tls_ca_file follows the connector's documented augmentation or replacement policy, and a client certificate requires its private key.\n"]
     for side, title in (("ingest", "Ingest"), ("emit", "Emit")):
         lines.append(f"## {title}\n")
         for row in surface[side]:
@@ -335,12 +335,13 @@ def render_matrix(surface, notes):
                             ("CONFIG owner class", client["config_owner"]),
                             ("Statement options", option_text(client["options"]))]))
         lines.append(table([
-            (f"`{key['name']}`", f"`{key['block']}`", client_key_readers(surface, client, key),
+            (f"`{key['name']}`", key["written"], f"`{key['block']}`",
+             client_key_readers(surface, client, key),
              key["presence"], key["type"], key["owner"],
              "yes" if key["confidential"] else "no",
              key["file"])
             for key in client["keys"]
-        ], ("Key", "Block", "Readers", "Presence", "Value", "Owner", "Confidential", "File role")))
+        ], ("Key", "Written", "Block", "Readers", "Presence", "Value", "Owner", "Confidential", "File role")))
         secret_keys = client["secret_keys"]
         only_declared = "none" if secret_keys else "none; only declared keys are accepted"
         namespaces = ", ".join(client["namespaces"]) or only_declared

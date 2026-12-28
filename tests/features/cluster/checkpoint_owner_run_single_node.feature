@@ -55,7 +55,7 @@ Feature: A single server keeps both branches' payment keys after a whole-cluster
       CREATE JAQ JSON CODEC payment_body TO SCHEMA payment
         WITH JAQ TRANSFORMATIONS ON EMITTING '{tenant: .tenant, payment_id: .payment_id, attempt: .attempt}';
       CREATE HTTP CLIENT payment_api CONFIG {
-        'endpoint' = '{{http_receiver.payments}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.payments}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER payments_out FROM unique_payments
         ATTACHED

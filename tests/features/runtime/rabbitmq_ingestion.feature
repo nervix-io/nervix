@@ -21,11 +21,11 @@ Feature: RabbitMQ ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_stallable_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_stallable_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE MQTT CLIENT mqtt_out CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'rabbit-automatic-out-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'rabbit-automatic-out-{{test_id}}'
       };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'automatic_{{test_id}}' MODE NO ACK
@@ -110,8 +110,8 @@ Feature: RabbitMQ ingestion
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '{seq: .seq}';
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_stallable_addr}}?heartbeat=1' }
-        INGESTOR { 'max_message_size' = 1048576<ingestor_settings> };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_stallable_addr}}?heartbeat=1' }
+        INGESTOR { max_message_size = 1048576<ingestor_settings> };
       CREATE RABBITMQ QUEUE INGESTOR windowed
         FROM rabbit_main QUEUE 'no_ack_window_{{test_id}}' MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
@@ -127,11 +127,11 @@ Feature: RabbitMQ ingestion
     And RabbitMQ queue "no_ack_window_{{test_id}}" holds 0 messages
 
     Examples:
-      | cluster_size | ingestor_settings              |
-      | 1            |                                |
-      | 3            |                                |
-      | 1            | , 'no_ack_buffer_messages' = 1 |
-      | 3            | , 'no_ack_buffer_messages' = 1 |
+      | cluster_size | ingestor_settings            |
+      | 1            |                              |
+      | 3            |                              |
+      | 1            | , no_ack_buffer_messages = 1 |
+      | 3            | , no_ack_buffer_messages = 1 |
 
   Scenario Outline: RabbitMQ ingestor delivers JSON payloads to a subscribed relay
     Given RabbitMQ is running
@@ -158,8 +158,8 @@ Feature: RabbitMQ ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_{{test_id}}' INSTANCES <instances> MODE <mode>
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -222,8 +222,8 @@ Feature: RabbitMQ ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_reconnect_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -286,12 +286,12 @@ Feature: RabbitMQ ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-rabbit-redelivery-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-rabbit-redelivery-out-{{test_id}}'
         };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_redelivery_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -364,12 +364,12 @@ Feature: RabbitMQ ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_stallable_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_stallable_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-rabbit-lost-reject-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-rabbit-lost-reject-out-{{test_id}}'
         };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_lost_reject_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -460,12 +460,12 @@ Feature: RabbitMQ ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_stallable_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_stallable_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-rabbit-lost-ack-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-rabbit-lost-ack-out-{{test_id}}'
         };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_lost_ack_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -548,8 +548,8 @@ Feature: RabbitMQ ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_poison
         FROM rabbit_main QUEUE 'poison_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -628,12 +628,12 @@ Feature: RabbitMQ ingestion
         CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 16;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_stallable_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_stallable_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-rabbit-lost-reject-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-rabbit-lost-reject-out-{{test_id}}'
         };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_lost_reject_{{test_id}}' MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 1h ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -758,12 +758,12 @@ Feature: RabbitMQ ingestion
         CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 16;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_stallable_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_stallable_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-rabbit-lost-ack-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-rabbit-lost-ack-out-{{test_id}}'
         };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_lost_ack_{{test_id}}' MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 1h ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -867,11 +867,11 @@ Feature: RabbitMQ ingestion
         CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 16;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}'
+          addr = '{{mqtt_addr}}'
         };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_individual_{{test_id}}' MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 1h ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -948,8 +948,8 @@ Feature: RabbitMQ ingestion
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'unprovisioned_{{test_id}}'
           MODE <mode> ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s
@@ -1006,8 +1006,8 @@ Feature: RabbitMQ ingestion
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_reader_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_reader_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'guarded_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s
@@ -1061,8 +1061,8 @@ Feature: RabbitMQ ingestion
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (name string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 65536 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 65536 };
       CREATE RABBITMQ QUEUE INGESTOR intake
         FROM rabbit_main QUEUE 'sized_{{test_id}}' MODE <mode>
         ON QUIESCE SUSPEND DECODE USING event_codec

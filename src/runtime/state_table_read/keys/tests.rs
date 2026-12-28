@@ -35,7 +35,7 @@ use crate::runtime::{
         follower_tests::{OwnerAndFollower, followed_relay},
         tenant_order,
     },
-    partition_claims::KeyPartitionTarget,
+    partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
     partition_holdings::{MisplacedKey, MisplacedKeys, UnitHoldingsPublication},
     test_fixtures::holder_start,
 };
@@ -280,6 +280,51 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
         refused.current_context(),
         ProcessorStatePageError::Unrestored
     ));
+}
+
+/// A node that was out of reach can hear that a key left partition 1 before it hears that partition
+/// 3 took the key over. No table there names the key then, although the node can still have its
+/// state. A read of the keys of partition 3 comes to the key all the same, once and in its place, by
+/// what the table of partition 1 notes of the keys that left it.
+#[nervix_primitives::test]
+async fn a_key_that_no_table_names_since_it_moved_is_found() {
+    let first = Unit::partition(1);
+    let third = Unit::partition(3);
+    let moving = tenants_of(direct(4), third, 3);
+    let epoch = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
+    let transition = UnitPartitionTransition {
+        parametrizer: named("test_branch"),
+        epoch: epoch.number,
+        current: RelayPartitioning::of_partitions(direct(4)),
+        previous: RelayPartitioning::of_partitions(direct(2)),
+        holding: BTreeSet::new(),
+        unit: third,
+    };
+    let node = TableNode::of_partitions(
+        Runtime::default(),
+        ModelKind::Relay,
+        "events",
+        epoch,
+        [(first, Vec::new()), (third, Vec::new())],
+    );
+    let follow = |unit, names: &[&String]| {
+        let partition = node.install_partition(unit, transition.epoch);
+        partition.replace(1, names.iter().map(|name| (tenant(name), 1)));
+        partition.enter_transition(&node.runtime, &transition);
+        partition
+    };
+    let former = follow(first, &[&moving[0], &moving[1]]);
+    let _next = follow(third, &[&moving[2]]);
+    former.give_away(2, &tenant(&moving[1]), 1);
+
+    let table = table();
+    for unit in [first, third] {
+        let mut read = node.read(&table, &layout(&[]));
+        read.unit = unit;
+        read.copies = StateTableCopies::PlacedIn(third);
+        let expected = moving.iter().map(|name| listed(name)).collect::<Vec<_>>();
+        assert_eq!(walk(node.branches(&read).branches), expected);
+    }
 }
 
 /// Every parametrizer counts its epochs from one, also one that takes the place of another. A page

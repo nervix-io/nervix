@@ -864,7 +864,7 @@ impl Runtime {
             NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &relay), unit),
         );
         let force_flush = self.force_flush_participant(&domain, quiesce_counters.clone());
-        let change_turn = ChangeTurn::default();
+        let change_turn = ChangeTurn::of_new_task();
         let running = change_turn.held_by_task();
         let task = nervix_primitives::task::spawn(async move {
             let _running = running;

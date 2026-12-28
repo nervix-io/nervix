@@ -432,7 +432,7 @@ Feature: A change finishes when a node's own error arm writes into a relay the c
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
         TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT collector CONFIG {
-        'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp', addr = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER writer FROM incoming
         TO collector MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s

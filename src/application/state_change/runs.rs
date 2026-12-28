@@ -362,6 +362,7 @@ impl SessionServiceImpl {
             return StateChangeRunAnswer::Ended(StateChangeRunEnd {
                 counts: StateChangeCounts::default(),
                 failed: FailedBranchChanges::default(),
+                confirmed: None,
                 ending: StateChangeRunEnding::Refused(RemoteOperationFailure::failed(
                     subject,
                     "the run's task ended before the run did",

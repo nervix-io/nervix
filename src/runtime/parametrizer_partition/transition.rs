@@ -694,8 +694,9 @@ impl Runtime {
     /// A key can be waiting for the planned move of a partition that may hold it. It asks again once
     /// the owners kept here left the transition, because its own partition then needs no other one.
     ///
-    /// Repeating a retirement changes nothing: a kept owner has no transition left to end, and a
-    /// dropped partition is no longer installed.
+    /// Repeating a retirement changes nothing: a kept owner has no transition left to end, a dropped
+    /// partition is no longer installed, and a table whose partition left the transition needs no
+    /// further answer.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -714,6 +715,16 @@ impl Runtime {
         for (key, service) in self.inner.parametrizer_partitions.all().iter() {
             if key.entity == entity {
                 installed.insert(key.unit, service.clone());
+            }
+        }
+        // Whoever looks for a branch from now on goes by its own partition's table alone. This node
+        // can know of the branch from another partition's view only: from its note, or because it
+        // missed how the branch left. The branch is in its own partition's table by now, so that
+        // table's owner tells of it, and nobody lists branches before that.
+        for service in installed.values() {
+            nervix_primitives::task::consume_budget().await;
+            if service.view.load().takes_part_in_change() {
+                service.need_answer();
             }
         }
         let mut left_transition = false;
