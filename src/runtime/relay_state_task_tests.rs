@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use nervix_branches::EpochLifetimes;
-use nervix_execution::CapacityWaits;
+use nervix_execution::{CapacityWaits, DataKind};
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,
@@ -981,7 +981,7 @@ async fn a_frozen_holder_gives_a_row_away_and_forgets_it_only_once_its_freeze_en
 }
 
 #[nervix_primitives::test]
-async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_commands() {
+async fn a_materialized_row_release_waits_for_quiesce_room_beside_other_input_and_commands() {
     let budget = Duration::from_secs(30);
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
@@ -989,16 +989,15 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
     let holder = start_holder(&runtime, Some(7)).await;
 
     let memory = executor
-        .reserve(
-            nervix_execution::DataKind::Quiesce,
-            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
+        .try_reserve(
+            DataKind::Quiesce,
+            executor.data_memory().available_bytes(DataKind::Quiesce),
         )
-        .await
-        .assured("the fixture holds all bulk memory");
+        .assured("the fixture holds the room left beside its resident rows");
     let release = request_beta_release(&runtime, &holder.task.commands, &holder.subject);
     timeout(budget, waits.began())
         .await
-        .assured("the holder's release waits for bulk room");
+        .assured("the holder's release waits for quiesce room");
 
     holder.submit_gamma().await;
     let missing = string_branch_key("tenant", "lambda");
@@ -1031,7 +1030,7 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
     drop(memory);
     let released = timeout(budget, release)
         .await
-        .assured("the release completes once bulk room is available")
+        .assured("the release completes once quiesce room is available")
         .assured("the request task completes")
         .assured("the holder releases the row");
     assert!(matches!(
@@ -1058,12 +1057,11 @@ async fn a_retired_materialized_transition_ends_its_waiting_release() {
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
     let holder = start_holder(&runtime, None).await;
     let memory = executor
-        .reserve(
-            nervix_execution::DataKind::Quiesce,
-            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
+        .try_reserve(
+            DataKind::Quiesce,
+            executor.data_memory().available_bytes(DataKind::Quiesce),
         )
-        .await
-        .assured("the fixture holds all bulk memory");
+        .assured("the fixture holds the room left beside its resident rows");
     let release = request_beta_release(&runtime, &holder.task.commands, &holder.subject);
     timeout(budget, waits.began())
         .await

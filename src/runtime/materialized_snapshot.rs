@@ -1288,9 +1288,9 @@ impl RestoredMaterializedSnapshot {
     /// held in memory by its owner, within `share`, the state-read memory its owner admitted for
     /// what `opening` says its rows keep.
     ///
-    /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
-    /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and
-    /// for bulk memory only while it holds none. An opening that needs more than its share is
+    /// Each section's bytes and its decoder's scratch take one bounded working reservation from
+    /// the node's total. The opening draws the restored rows from its admitted state-read share.
+    /// An opening that needs more than its share is
     /// refused as an admission failure rather than opened again.
     pub(in crate::runtime) async fn open_window(
         executor: &Executor,
@@ -1330,10 +1330,9 @@ impl RestoredMaterializedSnapshot {
     /// installation consumes the snapshot. An attempt takes one share of that class while it holds
     /// nothing of it, and draws each of those charges from the share without waiting. An attempt
     /// the share cannot cover gives everything back and opens the container again within the share
-    /// it needed. Each section's bytes and its decoder's scratch are one bulk charge, which the
-    /// open takes while it holds nothing else of the bulk class. So the open waits for room only
-    /// while it holds nothing of the class it waits for, and it fails only for a share larger than
-    /// the whole class.
+    /// it needed. Each section's bytes and its decoder's scratch take one bounded working
+    /// reservation, released when the section has been decoded. A save or restore using
+    /// Quiesce can use its extra room in the node's total.
     async fn open_sealed_relay(
         executor: &Executor,
         schema: &StdArc<ArrowSchema>,
@@ -1899,8 +1898,8 @@ impl<'a> SealedSource<'a> {
     }
 
     /// Open an already resident snapshot one bounded section at a time, charging each copied
-    /// section only while its decoder reads it. A persisted window container can exceed the bulk
-    /// budget without holding the whole container under that budget during restore.
+    /// section only while its decoder reads it. The container can span many sections, each of
+    /// which takes a separate working reservation during restore.
     pub(in crate::runtime) fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
         Self::Borrowed {
             bytes,

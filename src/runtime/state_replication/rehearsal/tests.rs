@@ -192,11 +192,11 @@ async fn a_read_takes_one_share_of_a_checkpoint_and_writes_nothing() {
     let before = synchronizations(runtime);
     let read = async {
         let executor = &runtime.inner.executor;
-        let all = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
+        let kind = nervix_execution::DataKind::Quiesce;
+        let free = executor.data_memory().available_bytes(kind);
         let _most = executor
-            .reserve(nervix_execution::DataKind::Quiesce, all - 1_000)
-            .await
-            .assured("the class can hold nearly all of itself");
+            .try_reserve(kind, free - 1_000)
+            .assured("the test can hold all but one share of the remaining room");
         runtime
             .rehearse_state_reads(
                 &saved.fixture.domain,
@@ -229,13 +229,10 @@ async fn a_read_keeps_its_room_until_it_ended() {
     let reads = runtime.read_saved_shares(&saved.fixture.domain, &twice, shares(1), &room);
     let mut reads = std::pin::pin!(reads);
 
+    let kind = nervix_execution::DataKind::Quiesce;
     let all = executor
-        .reserve(
-            nervix_execution::DataKind::Quiesce,
-            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
-        )
-        .await
-        .assured("the class can hold all of itself");
+        .try_reserve(kind, executor.data_memory().available_bytes(kind))
+        .assured("the test can hold the room beside the resident state");
     nervix_primitives::time::timeout(Duration::from_secs(60), &mut reads)
         .await
         .expect_err("no read gets on without memory");
@@ -432,11 +429,11 @@ async fn a_copy_leaves_the_rows_a_running_branch_holds_alone() {
         let before = synchronizations(&node.runtime);
         let copy = async {
             let executor = &node.runtime.inner.executor;
-            let all = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
+            let kind = nervix_execution::DataKind::Quiesce;
+            let free = executor.data_memory().available_bytes(kind);
             let _most = executor
-                .reserve(nervix_execution::DataKind::Quiesce, all - 10_000)
-                .await
-                .assured("the class can hold nearly all of itself");
+                .try_reserve(kind, free - 10_000)
+                .assured("the test can hold nearly all the room beside the resident state");
             copy_branch(&node).await;
         };
 

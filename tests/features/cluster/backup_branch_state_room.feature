@@ -58,7 +58,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       START;
       """
 
-  Scenario Outline: A deduplicator keyspace converted while the restoring node's data memory is full waits and resumes exactly on <cluster_size> nodes
+  Scenario Outline: A restore of a deduplicator keyspace waits for a full node and resumes exactly on <cluster_size> nodes
     Given restored-1 starts with control-plane-restore-admission-wait = 1s
     And restored-2 starts with control-plane-restore-admission-wait = 1s
     And restored-3 starts with control-plane-restore-admission-wait = 1s
@@ -98,15 +98,11 @@ Feature: Deduplicator and window restore conversions held back by a full node
     Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
-    And restoring domain "{{domain}}" pauses before it converts its first deduplicator or window state
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
-    When restore "DOMAIN {{domain}} RESUME" of backup archive "held-keyspace.nvxb" is streamed to node "{{leader}}" under execution reference "held_keyspace" in the background with outcome recovery
-    Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
     When data memory on node "{{leader}}" keeps only "1" bytes free
-    And the paused restore conversion of domain "{{domain}}" is released
+    And restore "DOMAIN {{domain}} RESUME" of backup archive "held-keyspace.nvxb" is streamed to node "{{leader}}" under execution reference "held_keyspace" in the background with outcome recovery
     Then within "30s" a charge waits for data memory on node "{{leader}}"
-    # The conversion waits for room for longer than the node's one-second restore admission wait,
-    # which bounds only a full staging quota: a full class holds it back and never ends it.
+    # Data admission waits longer than the one-second staging quota wait.
     When physical time passes for "3s"
     And data memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
@@ -159,7 +155,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 1            | 0             | executed       |
       | 3            | 1             | recovered      |
 
-  Scenario Outline: A window converted while the restoring node's data memory is full waits and resumes exactly on <cluster_size> nodes
+  Scenario Outline: A restore of a window waits for a full node and resumes exactly on <cluster_size> nodes
     Given restored-1 starts with control-plane-restore-admission-wait = 1s
     And restored-2 starts with control-plane-restore-admission-wait = 1s
     And restored-3 starts with control-plane-restore-admission-wait = 1s
@@ -202,15 +198,11 @@ Feature: Deduplicator and window restore conversions held back by a full node
     Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
-    And restoring domain "{{domain}}" pauses before it converts its first deduplicator or window state
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
-    When restore "DOMAIN {{domain}} RESUME" of backup archive "held-window.nvxb" is streamed to node "{{leader}}" under execution reference "held_window" in the background with outcome recovery
-    Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
     When data memory on node "{{leader}}" keeps only "1" bytes free
-    And the paused restore conversion of domain "{{domain}}" is released
+    And restore "DOMAIN {{domain}} RESUME" of backup archive "held-window.nvxb" is streamed to node "{{leader}}" under execution reference "held_window" in the background with outcome recovery
     Then within "30s" a charge waits for data memory on node "{{leader}}"
-    # The conversion waits for room for longer than the node's one-second restore admission wait,
-    # which bounds only a full staging quota: a full class holds it back and never ends it.
+    # Data admission waits longer than the one-second staging quota wait.
     When physical time passes for "3s"
     And data memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
@@ -245,7 +237,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 1            | 0             | executed       |
       | 3            | 1             | recovered      |
 
-  Scenario Outline: A restore beside an operation that waits for the whole restore metadata class gives its memory back and completes exactly on <cluster_size> nodes
+  Scenario Outline: A restore gives back its description to an operation waiting for all of Data and completes exactly on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -282,8 +274,8 @@ Feature: Deduplicator and window restore conversions held back by a full node
     Then the restore of domain "{{domain}}" pauses before it converts its second deduplicator or window state
     # The paused restore staged its first keyspace and holds its archive's description, which the
     # operation waits for. The keys the restore converts next find no room behind the operation: the
-    # restore gives its description back, so the operation is granted the class, and the restore goes
-    # on with its second keyspace after it.
+    # restore gives its description back, so the operation gets Data, and the restore goes on with
+    # its second keyspace after it.
     When the whole data memory of node "{{leader}}" is asked for
     And the paused restore conversion of domain "{{domain}}" is released
     Then within "60s" node "{{leader}}" grants the data memory it was asked for
@@ -291,7 +283,6 @@ Feature: Deduplicator and window restore conversions held back by a full node
     When the command finalization pause on node "{{leader}}" is released
     Then the background restore stream's outcome is "completed" as "executed"
     And the restore stream's report shows every step applied
-    And within "30s" node "{{leader}}" grants its whole data memory
     And within "60s" node "restored-1" accepts http payload for host "backup-branch-room-{{test_id}}.example.com" path "/metrics"
       """
       {"tenant":"probe","latency":1}
@@ -523,12 +514,11 @@ Feature: Deduplicator and window restore conversions held back by a full node
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
     Then the current leader node is saved as placeholder "leader"
-    # The class holds the archive's description, or the four keys of one mebibyte each, and never
-    # both.
+    # Admitting the description, four keys and conversion working set together exceeds Data.
     When the CLI restores "domain {{domain}} --dry-run" from "never-fits.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "archived branch state of 'unique_key_filter' in domain '{{domain}}' could not be prepared"
     When the CLI restores "domain {{domain}}" from "never-fits.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "bytes of restore metadata, and the node has room for"
+    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "exceeds the whole data (source) memory budget"
     And within "30s" node "{{leader}}" grants its whole data memory
     # The refused restores created nothing, and the configuration alone needs no room for keys.
     When the CLI restores "domain {{domain}} --without-state" from "never-fits.nvxb" on node "{{leader}}" reporting JSON

@@ -58,7 +58,7 @@ Feature: A window processor reopens its windows while quiesce memory is full
     And the held branch restore of window processor "sliding_readings" is released
     Then within "60s" a charge waits for quiesce memory on node "{{window_owner}}"
     When quiesce memory on every node is released
-    Then within "60s" node "{{window_owner}}" grants its whole quiesce memory
+    Then within "60s" every node has returned its quiesce extra
     Then node "node-1" eventually observes a stable leader
     When these Plexus commands are executed on the leader node
       """

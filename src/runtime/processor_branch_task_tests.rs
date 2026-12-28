@@ -526,7 +526,7 @@ mod accepted_work_shuttle {
                 ] {
                     nervix_primitives::task::consume_budget().await;
                     let executor = single_worker_executor();
-                    let filled = FilledCpuPlace::fill_with_bulk_charge(
+                    let filled = FilledCpuPlace::fill_with_command_charge(
                         &executor,
                         nervix_execution::CpuSemaphore::DataPath,
                     )
@@ -582,7 +582,7 @@ mod accepted_work_shuttle {
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.data.total_bytes, 0);
-                    assert_eq!(snapshot.data.total_bytes, 0);
+                    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.data_path.running, 0);
                     assert_eq!(snapshot.data_path.waiting, 0);
                     // The branch may be withdrawn after it was granted a permit but before it ran.

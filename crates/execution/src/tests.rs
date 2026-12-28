@@ -1941,7 +1941,7 @@ mod shuttle_checks {
                 MemoryClass::Commands,
                 MemoryClass::StateRead,
                 MemoryClass::StateReadCache,
-                MemoryClass::Commands,
+                MemoryClass::Credentials,
             ] {
                 let (started, has_started) = nervix_primitives::sync::oneshot::channel();
                 let (release, released) = nervix_primitives::sync::oneshot::channel();
@@ -1980,7 +1980,7 @@ mod shuttle_checks {
             assert_eq!(snapshot.commands_memory.reserved_bytes, 1024);
             assert_eq!(snapshot.state_read_memory.reserved_bytes, 1024);
             assert_eq!(snapshot.state_read_cache_memory.reserved_bytes, 1024);
-            assert_eq!(snapshot.commands_memory.reserved_bytes, 1024);
+            assert_eq!(snapshot.credentials_memory.reserved_bytes, 1024);
 
             let Err(error) = executor.try_reserve(DataKind::Source, 1) else {
                 panic!("a full Data must refuse another byte of new work");

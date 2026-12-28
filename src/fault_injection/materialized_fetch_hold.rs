@@ -73,6 +73,7 @@ impl FaultInjection {
     pub(crate) async fn hold_materialized_snapshot_fetch_if_armed(
         &self,
         node_id: &ClusterNodeName,
+        request_maintenance: impl FnOnce(),
     ) {
         let Some(hold) = self.materialized_snapshot_fetch_hold(node_id) else {
             return;
@@ -81,6 +82,7 @@ impl FaultInjection {
             return;
         }
         hold.reach();
+        request_maintenance();
         hold.wait_until_released().await;
         hold.mark_delivered();
     }

@@ -190,11 +190,6 @@ Feature: Work no caller waits on waits for the capacity it needs
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
     And a parametrized state-counting WASM reset graph is running
-    When these Plexus commands are executed on the leader node
-      """
-      SHOW CLUSTER STATUS;
-      """
-    Then the last cluster status owner for scheduled "wasm_processor" "counting_guest" is saved as placeholder "guest_owner"
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -207,17 +202,19 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
       """
-    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    When runtime state snapshots wait for stable storage on every node
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":3}
       """
     Then within "10s" the 1 branches of WASM PROCESSOR "counting_guest" have published revision 3
     When quiesce memory on every node keeps only "1" bytes free
+    And runtime state snapshots reach stable storage again on every node
     And these Plexus commands begin executing in the background
       """
       STOP;
       """
-    Then within "30s" a charge waits for quiesce memory on node "{{guest_owner}}"
+    Then within "30s" a charge waits for quiesce memory on some node
     And the background Plexus execution is still running after "1s"
     When quiesce memory on every node is released
     Then the background Plexus execution succeeds
@@ -421,8 +418,9 @@ Feature: Work no caller waits on waits for the capacity it needs
     Then the checkpoint of relay "profiles" reaches its pause
     When quiesce memory on every node keeps only "0" bytes free
     And the checkpoint of relay "profiles" is released from its pause
-    Then within "30s" every node reserves only the quiesce memory the scenario holds
+    Then within "30s" a charge waits for quiesce memory on some node
     When quiesce memory on every node is released
+    Then within "30s" every node has returned its quiesce extra
     Then within "30s" node "node-1" eventually reports materialized state for relay "profiles" containing
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"silver"}}
@@ -585,7 +583,7 @@ Feature: Work no caller waits on waits for the capacity it needs
   # task that is releasing beta's row. Keep its materialized reader on the same node so the
   # probe does not need quiesce memory to fetch the row across the network.
   @full_queue_partition_release_sibling
-  Scenario Outline: A materialized relay still applies its other keys while a moved row waits for quiesce memory on <cluster_size> nodes
+  Scenario Outline: A materialized relay still applies its other keys while one row's move is held on <cluster_size> nodes
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -635,9 +633,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE SUBSCRIPTION observations TO observed;
       """
     Then the holder of a moved row of relay "readings" reaches its pause
-    When quiesce memory on every node keeps only "1" bytes free
-    And the holder of a moved row of relay "readings" is released from its pause
-    Then within "30s" a charge waits for quiesce memory on node "node-1"
+    # Keep only this move paused so the node can admit fresh ingress for the other key.
     When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"gamma","value":73}
@@ -650,7 +646,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       "tenant":"gamma" | "value":73
       """
-    When quiesce memory on every node is released
+    When the holder of a moved row of relay "readings" is released from its pause
     Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
     When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/probes"
       """
@@ -801,14 +797,14 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"bronze"}}
       """
-    When quiesce memory on every node keeps only "1" bytes free
+    When quiesce memory on node "node-2" keeps only "1" bytes free
     And http payload is posted to node "node-1" with host "remote-fetch-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
       """
     Then within "20s" a charge waits for quiesce memory on node "node-2"
     When physical time passes for "40s"
-    And quiesce memory on every node is released
+    And quiesce memory on node "node-2" is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "seq":1 | "tier":"bronze"

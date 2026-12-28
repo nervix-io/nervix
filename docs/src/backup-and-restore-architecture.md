@@ -569,8 +569,9 @@ sending process:
 | Section release | The coordinator to each node whose inventory it read, unary, once its fetch of the domain's sections ends, whether or not the fetch completed, and to each node a live cut asked, once an attempt is taken again or fails; the coordinator releases its own stages in-process | Management, Shared | None: it waits for the node for as long as the node lives | The sender is the capture's coordinator. The node drops every section that coordination staged there for the domain; a failed release leaves them to the node's archive retention. |
 
 The coordinator fetches a domain's sections after it resumed the domain, before it cuts the next
-one. A fetch takes the bulk pool's shared stream and admission rather than the Snapshot subquota
-that materialized readers, replica checkpoint transfers and consensus snapshot transfers share. The
+one. A fetch uses the bulk transport's shared stream capacity, outside the Snapshot subquota
+that materialized readers, replica checkpoint transfers and consensus snapshot transfers share.
+The sending and receiving buffers use the nodes' totals and can draw on the Transfer Extra. The
 cut publishes new checkpoint revisions, and a replica catching up a large state
 holds the one Snapshot stream toward its owner for as long as that transfer takes, which on a
 loaded node can be long. A refusal for capacity alone is retried every 50 milliseconds, for as long
@@ -956,7 +957,7 @@ remote copy through the state-installation operation, one checkpoint at a time:
 | Finish | The node checks the complete length and digest, then stages the checkpoint into the domain's restored namespace as one 2 MiB storage job. |
 | Publish | Names the complete inventory the node must hold. The node publishes it as one 2 MiB storage job, its authority validated again. |
 
-Each request uses the bulk pool's Snapshot subquota and waits for the node's answer for as long as
+Each request uses the bulk transport's Snapshot subquota and waits for the node's answer for as long as
 the node lives, carries the authority, and is accepted only from the authority's leader once the
 node applied the authority's generation, which it waits for as long as it takes. A staged upload a
 coordinator abandons is released by the node's [archive retention](#archive-retention) as soon as
@@ -1314,7 +1315,7 @@ They hold within these limits:
   confirmed after that copy, which no source sends again; the branch reports the recovery when it
   reopens.
 - **Restored state on the move.** Replica catch-up and a planned ownership handoff carry each
-  checkpoint as a description followed by a bulk-pool fetch of any size: the sender reads each
+  checkpoint as a description followed by a streamed bulk fetch. The sender reads each
   chunk from its store, and the receiver writes it to its own as it arrives, so a restored keyspace,
   window or guest save larger than one replication message still reaches its replicas and new
   owners. A handoff destination keeps an entity's prepared checkpoints in its store until

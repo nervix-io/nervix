@@ -13,7 +13,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::Client;
 use nervix_client_wire::{CellView, StateInspection, StateInspectionResult, StateTableColumnScope};
 use nervix_models::{
-    ClusterNodeName, ParseAsType, ResidentStateMemory, StateInspectionEntity, parse_duration_text,
+    ClusterNodeName, DomainName, DomainNodeRef, ModelKind, ModelName, ParseAsType,
+    ResidentStateMemory, StateInspectionEntity, parse_duration_text,
 };
 use nervix_primitives::time::{Instant, sleep};
 use serde_json::Value;
@@ -176,6 +177,57 @@ impl DescribedCounts {
             .clone()
             .or_else(|| self.partition_owners.values().next().cloned())
             .unwrap_or_else(|| panic!("DESCRIBE reported no live owner:\n{}", self.raw))
+    }
+}
+
+pub(crate) fn named_state_entity(
+    world: &ScenarioWorld,
+    kind: &str,
+    name: &str,
+) -> StateInspectionEntity {
+    let kind = match kind {
+        "relay" => ModelKind::Relay,
+        "inferencer" => ModelKind::Inferencer,
+        "reorderer" => ModelKind::Reorderer,
+        "window" => ModelKind::WindowProcessor,
+        _ => panic!("unknown state fixture kind {kind:?}"),
+    };
+    let domain =
+        DomainName::try_from(world.domain.as_str()).assured("the scenario has an active domain");
+    let name = ModelName::try_from(name).assured("the scenario names a graph node");
+    DomainNodeRef::node_in(domain, kind, name).into()
+}
+
+/// A paged read cannot report the number of rows it has yet to return. Check readiness through
+/// DESCRIBE so that the scenario can deliberately request pages smaller than the resident state.
+#[then(expr = "within {string} DESCRIBE {word} {string} reports {int} state rows")]
+async fn described_state_reaches(
+    world: &mut ScenarioWorld,
+    duration: String,
+    kind: String,
+    name: String,
+    expected: u64,
+) {
+    let bound = parse_duration_text(&duration).assured("the scenario names a valid bound");
+    let entity = named_state_entity(world, &kind, &expand_placeholders(world, &name));
+    let deadline = Instant::now() + bound;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let counts = describe_entity(world, &entity).await;
+        let rows = if kind == "inferencer" {
+            counts.branches
+        } else {
+            counts.rows
+        };
+        if rows == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DESCRIBE {kind} {name:?} reported {rows} rows, expected {expected}: {}",
+            counts.raw
+        );
+        sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -979,7 +1031,7 @@ async fn relay_owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: Stri
 )]
 async fn other_nodes_read_relay_in_owner_pages(world: &mut ScenarioWorld, relay: String) {
     let relay = expand_placeholders(world, &relay);
-    let entity = last_state(world).entity.clone();
+    let entity = named_state_entity(world, "relay", &relay);
     let read_entity = entity
         .domain_node()
         .assured("a relay inspection names a domain node")

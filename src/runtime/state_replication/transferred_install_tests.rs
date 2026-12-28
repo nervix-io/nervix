@@ -169,6 +169,17 @@ async fn an_install_and_an_operation_that_holds_state_read_room_and_needs_bulk_b
         "every transferred record is restored"
     );
     assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
+    let report = runtime.held_memory_report();
+    let state_bytes = report
+        .bytes_of(nervix_models::HeldMemoryHolder::State)
+        .assured("the restored rows have a line in the node's memory report");
+    assert!(state_bytes > 0);
+    assert_eq!(
+        report.total_bytes, state_bytes,
+        "the install keeps its rows and returns its temporary charges"
+    );
+    drop(prepared);
+    drop(runtime);
     assert_eq!(executor.data_memory().total_bytes, 0);
 }
 

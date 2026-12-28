@@ -20,7 +20,9 @@ use serde_json::Value;
 
 use crate::{
     ScenarioWorld, docstring, expand_placeholders,
-    materialized_state_inspection::{DescribedCounts, describe_entity, table_cell_json},
+    materialized_state_inspection::{
+        DescribedCounts, describe_entity, named_state_entity, table_cell_json,
+    },
     state_reads_in_key_order::reply,
 };
 
@@ -1009,16 +1011,16 @@ async fn every_node_holds(
 
 /// Reads a processor's state from a client of each cluster node at the node's default row bound,
 /// and requires each read to return every row once although its owner answered it in several pages.
-/// A page whose rows the owner's bulk memory cannot hold whole carries what fits, and the read goes
-/// on with the next page, whether the owner presents the rows or sends them to another node.
+/// A page carries the rows that fit its bounds. The read goes on with the next page, whether the
+/// owner presents the rows locally or sends them to another node.
 #[then(
     expr = "a client of every node reads {word} {string} state at the default limit with every \
             row once from more than one page of its owner"
 )]
 async fn every_node_reads_in_owner_pages(world: &mut ScenarioWorld, kind: String, name: String) {
     let name = expand_placeholders(world, &name);
-    let entity = last_state(world)
-        .entity
+    let entity = named_state_entity(world, &kind, &name);
+    let entity = entity
         .domain_node()
         .assured("a processor inspection names a domain node")
         .clone();

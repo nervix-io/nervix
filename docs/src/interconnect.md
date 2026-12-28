@@ -3380,8 +3380,8 @@ The domain's replicated start gate is released only after all nodes acknowledge 
 `RESUME` activates its archived lifecycle in that same completion effect; delayed coordinators
 are refused once the domain is running. The transfer authority remains independent of the
 archived domain start generation and the relay checkpoint revision.
-The seeded transport checks stream six 6 MiB sections, above the default 32 MiB bulk budget,
-through capture fetch and ordered state installation after link repair. A second check restarts
+The seeded transport checks stream six 6 MiB sections in bounded chunks through capture fetch and
+ordered state installation after link repair. A second check restarts
 the receiving process after the first 64 KiB install chunk: its replacement refuses an incomplete
 finish and publishes only after a complete new 36 MiB transfer. The handlers retain counts and
 digests; these checks qualify the authenticated transport, while the public restore scenarios
@@ -3406,11 +3406,11 @@ archive paths. These properties supply wire and mapping evidence; the transport 
 public scenarios retain the authentication, fencing and recovery evidence described above. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md) for their domains and commands.
 
-A restore's installation requests use the Bulk pool's `snapshot` joint-stream lane. A backup's
-capture fetches, runtime checkpoint fetches, and resource archive fetches all draw on the Bulk
-pool's memory-derived `transfer` stream slots instead, so restore installations and small snapshot
-descriptions never wait behind long-running byte transfers, and concurrent transfers scale with the
-receive-window memory the node backs. A completed fetch releases its stream before the coordinator
+A restore's installation requests use the bulk transport's `snapshot` joint-stream lane. Backup
+capture fetches, runtime checkpoint fetches, and resource archive fetches use the `transfer` stream
+slots. Restore installations and small snapshot descriptions can proceed while those streams are
+busy. Each receive window is backed against the node's total before the request leaves, and a state
+copy can use the Transfer Extra even while Data is full. A completed fetch releases its stream before the coordinator
 verifies and stages what it received, and every installation action is one request on the `snapshot`
 lane.
 Staging and publication run on the blocking runtime. Authority is checked inside
@@ -5169,9 +5169,8 @@ relationship checks applied before publication and at receipt.
 
 ## WASM State Page Operation
 
-`stream_wasm_state_page` opens a process-targeted duplex stream on the Bulk class (`transfer`
-subquota), keeping the `command_bytes` frame limit so page framing stays unchanged while inspection
-streams draw on Bulk's memory-derived transfer capacity rather than Commands. It names the
+`stream_wasm_state_page` opens a process-targeted duplex stream on the Bulk transport's `transfer`
+subquota. The `command_bytes` limit bounds its frames. It names the
 domain, the WASM processor, one execution unit, the committed control revision the coordinator
 planned the read at, the resolved branch selector, the key of the last entry an earlier page
 returned, entry, section and byte limits, the remaining time and the exact owner process. The

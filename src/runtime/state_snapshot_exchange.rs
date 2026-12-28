@@ -458,11 +458,18 @@ impl Runtime {
                     nervix_primitives::task::consume_budget().await;
                     if !held_first_chunk {
                         held_first_chunk = true;
-                        // A scenario can hold one fetch here, with the chunk it just received
-                        // charged to the bulk class.
+                        // A scenario can hold this transfer at its first chunk and ask
+                        // maintenance to sweep while the receive window is still backed.
                         self.inner
                             .fault_injection
-                            .hold_materialized_snapshot_fetch_if_armed(dispatcher.local_node_id())
+                            .hold_materialized_snapshot_fetch_if_armed(
+                                dispatcher.local_node_id(),
+                                || {
+                                    if let Some(store) = &self.inner.state_store {
+                                        store.staging_signals().sweep_owed();
+                                    }
+                                },
+                            )
                             .await;
                     }
                     staged.write_chunk(chunk).await.change_context(

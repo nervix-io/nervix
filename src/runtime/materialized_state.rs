@@ -780,7 +780,7 @@ impl MaterializedRelayStateRead {
 
     /// Admit the row-view and grouping arrays before capturing a backup cut. Carrier columns and
     /// branch identities remain shared; the charge follows the immutable generation until its
-    /// archive sections have been staged. One capture cannot monopolize the bulk memory budget.
+    /// archive sections have been staged. The charge counts against the node's total.
     pub(super) fn capture_for_backup(
         &self,
         executor: &Executor,

@@ -2719,18 +2719,18 @@ impl FilledCpuPlace {
         .await
     }
 
-    /// The modeled semaphore requires positive acquisitions. These dummy jobs take the admission
-    /// token of Bulk memory each, leaving the real branch's charges in the node's total
+    /// The modeled semaphore requires positive acquisitions. These dummy jobs take one admission
+    /// token from Commands each, leaving the real branch's charges in the node's total
     /// independently observable.
     #[cfg(feature = "shuttle")]
-    pub(crate) async fn fill_with_bulk_charge(
+    pub(crate) async fn fill_with_command_charge(
         executor: &Executor,
         place: impl Into<CpuPlace>,
     ) -> Self {
         Self::fill_with_charge(
             executor,
             place.into(),
-            nervix_execution::DataKind::Quiesce.into(),
+            nervix_execution::MemoryClass::Commands.into(),
             nervix_execution::ADMISSION_TOKEN_BYTES,
         )
         .await
