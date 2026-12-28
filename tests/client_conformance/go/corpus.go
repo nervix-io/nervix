@@ -2455,6 +2455,316 @@ func entityLabelLines(value *session.EntityLabelsInspection) ([]string, error) {
 	return lines, nil
 }
 
+// unionRead reads the value of one union field into a table.
+type unionRead = func(*flatbuffers.Table) bool
+
+// nodeUnmeasured renders the reason a memory reading has no value for one figure.
+func nodeUnmeasured(read unionRead) (string, error) {
+	unmeasured := new(session.NodeUnmeasured)
+	if err := union(read, unmeasured); err != nil {
+		return "", err
+	}
+	if unmeasured.Reason() == nil {
+		return "", errors.New("a missing memory figure lacks its reason")
+	}
+	return session.EnumNamesNodeUnmeasuredReason[*unmeasured.Reason()], nil
+}
+
+// nodeBytesMeasurement renders one figure of a memory reading, or the reason it has none.
+func nodeBytesMeasurement(kind session.NodeBytesMeasurement, read unionRead) (string, error) {
+	switch kind {
+	case session.NodeBytesMeasurementNodeMeasuredBytes:
+		measured := new(session.NodeMeasuredBytes)
+		if err := union(read, measured); err != nil {
+			return "", err
+		}
+		if measured.Bytes() == nil {
+			return "", errors.New("a memory figure lacks its bytes")
+		}
+		return fmt.Sprintf("%d", *measured.Bytes()), nil
+	case session.NodeBytesMeasurementNodeUnmeasured:
+		return nodeUnmeasured(read)
+	default:
+		return "", fmt.Errorf("undeclared memory figure %d", kind)
+	}
+}
+
+func nodeControlGroupLine(memory *session.NodeControlGroupMemory) (string, error) {
+	if memory.Hierarchy() == nil {
+		return "", errors.New("a control group lacks its hierarchy")
+	}
+	limit, err := nodeBytesMeasurement(memory.LimitType(), memory.Limit)
+	if err != nil {
+		return "", err
+	}
+	used, err := nodeBytesMeasurement(memory.UsedType(), memory.Used)
+	if err != nil {
+		return "", err
+	}
+	cache, err := nodeBytesMeasurement(memory.FileCacheType(), memory.FileCache)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("NODE_CONTROL_GROUP hierarchy=%s path=%s limit=%s used=%s file_cache=%s",
+		session.EnumNamesNodeControlGroupHierarchy[*memory.Hierarchy()], text(memory.Path()), limit, used, cache), nil
+}
+
+func nodeControlGroupLines(reading *session.NodeMemoryReading) ([]string, error) {
+	switch reading.ControlGroupsType() {
+	case session.NodeControlGroupsMeasurementNodeControlGroups:
+		groups := new(session.NodeControlGroups)
+		if err := union(reading.ControlGroups, groups); err != nil {
+			return nil, err
+		}
+		lines := []string{fmt.Sprintf("NODE_CONTROL_GROUPS %d", groups.GroupsLength())}
+		for index := 0; index < groups.GroupsLength(); index++ {
+			memory := new(session.NodeControlGroupMemory)
+			if !groups.Groups(memory, index) {
+				return nil, errors.New("a memory reading lacks a control group")
+			}
+			line, err := nodeControlGroupLine(memory)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, line)
+		}
+		return lines, nil
+	case session.NodeControlGroupsMeasurementNodeUnmeasured:
+		reason, err := nodeUnmeasured(reading.ControlGroups)
+		if err != nil {
+			return nil, err
+		}
+		return []string{"NODE_CONTROL_GROUPS " + reason}, nil
+	default:
+		return nil, fmt.Errorf("undeclared control groups %d", reading.ControlGroupsType())
+	}
+}
+
+func nodeMemoryReadingLines(reading *session.NodeMemoryReading) ([]string, error) {
+	incarnation, observedAt, dataLimit := reading.Incarnation(), reading.ObservedAt(), reading.DataLimit()
+	if incarnation == nil || observedAt == nil || dataLimit == nil {
+		return nil, errors.New("a memory reading lacks its run, time or limit")
+	}
+	available, err := nodeBytesMeasurement(reading.AvailableRamType(), reading.AvailableRam)
+	if err != nil {
+		return nil, err
+	}
+	held := reading.Held(nil)
+	if held == nil || held.Total() == nil {
+		return nil, errors.New("held memory lacks its total")
+	}
+	lines := []string{
+		fmt.Sprintf("NODE_MEMORY incarnation=%d observed_at=%d data_limit=%d available_ram=%s",
+			*incarnation, *observedAt, *dataLimit, available),
+		fmt.Sprintf("NODE_HELD_MEMORY total=%d", *held.Total()),
+	}
+	for position := 0; position < held.LinesLength(); position++ {
+		line := new(session.NodeHeldMemoryLine)
+		if !held.Lines(line, position) || line.Holder() == nil || line.Bytes() == nil {
+			return nil, errors.New("a held memory line lacks its holder or bytes")
+		}
+		lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%s bytes=%d",
+			session.EnumNamesNodeHeldMemoryHolder[*line.Holder()], *line.Bytes()))
+	}
+	groups, err := nodeControlGroupLines(reading)
+	if err != nil {
+		return nil, err
+	}
+	return append(lines, groups...), nil
+}
+
+func nodeMemoryLines(row *session.NodeInspectionRow) ([]string, error) {
+	switch row.MemoryType() {
+	case session.NodeMemoryNONE:
+		return nil, nil
+	case session.NodeMemoryNodeMemoryReading:
+		reading := new(session.NodeMemoryReading)
+		if err := union(row.Memory, reading); err != nil {
+			return nil, err
+		}
+		return nodeMemoryReadingLines(reading)
+	case session.NodeMemoryNodeMemoryUnavailable:
+		unavailable := new(session.NodeMemoryUnavailable)
+		if err := union(row.Memory, unavailable); err != nil {
+			return nil, err
+		}
+		return []string{"NODE_MEMORY unavailable=" + text(unavailable.Reason())}, nil
+	default:
+		return nil, fmt.Errorf("undeclared node memory %d", row.MemoryType())
+	}
+}
+
+// nodeUndetected renders the reason a detected property holds no value.
+func nodeUndetected(read unionRead) (string, error) {
+	undetected := new(session.NodeUndetected)
+	if err := union(read, undetected); err != nil {
+		return "", err
+	}
+	if undetected.Reason() == nil {
+		return "", errors.New("an undetected property lacks its reason")
+	}
+	return session.EnumNamesNodeUndetectedReason[*undetected.Reason()], nil
+}
+
+func nodeTextDetection(kind session.NodeTextDetection, read unionRead) (string, error) {
+	switch kind {
+	case session.NodeTextDetectionNodeDetectedText:
+		detected := new(session.NodeDetectedText)
+		if err := union(read, detected); err != nil {
+			return "", err
+		}
+		return text(detected.Value()), nil
+	case session.NodeTextDetectionNodeUndetected:
+		return nodeUndetected(read)
+	default:
+		return "", fmt.Errorf("undeclared text detection %d", kind)
+	}
+}
+
+func nodeBytesDetection(kind session.NodeBytesDetection, read unionRead) (string, error) {
+	switch kind {
+	case session.NodeBytesDetectionNodeDetectedBytes:
+		detected := new(session.NodeDetectedBytes)
+		if err := union(read, detected); err != nil {
+			return "", err
+		}
+		if detected.Bytes() == nil {
+			return "", errors.New("a detected size lacks its bytes")
+		}
+		return fmt.Sprintf("%d", *detected.Bytes()), nil
+	case session.NodeBytesDetectionNodeUndetected:
+		return nodeUndetected(read)
+	default:
+		return "", fmt.Errorf("undeclared bytes detection %d", kind)
+	}
+}
+
+func nodeGpuInstanceDetection(partition *session.NodeGpuPartition) (string, error) {
+	switch partition.InstanceType() {
+	case session.NodeGpuInstanceDetectionNodeDetectedGpuInstance:
+		detected := new(session.NodeDetectedGpuInstance)
+		if err := union(partition.Instance, detected); err != nil {
+			return "", err
+		}
+		if detected.Number() == nil {
+			return "", errors.New("a GPU instance lacks its number")
+		}
+		return fmt.Sprintf("%d", *detected.Number()), nil
+	case session.NodeGpuInstanceDetectionNodeUndetected:
+		return nodeUndetected(partition.Instance)
+	default:
+		return "", fmt.Errorf("undeclared GPU instance %d", partition.InstanceType())
+	}
+}
+
+func nodeGpuPartitionLine(partition *session.NodeGpuPartition) (string, error) {
+	uuid, err := nodeTextDetection(partition.UuidType(), partition.Uuid)
+	if err != nil {
+		return "", err
+	}
+	instance, err := nodeGpuInstanceDetection(partition)
+	if err != nil {
+		return "", err
+	}
+	memory, err := nodeBytesDetection(partition.MemoryType(), partition.Memory)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("NODE_GPU_PARTITION uuid=%s instance=%s memory=%s", uuid, instance, memory), nil
+}
+
+func nodePartitionedGpuLines(uuid string, memory *session.NodePartitionedGpuMemory) ([]string, error) {
+	bytes, err := nodeBytesDetection(memory.BytesType(), memory.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	switch memory.PartitionsType() {
+	case session.NodeGpuPartitionsDetectionNodeGpuPartitions:
+		partitions := new(session.NodeGpuPartitions)
+		if err := union(memory.Partitions, partitions); err != nil {
+			return nil, err
+		}
+		lines := []string{fmt.Sprintf("NODE_GPU uuid=%s partitioned=%s partitions=%d",
+			uuid, bytes, partitions.PartitionsLength())}
+		for index := 0; index < partitions.PartitionsLength(); index++ {
+			partition := new(session.NodeGpuPartition)
+			if !partitions.Partitions(partition, index) {
+				return nil, errors.New("a GPU lacks a partition")
+			}
+			line, err := nodeGpuPartitionLine(partition)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, line)
+		}
+		return lines, nil
+	case session.NodeGpuPartitionsDetectionNodeUndetected:
+		reason, err := nodeUndetected(memory.Partitions)
+		if err != nil {
+			return nil, err
+		}
+		return []string{fmt.Sprintf("NODE_GPU uuid=%s partitioned=%s partitions=%s", uuid, bytes, reason)}, nil
+	default:
+		return nil, fmt.Errorf("undeclared GPU partitions %d", memory.PartitionsType())
+	}
+}
+
+func nodeGpuDeviceLines(device *session.NodeGpuDevice) ([]string, error) {
+	uuid, err := nodeTextDetection(device.UuidType(), device.Uuid)
+	if err != nil {
+		return nil, err
+	}
+	switch device.MemoryType() {
+	case session.NodeGpuMemoryNodeDedicatedGpuMemory:
+		memory := new(session.NodeDedicatedGpuMemory)
+		if err := union(device.Memory, memory); err != nil {
+			return nil, err
+		}
+		bytes, err := nodeBytesDetection(memory.BytesType(), memory.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		return []string{fmt.Sprintf("NODE_GPU uuid=%s dedicated=%s", uuid, bytes)}, nil
+	case session.NodeGpuMemoryNodePartitionedGpuMemory:
+		memory := new(session.NodePartitionedGpuMemory)
+		if err := union(device.Memory, memory); err != nil {
+			return nil, err
+		}
+		return nodePartitionedGpuLines(uuid, memory)
+	case session.NodeGpuMemoryNodeHostRamGpuMemory:
+		return []string{fmt.Sprintf("NODE_GPU uuid=%s host_ram", uuid)}, nil
+	default:
+		return nil, fmt.Errorf("undeclared GPU memory %d", device.MemoryType())
+	}
+}
+
+func nodeGpuLines(properties *session.NodeDetectedProperties) ([]string, error) {
+	switch properties.GpusType() {
+	case session.NodeGpuInventoryNodeGpuDevices:
+	case session.NodeGpuInventoryNodeNoGpuDevice, session.NodeGpuInventoryNodeUndetected:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("undeclared GPU inventory %d", properties.GpusType())
+	}
+	inventory := new(session.NodeGpuDevices)
+	if err := union(properties.Gpus, inventory); err != nil {
+		return nil, err
+	}
+	var lines []string
+	for index := 0; index < inventory.DevicesLength(); index++ {
+		device := new(session.NodeGpuDevice)
+		if !inventory.Devices(device, index) {
+			return nil, errors.New("a GPU inventory lacks a device")
+		}
+		rendered, err := nodeGpuDeviceLines(device)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, rendered...)
+	}
+	return lines, nil
+}
+
 func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 	var lines []string
 	for index := 0; index < value.NodesLength(); index++ {
@@ -2475,45 +2785,28 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 			}
 			lines = append(lines, fmt.Sprintf("NODE_LOSS incarnation=%d since=%d term=%d", *incarnation, *since, *term))
 		}
-		switch row.HeldMemoryType() {
-		case session.NodeHeldMemoryNONE:
-		case session.NodeHeldMemoryNodeHeldMemoryReport:
-			report := new(session.NodeHeldMemoryReport)
-			if err := union(row.HeldMemory, report); err != nil {
-				return nil, err
-			}
-			if report.Total() == nil {
-				return nil, errors.New("held memory lacks its total")
-			}
-			lines = append(lines, fmt.Sprintf("NODE_HELD_MEMORY total=%d", *report.Total()))
-			for position := 0; position < report.LinesLength(); position++ {
-				line := new(session.NodeHeldMemoryLine)
-				if !report.Lines(line, position) || line.Holder() == nil || line.Bytes() == nil {
-					return nil, errors.New("a held memory line lacks its holder or bytes")
-				}
-				lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%s bytes=%d",
-					session.EnumNamesNodeHeldMemoryHolder[*line.Holder()], *line.Bytes()))
-			}
-		case session.NodeHeldMemoryNodeHeldMemoryUnavailable:
-			unavailable := new(session.NodeHeldMemoryUnavailable)
-			if err := union(row.HeldMemory, unavailable); err != nil {
-				return nil, err
-			}
-			lines = append(lines, fmt.Sprintf("NODE_HELD_MEMORY unavailable=%s", text(unavailable.Reason())))
-		default:
-			return nil, fmt.Errorf("undeclared held memory %d", row.HeldMemoryType())
+		memory, err := nodeMemoryLines(row)
+		if err != nil {
+			return nil, err
 		}
+		lines = append(lines, memory...)
 		record := row.Record(nil)
 		if record == nil {
 			lines = append(lines, "NODE_RECORD none")
 			continue
 		}
 		properties := record.Properties(nil)
-		if properties == nil || record.Revision() == nil {
+		if properties == nil || record.Revision() == nil || record.Incarnation() == nil {
 			return nil, errors.New("node inspection lacks committed facts")
 		}
-		lines = append(lines, fmt.Sprintf("NODE_RECORD revision=%d cpu_count=%s memory_limit=%s architecture=%s",
-			*record.Revision(), optionalNumber(record.CpuCount()), optionalNumber(record.MemoryLimit()), text(properties.Architecture())))
+		lines = append(lines, fmt.Sprintf("NODE_RECORD revision=%d incarnation=%d cpu_count=%s memory_limit=%s host_memory=%s architecture=%s",
+			*record.Revision(), *record.Incarnation(), optionalNumber(record.CpuCount()), optionalNumber(record.MemoryLimit()),
+			optionalNumber(record.HostMemory()), text(properties.Architecture())))
+		gpus, err := nodeGpuLines(properties)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, gpus...)
 		for index := 0; index < record.TagsLength(); index++ {
 			entry := new(session.NodeTagEntry)
 			if !record.Tags(entry, index) {

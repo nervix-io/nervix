@@ -749,23 +749,26 @@ queues the rollback stops:
 - every consumer registration a previous task had is restored, and the state identities and relay
   capacities the swap staged are discarded, so the domain keeps what it last published.
 
-When a forced-recovery swap moves a relay unit off a remote owner that is gone, the swap arms
-deferred lost-owner handoff on that relay before stopping any graph node or engaging stage holds
-(`Runtime::begin_lost_owner_handoffs`). Any unadmitted delivery destined for the departed owner —
-whether from a graph node the swap replaces (junction, processor, reingestor, or error arm) or from
-a staying graph node whose upstream relay would otherwise fill up behind it — is handed over to the
-relay's services on this node (`DeferredOwnerDeliveries`) with its acknowledgement share, transit
-admission, and held-memory accounting intact, so the producer unblocks immediately and the swap
-finishes on the first try without stalling for `ENTITY_GATE_DEADLINE` or
+When a forced-recovery swap moves a relay unit off a remote owner that is gone, or a planned move's
+pre-commit `OwnershipHandoff` hold closed a relay that a stopping part can write into, the swap
+arms deferred handoff on that relay before stopping any graph node or engaging stage holds
+(`Runtime::begin_swap_handoffs`). Any unadmitted delivery destined for the departed owner or closed
+by the planned move's `Producers` gate — whether from a graph node the swap replaces (junction,
+reorderer, correlator, other processor, reingestor, or error arm) or from a staying graph node
+whose upstream relay would otherwise fill up behind it — is handed over to the relay's services on
+this node (`DeferredOwnerDeliveries`) with its acknowledgement share, transit admission, and
+held-memory accounting intact, so the producer unblocks immediately and the swap finishes on the
+first try without stalling on the move's own hold or waiting for `ENTITY_GATE_DEADLINE` or
 `REMOTE_RELAY_TOTAL_TIMEOUT`.
 
-Once the swap publishes the replacement owner routes and releases its holds, the relay's drainer
-delivers the deferred batches in per-branch FIFO order to the replacement owner (whether local on
-this server or remote on a third server), while post-swap producer batches for the same branch wait
-outside the relay's gates until the earlier deferred batches have been admitted. Each deferred batch
-counts in the relay's transit totals (`RelayTransit`) until admitted by the replacement owner (or
-settled on relay drop or teardown), so `STOP` and domain drains wait for it without the swap's own
-downstream-progress check mistaking it for a stuck relay.
+Once the swap publishes the replacement owner routes and releases its holds (and, for a planned
+move, once the coordinated `OwnershipHandoff` hold ends across all participants), the relay's
+drainer delivers the deferred batches in per-branch FIFO order to the replacement owner (whether
+local on this server or remote on a third server), while post-swap producer batches for the same
+branch wait outside the relay's gates until the earlier deferred batches have been admitted. Each
+deferred batch counts in the relay's transit totals (`RelayTransit`) until admitted by the
+replacement owner (or settled on relay drop or teardown), so `STOP` and domain drains wait for it
+without the swap's own downstream-progress check mistaking it for a stuck relay.
 
 If a forced-recovery swap fails and rolls back after some deliveries were deferred or some stage
 routes were fenced, rollback keeps every deferred batch safely held (never refusing it), parks the

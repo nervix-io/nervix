@@ -55,7 +55,9 @@ the detected value is not the capacity the node should be sized and placed for.
 
 A CPU count the operating system does not report is unknown, and derivation then counts one CPU. A
 node whose memory the operating system does not report refuses to start unless `--node-memory-limit`
-names it.
+names it. A control group whose limit the node cannot read has no part in the limit it detects. The
+node starts, and warns in its log that the detected limit may exceed what it can use. Set
+`--node-memory-limit` there to the limit the group really has.
 
 Both values are part of the capability claim the node commits for every run.
 `DESCRIBE CLUSTER` shows them as `node-cpu-count=` and `memory-bytes=`, or `unknown`, and
@@ -110,7 +112,9 @@ A node's memory is `node-memory-limit`'s value: the smallest memory limit of the
 group and its ancestors, or its physical memory when no limit is smaller, unless the operator gives
 one. An operator who gives a value above or below the machine's real memory decides that for the
 node. A node whose memory the platform does not report, and that is given no `node-memory-limit`,
-refuses to start and names `node-memory-limit`.
+refuses to start and names `node-memory-limit`. The node is sized for this value whatever uses the
+server's memory at the moment. [How Much Room A Server Has](#how-much-room-a-server-has) covers what
+is free now.
 
 Work in motion, what the node's graphs hold, is limited by one total rather than by pools. Data is
 the limit for sources and for batches arriving from other nodes; four extras let work the node has
@@ -254,6 +258,65 @@ admitted node's committed claim carries, naming the node:
 records the size its run measured at start, so a grown volume counts once that node restarts.
 [What A Node Needs To Start](capacity-planning.md#what-a-node-needs-to-start) sizes the volumes, and
 [The Startup Preflight](node-settings.md#the-startup-preflight) lists every check in order.
+
+## How Much Room A Server Has
+
+[`SHOW NODES`](placement.md#selecting-nodes), `DESCRIBE CLUSTER` and each node's `/metrics` show how
+much memory a node can still take now, and which limit leaves it no more. The room is the smallest
+of these:
+
+| Bound | The room it leaves | Who reports it |
+| --- | --- | --- |
+| Data | `--execution-data-memory-bytes` less everything the node's graphs hold | Nervix, which counts it |
+| Available RAM | The RAM the operating system estimates it can give to programs without swapping, `MemAvailable` on Linux | The operating system, for the whole server |
+| Each control-group memory limit | The group's limit less what the group uses, its file cache left out | The Linux kernel, for the group the node runs in and every group around it, a container's own among them |
+
+For example, a server has 64 GiB of RAM, 40 GiB of it available. The node runs there in a container
+that may use 8 GiB and uses 7.5 GiB, 512 MiB of that being file cache, so the container leaves
+1 GiB. Data is 4 GiB and the node's graphs hold 2 GiB, so Data leaves 2 GiB. The room is the
+container's 1 GiB:
+
+```text
+  held memory: total=2147483648 ingest=0 buffers=0 relays=134217728 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=2013265920 sessions=0 runs=0 guests=0 branches=0
+  memory room: 1073741824 limited by control group "/"
+    read: incarnation 1763747012882043911 at 2026-12-27T18:08:58.153Z
+    data: room=2147483648 limit=4294967296 (counted by Nervix)
+    available RAM: room=42949672960 (reported by the operating system)
+    control group "/": room=1073741824 limit=8589934592 used=8053063680 file-cache=536870912 (reported by cgroup v2)
+```
+
+- **File cache counts as room.** Linux keeps files it has read or written in memory for speed,
+  counts them as part of what a container uses, and gives that memory back when a program needs
+  it. The node's own database files are cached that way, so a busy node would look full if its
+  cache counted as used. The cache is shown beside the room it is part of. Taking that room can slow
+  the disk reads the cache served.
+- **A reading is as old as the question.** A node reads its figures when a command or a scrape asks
+  for them, and keeps none. The `read:` line names the run of the node that read them and when it
+  began. A node that restarted while it was asked shows a reason in place of its earlier run's
+  figures.
+- **A missing figure is named, never guessed.** The room is then what the known bounds leave, with
+  `(incomplete)` after it and a `not read:` line for each figure that is missing. A group whose file
+  cache alone is missing has its whole use taken as used, so its figure is never too high.
+- **Only hard limits count.** They are `memory.max` in version 2 of Linux's control groups and
+  `memory.limit_in_bytes` in version 1. `memory.high`, which slows a group down, is not read, and
+  swap counts as no room. A system other than Linux has no control groups, so Data and available RAM
+  bound the room there.
+- **The four extras are no room.** They let only work the node has already accepted go past Data.
+- **It is an observation.** It reserves, moves and refuses nothing, and another program on the server
+  can take the memory at any moment.
+
+| After `not read:` | What it means |
+| --- | --- |
+| `the operating system does not report it` | No such figure exists for this process, as in a container that does not show the control groups it runs in |
+| `the operating system refused the read` | The figure's file exists and reading it failed |
+| `the operating system reported it in an unknown form` | The figure's file does not hold what the kernel documents |
+| `the node did not run the work that reads it` | Every blocking thread of the node was busy when it was asked, or the node was stopping. What Nervix counts itself is still shown |
+
+The server's RAM and its GPUs are listed under `physical memory:` with the size of each. A GPU shows
+its identifier and its total memory only: nothing on a node reads how much of it is free, so its
+line says `room not measured`. A GPU without memory of its own says `uses host`, and its server's RAM
+is listed once. [Physical Memory](node-settings.md#physical-memory) says how each is identified, and
+[Metrics And Observability](metrics-and-observability.md) names the same figures as samples.
 
 ## How Large A Cluster Can Be
 
@@ -563,6 +626,7 @@ timing drift: node-3
 node: node-3
   incarnation: 1763747012882043911
   held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
+  memory room: 4294967296 limited by data
   capabilities: awaiting this incarnation; retained node-3#1763746870315562047
   raft-heartbeat-interval: 400ms, the leader's 250ms
   record: revision 41 (incarnation 1763746870315562047)
@@ -577,12 +641,14 @@ node=node-3 cluster parameters running=not installed
 | --- | --- |
 | `timing drift: node-3` | The nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from the leader's; `none` when none does, or `unknown, no leader record is published` |
 | `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
+| `memory room: 4294967296 limited by data` | How much more memory the node can take now, in bytes, and what limits it: `data`, `available RAM` or a control group by its path. `(incomplete)` follows when another limit could not be read. The lines beneath it say when and by which run the figures were read, what each limit leaves and which figures are missing, as [How Much Room A Server Has](#how-much-room-a-server-has) explains. `memory room: not available: <reason>` when the node gave no reading |
 | `capabilities: committed node-3#1763747012882043911 node-cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400 execution-data-path-permits=8 execution-password-permits=1 execution-control-permits=1` | The claim committed for the node's current run: its CPU count, memory, database volume and CPU semaphore permits, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
 | `capabilities: awaiting this incarnation; retained node-3#1763746870315562047` | The node has restarted and its new claim has not committed yet; the retained claim is its previous run's |
 | `capabilities: awaiting committed claim` | The node has no committed claim at all, as when it joins for the first time |
 | `raft-heartbeat-interval: 400ms, the leader's 250ms` | One prerequisite line per prerequisite, a timing that differs from the leader's marked with both values; `prerequisites: not published` when the node publishes none |
 | `interconnect liveness: ping-interval=5s ping-timeout=2s 500ms probe-timeout=1s` | The ping and probe budgets the node derives from the `NODE_UNAVAILABILITY_TIMEOUT` it has installed |
 | `record: revision 41 (incarnation 1763746870315562047)` | The node's committed record, with its detected properties and tags after it; `record: not announced` before the first one |
+| `physical memory:` | The server's RAM as `host`, then each GPU by its identifier, each with its total size in bytes, as the node's record holds them |
 | `node: node-3 (departed)` | A member that is no longer live. Its last claim and record stay until `DROP NODE` removes them |
 | `cluster-effective receive bounds:` | The smallest of each receive bound among live nodes whose committed claim is for their current run; `awaiting committed live claims` until one is |
 | `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's claim is adopted when its record commits. A new connection target receives the last committed claim at creation |

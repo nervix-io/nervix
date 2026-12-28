@@ -13,7 +13,11 @@ module RubySuite
       assert_equal ['node-1'], nodes.names
       assert_includes nodes.json, '"architecture":'
       assert_includes nodes.json, '"lost":null'
-      assert_includes nodes.json, '"held_memory":{"Reported":{"total_bytes":'
+      row = JSON.parse(nodes.json).fetch('nodes').first
+      assert_equal 'host', row.dig('record', 'physical_memory', 0, 'id')
+      memory = row.dig('memory', 'Reported')
+      assert_equal row.dig('record', 'incarnation'), memory.fetch('incarnation')
+      assert_operator memory.dig('room', 'bytes'), :<=, memory.dig('data', 'room_bytes')
       # ANCHOR_END: node_inspection
       assert_nil execute('DESCRIBE LICENSE;').node_inspection
     end
@@ -318,7 +322,7 @@ module RubySuite
     def state_memory
       outcome = execute('SHOW NODES;')
       nodes = JSON.parse(outcome.node_inspection.json).fetch('nodes')
-      lines = nodes.filter_map { |node| node.dig('held_memory', 'Reported', 'lines') }.flatten
+      lines = nodes.filter_map { |node| node.dig('memory', 'Reported', 'held', 'lines') }.flatten
       typed = lines.select { |line| line.fetch('holder') == 'State' }.map { |line| line.fetch('bytes') }
       assert_equal outcome.message.scan(/ state=(\d+)/).flatten.map(&:to_i), typed
       typed

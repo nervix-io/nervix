@@ -75,6 +75,7 @@ mod control_plane;
 mod interconnection;
 mod maintenance;
 mod node_loss;
+mod physical_memory;
 mod restore_staging;
 mod session;
 mod state_changes;
@@ -93,6 +94,7 @@ pub(crate) use maintenance::MaintenanceLoop;
 use maintenance::MaintenanceMetrics;
 use node_loss::NodeLossMetrics;
 pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
+pub(crate) use physical_memory::PhysicalMemorySeries;
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -3435,9 +3437,13 @@ impl PrometheusMetrics {
         }
     }
 
-    fn text(&self) -> String {
+    /// Every registered family, and `observed`: those built from what was read for this scrape
+    /// alone.
+    fn text(&self, observed: Vec<MetricFamily>) -> String {
         let encoder = TextEncoder::new();
         let mut metric_families = self.registry.gather();
+        metric_families.extend(observed);
+        metric_families.sort_by(|left, right| left.name().cmp(right.name()));
         for family in &mut metric_families {
             if family.get_field_type() != MetricType::HISTOGRAM
                 || family.name() == connector::PUBLISH_DURATION
@@ -5674,7 +5680,12 @@ impl RuntimeMetrics {
     }
 
     pub fn prometheus_text(&self) -> String {
-        self.series.prometheus.text()
+        self.series.prometheus.text(Vec::new())
+    }
+
+    /// [`Self::prometheus_text`] with the memory this node read for the scrape it answers.
+    pub(crate) fn prometheus_text_with_memory(&self, memory: &PhysicalMemorySeries<'_>) -> String {
+        self.series.prometheus.text(memory.families())
     }
 
     /// Composition installs an independent observation collector on the node's shared registry.

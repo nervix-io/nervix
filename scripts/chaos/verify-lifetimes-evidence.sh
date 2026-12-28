@@ -15,7 +15,7 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 usage:
-  verify-lifetimes-evidence.sh enrich|generator|window|rotation|expiring|late|flush|pool
+  verify-lifetimes-evidence.sh enrich|generator|window|rotation|expiring|late|flush|pool|fill
       --traffic DIRECTORY --boundaries FILE --result FILE
 
 enrich requires every life record to reach the junction's output with its branch's materialized
@@ -45,6 +45,11 @@ within its bound, long before the flush interval.
 pool requires both pooled tables to hold every pooled record exactly once, an emitter to have
 reported its wait for the client's full pool, again after a fault, and no node to have held more
 than the pool's one connection while the emitter waited.
+
+fill requires a source of the filled node to wait for room before, during and after the fault, but
+not before the fill; the fill source to stand still and the life source to fall behind its load
+while it does; both to read everything that had waited once the node has room; the node to refuse
+nothing for want of room; and the fill's table to hold every fill record exactly once.
 EOF
 }
 
@@ -322,6 +327,71 @@ case "${mode}" in
                first: ($first[0] | length), second: ($second[0] | length), expected: $p.records,
                waiting_emitter: $p.waiting_emitter, waiting_after_fault: $p.waiting_after_fault,
                connections_while_waiting: $p.connections_while_waiting}
+        ' >"${result}"
+        ;;
+    fill)
+        input="${traffic}/life-fill-accepted-input.ndjson"
+        table="${traffic}/chaos_life_fill.json"
+        require_file "${input}"
+        require_file "${table}"
+        # shellcheck disable=SC2016
+        jq -n --slurpfile boundaries "${boundaries}" --slurpfile accepted "${input}" --slurpfile table "${table}" \
+            "${common}"'
+            $b.fill as $f
+            | $f.observations as $observations
+            | $table[0] as $rows
+            | ($accepted | map({key: .event_id, value: {event_id, sequence, content}}) | from_entries) as $by_id
+            | exactly_once($accepted; $rows; false) as $count_failures
+            | [$rows[] | select($by_id[.event_id] != .) | .sequence] | unique as $altered
+            | [
+                (if ($accepted | length) != $f.records then "the fill source did not accept every record" else empty end),
+                (if $count_failures != [] then "fill records not written exactly once: \($count_failures)" else empty end),
+                (if $altered != [] then "fill rows that differ from the accepted record: \($altered)" else empty end)
+              ] as $record_failures
+            | (["before", "held", "faulted", "recovered", "released"] - [$observations[].moment]) as $unobserved
+            | (if $unobserved != [] then ["the filled node was not observed at: \($unobserved)"]
+               else
+                   ($observations | map({key: .moment, value: .}) | from_entries) as $at
+                   | [$at.held, $at.faulted, $at.recovered] as $full
+                   | def waiting: .memory.data_requests_waiting.source;
+                   def behind: .life.accepted - .life.confirmed;
+                   [
+                    (if any($observations[]; .memory.data_limit_bytes != $f.limit_bytes)
+                     then "the node did not run with the Data it was given: \([$observations[].memory.data_limit_bytes])" else empty end),
+                    (if any($observations[]; .memory.held_memory_by_holder_bytes.state >= $f.limit_bytes)
+                     then "the state alone filled the node" else empty end),
+                    (if any($observations[]; .memory.data_rejections_total != 0)
+                     then "the node refused work for want of room: \([$observations[].memory.data_rejections_total])" else empty end),
+                    (if ($at.before | waiting) != 0 then "a source waited for room before the fill" else empty end),
+                    (if any($full[]; waiting < 1)
+                     then "no source waited for room at: \([$full[] | select(waiting < 1) | .moment])" else empty end),
+                    (if any($full[]; .memory.held_memory_bytes + $f.content_bytes <= $f.limit_bytes)
+                     then "a source waited although the node had room for its record: \([$full[].memory.held_memory_bytes])" else empty end),
+                    (if any($full[]; .fill.confirmed != $at.held.fill.confirmed) or $at.held.fill.confirmed >= $f.records
+                     then "the fill source went on reading while the node was full: \([$full[].fill.confirmed])" else empty end),
+                    # A life record fits into what the fill leaves free. When the fill source gives up its
+                    # place for a change of the schedule, the records that waited behind it may pass.
+                    (if any($full[]; behind < $f.life_records)
+                     then "the life source kept up with its load while the node was full, records behind: \([$full[] | behind])"
+                     else empty end),
+                    (if ($at.released | waiting) != 0 then "a source still waited for room after the release" else empty end),
+                    (if $at.released.memory.data_waits_total.source <= $at.recovered.memory.data_waits_total.source
+                     then "no source that had waited was given room after the release" else empty end),
+                    (if $at.released.fill.confirmed != $f.records
+                     then "the fill source did not read on after the release: \($at.released.fill.confirmed) of \($f.records)" else empty end),
+                    (if $at.released.life.confirmed < $at.recovered.life.accepted
+                     then "the life source did not read on after the release: \($at.released.life.confirmed) of \($at.recovered.life.accepted)" else empty end)
+                   ]
+               end) as $node_failures
+            | ($record_failures + $node_failures) as $failures
+            | {processor: "fill", verdict: (if $failures == [] then "pass" else "fail" end), failures: $failures,
+               accepted: ($accepted | length), written: ($rows | length), host: $f.host, limit_bytes: $f.limit_bytes,
+               moments: [$observations[]
+                         | {moment, at_ms, held_bytes: .memory.held_memory_bytes,
+                            state_bytes: .memory.held_memory_by_holder_bytes.state,
+                            sources_waiting: .memory.data_requests_waiting.source,
+                            sources_given_room: .memory.data_waits_total.source,
+                            fill_confirmed: .fill.confirmed, life_confirmed: .life.confirmed}]}
         ' >"${result}"
         ;;
     *)

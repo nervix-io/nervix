@@ -112,10 +112,15 @@ For connector calls waiting on a node, read
 before interpreting the blocking capacity in `DESCRIBE CLUSTER`.
 `DESCRIBE CLUSTER` and `SHOW NODES` show each live node's `held memory`: the total its graphs hold
 and a line per kind of holder, read from that node when the command asks it; the lines overlap where
-holders share a batch and need not add up to the total. Read
+holders share a batch and need not add up to the total. The `memory room:` line beneath it is how much
+more memory the node can take now and what limits it: Data, the RAM available on the server or a
+control group, such as its container's. File cache counts as room, `(incomplete)` means that a limit
+could not be read, and nothing is reserved. Read
+[How Much Room A Server Has](../../../docs/src/sizing.md#how-much-room-a-server-has),
 [Reading DESCRIBE CLUSTER During A Roll](../../../docs/src/sizing.md#reading-describe-cluster-during-a-roll)
 and [Metrics And Observability](../../../docs/src/metrics-and-observability.md) before judging how
-full a node is from them.
+full a node is from them. `physical memory:` lists the server's RAM and its GPUs, each by a permanent
+identity; a listed GPU is not proof that a model can run on it.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),

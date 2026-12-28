@@ -254,10 +254,13 @@ inspection and revert, and views retained after their outcome is released.
 
 `Outcome::node_inspection()` supplies an independently retained `NodeInspection` for `SHOW NODES`:
 the node names in order and the lossless JSON of the verified envelope, the one projection of a
-node's held memory. Each held-memory line names its holder there by its schema name, such as
-`"State"`. No binding derives a figure from the display message. The registered host suites hold every
-node's `State` line to the figure the text of the same reply shows, after a materialized relay keeps
-a row.
+node's memory reading and of its server's memories. Each held-memory line names its holder there by
+its schema name, such as `"State"`. A figure that could not be read keeps its reason there, and the
+room beside the figures names the bound that leaves the least. No binding derives a figure from the
+display message. The registered host suites hold every node's `State` line to the figure the text of
+the same reply shows, after a materialized relay keeps a row, and find a node's reading with its run
+and room beside the memories of its server. The Python and Ruby suites also hold that run to the
+one of the node's record and the room to what Data leaves.
 
 `Outcome::user_inspection()` supplies an independently retained `UserInspection` for `SHOW USERS`,
 `SHOW CURRENT USER`, `DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`InvalidLimit`,

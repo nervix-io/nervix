@@ -79,12 +79,12 @@ use nervix_interconnect::{
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
     ControlEnvelope, DataflowNodeStatusRequest as RemoteDataflowNodeStatusRequest,
     DataflowNodeStatusResponse as RemoteDataflowNodeStatusResponse,
-    DescribeHeldMemoryRequest as RemoteDescribeHeldMemoryRequest,
     DescribeIngestorRequest as RemoteDescribeIngestorRequest,
     DescribeLookupRequest as RemoteDescribeLookupRequest,
     DescribeLookupResponse as RemoteDescribeLookupResponse,
     DescribeMetricsRequest as RemoteDescribeMetricsRequest,
     DescribeMetricsResponse as RemoteDescribeMetricsResponse,
+    DescribeNodeMemoryRequest as RemoteDescribeNodeMemoryRequest,
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, DiscardForcedOwnershipRecoveryRequest,
     DiscardOwnershipHandoffStateRequest as RemoteDiscardOwnershipHandoffStateRequest,
@@ -98,7 +98,9 @@ use nervix_interconnect::{
     SubscriptionInterestVisibilityResponse as RemoteSubscriptionInterestVisibilityResponse,
     Transport, TransportIdentity,
 };
-use nervix_models::{DomainName, DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, UserName};
+use nervix_models::{
+    DomainName, DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, PhysicalMemory, UserName,
+};
 use nervix_primitives::{
     collections::DashMap,
     net::TcpListener,
@@ -171,7 +173,6 @@ mod failure_detection;
 ))]
 mod fatal_shutdown_testing;
 mod gossip_supervision;
-mod held_memory;
 mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
@@ -190,6 +191,7 @@ mod node_identity;
 mod node_initialization;
 mod node_inspection;
 mod node_loss;
+mod node_memory;
 mod node_records;
 mod node_settings;
 mod observability_http;
@@ -316,10 +318,10 @@ pub struct Application {
     pub detection: NodeDetection,
     #[builder(default)]
     pub cpu_detection: crate::capacity::CpuDetection,
-    /// Detects the node's memory from its host unless the composition root supplies what the
-    /// platform reported.
+    /// Where the node reads its server's memory figures, as it starts and whenever it is asked for
+    /// them: the server itself unless the composition root supplies a double.
     #[builder(default)]
-    pub memory_detection: crate::capacity::MemoryDetection,
+    pub host_memory: crate::capacity::HostMemorySource,
     #[builder(default)]
     #[doc(hidden)]
     pub fault_injection: ConfiguredFaultInjection,
@@ -444,7 +446,7 @@ impl Application {
             temp_dir: &temp_dir,
             dns: &dns_configuration,
             cpu_detection: self.cpu_detection,
-            memory_detection: self.memory_detection,
+            host_memory: &self.host_memory,
             detection: &self.detection,
             shutdown: &shutdown_coordinator,
         }
@@ -940,6 +942,12 @@ impl Application {
                 .clone()
                 .follow(consensus.observer(), shutdown.clone()),
         ));
+        let node_memory = node_memory::NodeMemoryReader::new(
+            cluster.local_node_identity().await,
+            PhysicalMemory::of_server(capabilities.host_memory_bytes, &properties.gpus),
+            self.host_memory.clone(),
+            runtime.clone(),
+        );
         background_tasks.push(node_records::spawn(
             consensus.proposer(),
             cluster.clone(),
@@ -1101,6 +1109,7 @@ impl Application {
                 resource_store,
                 https_certificates: certificates,
                 runtime: runtime.clone(),
+                node_memory,
                 licensing,
                 licensing_requests: licensing::LicensingRequests::default(),
                 licensing_test_support: self.licensing_test_support.clone(),
@@ -2086,11 +2095,11 @@ impl Application {
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        let held_memory_service = service.clone();
+        let node_memory = service.inner.node_memory.clone();
         interconnect
-            .register_handler::<RemoteDescribeHeldMemoryRequest, _, _>(move |_context, _request| {
-                let answer = held_memory::describe_local_held_memory(&held_memory_service.inner.runtime);
-                async move { answer }
+            .register_handler::<RemoteDescribeNodeMemoryRequest, _, _>(move |_context, _request| {
+                let node_memory = node_memory.clone();
+                async move { node_memory.answer().await }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 

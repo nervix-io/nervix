@@ -8755,3 +8755,15 @@ workloads = [
   "scenario.forced-failover-delivery",
   "stress.forced-failover-delivery",
 ]
+
+[[owner]]
+gap = "The current CI campaign pause leaves Deloxide lane acquisition evidence pending; the live packaged diagnostic (deloxide-order) chaos run of blocked-replica (0 findings across all node processes), the Shuttle checks in src/runtime/state_replication/branch_offers_shuttle_tests.rs, and the loopback owner tests in src/runtime/state_replication/checkpoint_announcement_tests.rs verify BranchOfferLedger. BranchOfferLedger::pending is a leaf mutex held only for one short in-memory map read or update with no nested lock acquisitions and no await points while locked."
+path = "src/runtime/state_replication/branch_offers.rs"
+workloads = [
+  "scenario.inferencer-replica",
+  "stress.inferencer-replica",
+  "scenario.inferencer-fenced-owner",
+  "stress.inferencer-fenced-owner",
+  "scenario.inferencer-promoted-acknowledgement",
+  "stress.inferencer-promoted-acknowledgement",
+]
