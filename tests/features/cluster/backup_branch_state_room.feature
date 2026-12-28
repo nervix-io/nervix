@@ -355,8 +355,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
     When restore "DOMAIN {{domain}}" of backup archive "keyspace-share.nvxb" is streamed to node "{{leader}}" under execution reference "keyspace_share" in the background
     Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
-    # The share a keyspace's conversion starts from, which is its encoding's 2 MiB, and not one byte
-    # beside it.
+    # Leave two MiB free while the archive and its admitted conversion room are live.
     When data memory on node "{{leader}}" keeps only "2097152" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
@@ -443,8 +442,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
     When restore "DOMAIN {{domain}}" of backup archive "window-share.nvxb" is streamed to node "{{leader}}" under execution reference "window_share" in the background
     Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
-    # The share a window's conversion grows to for its identity record, twice the 2 MiB it starts
-    # from, and not one byte beside it.
+    # Leave four MiB free while the archive and its admitted conversion room are live.
     When data memory on node "{{leader}}" keeps only "4194304" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
@@ -518,7 +516,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
     When the CLI restores "domain {{domain}} --dry-run" from "never-fits.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "archived branch state of 'unique_key_filter' in domain '{{domain}}' could not be prepared"
     When the CLI restores "domain {{domain}}" from "never-fits.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "exceeds the whole data (source) memory budget"
+    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "the archived branch conversion needs at least"
     And within "30s" node "{{leader}}" grants its whole data memory
     # The refused restores created nothing, and the configuration alone needs no room for keys.
     When the CLI restores "domain {{domain}} --without-state" from "never-fits.nvxb" on node "{{leader}}" reporting JSON

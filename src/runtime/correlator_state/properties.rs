@@ -20,7 +20,9 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::CheckpointLineage;
 
 use super::{
-    cases::{Branch, Correlator, Waiting, assert_nothing_reserved, generated_executor, staging_in},
+    cases::{
+        Branch, Correlator, Waiting, assert_copy_room_returned, generated_executor, staging_in,
+    },
     *,
 };
 
@@ -256,7 +258,7 @@ fn bolero_saved_copies_restore_every_waiting_record() {
 
                 let executor = published.executor.clone();
                 drop((restored, saved, published));
-                assert_nothing_reserved(&executor);
+                assert_copy_room_returned(&executor, 0);
                 assert_eq!(executor.held_memory().report().total_bytes, 0);
             });
         });
@@ -278,13 +280,14 @@ fn bolero_malformed_saved_copies_are_refused_whole() {
                 let mut framed = copy.payload[..8].to_vec();
                 framed.extend_from_slice(bytes);
                 let damaged = damaged(&mut arbitrary, copy.payload);
+                let data_before = published.executor.data_memory().total_bytes;
                 published
                     .assert_refused_or_canonical(damaged, copy.lsm)
                     .await;
                 published
                     .assert_refused_or_canonical(framed, copy.lsm)
                     .await;
-                assert_nothing_reserved(&published.executor);
+                assert_copy_room_returned(&published.executor, data_before);
             });
         });
 }

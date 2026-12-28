@@ -271,6 +271,7 @@ async fn a_page_arrives_as_its_owner_read_it() {
     let idle = owner
         .data_memory()
         .available_bytes(nervix_execution::DataKind::Transfer);
+    let reader_idle = carried.reader.reserved(MemoryClass::Commands);
     let mut request = first_rows();
     request.max_rows = NonZeroU64::new(2).assured("two is not zero");
 
@@ -285,18 +286,17 @@ async fn a_page_arrives_as_its_owner_read_it() {
     assert_eq!(arrived.positions, StateTableRowPositions::OnePerBranch);
     assert_eq!(arrived.reached, reached);
     assert_eq!(arrived.batches, rows);
-    let held = carried
-        .reader
-        .reserved(nervix_execution::DataKind::Transfer);
+    let held = carried.reader.reserved(MemoryClass::Commands);
     assert!(
-        held > 0,
+        held > reader_idle,
         "the rows stay charged while the reader holds them"
     );
     drop(arrived);
-    let held = carried
-        .reader
-        .reserved(nervix_execution::DataKind::Transfer);
-    assert_eq!(held, 0, "the reader gives back all the page took");
+    assert_eq!(
+        carried.reader.reserved(MemoryClass::Commands),
+        reader_idle,
+        "the reader gives back all the page took"
+    );
 
     let StateTableReach::Branch(reached) = reached else {
         panic!("a page of two rows leaves the third tenant's behind it");
@@ -1221,10 +1221,16 @@ async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
 /// while other reads hold some of it.
 #[nervix_primitives::test]
 async fn a_page_the_reader_could_never_hold_is_refused_at_once() {
-    let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
+    let owner = Executor::default();
+    let page = SentPage::of(&owner, LONG_TEXT).await;
+    let stream = page.stream(&owner).await;
     let reader = Executor::default().within_bounded_scratch(MemoryClass::Commands, 512 * 1024);
-    let stream = page.stream(&reader).await;
-    let _held = hold_all_but(&reader, MemoryClass::Commands, DESCRIPTOR_ROOM);
+    let _held = reader
+        .try_reserve(
+            MemoryClass::Commands,
+            reader.budget_capacity(MemoryClass::Commands) - DESCRIPTOR_ROOM,
+        )
+        .assured("other reads leave room for the descriptor alone");
     let request = first_retained_rows();
     let refused = timeout(PATIENCE, received_by(&reader, stream, &request, PATIENCE))
         .await

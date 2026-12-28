@@ -1322,7 +1322,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `backup-fault` | 3 | One fault against a quiesced backup: a SIGKILL of the state owner or the leader, or an isolation of the state owner, while an acknowledgement gate holds the cut; or a rolling restart while the archive streams | 1 s | 1,000, 2,400 s |
 | `restore-fresh-cluster` | 3 | None; a quiesced backup restored with `RESUME` into a second three-node cluster | 1 s | 1,000, 2,400 s |
 | `restore-fault` | 3 | One fault against a restore that a delay on the leader's links holds in staging: a SIGKILL of the leader, an isolation of the leader from its peers and the client, a SIGKILL of a state owner, or a SIGKILL of a state owner while a failed restore awaits reclamation | 1 s | 1,000, 2,400 s |
-| `restore-volume` | 3 | None; three concurrent restores of an archive whose guest saves exceed the bulk budget, with every node's staging, storage and memory sampled | 1 s | 1,000, 2,400 s |
+| `restore-volume` | 3 | Three concurrent restores of an archive holding 40 MiB guest saves, with every node's staging, storage and memory sampled | 1 s | 1,000, 2,400 s |
 | `rolling-restart` | 1 or 3 | A graceful stop and restart of every node, leader first | 500 ms | 1,000, 1,200 s |
 | `leader-crash` | 1 or 3 | SIGKILL of the leader | 500 ms | 1,000, 1,200 s |
 | `follower-crash`, `ingestor-owner-crash`, `emitter-owner-crash` | 3 | SIGKILL of the role | 500 ms | 1,000, 1,200 s |
@@ -1810,7 +1810,7 @@ just chaos run restore-volume --image nervix:al2023
 
 This measurement entry runs three restores of one archive at once and samples every node while they
 stage and publish. Its graph is the one of [Restore Faults](#restore-faults), with guest saves of
-40 MiB for every branch, above the node's 32 MiB bulk budget, and one state replica. After the
+40 MiB for every branch and one state replica. After the
 quiesced backup, the archive holds three such saves. The run then:
 
 1. Starts the node sampler. One probe container reads every node's `/metrics` every two seconds and

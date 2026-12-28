@@ -476,6 +476,20 @@ impl ArchivedDeduplicatorKeys {
         self.encoded_bound
     }
 
+    /// Returns the optional growth headroom before the conversion opens another group or needs
+    /// its encoding buffer. The keys keep precisely what they occupy beside those allocations.
+    pub(crate) fn release_spare(&mut self, executor: &Executor) {
+        let charge = std::mem::replace(
+            &mut self.charge,
+            executor.charge_nothing(nervix_execution::DataKind::Source),
+        );
+        let (used, spare) = charge
+            .split(self.charged_bytes)
+            .verified("the admitted charge covers all the keys");
+        self.charge = used;
+        drop(spare);
+    }
+
     /// Charge `bytes` more to the restore metadata budget before they are allocated. Growth the
     /// budget has no room for now fails rather than waits: the keys already held cannot free it, so
     /// the restore gives back everything it holds, keys included, before it waits for room.
@@ -929,10 +943,8 @@ mod tests {
         ArchivedDeduplicatorKeys,
         error_stack::Result<(), DeduplicatorArchiveError>,
     ) {
-        let charge = executor
-            .reserve_admission(nervix_execution::DataKind::Source)
-            .await
-            .assured("a one-byte test charge is admitted");
+        // The input is already built by the fixture. Only the admitted keys draw on Data.
+        let charge = executor.charge_nothing(nervix_execution::DataKind::Source);
         executor
             .run(
                 nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),

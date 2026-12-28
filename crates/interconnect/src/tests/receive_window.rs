@@ -4,8 +4,7 @@
 //!
 //! - **Owns.** Assertions that a bulk response puts one whole bulk receive window in flight before
 //!   its reader takes a chunk, that the stream backs that window from the node's total
-//!   for exactly as long as it is open, that a stream sends nothing until its window is backed,
-//!   and that a transport whose budget cannot back one window refuses to bind.
+//!   for exactly as long as it is open, and that a stream sends nothing until its window is backed.
 //! - **Depends on.** The authenticated interconnect test fixture and the executor snapshot.
 //! - **Must not know.** What a bulk response carries.
 
@@ -443,57 +442,4 @@ async fn read_unbacked_stream(transport: &Transport, node: &ClusterNodeName) {
         .assured("the backed stream is readable")
         .assured("the backed stream carries its chunk");
     assert_eq!(chunk.as_ref(), b"window");
-}
-
-/// A state copy needs to open a backed receive window even when its node is at Data.
-#[nervix_primitives::test]
-async fn a_transport_refuses_to_bind_when_one_copy_cannot_fit_past_data() {
-    use nervix_execution::{DataLimits, ExecutionConfig};
-
-    let defaults = ExecutionConfig::default();
-    let transfer_extra = ByteUnit::Kibibyte(512);
-    let executor = Executor::new(ExecutionConfig {
-        data: DataLimits {
-            transfer_extra,
-            ..defaults.data
-        },
-        ..defaults
-    })
-    .assured("the executor's standalone limits are valid");
-    let receive = PeerReceiveSettings::default();
-    let window = *receive.bulk_window_bytes.value();
-    let chunk = *receive.bulk_chunk_bytes.value();
-    let send = executor.limits().bulk_chunk_bytes;
-    let options = TransportOptions {
-        peer_receive: Some(receive),
-        ..TransportOptions::default()
-    };
-    let node = ClusterNodeName::parse("node-a").assured("the fixture node name is valid");
-    let authority = TestCertificateAuthority::new();
-    let error = match Transport::bind(
-        "127.0.0.1:0"
-            .parse()
-            .assured("the fixture address is valid"),
-        localhost_identity("test-cluster", node.clone()),
-        authority.issue("test-cluster", &node),
-        options,
-        executor,
-        test_resolver().await,
-    )
-    .await
-    {
-        Ok(_) => panic!("a transport bound a window its transfer extra cannot back at Data"),
-        Err(error) => error,
-    };
-    assert_eq!(
-        error.downcast_ref::<PeerReceiveSettingsError>(),
-        Some(&PeerReceiveSettingsError::TransferWorkingSet {
-            allowance: transfer_extra,
-            window,
-            chunk,
-            buffer: 0,
-            send,
-        }),
-        "the bind refusal names the transfer allowance, window and chunk: {error:?}"
-    );
 }

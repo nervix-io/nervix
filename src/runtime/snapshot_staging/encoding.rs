@@ -446,7 +446,7 @@ mod tests {
             .await
             .assured("one bounded window reads");
         assert_eq!(chunk.as_ref(), &vec![71; 64 * 1024]);
-        assert_eq!(executor.data_memory().total_bytes, 128 * 1024 + 1);
+        assert_eq!(executor.data_memory().total_bytes, 64 * 1024);
         drop(chunk);
         assert_eq!(executor.data_memory().total_bytes, 0);
         for (position, length) in [(artifact.length(), 1), (0, 64 * 1024 + 1), (u64::MAX, 1)] {

@@ -201,8 +201,8 @@ pub(super) enum LifecycleSaveEnd {
     },
     /// The unit ended while the save still waited for its place.
     Withdrawn,
-    /// The lifecycle is too large for a save, which holds no more at once than the whole bulk class
-    /// has. No later attempt can store it either, but the unit's own snapshot can.
+    /// The lifecycle is too large for one save using Data and the Quiesce Extra. The unit's own
+    /// snapshot can still write it.
     Oversized(Report<BranchLruSnapshotError>),
     Failed(Report<BranchLruSnapshotError>),
 }
@@ -355,7 +355,7 @@ struct EncodedLifecycle {
 }
 
 /// Encodes the lifecycle that `branches` form at `revision`, beside what `transition` says, in the
-/// owner history `lineage` names by then, once the bulk class has room for all the save holds.
+/// owner history `lineage` names by then, once Data and the Quiesce Extra can hold the save.
 async fn encode_lifecycle(
     executor: &Executor,
     lineage: CheckpointLineageHandle,

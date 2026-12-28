@@ -5,8 +5,8 @@
 //! - **Owns.** Refusing a list that sets or reads what its table's rows do not offer, or whose
 //!   values can differ from one computation to the next; compiling a list into one program over the
 //!   columns its values read; giving each row of a chunk its own copy of the values, charged against
-//!   the node's bulk pool while they are copied; and telling the rows the list could not compute
-//!   from the others.
+//!   Data and the Completion Extra while they are copied; and identifying any rows the list could
+//!   not compute.
 //! - **Depends on.** Structured assignments, Arrow schemas and arrays, UDF execution, the
 //!   expression VM and bounded execution admission.
 //! - **Must not know.** Plexus parsing, which rows a statement selects, how their columns are read

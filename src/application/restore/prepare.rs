@@ -232,8 +232,8 @@ impl VerifiedArchive {
         }
     }
 
-    /// Read one archived section of at most `limit` bytes whole, charging it to the bulk budget
-    /// through `executor`, which draws from its conversion's share. A longer section is refused
+    /// Read one archived section of at most `limit` bytes whole from the Data admitted for the
+    /// conversion. A longer section is refused
     /// before a byte of it is read.
     pub(in crate::application) async fn read_bounded_section(
         &self,
@@ -283,8 +283,7 @@ impl VerifiedArchive {
     }
 }
 
-/// Stages restore archives in the runtime's staging area, charged to the bulk memory budget as
-/// they are written.
+/// Stages restore archives in the runtime's staging area, charging each piece to Data as it is written.
 struct ServerRestoreStaging<'a> {
     runtime: &'a Runtime,
     executor: Executor,
@@ -901,6 +900,7 @@ impl SessionServiceImpl {
                     super::branch_state::prepare_window_checkpoint(
                         &self.inner.runtime,
                         archive,
+                        room,
                         descriptor,
                         groups,
                         window,

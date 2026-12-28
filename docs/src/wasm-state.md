@@ -417,7 +417,7 @@ for the checkpoint in its next round. The owner stores its newest save before it
 disk already holds what it offered last, so a replica never learns of a save the owner could lose,
 and describes the stored checkpoint by its revision, length and digest.
 
-The replica then fetches exactly that revision through the bulk pool in configured bulk chunks, 64
+The replica then fetches exactly that revision over a Bulk stream in configured transfer chunks, 64
 KiB by default, and writes each chunk to its own store as it arrives. The checkpoint is installed
 once its byte count and digest match. A save up to the host's 64 MiB guest buffer can therefore
 cross the 2 MiB replication-message limit, and no side reserves memory for all of it. The owner

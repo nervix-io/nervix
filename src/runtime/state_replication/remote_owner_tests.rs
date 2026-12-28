@@ -17,7 +17,7 @@ use nervix_interconnect::{
     BranchCheckpointListing, BranchCheckpointListingResponse, FetchStateCheckpoint,
     RemoteOperationFailure, RemoteOperationSubject, RequestError, RetryEnd, StateCheckpointRead,
     StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse, StreamHandlerError,
-    StreamingResponse, Transport,
+    StreamingResponse, Transport, TransportOptions,
 };
 use nervix_models::NodeEndpoint;
 use nervix_primitives::{
@@ -30,10 +30,7 @@ use crate::{
     application::test_fixtures::TestCertificateAuthority,
     runtime::{
         checkpoint_server_fixtures::{CheckpointServer, PATIENCE},
-        test_fixtures::{
-            attach_loopback_cluster, attach_loopback_cluster_over, domain, named,
-            publish_state_identity,
-        },
+        test_fixtures::{attach_loopback_cluster_over, domain, named, publish_state_identity},
     },
 };
 
@@ -79,7 +76,19 @@ async fn observed_remote_owner(
     let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
         .expect("the replica runtime opens its state store");
     let node = named::<ClusterNodeName>("node-1");
-    attach_loopback_cluster(&runtime, &node).await;
+    let authority = TestCertificateAuthority::generate();
+    let (transport, _incoming) = authority
+        .interconnect_at(
+            "test",
+            &node,
+            "127.0.0.1:0"
+                .parse()
+                .assured("loopback binds an ephemeral port"),
+            TransportOptions::default(),
+            runtime.executor().clone(),
+        )
+        .await;
+    attach_loopback_cluster_over(&runtime, &node, transport).await;
     let dispatcher = runtime
         .inner
         .remote_dispatcher
@@ -152,7 +161,7 @@ async fn observed_remote_owner(
                     _ => vec![1, 2, 3],
                 };
                 let chunk = executor
-                    .charge_owned(nervix_execution::DataKind::Quiesce, payload)
+                    .charge_owned(nervix_execution::DataKind::Transfer, payload)
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok(StreamingResponse::new(

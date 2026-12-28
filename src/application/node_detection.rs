@@ -224,7 +224,7 @@ impl ProbeCharges {
             .assured("two small startup job charges beside one bulk chunk have a size")
     }
 
-    /// Admits every probe in one charge, waiting for room while the bulk class has none.
+    /// Admits every probe in one charge, waiting for room while Commands has none.
     async fn admit(executor: &Executor) -> Result<Self, Report<AdmissionError>> {
         let charge = executor
             .reserve(MemoryClass::Commands, Self::bytes(executor))
@@ -521,7 +521,7 @@ impl ProbeAnswers {
         }
     }
 
-    /// Why a node whose probes the bulk class refused outright, as it refuses only a charge larger
+    /// Why a node whose probes Commands refused outright, as it refuses only a charge larger
     /// than the whole class or one asked of a closed executor, gets no properties: no probe ran,
     /// so ONNX Runtime, which every node loads, did not load.
     fn unadmitted(refusal: Report<AdmissionError>) -> Report<NodeDetectionError> {
@@ -964,32 +964,17 @@ mod tests {
         drop(never_running);
     }
 
-    /// A bulk class too small for the probes' one charge refuses it outright: no probe runs, so
+    /// A Commands budget too small for the probes' one charge refuses it outright: no probe runs, so
     /// ONNX Runtime, which every node loads, did not load, and the node gets no properties.
     #[nervix_primitives::test]
-    async fn probes_the_bulk_class_refuses_outright_leave_the_node_without_onnx_runtime() {
-        let defaults = nervix_execution::ExecutionConfig::default();
-        let small = ubyte::ByteUnit::Kibibyte(1);
-        let probes_bytes = ProbeCharges::LIBRARY_PROBE_BYTES
-            .checked_mul(2)
-            .and_then(|libraries| libraries.checked_add(small.as_u64()))
-            .expect("two small charges and one small bulk chunk have a size");
-        let config = nervix_execution::ExecutionConfig {
-            budgets: nervix_execution::MemoryBudgets {
-                commands: ubyte::ByteUnit::Byte(probes_bytes - 1),
-                ..defaults.budgets
-            },
-            limits: nervix_execution::OperationLimits {
-                bulk_chunk_bytes: small,
-                snapshot_header_bytes: small,
-                snapshot_section_bytes: small,
-                snapshot_record_bytes: small,
-                ..defaults.limits
-            },
-            ..defaults
-        };
-        let executor = Executor::new(config).expect("the bulk class holds its small operations");
-        assert_eq!(ProbeCharges::bytes(&executor), probes_bytes);
+    async fn probes_commands_refuses_outright_leave_the_node_without_onnx_runtime() {
+        let executor = Executor::default();
+        let probes_bytes = ProbeCharges::bytes(&executor);
+        let capacity = probes_bytes - 1;
+        let executor = executor.within_bounded_scratch(
+            MemoryClass::Commands,
+            u32::try_from(capacity).expect("the small probe allowance fits u32"),
+        );
         let refusal = NodeDetection::Host
             .detect(&executor, Duration::from_secs(60))
             .await
@@ -1001,7 +986,14 @@ mod tests {
             ),
             "{refusal:#}"
         );
-        assert_eq!(executor.snapshot().commands_memory.refused, 1);
+        assert_eq!(
+            refusal.downcast_ref::<AdmissionError>(),
+            Some(&AdmissionError::ExceedsBudget {
+                class: "commands",
+                requested: probes_bytes,
+                capacity,
+            })
+        );
     }
 
     /// The admission token a test job runs under.
@@ -1009,7 +1001,7 @@ mod tests {
         executor
             .reserve_admission(MemoryClass::Commands)
             .await
-            .expect("an idle bulk class admits a token")
+            .expect("idle Commands admits a token")
     }
 
     /// The variable that makes this test process the child that runs

@@ -706,6 +706,7 @@ impl SessionServiceImpl {
                             super::branch_state::prepare_window_checkpoint(
                                 &self.inner.runtime,
                                 archive,
+                                &room,
                                 descriptor,
                                 groups,
                                 window_schemas,

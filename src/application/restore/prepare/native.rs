@@ -27,25 +27,18 @@ use crate::runtime::{
 };
 
 impl VerifiedArchive {
-    /// Native state and its serializer scratch have their own restore-metadata charges. Keep
-    /// the restore bulk allowance as a floor and cover the output buffer at any configured size.
+    /// Native state and its serializer scratch draw from the admitted conversion room. Cover the
+    /// configured output buffer as well as the fixed working set needed by the encoder.
     pub(in crate::application::restore) async fn reserve_native_checkpoint_encoding(
         executor: &Executor,
     ) -> error_stack::Result<Reservation, AdmissionError> {
+        let buffer = StagedSnapshotWriter::encoding_buffer_bytes(executor);
         executor
             .reserve(
                 nervix_execution::DataKind::Source,
-                Self::native_checkpoint_encoding_bytes(executor),
+                RESTORE_STATE_WORKING_BYTES.max(buffer),
             )
             .await
-    }
-
-    /// The bulk charge [`Self::reserve_native_checkpoint_encoding`] takes.
-    pub(in crate::application::restore) fn native_checkpoint_encoding_bytes(
-        executor: &Executor,
-    ) -> u64 {
-        let buffer = StagedSnapshotWriter::encoding_buffer_bytes(executor);
-        RESTORE_STATE_WORKING_BYTES.max(buffer)
     }
 
     /// The description and its reservation travel into the admitted job together. Conversion

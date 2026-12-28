@@ -680,8 +680,8 @@ impl StagedSnapshot {
         self.rewound = true;
     }
 
-    /// Read the next `length` bytes, charged to the bulk budget for as long as the caller holds
-    /// them. Reading past the end of the staged snapshot is a truncation, not a short read.
+    /// Read the next `length` bytes, charged against Data for as long as the caller holds them.
+    /// A caller with an admitted allowance draws from it. Reading past the end reports truncation.
     pub(in crate::runtime) async fn read(
         &mut self,
         length: u64,
@@ -709,8 +709,8 @@ impl StagedSnapshot {
         self.read_admitted(length, reservation).await
     }
 
-    /// Read a complete native checkpoint under the caller's conversion reservation. Transport
-    /// chunks keep their separate bulk charges; native materialization may exceed that budget.
+    /// Read a complete native checkpoint under the caller's conversion reservation. Transfer
+    /// charges end with the streamed pieces, before a local consumer admits the whole checkpoint.
     pub(in crate::runtime) async fn read_admitted(
         &mut self,
         length: u64,

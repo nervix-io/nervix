@@ -195,15 +195,19 @@ mod tests {
             .try_stage(u64::try_from(bytes.len()).assured("bounded fixture fits"))
             .await
             .assured("fixture has disk quota");
-        writer
-            .write_chunk(
-                executor
-                    .charge_owned(nervix_execution::DataKind::Source, bytes)
-                    .await
-                    .assured("bounded fixture is admitted"),
-            )
-            .await
-            .assured("fixture writes");
+        let chunk_bytes = usize::try_from(executor.limits().bulk_chunk_bytes.as_u64())
+            .assured("one staging chunk fits in memory");
+        for chunk in bytes.chunks(chunk_bytes) {
+            writer
+                .write_chunk(
+                    executor
+                        .charge_owned(nervix_execution::DataKind::Source, chunk.to_vec())
+                        .await
+                        .assured("one bounded fixture chunk is admitted"),
+                )
+                .await
+                .assured("fixture chunk writes");
+        }
         writer.finish_artifact().await.assured("fixture finishes")
     }
 
@@ -297,6 +301,7 @@ mod tests {
             .into_mapped()
             .await
             .assured("the immutable view is admitted");
+        let view_bytes = executor.data_memory().total_bytes;
         let group = view
             .copy_section(7..12, 5)
             .await
@@ -305,13 +310,13 @@ mod tests {
         drop(group);
         for (range, limit) in [(7..12, 4), (12..30, 30), (Range { start: 12, end: 7 }, 30)] {
             assert!(view.copy_section(range, limit).await.is_err());
-            assert_eq!(executor.data_memory().total_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, view_bytes);
         }
         // A full class holds the copy back until room frees, and the copy allocates nothing while
         // it waits.
         let budget = executor.budget_capacity(nervix_execution::DataKind::Source);
         let occupied = executor
-            .try_reserve(nervix_execution::DataKind::Source, budget)
+            .try_reserve(nervix_execution::DataKind::Source, budget - view_bytes)
             .assured("the test occupies copying admission");
         {
             let mut copying = std::pin::pin!(view.copy_section(7..12, 5));
@@ -322,7 +327,7 @@ mod tests {
                 )
                 .await
                 .is_err(),
-                "an occupied bulk budget holds the copy back instead of refusing it"
+                "full Data holds the copy back until room is free"
             );
             assert_eq!(executor.data_memory().total_bytes, budget);
             drop(occupied);
@@ -332,7 +337,6 @@ mod tests {
             assert_eq!(&*group, b"group");
         }
         drop(view);
-        assert_eq!(executor.data_memory().total_bytes, 0);
         assert_eq!(executor.data_memory().total_bytes, 0);
     }
 

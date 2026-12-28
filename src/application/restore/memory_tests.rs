@@ -502,15 +502,21 @@ async fn a_keyspace_converts_within_the_data_its_restore_holds() {
         .reopen_with_conversion_room(archive, missing)
         .await
         .assured("an untouched class grants the description and the room");
+    drop(reopened.conversions);
+    let planned = timeout(PROGRESS, node.plan(reopened.archive))
+        .await
+        .assured("the restore does not wait behind its own description")
+        .assured("the restore finds the combined room for its groups, keys and encoder");
     let held = node.hold_free_data();
-    let plan = node.planned(&reopened.archive).await;
-    let (descriptor, groups) = archived_keyspace(&reopened.archive);
-    let room = reopened.archive.conversion_room(reopened.conversions);
+    let (descriptor, groups) = archived_keyspace(&planned.archive);
+    let room = planned
+        .archive
+        .conversion_room(planned.archive.conversions().clone());
     let checkpoint = timeout(
         PROGRESS,
         prepare_deduplicator_checkpoint(
             node.runtime(),
-            &reopened.archive,
+            &planned.archive,
             &room,
             descriptor,
             groups,
@@ -524,7 +530,7 @@ async fn a_keyspace_converts_within_the_data_its_restore_holds() {
 
     assert!(checkpoint.length() > 0);
     drop((held, checkpoint, room));
-    drop((plan, reopened.archive));
+    drop(planned);
     assert_eq!(
         node.held_data(),
         0,
@@ -640,7 +646,7 @@ async fn a_keyspace_its_class_could_never_hold_beside_the_description_is_refused
     assert!(
         matches!(
             refusal.downcast_ref::<BranchStateRestoreError>(),
-            Some(BranchStateRestoreError::KeyspaceTooLarge { needed, room }) if needed > room
+            Some(BranchStateRestoreError::ConversionTooLarge { needed, room }) if needed > room
         ),
         "the refusal names what the keys need and what the node has: {refusal:?}"
     );
@@ -659,13 +665,19 @@ async fn a_keyspace_its_class_could_never_hold_beside_the_description_is_refused
 async fn a_group_with_more_keys_than_its_descriptor_lists_is_refused_before_they_are_admitted() {
     let node = Node::new(ByteUnit::Mebibyte(64)).await;
     let archive = node.verified(LARGE_KEYS).await;
+    let reopened = node
+        .service
+        .reopen_with_conversion_room(archive, ByteUnit::Mebibyte(3).as_u64())
+        .await
+        .assured("one archived group and its decode fit beside the description");
+    let archive = reopened.archive;
     let plan = node.planned(&archive).await;
     let (archived, groups) = archived_keyspace(&archive);
     let one_listed = DeduplicatorStateDescriptor {
         keys: 1,
         ..archived.clone()
     };
-    let room = archive.conversion_room(archive.conversions().clone());
+    let room = archive.conversion_room(reopened.conversions);
     let held = node.hold_free_data();
 
     let failure = timeout(
@@ -699,7 +711,7 @@ async fn a_group_with_more_keys_than_its_descriptor_lists_is_refused_before_they
     node.close();
 }
 
-/// A conversion reads its archived groups within its own share of bulk memory. A class full but for
+/// A conversion reads its archived groups within its admitted Data. A class full but for
 /// that share never makes a read wait beside it.
 #[nervix_primitives::test]
 async fn an_archived_section_is_read_within_the_share_its_conversion_holds() {
@@ -711,6 +723,7 @@ async fn an_archived_section_is_read_within_the_share_its_conversion_holds() {
     let node = Node::new(ByteUnit::Mebibyte(64)).await;
     let archive = node.verified(keyspace).await;
     let (_, groups) = archived_keyspace(&archive);
+    let description_bytes = node.held_data();
     let group = groups.first().assured("the test keyspace has one group");
     assert!(
         group.length > 2 * node.executor.limits().bulk_chunk_bytes.as_u64(),
@@ -736,10 +749,11 @@ async fn an_archived_section_is_read_within_the_share_its_conversion_holds() {
     drop((read, share, held));
     assert_eq!(
         node.executor.reserved(nervix_execution::DataKind::Source),
-        0,
-        "the read returns every byte to the class"
+        description_bytes,
+        "the read returns every byte besides the archive's description"
     );
     drop(archive);
+    assert_eq!(node.held_data(), 0);
     node.close();
 }
 

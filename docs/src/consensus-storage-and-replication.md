@@ -661,6 +661,10 @@ that stops after the marker was published redoes the complete replacement on its
 regardless of how many clear or section writes had finished. It exposes no recovered state until
 the replacement and current-shape validation succeed.
 
+Ordinary startup reloads an installed state machine's records using Commands memory. When an
+installation marker remains, recovery admits the staged snapshot one section at a time using
+Data and the Quiesce Extra.
+
 ## Storage Layout And Compatibility
 
 | Path | Contents and ownership |

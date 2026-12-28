@@ -849,7 +849,7 @@ sections, and rebuild the same sketches from those columns when ownership moves,
 a [backup](backup-and-restore.md) is restored. A window whose retained rows exceed one 8 MiB
 snapshot section persists through bounded pieces on quota-owned disk rather than in memory, so the
 window a node persists is bounded by its own `WIDTH` and `MAX STATE SIZE` and by the node's snapshot
-staging quota rather than by the bulk memory budget. Histogram delayed removals travel in bounded
+staging quota. Sealing uses bounded working memory. Histogram delayed removals travel in bounded
 typed sections beside the columns. A restored window continues only under the archived window model
 and branch lifetime; otherwise it starts empty and the restore reports a warning.
 

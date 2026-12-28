@@ -21,7 +21,7 @@ use arrow_array::{
     cast::AsArray as _,
     types::{Int64Type, TimestampNanosecondType, UInt32Type, UInt64Type},
 };
-use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{DataKind, ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{SchemaField, SeenKeyPosition, StateTableReach, StateTableRowPositions};
 use nonzero_ext::nonzero;
 use ubyte::ByteUnit;
@@ -484,8 +484,8 @@ async fn opening_need(
         .assured("the fixture's window declares its opening")
 }
 
-/// A page takes a sealed window it can go without only while all the memory its opening needs is
-/// free. One byte less in any of the three classes leaves the window sealed, and nothing taken.
+/// An optional window opens only when its retained rows fit State Read and its metadata and
+/// decoding fit Data and the Completion Extra together. One byte short leaves it sealed.
 #[nervix_primitives::test]
 async fn a_window_the_page_can_go_without_opens_only_within_free_memory() {
     let windows = LatencyWindows::unparametrized(Runtime::default());
@@ -502,34 +502,36 @@ async fn a_window_the_page_can_go_without_opens_only_within_free_memory() {
         u64::try_from(sealed_bytes(&generation).len()).assured("a sealed window's length fits u64");
     let metadata = WindowCheckpointLayout::metadata_share(length)
         .assured("a small window takes little metadata");
-    let needs = [
-        (MemoryClass::Commands, metadata),
-        (MemoryClass::StateRead, need.kept),
-        (MemoryClass::Commands, need.working),
-    ];
-    let idle = needs.map(|(class, _)| executor.memory(class).reserved_bytes);
+    let working = metadata + need.working;
+    let idle_data = executor.data_memory().total_bytes;
+    let idle_read = executor.reserved(MemoryClass::StateRead);
+    let free = executor.data_memory().available_bytes(DataKind::Completion);
 
-    for (class, needed) in needs {
-        let held = hold_all_but(executor, class, needed - 1);
+    for (kept, opening) in [(need.kept - 1, working), (need.kept, working - 1)] {
+        let held_read = hold_all_but(executor, MemoryClass::StateRead, kept);
+        let held_data = executor
+            .try_reserve(DataKind::Completion, free - opening)
+            .assured("the test leaves the specified opening room");
         let opened = try_open_sealed_window(executor, generation.clone(), schemas)
             .await
             .assured("a window without its memory is no failure");
-        assert!(opened.is_none(), "{class:?} is one byte short of {needed}");
-        drop(held);
+        assert!(opened.is_none(), "read room {kept}, opening room {opening}");
+        drop((held_read, held_data));
+        assert_eq!(executor.reserved(MemoryClass::StateRead), idle_read);
+        assert_eq!(executor.data_memory().total_bytes, idle_data);
     }
-    let held = needs.map(|(class, needed)| hold_all_but(executor, class, needed));
+    let held_read = hold_all_but(executor, MemoryClass::StateRead, need.kept);
+    let held_data = executor
+        .try_reserve(DataKind::Completion, free - working)
+        .assured("the test leaves exactly room for the metadata and decoding");
     let opened = try_open_sealed_window(executor, generation.clone(), schemas)
         .await
         .assured("the window opens")
         .assured("everything its opening needs is free");
     assert_eq!(opened.snapshot.entries.len(), 8);
-    drop(opened);
-    drop(held);
-    assert_eq!(
-        needs.map(|(class, _)| executor.memory(class).reserved_bytes),
-        idle,
-        "a window gives back everything its opening took"
-    );
+    drop((opened, held_read, held_data));
+    assert_eq!(executor.reserved(MemoryClass::StateRead), idle_read);
+    assert_eq!(executor.data_memory().total_bytes, idle_data);
 }
 
 /// A page waits for the room a sealed window needs, within a larger share if its own lacks it. Only
@@ -605,6 +607,12 @@ async fn a_page_opens_the_sealed_windows_the_node_has_room_for() {
     let tenants = ["acme", "beta", "zeta"];
     let windows = LatencyWindows::of_tenants(tenants);
     let executor = windows.node.runtime.inspection_executor();
+    let input = windows.input.arrow_schema();
+    let arguments = WindowArgumentColumns::snapshot_schema(&windows.plan);
+    let schemas = WindowSnapshotSchemas {
+        input: &input,
+        arguments: &arguments,
+    };
     let mut one_window = 0;
     let mut expected = Vec::new();
     for name in tenants {
@@ -613,9 +621,10 @@ async fn a_page_opens_the_sealed_windows_the_node_has_room_for() {
         let length = u64::try_from(sealed.bytes().len()).assured("a small window has a length");
         let metadata = WindowCheckpointLayout::metadata_share(length)
             .assured("a small window takes little metadata");
-        one_window = metadata.max(one_window);
         let state = windows.state(Some(tenant(name)));
         state.publish(Some(WindowPublishedSnapshot::Sealed(sealed)));
+        let opened = opening_need(executor, &state.generations.load(), &schemas).await;
+        one_window = one_window.max(metadata + opened.working);
         expected.extend(retained(name, 5..8));
     }
 
@@ -626,8 +635,12 @@ async fn a_page_opens_the_sealed_windows_the_node_has_room_for() {
     let pages = read.await;
     assert_eq!(all_rows(&pages), expected);
     assert_eq!(pages.len(), 1, "an idle node opens all three for one page");
+    drop(pages);
 
-    let _held = hold_all_but(executor, MemoryClass::Commands, one_window);
+    let free = executor.data_memory().available_bytes(DataKind::Completion);
+    let _held = executor
+        .try_reserve(DataKind::Completion, free - one_window)
+        .assured("the test leaves just enough room to open one window");
     let read = windows
         .node
         .section_pages(ProcessorStateSection::Rows, &columns, usize::MAX);

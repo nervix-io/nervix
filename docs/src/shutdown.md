@@ -2138,8 +2138,8 @@ strongly consistent, selected runtime state is checkpointed, and the hot path is
 | Client producers, their credit and queued batches, producer links | Ended as `shutting down` after the drain, or detached with their sessions | Volatile; lost with the process. Every producer another node forwarded here ends there as `owner lost`: its batches that node never cleared for admission are refused as `producer ended`, and only the cleared ones are of unknown outcome. The node's own sessions end, so their clients report every batch they sent without an outcome as of unknown outcome, and the nodes executing the ingestors detach those producers and finish what they admitted |
 
 A materialized backup captures the current relay generation independently of the periodic
-snapshot interval. Restore streams its complete sealed container into the generation store,
-including containers larger than the bulk memory budget. `RESUME` activates the archived domain
+snapshot interval. Restore streams its complete sealed container into the generation store using
+one bounded chunk at a time. `RESUME` activates the archived domain
 generation only after every assigned owner and replica has published its complete set. These
 rows reopen from one pinned database snapshot across a node restart; the stored clock mapping
 projects downtime under the recovered authority. The materializer's nonpersisted branch activity
@@ -2155,11 +2155,12 @@ before the replacement header, so a large relay has the same shutdown durability
 window backup likewise captures what each branch task publishes when the cut's lifecycle
 checkpoint asks it to, independently of the periodic interval, and a restore rebuilds each branch's
 native checkpoint from its archived Arrow groups and streams it through the same publisher, one
-bounded group at a time, including a keyspace or a window larger than the bulk memory budget. A
-window whose retained rows exceed one 8 MiB snapshot section is persisted the way a materialized
+bounded group at a time. A deduplicator's resident keys and the archive description are charged
+together with the conversion's working memory against Data. A window whose retained rows exceed
+one 8 MiB snapshot section is persisted the way a materialized
 relay is: its periodic and stopping checkpoints seal in bounded pieces to a quota-owned file, and
-its segments are synchronized before the header that selects them, so a restored window larger
-than the bulk memory budget survives a graceful restart with the rows it admitted afterwards.
+its segments are synchronized before the header that selects them. The window survives a graceful
+restart with the rows it admitted afterwards.
 
 The graceful column does not hold for a domain's enforced `STOP`: a deduplicator, window, stateful
 inferencer or WASM processor branch it ends keeps the last snapshot it took before the stop, as

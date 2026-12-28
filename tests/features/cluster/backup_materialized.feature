@@ -69,6 +69,7 @@ Feature: Materialized backup and archived lifecycle resumption
     And round 1 of 512 KiB materialized rows is submitted for 2 tenants
     Then within "30s" the materialized generators report round 1, 512 KiB, 1 relays and 2 tenants
     And node "node-2" reuses its remote materialized generation across five complete observations of round 1 with 512 KiB rows
+    Given the next remote snapshot fetch for relay "state_0" pauses before opening
     When runtime installation on node "node-3" is paused
     # The fetch holds its first chunk while node-3 finishes a round of restore maintenance.
     And node "node-3" holds its next materialized snapshot fetch on its first chunk until restore maintenance completes
@@ -77,11 +78,12 @@ Feature: Materialized backup and archived lifecycle resumption
       RELOCATE GENERATOR produce_0 ONTO NODE node-3 IGNORE PREFERENCES;
       """
     Then node "node-3" reaches its runtime installation pause
-    # The fetch receives in 64 KiB chunks, which the half mebibyte left free holds, but opening the
-    # fetched snapshot takes its column section of two 512 KiB rows with its decoder's scratch as
-    # one bulk charge, which it does not.
+    When runtime installation on node "node-3" is released
+    Then the remote snapshot fetch for relay "state_0" reaches its opening pause
+    # The receiver uses Transfer for the pieces in flight. Decoding the staged column section
+    # needs more Completion room than the half mebibyte left free here.
     When completion memory on node "node-3" keeps only "524288" bytes free
-    And runtime installation on node "node-3" is released
+    And the remote snapshot fetch for relay "state_0" leaves its opening pause
     Then the background command request succeeds
     And within "60s" node "node-3" resumes its held materialized snapshot fetch after restore maintenance completed
     Then within "60s" node "node-3" observability metric "nervix_interconnect_bulk_bytes_total" with labels eventually reaches at least 1048576

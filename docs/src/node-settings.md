@@ -1531,6 +1531,11 @@ whenever memory frees and the extras' use adds up to more than the total holds a
 leaks back into Data, the extra taken first first.
 [Execution Primitives](execution-primitives.md#data-admission) owns the admission.
 
+At startup the Transfer Extra must be able to hold an advertised bulk receive window, one
+incoming chunk, one 64 KiB checkpoint storage buffer, and one configured outgoing chunk at the
+same time. This gives a copy room to proceed when Data is full. A startup refusal names the
+settings and the sizes the node needs.
+
 Each remaining pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
 
 | Pool | Memory fraction | Minimum working set |
@@ -1539,14 +1544,11 @@ Each remaining pool has `--execution-<pool>-memory-bytes`. With known memory, de
 | `commands` | 1/32 | 24 MiB |
 | `state-read` | 1/16 | Enough for two relay operations |
 | `state-read-cache` | 1/16 | Enough for two relay operations |
-| `bulk` | 1/32 | 32 MiB |
-| `bulk-window` | 1/64 | 16 MiB |
-| `restore-metadata` | 1/8 | Positive |
 | `credentials` | 1/256 | 19 MiB |
 
 Derived pools are capped at the 32-bit byte-permit representation. Explicit values are never
 silently reduced. With unknown memory, which only a standalone executor runs with, defaults are
-respectively 8, 24, 192, 192, 32, 16, 2,048 and 19 MiB. Credentials keeps room for mounted NATS
+respectively 8, 24, 192, 192 and 19 MiB. Credentials keeps room for mounted NATS
 files; PBKDF2's operation charge stays 64 bytes and its creation policy remains the committed
 `USER_PASSWORD_PBKDF2_ITERATIONS` parameter.
 

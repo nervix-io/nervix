@@ -827,9 +827,13 @@ mod tests {
     }
 
     fn open_store(path: &std::path::Path) -> RuntimeStateStore {
+        open_store_with_executor(path, Executor::default())
+    }
+
+    fn open_store_with_executor(path: &std::path::Path, executor: Executor) -> RuntimeStateStore {
         RuntimeStateStore::from_database(
             Database::builder(path).open().assured("database opens"),
-            Executor::default(),
+            executor,
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
             nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
@@ -1632,10 +1636,29 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_guest_larger_than_the_bulk_budget_stages_and_publishes_in_one_fixed_reservation() {
+    async fn a_guest_larger_than_the_quiesce_budget_stages_and_publishes_in_one_fixed_reservation()
+    {
+        use nervix_execution::{DataLimits, ExecutionConfig, OperationLimits};
+        use ubyte::ByteUnit;
+
         let dir = tempfile::tempdir().assured("state directory opens");
-        let store = Arc::new(open_store(dir.path()));
-        let executor = store.executor.clone();
+        let defaults = ExecutionConfig::default();
+        let executor = Executor::new(ExecutionConfig {
+            data: DataLimits {
+                data: ByteUnit::Mebibyte(16),
+                quiesce_extra: ByteUnit::Mebibyte(16),
+                ..defaults.data
+            },
+            limits: OperationLimits {
+                relay_encoded_bytes: ByteUnit::Mebibyte(1),
+                relay_decoded_bytes: ByteUnit::Mebibyte(1),
+                relay_scratch_bytes: ByteUnit::Mebibyte(1),
+                ..defaults.limits
+            },
+            ..defaults
+        })
+        .assured("the configured Data and extras admit their working sets");
+        let store = Arc::new(open_store_with_executor(dir.path(), executor.clone()));
         assert_eq!(
             executor.budget_capacity(nervix_execution::DataKind::Quiesce),
             32 * 1024 * 1024

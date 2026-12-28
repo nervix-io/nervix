@@ -577,6 +577,7 @@ impl Correlator {
         executor: &Executor,
     ) -> Result<Branch, Report<CorrelatorSnapshotError>> {
         let tracker = Arc::new(AckRootTracker::default());
+        let data_before = executor.data_memory().total_bytes;
         let mut state = CorrelatorBranchState::counted(&state_memory::line(executor));
         let restored = WaitingRecordsPublisher::restore(
             publication.clone(),
@@ -588,7 +589,7 @@ impl Correlator {
             executor,
         )
         .await;
-        assert_nothing_reserved(executor);
+        assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
         assert_eq!(
             tracker.outstanding(),
             state.waiting_records(),
@@ -607,6 +608,8 @@ impl Correlator {
                     0,
                     "a refused copy brings no record back: {refused:?}"
                 );
+                drop(state);
+                assert_copy_room_returned(executor, data_before);
                 Err(refused)
             }
         }
@@ -903,9 +906,9 @@ pub(super) fn generated_executor(entropy: &mut Entropy<'_>) -> Executor {
     bounded_executor(section_bytes, record_bytes)
 }
 
-/// Asserts that nothing a copy reserved while it was written or read is still reserved.
-pub(super) fn assert_nothing_reserved(executor: &Executor) {
-    assert_eq!(executor.data_memory().total_bytes, 0);
+/// Checks that a copy returned its scratch and left only the Data its callers already held.
+pub(super) fn assert_copy_room_returned(executor: &Executor, data_before: u64) {
+    assert_eq!(executor.data_memory().total_bytes, data_before);
     assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
 }
 

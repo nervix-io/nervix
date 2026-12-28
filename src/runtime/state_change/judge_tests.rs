@@ -12,13 +12,12 @@
 
 use arrow_array::{ArrayRef, Int64Array, StringArray};
 use meticulous::ResultExt as _;
-use nervix_execution::{ExecutionConfig, OperationLimits};
+use nervix_execution::MemoryClass;
 use nervix_models::{
     BinaryOperator, Expression, FieldName, FieldReference, FieldScope, Literal, ParseAsType,
     SchemaField,
 };
 use nervix_primitives::sync::StdArc;
-use ubyte::ByteUnit;
 
 use super::*;
 use crate::runtime::{
@@ -199,29 +198,6 @@ async fn verdicts(
         .collect()
 }
 
-/// An executor whose bulk memory holds one mebibyte.
-fn one_mebibyte_of_bulk() -> Executor {
-    Executor::new(ExecutionConfig {
-        data: nervix_execution::DataLimits {
-            data: ubyte::ByteUnit::Byte((ByteUnit::Mebibyte(1)).as_u64() / 2),
-            completion_extra: ubyte::ByteUnit::Byte((ByteUnit::Mebibyte(1)).as_u64().div_ceil(2)),
-            ..nervix_execution::ExecutionConfig::default().data
-        },
-        limits: OperationLimits {
-            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
-            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
-            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
-            snapshot_section_bytes: ByteUnit::Kibibyte(256),
-            snapshot_record_bytes: ByteUnit::Kibibyte(64),
-            snapshot_header_bytes: ByteUnit::Kibibyte(16),
-            bulk_chunk_bytes: ByteUnit::Kibibyte(16),
-            ..OperationLimits::default()
-        },
-        ..ExecutionConfig::default()
-    })
-    .assured("two sections, a header and a chunk fit one mebibyte")
-}
-
 #[test]
 fn numbered_rows_name_the_branch_and_the_place_of_each_row() {
     let numbered = NumberedRows::of([2, 0, 3, 0, 1].into_iter());
@@ -342,7 +318,7 @@ async fn rows_beyond_one_evaluation_keep_their_places() {
     );
 }
 
-/// Four hundred rows of eight kibibytes need more than the node's bulk memory together, so they are
+/// Four hundred rows of eight kibibytes exceed the evaluation's Commands allowance together, so they are
 /// evaluated in parts, and a single row that needs more on its own fails its branch alone.
 #[nervix_primitives::test]
 async fn rows_too_large_to_evaluate_together_are_divided_down_to_one() {
@@ -358,8 +334,9 @@ async fn rows_too_large_to_evaluate_together_are_divided_down_to_one() {
     ]);
     let mut noted = (0..400).collect::<Vec<_>>();
     noted.remove(3);
+    let executor = Executor::default().within_bounded_scratch(MemoryClass::Commands, 1024 * 1024);
     assert_eq!(
-        verdicts(&one_mebibyte_of_bulk(), &has_a_note(), &rows).await,
+        verdicts(&executor, &has_a_note(), &rows).await,
         [
             Ok(noted),
             Err(StateChangeFailure::RowsTooLarge),

@@ -903,7 +903,7 @@ reached 77 of 80 inputs at the former 30-second bound, while the exact same bina
 inputs and preserved every branch in the focused four-case replay. This condition ends as soon as
 the exact expected count is observed; it retains the complete output, state and branch assertions.
 
-The deduplicator keyspace and window fixture above the bulk budget posts its payments through an
+The fixture for a large deduplicator keyspace and window posts its payments through an
 acknowledged HTTP endpoint, `MODE ACK MAX 8 ACK TIMEOUT 60s` with `ON QUIESCE REJECT RETRY AFTER
 1s`, and repeats a payment the endpoint answers with 503 until it answers 200 with a completed
 outcome, for at most 300 seconds per payment. Under `MODE NO ACK` the endpoint answers 202 before
@@ -930,7 +930,7 @@ first. The slow busy relay outline uses it to post 20 metrics one at a time whil
 waits three seconds, so the relay needs a minute to deliver them. An unacknowledged post of the
 same rows finishes within seconds and leaves most of them queued past the console's wait.
 
-The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
+The fixture for large guest saves feeds its WASM processor from a Kafka ingestor in
 `MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
 writes and replica copies of earlier saves share the runner's CPU, memory and disk with the input
 that follows them, so every wait after published input is bounded at 300 seconds. A sent total
@@ -1934,7 +1934,7 @@ The harness keeps these boundaries explicit.
   and complete report. A scenario whose subject is what a restore did, rather than how the
   protocol answered one stream, learns the restore's outcome through that probe: the deduplicator
   and window conversions refused for room, the idle lifetime of restored materialized branches,
-  and the resume of materialized generations larger than the bulk budget. In a cluster of more
+  and the resume of materialized generations larger than Data. In a cluster of more
   than one node a single stream can be answered `OutcomeUnknown` with cause `LeadershipLost`
   without any election, when a loaded runner delays the heartbeats that confirm the leader's lease
   as it records the outcome; a single-node leader is its own quorum, and its lease never lapses. A

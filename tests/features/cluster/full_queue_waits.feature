@@ -186,6 +186,7 @@ Feature: Work no caller waits on waits for the capacity it needs
   @full_queue_stop_checkpoint
   Scenario Outline: A STOP waits for quiesce memory to write a guest's newest save on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And every node starts with execution-completion-extra-bytes = 32MiB
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
@@ -208,7 +209,9 @@ Feature: Work no caller waits on waits for the capacity it needs
       {"tenant":"alpha","sequence":3}
       """
     Then within "10s" the 1 branches of WASM PROCESSOR "counting_guest" have published revision 3
-    When quiesce memory on every node keeps only "1" bytes free
+    # When the guest stops, the memory it held returns to Completion first, leaving Quiesce full.
+    When completion memory on every node keeps only "16777216" bytes free
+    And quiesce memory on every node keeps only "1" bytes free
     And runtime state snapshots reach stable storage again on every node
     And these Plexus commands begin executing in the background
       """
@@ -217,6 +220,7 @@ Feature: Work no caller waits on waits for the capacity it needs
     Then within "30s" a charge waits for quiesce memory on some node
     And the background Plexus execution is still running after "1s"
     When quiesce memory on every node is released
+    And completion memory on every node is released
     Then the background Plexus execution succeeds
     When these Plexus commands are executed on the leader node
       """

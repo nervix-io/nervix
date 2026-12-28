@@ -282,7 +282,7 @@ and when the owner offers what changed among the entity's branches, which it doe
 publication interval while they change. For each changed branch the replica asks the owner, which
 offers it a generation at least as new as the branch was when the question arrived: the newest one at
 that moment, or a later one that the store took while the question waited its turn. The owner stores
-the generation before it describes it, and the replica fetches it through the bulk pool from the
+the generation before it describes it, and the replica fetches it over a Bulk stream from the
 owner's store, writing each chunk to its own store as it arrives; the copy becomes the replica's
 checkpoint once its length and digest match. A replica can therefore hold a generation newer than the
 owner's last periodic write, and no copy of it lives only in either node's memory.
