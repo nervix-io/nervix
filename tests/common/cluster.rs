@@ -99,6 +99,7 @@ use nervix_server::{
         ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
         init_tracing_to_file,
     },
+    capacity::HostMemorySource,
     cluster::{MembershipSettings, MembershipValues},
     memory_pressure::{MemoryPressureConfig, MemoryPressureSettings},
     runtime::{DEFAULT_TEMP_DIR, RuntimeSettings},
@@ -147,6 +148,7 @@ use super::{
         NodeStartupError, NodeTaskState, NodeTaskTerminalOutcome, NodeTaskWaitOutcome,
         OwnedNodeTask, ReadinessProbeOutcome,
     },
+    node_reports::NodeReports,
     node_startup::{
         ATTEMPT_READINESS_BUDGET, AttemptCleanup, NODE_STARTUP_BUDGET, NodeStartup, StartableNode,
         StartupPorts, StartupRetryPolicy, cluster_startup_budget,
@@ -161,6 +163,7 @@ use super::{
     raw_session::{TestUpload, send_upload, with_statement_grammar},
     redis_client::{TestRedisClient, publish_burst},
     scenario_phase::ScenarioIdentity,
+    server_memory::ServerMemory,
     status_request::{
         STATUS_DIAGNOSTIC_BUDGET, STATUS_REQUEST_TIMEOUT, STATUS_WAIT_BUDGET, StatusEndpoint,
         StatusRequestError, StatusTransport,
@@ -970,8 +973,8 @@ struct PendingMember {
     setting_overrides: Vec<SettingOverride>,
     /// The tags it is provisioned with, written as `--node-tags` takes them.
     tags: Option<String>,
-    /// The properties its detection double reports, by name.
-    reports: BTreeMap<String, String>,
+    /// What its detection double reports.
+    reports: NodeReports,
 }
 
 /// How a node's attempt to join a running cluster ended.
@@ -1285,11 +1288,11 @@ pub(crate) struct TestClusterConfig {
     /// The tags a scenario provisions one node with, written as `--node-tags` takes them, read
     /// when that node next starts.
     pub node_tags: BTreeMap<String, String>,
-    /// The properties a scenario has one node's detection double report, by name, from that
-    /// node's next start.
-    pub node_reports: BTreeMap<String, BTreeMap<String, String>>,
-    /// The nodes whose platform a scenario has report no memory, from their next start.
-    pub nodes_reporting_no_memory: BTreeSet<String>,
+    /// What a scenario has one node's detection double report, from that node's next start.
+    pub node_reports: BTreeMap<String, NodeReports>,
+    /// The memory a scenario has the server of one node report, from that node's next start. Every
+    /// other node reads the machine the tests run on.
+    pub server_memory: BTreeMap<String, ServerMemory>,
     pub dependencies: DependencyEndpoints,
     pub peer_addressing: PeerAddressing,
     /// What every node's name begins with: the n-th node is `<prefix>-<n>`. A scenario that runs a
@@ -1332,7 +1335,7 @@ impl Default for TestClusterConfig {
             node_setting_overrides: BTreeMap::new(),
             node_tags: BTreeMap::new(),
             node_reports: BTreeMap::new(),
-            nodes_reporting_no_memory: BTreeSet::new(),
+            server_memory: BTreeMap::new(),
             storage_keys_file: None,
             dependencies: DependencyEndpoints::default(),
             peer_addressing: PeerAddressing::default(),
@@ -1403,23 +1406,21 @@ impl TestClusterConfig {
             .map_err(|report| io::Error::other(format!("{report:#}")))
     }
 
-    /// The memory the platform reports to `node_id` as it starts: what the host reports, unless a
-    /// scenario had its platform report none.
-    fn memory_detection(&self, node_id: &str) -> nervix_server::capacity::MemoryDetection {
-        if self.nodes_reporting_no_memory.contains(node_id) {
-            return nervix_server::capacity::MemoryDetection::Resolved(
-                nervix_server::capacity::DetectedMemory { limit: None },
-            );
+    /// Where `node_id` reads the memory of its server: the machine the tests run on, unless a
+    /// scenario named what the server reports.
+    fn host_memory(&self, node_id: &str) -> HostMemorySource {
+        match self.server_memory.get(node_id) {
+            Some(server) => server.source(),
+            None => HostMemorySource::Host,
         }
-        nervix_server::capacity::MemoryDetection::Pending
     }
 
     /// The detection double `node_id` starts with: a CPU-only host unless a scenario named what
     /// it reports.
     fn node_detection(&self, node_id: &str) -> io::Result<NodeDetection> {
         match self.node_reports.get(node_id) {
-            Some(reports) => super::node_detection::detection_double(reports),
-            None => super::node_detection::detection_double(&BTreeMap::new()),
+            Some(reports) => reports.detection(),
+            None => NodeReports::default().detection(),
         }
     }
 
@@ -1672,16 +1673,21 @@ impl Cluster {
         }
     }
 
-    /// Has the platform of the member `node_id` report no memory from its next launch on.
-    pub(crate) fn report_no_memory(&mut self, node_id: &str) {
+    /// Has the server of the member `node_id` report `memory` from the node's next launch on.
+    pub(crate) fn report_server_memory(&mut self, node_id: &str, memory: ServerMemory) {
         let handle = self
             .nodes
             .get_mut(node_id)
-            .expect("a scenario has the platform of a member it started report no memory");
+            .expect("a scenario names the memory of a member it started");
         handle
             .config
-            .nodes_reporting_no_memory
-            .insert(node_id.to_string());
+            .server_memory
+            .insert(node_id.to_string(), memory);
+    }
+
+    /// The memory a scenario has the server of the member `node_id` report.
+    pub(crate) fn server_memory(&self, node_id: &str) -> Option<&ServerMemory> {
+        self.nodes.get(node_id)?.config.server_memory.get(node_id)
     }
 
     /// Names a setting `node_id` starts with from its next launch on, over the cluster's own. A
@@ -1710,19 +1716,19 @@ impl Cluster {
         handle.config.node_tags.insert(node_id.to_string(), tags);
     }
 
-    /// Makes the detection double of `node_id` report `value` for `property` from its next launch
-    /// on. A node that is not a member yet reports it when it is registered.
-    pub(crate) fn report_node_property(&mut self, node_id: &str, property: String, value: String) {
-        let Some(handle) = self.nodes.get_mut(node_id) else {
-            self.pending_member(node_id).reports.insert(property, value);
-            return;
-        };
-        handle
+    /// What the detection double of `node_id` reports from the node's next launch on, for a
+    /// scenario to change. A node that is not a member yet reports it when it is registered.
+    pub(crate) fn node_reports_mut(&mut self, node_id: &str) -> &mut NodeReports {
+        if !self.nodes.contains_key(node_id) {
+            return &mut self.pending_member(node_id).reports;
+        }
+        self.nodes
+            .get_mut(node_id)
+            .verified("the member was found above")
             .config
             .node_reports
             .entry(node_id.to_string())
             .or_default()
-            .insert(property, value);
     }
 
     /// Makes `node_id`, which is not a member yet, claim `cluster_id` in its configuration and in
@@ -2009,13 +2015,11 @@ impl Cluster {
         if let Some(tags) = pending.tags {
             config.node_tags.insert(node_id.to_string(), tags);
         }
-        if !pending.reports.is_empty() {
-            config
-                .node_reports
-                .entry(node_id.to_string())
-                .or_default()
-                .extend(pending.reports);
-        }
+        config
+            .node_reports
+            .entry(node_id.to_string())
+            .or_default()
+            .extend(pending.reports);
         let mut spec = NodeSpec::new(
             &self.roots.storage,
             &self.interconnect_ca,
@@ -5810,7 +5814,7 @@ impl NodeHandle {
             .identity(identity)
             .settings(settings)
             .detection(self.config.node_detection(&self.spec.node_id)?)
-            .memory_detection(self.config.memory_detection(&self.spec.node_id))
+            .host_memory(self.config.host_memory(&self.spec.node_id))
             .fault_injection(self.fault_injection.clone())
             .licensing_test_support(self.config.licensing_test_support.clone())
             .build();

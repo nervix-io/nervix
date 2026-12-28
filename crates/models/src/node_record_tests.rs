@@ -14,6 +14,7 @@
 use std::{collections::BTreeMap, num::NonZeroU64, str::FromStr};
 
 use super::*;
+use crate::{GpuPartition, GpuPartitionUuid, GpuPartitions};
 
 fn tags(text: &str) -> Result<NodeTags, NodeTagError> {
     NodeTags::from_str(text).map_err(|report| report.current_context().clone())
@@ -182,10 +183,24 @@ fn property_text_and_lists_hold_only_what_the_record_bounds() {
 fn device(memory: Option<u64>) -> GpuDevice {
     GpuDevice {
         model: Detected::Value(PropertyText::new("GPU").expect("short text")),
-        memory_bytes: match memory.and_then(NonZeroU64::new) {
-            Some(memory) => Detected::Value(memory),
-            None => Detected::Undetected(UndetectedReason::QueryFailed),
+        uuid: Detected::Undetected(UndetectedReason::QueryFailed),
+        memory: GpuMemory::Dedicated {
+            bytes: match memory.and_then(NonZeroU64::new) {
+                Some(memory) => Detected::Value(memory),
+                None => Detected::Undetected(UndetectedReason::QueryFailed),
+            },
         },
+    }
+}
+
+/// A device that uses `memory`, named by a UUID ending in `last`.
+fn identified(last: u8, memory: GpuMemory) -> GpuDevice {
+    let mut uuid = [0x5d; 16];
+    uuid[15] = last;
+    GpuDevice {
+        model: Detected::Value(PropertyText::new("GPU").expect("short text")),
+        uuid: Detected::Value(GpuUuid::from_bytes(uuid).expect("not the nil UUID")),
+        memory,
     }
 }
 
@@ -288,14 +303,59 @@ fn the_gpu_inventory_answers_count_smallest_memory_and_driver_by_its_outcome() {
 }
 
 #[test]
+fn a_gpu_that_uses_the_servers_ram_counts_as_a_gpu_without_a_size() {
+    let shared = GpuInventory::Devices {
+        devices: GpuDevices::try_from(vec![identified(1, GpuMemory::HostRam)]).expect("one device"),
+        driver: Detected::Undetected(UndetectedReason::QueryFailed),
+    };
+    assert_eq!(shared.count(), 1);
+    assert_eq!(shared.smallest_memory_bytes(), None);
+    let beside_a_card = GpuInventory::Devices {
+        devices: GpuDevices::try_from(vec![
+            identified(1, GpuMemory::HostRam),
+            device(Some(16 << 30)),
+        ])
+        .expect("two devices"),
+        driver: Detected::Undetected(UndetectedReason::QueryFailed),
+    };
+    assert_eq!(
+        beside_a_card.smallest_memory_bytes(),
+        NonZeroU64::new(16 << 30)
+    );
+}
+
+#[test]
 fn properties_read_back_their_json_form_and_every_outcome_has_its_own_text() {
     let text = |text: &str| PropertyText::new(text).expect("short text");
     let properties = NodeProperties {
         architecture: text("x86_64"),
         cpu_model: Detected::Value(text("Test CPU")),
         gpus: GpuInventory::Devices {
-            devices: GpuDevices::try_from(vec![device(Some(16 << 30)), device(None)])
-                .expect("two devices"),
+            devices: GpuDevices::try_from(vec![
+                device(Some(16 << 30)),
+                device(None),
+                identified(1, GpuMemory::HostRam),
+                identified(
+                    2,
+                    GpuMemory::Partitioned {
+                        bytes: Detected::Undetected(UndetectedReason::QueryFailed),
+                        partitions: Detected::Value(
+                            GpuPartitions::try_from(vec![GpuPartition {
+                                uuid: Detected::Value(
+                                    GpuPartitionUuid::from_bytes([7; 16])
+                                        .expect("not the nil UUID"),
+                                ),
+                                instance: Detected::Value(3),
+                                memory_bytes: Detected::Value(
+                                    NonZeroU64::new(5 << 30).expect("positive"),
+                                ),
+                            }])
+                            .expect("one partition"),
+                        ),
+                    },
+                ),
+            ])
+            .expect("four devices"),
             driver: Detected::Value(text("550.54")),
         },
         onnx: OnnxRuntime {
