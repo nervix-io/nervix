@@ -396,6 +396,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         task: Mutex::new(None),
         continued_copy: None,
         claimed: None,
+        claim_rest: None,
         claimed_copy: None,
     };
     (branch, received)
@@ -455,6 +456,9 @@ impl HoldingUnit {
                     }
                     ProcessorUnitRead::LocateBranches(_) => {
                         panic!("no statement changes the state of this unit")
+                    }
+                    ProcessorUnitRead::CheckTakenOver { .. } => {
+                        panic!("no partition transition checks takeover on this unit")
                     }
                     ProcessorUnitRead::PartitionOfBranch(_) => {
                         panic!("this unit offers no branch to another partition")

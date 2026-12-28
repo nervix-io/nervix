@@ -471,7 +471,7 @@ impl OpenWindowFixture {
         )
         .await
         .expect("the window branch builds")
-        .start(VecDeque::new())
+        .start(VecDeque::new(), None)
     }
 
     /// End the branch `task` runs for `key` in `mode`, as its unit ends it.
@@ -2491,6 +2491,12 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     );
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_claim_move_tests.rs"]
+mod claim_move;
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

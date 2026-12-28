@@ -872,20 +872,21 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
-key, whose answer can name the partition that key was given to before, the forget of several, and
-the question whether a partition has got a key that was given to it, the
-[joint streams](#joint-streams) that two of those requests travel on, with their numbered requests,
-withdrawals and answers, the mark of a listed branch checkpoint that its owner waits for, the
-`branch_publication` request with the revision a change follows and its answer with the revision a
-follower holds, the question by which a follower has its branch table confirmed, with the revision
-it holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
-entity gate's drain with the hold it asks about, each step of a paused domain's with the revision
-that paused it, the processors whose state its change ends and what a node also reads while the
-domain's units rest, each step of a domain stop's with the revision at which the stop began, a
-stop's report, each step of a backup cut's, a drop's report, the delivery of the records an
-ingestor's hold waits for, a unit's sync with how the node owns the unit and the level it names,
-and a unit's copy with its marks, with their readings and answers. It also covers the states a
-forced recovery reports it reset, among them those [no replica
+key, whose answer can name the partition that key was given to before, the forget of several, the
+question whether a partition has got a key that was given to it, and the `ClaimStatus` takeover
+check (`PartitionKeyTakeover::Taken`, `Claiming`, or `Absent`) answered from a claimant unit's
+reads channel, the [joint streams](#joint-streams) that two of those requests travel on, with their
+numbered requests, withdrawals and answers, the mark of a listed branch checkpoint that its owner
+waits for, the `branch_publication` request with the revision a change follows and its answer with
+the revision a follower holds, the question by which a follower has its branch table confirmed,
+with the revision it holds, and the [drain exchange](#drain-exchange)'s questions of every kind,
+each step of an entity gate's drain with the hold it asks about, each step of a paused domain's
+with the revision that paused it, the processors whose state its change ends and what a node also
+reads while the domain's units rest, each step of a domain stop's with the revision at which the
+stop began, a stop's report, each step of a backup cut's, a drop's report, the delivery of the
+records an ingestor's hold waits for, a unit's sync with how the node owns the unit and the level
+it names, and a unit's copy with its marks, with their readings and answers. It also covers the
+states a forced recovery reports it reset, among them those [no replica
 keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause, in the committed
 schedule's ownership transitions and in a destination's answer to the recovery's preparation. Peers
 must match it exactly.
