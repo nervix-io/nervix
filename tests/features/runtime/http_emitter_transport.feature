@@ -34,10 +34,10 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
-        'endpoint' = '{{http_receiver.secure}}', 'timeout_ms' = 5000,
-        'tls_ca_file' = '{{receiver_tls}}/ca.pem',
-        'tls_cert_file' = '{{receiver_tls}}/client.pem',
-        'tls_key_file' = '{{receiver_tls}}/client-key.pem'
+        endpoint = '{{http_receiver.secure}}', timeout_ms = 5000,
+        tls_ca_file = '{{receiver_tls}}/ca.pem',
+        tls_cert_file = '{{receiver_tls}}/client.pem',
+        tls_key_file = '{{receiver_tls}}/client-key.pem'
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events' HEADERS { 'accept' = 'application/json' }
@@ -99,7 +99,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.secure}}', 'timeout_ms' = 5000<ca_setting>
+        endpoint = '{{http_receiver.secure}}', timeout_ms = 5000<ca_setting>
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -125,11 +125,11 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
     And HTTP receiver "secure" has captured exactly 0 requests
 
     Examples:
-      | cluster_size | case       | certificate_host | ca_setting                                  | tls_failure                    |
-      | 1            | no trust   | 127.0.0.1        |                                             | UnknownIssuer                  |
-      | 3            | no trust   | 127.0.0.1        |                                             | UnknownIssuer                  |
-      | 1            | wrong host | localhost        | , 'tls_ca_file' = '{{receiver_tls}}/ca.pem' | certificate not valid for name |
-      | 3            | wrong host | localhost        | , 'tls_ca_file' = '{{receiver_tls}}/ca.pem' | certificate not valid for name |
+      | cluster_size | case       | certificate_host | ca_setting                                | tls_failure                    |
+      | 1            | no trust   | 127.0.0.1        |                                           | UnknownIssuer                  |
+      | 3            | no trust   | 127.0.0.1        |                                           | UnknownIssuer                  |
+      | 1            | wrong host | localhost        | , tls_ca_file = '{{receiver_tls}}/ca.pem' | certificate not valid for name |
+      | 3            | wrong host | localhost        | , tls_ca_file = '{{receiver_tls}}/ca.pem' | certificate not valid for name |
 
   @http_emitter_transport
   Scenario Outline: An HTTP REQUEST emitter without the client certificate its receiver requires never delivers its request
@@ -162,8 +162,8 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
-        'endpoint' = '{{http_receiver.secure}}', 'timeout_ms' = 5000,
-        'tls_ca_file' = '{{receiver_tls}}/ca.pem'
+        endpoint = '{{http_receiver.secure}}', timeout_ms = 5000,
+        tls_ca_file = '{{receiver_tls}}/ca.pem'
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -221,7 +221,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 300
+        endpoint = '{{http_receiver.api}}', timeout_ms = 300
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -294,7 +294,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO source_b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM source_a, source_b
         TO api METHOD 'POST' PATH '/events'
@@ -363,7 +363,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 300
+        endpoint = '{{http_receiver.api}}', timeout_ms = 300
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -433,7 +433,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -501,7 +501,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://api.nervix.test:{{http_receiver_port.api}}', 'timeout_ms' = 5000
+        endpoint = 'http://api.nervix.test:{{http_receiver_port.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -585,7 +585,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://api.nervix.test:{{http_receiver_port.api}}', 'timeout_ms' = 20000
+        endpoint = 'http://api.nervix.test:{{http_receiver_port.api}}', timeout_ms = 20000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'

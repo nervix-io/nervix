@@ -65,8 +65,8 @@ Feature: Fixed reader counts retain native partition routing
     And the cluster reports at least <hops> admitted relay hops
 
     Examples:
-      | cluster_size | broker | connector | config                                                   | delivery                                                                         | owners | hops |
-      | 1            | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | OFFSET BY CONSUMER GROUP 'fixed_{{test_id}}' START AT EARLIEST                   | 1      | 0    |
-      | 3            | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | OFFSET BY CONSUMER GROUP 'fixed_{{test_id}}' START AT EARLIEST                   | 3      | 1    |
-      | 1            | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | SUBSCRIPTION 'fixed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED | 1      | 0    |
-      | 3            | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | SUBSCRIPTION 'fixed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED | 3      | 1    |
+      | cluster_size | broker | connector | config                                               | delivery                                                                         | owners | hops |
+      | 1            | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'               | OFFSET BY CONSUMER GROUP 'fixed_{{test_id}}' START AT EARLIEST                   | 1      | 0    |
+      | 3            | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'               | OFFSET BY CONSUMER GROUP 'fixed_{{test_id}}' START AT EARLIEST                   | 3      | 1    |
+      | 1            | Pulsar | PULSAR    | addr = '{{pulsar_addr}}', max_message_size = 1048576 | SUBSCRIPTION 'fixed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED | 1      | 0    |
+      | 3            | Pulsar | PULSAR    | addr = '{{pulsar_addr}}', max_message_size = 1048576 | SUBSCRIPTION 'fixed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED | 3      | 1    |

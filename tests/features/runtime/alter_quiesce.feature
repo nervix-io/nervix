@@ -19,9 +19,9 @@ Feature: Model alteration quiesce classification
 
       CREATE ZEROMQ CLIENT alter_sink
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
       CREATE VHOST alter_edge http-{{test_id}}-quiesce.example.com;
       CREATE HTTP ENDPOINT alter_ingress ON alter_edge PATH '/alter-quiesce';

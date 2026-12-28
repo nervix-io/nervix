@@ -17,7 +17,7 @@ Feature: Syslog listener transport metadata
       CREATE WIRE JSON SCHEMA syslog_payload_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC payload_json FROM WIRE SCHEMA syslog_payload_wire TO SCHEMA syslog_payload;
       CREATE RELAY events SCHEMA received_syslog UNPARAMETRIZED;
-      CREATE SYSLOG CLIENT metadata_listener CONFIG {'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'};
+      CREATE SYSLOG CLIENT metadata_listener CONFIG {protocol = 'udp', addr = '{{syslog_ingest_addr}}'};
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM metadata_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_json
         TO events INHERIT ALL
@@ -67,7 +67,7 @@ Feature: Syslog listener transport metadata
       CREATE WIRE JSON SCHEMA syslog_payload_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC payload_json FROM WIRE SCHEMA syslog_payload_wire TO SCHEMA syslog_payload;
       CREATE RELAY events SCHEMA received_syslog UNPARAMETRIZED;
-      CREATE SYSLOG CLIENT metadata_listener CONFIG { 'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}' } INGESTOR { 'max_connections' = '64' };
+      CREATE SYSLOG CLIENT metadata_listener CONFIG { protocol = 'tcp', addr = '{{syslog_ingest_addr}}' } INGESTOR { max_connections = '64' };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM metadata_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_json
         TO events INHERIT ALL
@@ -138,11 +138,11 @@ Feature: Syslog listener transport metadata
       CREATE WIRE JSON CODEC payload_json FROM WIRE SCHEMA syslog_payload_wire TO SCHEMA syslog_payload;
       CREATE RELAY events SCHEMA received_syslog UNPARAMETRIZED;
       CREATE SYSLOG CLIENT metadata_listener MOUNT syslog_tls VERSION 1 CONFIG {
-        'protocol' = 'tls',
-        'addr' = '{{syslog_ingest_addr}}',
-        'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-        'tls_key_file' = '{{ syslog_tls }}/tls.key'
-      } INGESTOR { 'max_connections' = '64'<client_authority> };
+        protocol = 'tls',
+        addr = '{{syslog_ingest_addr}}',
+        tls_cert_file = '{{ syslog_tls }}/tls.crt',
+        tls_key_file = '{{ syslog_tls }}/tls.key'
+      } INGESTOR { max_connections = '64'<client_authority> };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM metadata_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_json
         TO events INHERIT ALL
@@ -174,8 +174,8 @@ Feature: Syslog listener transport metadata
       """
 
     Examples:
-      | cluster_size | replica_count | client_authority                                   | peer           |
-      | 1            | 0             | , 'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt' | "CN=127.0.0.1" |
-      | 3            | 1             | , 'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt' | "CN=127.0.0.1" |
-      | 1            | 0             |                                                    | "unverified"   |
-      | 3            | 1             |                                                    | "unverified"   |
+      | cluster_size | replica_count | client_authority                                 | peer           |
+      | 1            | 0             | , tls_client_ca_file = '{{ syslog_tls }}/ca.crt' | "CN=127.0.0.1" |
+      | 3            | 1             | , tls_client_ca_file = '{{ syslog_tls }}/ca.crt' | "CN=127.0.0.1" |
+      | 1            | 0             |                                                  | "unverified"   |
+      | 3            | 1             |                                                  | "unverified"   |

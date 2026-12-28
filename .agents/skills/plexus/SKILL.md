@@ -473,9 +473,13 @@ Build configuration in dependency order:
 3. Define internal schemas, branch-key schemas, branches, wire schemas, and codecs.
 4. Define clients with a `<CONNECTOR> CLIENT` head, such as `CREATE KAFKA CLIENT`. Define signaling
    protocols, virtual hosts/endpoints, lookup models, and trusted Roto UDFs as needed.
-   Read the generated client CONFIG key tables in Connector Capabilities. Keys are lowercase and
-   case-sensitive; declare required keys exactly once, follow their value types and pair TLS
-   certificate/key files. Pass other property names only in an explicitly delegated driver
+   Read the generated client CONFIG key tables in Connector Capabilities. Nervix-owned Plexus-word
+   keys are written without quotes in exact lower case (`endpoint = '...'`, `timeout_ms = 5000`);
+   driver-owned keys, delegated driver namespaces (all `KAFKA` keys; `s3.*`, `client.*`, `gcs.*`,
+   `adls.*`, `header.*`), `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`)
+   stay quoted. Unknown, wrong-case, misplaced-block, repeated unquoted, and disallowed quoted keys
+   are syntax errors at the key. Declare required keys exactly once, follow their value types and
+   pair TLS certificate/key files. Pass other property names only in an explicitly delegated driver
    namespace. CREATE also runs network-free Kafka/connection-URL checks before storing a client;
    credentials and connectivity still validate at initialization. Public SHOW CREATE and previews
    redact declared secrets and address credentials/query options; backups retain secret-bearing
@@ -1157,8 +1161,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   headers deliver the record without waiting for the response body. `401`, `403`, `407`, `408`,
   `425`, `429`, and `5xx` retain it for retry; other `3xx`/`4xx` statuses and `101` reject that
   record through the emitter's error arms. An HTTP client follows a redirect, on both sides, only
-  with `'follow_redirects' = true` and only to its own origin, and uses only its declared
-  `'proxy'`, never one from the environment; see [HTTP client
+  with `follow_redirects = true` and only to its own origin, and uses only its declared
+  `proxy`, never one from the environment; see [HTTP client
   transport](../../../docs/src/emitters.md#http-client-transport). A retained request holds later
   records behind it, and an `ATTACHED` emitter keeps every unresolved record's upstream
   acknowledgement open. One valid `Retry-After`, in whole seconds or as an HTTP date, can lengthen

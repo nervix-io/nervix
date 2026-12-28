@@ -382,7 +382,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
-        'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.stuck}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -471,7 +471,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -543,7 +543,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

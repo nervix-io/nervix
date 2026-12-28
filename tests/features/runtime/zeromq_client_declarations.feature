@@ -10,9 +10,9 @@ Feature: ZeroMQ client declarations
     When these Plexus commands fail with "invalid client config key '<key>'"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = '<address>',
-        'bind' = '<bind>',
-        'max_message_size' = '16777216'
+        addr = '<address>',
+        bind = '<bind>',
+        max_message_size = '16777216'
       };
       """
 
@@ -39,17 +39,17 @@ Feature: ZeroMQ client declarations
     When these Plexus commands fail with "missing required client config key 'max_message_size'"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '5000',
-        'max_connections' = '16'
+        addr = 'tcp://127.0.0.1:5555',
+        bind = 'true',
+        handshake_timeout_ms = '5000',
+        max_connections = '16'
       };
       """
     And these Plexus commands fail with "<refusal>"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'max_message_size' = '<size>'
+        addr = 'tcp://127.0.0.1:5555',
+        max_message_size = '<size>'
       };
       """
 
@@ -74,37 +74,37 @@ Feature: ZeroMQ client declarations
     When these Plexus commands fail with "missing required client config key 'max_connections'"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'TRUE',
-        'handshake_timeout_ms' = '5000',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        bind = 'TRUE',
+        handshake_timeout_ms = '5000',
+        max_message_size = '16777216'
       };
       """
     And these Plexus commands fail with "client config key 'max_connections' requires 'bind' to be true"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'false',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        bind = 'false',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       """
     And these Plexus commands fail with "client config key 'max_connections' requires 'bind' to be true"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       """
     And these Plexus commands fail with "invalid client config key 'max_connections': expected positive integer"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '5000',
-        'max_connections' = '0',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        bind = 'true',
+        handshake_timeout_ms = '5000',
+        max_connections = '0',
+        max_message_size = '16777216'
       };
       """
 
@@ -125,37 +125,37 @@ Feature: ZeroMQ client declarations
     When these Plexus commands fail with "missing required client config key 'handshake_timeout_ms'"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'TRUE',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        bind = 'TRUE',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       """
     And these Plexus commands fail with "client config key 'handshake_timeout_ms' requires 'bind' to be true"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'false',
-        'handshake_timeout_ms' = '5000',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        bind = 'false',
+        handshake_timeout_ms = '5000',
+        max_message_size = '16777216'
       };
       """
     And these Plexus commands fail with "client config key 'handshake_timeout_ms' requires 'bind' to be true"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'handshake_timeout_ms' = '5000',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        handshake_timeout_ms = '5000',
+        max_message_size = '16777216'
       };
       """
     And these Plexus commands fail with "invalid client config key 'handshake_timeout_ms': expected positive, schedulable whole milliseconds"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '0',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        bind = 'true',
+        handshake_timeout_ms = '0',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       """
 
@@ -173,30 +173,30 @@ Feature: ZeroMQ client declarations
     When these Plexus commands are executed on the leader node
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = '<address>',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '<address>',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ CLIENT listening CONFIG {
-        'addr' = '<address>',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '7500',
-        'max_connections' = '64',
-        'max_message_size' = '16777216'
+        addr = '<address>',
+        bind = 'true',
+        handshake_timeout_ms = '7500',
+        max_connections = '64',
+        max_message_size = '16777216'
       };
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
       """
-      'addr' = '<address>'
+      addr = '<address>'
       """
     And the last command output contains
       """
-      'bind' = 'false'
+      bind = 'false'
       """
     And the last command output contains
       """
-      'max_message_size' = '16777216'
+      max_message_size = '16777216'
       """
     When these Plexus commands are executed on the leader node
       """
@@ -204,15 +204,15 @@ Feature: ZeroMQ client declarations
       """
     Then the last command output contains
       """
-      'bind' = 'true'
+      bind = 'true'
       """
     And the last command output contains
       """
-      'handshake_timeout_ms' = '7500'
+      handshake_timeout_ms = '7500'
       """
     And the last command output contains
       """
-      'max_connections' = '64'
+      max_connections = '64'
       """
 
     Examples:
@@ -234,19 +234,19 @@ Feature: ZeroMQ client declarations
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT incoming CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR receive FROM incoming MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT outgoing CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER send FROM notifications TO outgoing
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
@@ -267,7 +267,7 @@ Feature: ZeroMQ client declarations
       """
     Then the last command output contains
       """
-      'bind' = 'true'
+      bind = 'true'
       """
     When these Plexus commands are executed on the leader node
       """
@@ -275,7 +275,7 @@ Feature: ZeroMQ client declarations
       """
     Then the last command output contains
       """
-      'bind' = 'false'
+      bind = 'false'
       """
 
     Examples:
