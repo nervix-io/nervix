@@ -662,7 +662,8 @@ it.
 
 The capacity claim is one of three parts of the record Raft commits for every node run:
 
-- **Capabilities**, the sizing settings above, say what the node can carry.
+- **Capabilities**, the sizing settings above, say what the node can carry. All the RAM of the
+  node's server is among them, beside the memory limit the node sizes itself from.
 - **Properties** are facts the node detected about itself at startup: what the machine is. No
   option overrides them, and a value the node could not detect is recorded as undetected, with
   its reason.
@@ -686,7 +687,7 @@ no notice.
 | `cpu.model` | The CPU model the operating system reports, read through the maintained `sysinfo` crate | `undetected` with the reason |
 | `gpu.count` | The GPUs NVML reports. Nervix loads NVML dynamically from `libnvidia-ml.so.1`; no library or no device is `0` | `0`, with the reason when NVML did not answer |
 | `gpu.models` | The model of each GPU, in device order | `none` |
-| `gpu.memory` | The memory of the smallest GPU, in bytes | `none` |
+| `gpu.memory` | The memory of the smallest GPU that has memory of its own, in bytes | `none` |
 | `gpu.driver` | The driver version NVML reports for the node's GPUs | `none` without a GPU; otherwise `undetected` with the reason |
 | `onnx.version` | The version the ONNX Runtime library this process loaded reports | `undetected` with the reason |
 | `onnx.providers` | The execution providers that library reports, in its order | `undetected` with the reason |
@@ -745,6 +746,45 @@ leave `ORT_DYLIB_PATH` unset or specify that path. Nervix refuses a different pa
 the library, and since every node loads ONNX Runtime, the node does not start: the preflight's
 refusal names the packaged path. A node loads ONNX Runtime only at startup, so no later step can
 open another library.
+
+### Physical Memory
+
+The record also says which memories the server has. Each has one identity and a size, so work on
+different devices can be told to use one memory or two:
+
+| Memory | Class | Identity | Size |
+| --- | --- | --- | --- |
+| The server's RAM | `host` | `host` | All the RAM the operating system reports, whatever limit the node has. Without a figure the memory is listed and its size is not |
+| A GPU with memory of its own | `gpu` | The permanent identifier its driver reports: `GPU-` and a UUID | All of that memory |
+| One GPU instance of a GPU that NVIDIA's Multi-Instance GPU (MIG) divides | `gpu` | The GPU's identifier and the number of the instance, such as `GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77/gi1` | All the memory of that instance |
+
+A memory counts once, however many devices work in it:
+
+- A GPU without memory of its own, as in a system on a chip, works in the server's RAM. It points to
+  `host` and adds no memory.
+- Partitions of a divided GPU, each with an identifier of its own (`MIG-` and a UUID), share the
+  memory of the GPU instance they belong to.
+- Work on a divided GPU runs in its partitions alone, so the memory of the whole GPU is no memory of
+  its own. The record still holds its size.
+
+A model name or a place in the driver's list identifies nothing. Two GPUs of one model have two
+identities. A GPU keeps its identity when the driver lists the GPUs in another order after a
+restart, and in a container that is shown only some of them. A GPU whose identifier the driver does
+not report is listed with the reason, and has no identity to be told apart by.
+
+NVML has no query that says a GPU has no memory of its own. For an integrated GPU, NVIDIA documents
+that the memory query answers [`NVML_ERROR_NOT_SUPPORTED`](https://docs.nvidia.com/deploy/nvml-api/api/group__nvmlDeviceQueries.html),
+and Nervix takes that answer for it. A driver that answered with a size there would have its GPU
+listed as one with memory of its own.
+
+Listing a GPU grants nothing: it says neither that a model can run on it nor how much of its memory
+is free. `node.gpu.memory` and the other [selector fields](filter-map-functions.md#node-selectors)
+read the properties above.
+
+The record holds what a server has, never how much of it is free. That is a reading the node takes
+when a command or a scrape asks for it, which names the run that took it and is stored nowhere.
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains it to operators, and
+[Node Memory Observation](interconnect.md#node-memory-observation) says how one node asks another.
 
 ### Native Libraries
 
@@ -807,13 +847,17 @@ selector before using those values to choose nodes.
 ### In `DESCRIBE CLUSTER`
 
 `DESCRIBE CLUSTER` prints each node's committed record after its prerequisites: the revision that
-committed it and the incarnation it belongs to, or `record: not announced`, then one line per
-property, the undetected ones with their reason, and one `key=value` line per tag in key order, or
-`tags: none`. A departed node's retained record follows its committed capacity claim: the
-capability line and its interconnect, membership, DNS, database and consensus lines.
+committed it and the incarnation it belongs to, or `record: not announced`, then the server's
+[memories](#physical-memory), one line per property, the undetected ones with their reason, and one
+`key=value` line per tag in key order, or `tags: none`. A departed node's retained record follows its
+committed capacity claim: the capability line and its interconnect, membership, DNS, database and
+consensus lines.
 
 ```text
   record: revision 41 (incarnation 3)
+  physical memory:
+    host: 135089483776
+    GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77 (NVIDIA L4): 24152899584, room not measured
   properties:
     architecture: x86_64
     cpu.model: AMD EPYC 7763 64-Core Processor
@@ -1348,7 +1392,10 @@ It refuses to start at the first check that fails, exiting with status `1` and
 3. It resolves its memory limit: `--node-memory-limit` when given, otherwise the smallest memory limit
    of its control group and the groups above it, in the unified hierarchy or the version 1 memory
    hierarchy, or its physical memory when no group limit is smaller. A node whose memory neither
-   names refuses to start and names `node-memory-limit`. It derives the execution settings, Data
+   names refuses to start and names `node-memory-limit`. A group whose limit cannot be read has no
+   part in the detected limit: the node starts, and `a control-group memory limit around this node
+   could not be read, so the detected memory limit may exceed what the node can use` says so at
+   `warn`, with the limit it detected and the reason. It derives the execution settings, Data
    and the four extras included, omitted receive limits and memory-pressure watermarks from these
    capacities, and checks the listener body limits against Data, the runtime threads against the
    CPU claim, the consensus append window against the largest replication batch, and its relay

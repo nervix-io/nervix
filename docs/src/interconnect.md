@@ -772,8 +772,9 @@ sessions and the node's control-plane cadences, the domain clock's authority ret
 The subscription-interest visibility request includes the advertisement version, and its current
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
-It also covers the held memory observation: the `describe_held_memory` request and the report
-that answers it, a node's total and its line for each kind of holder, and the
+It also covers the node memory observation: the `describe_node_memory` request and the reading
+that answers it, the run that took it, what the node's graphs hold and what bounds the room for more
+([Node Memory Observation](#node-memory-observation)), and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
 those executing ([Awaited Client Endpoints](#awaited-client-endpoints)). It covers the
 `materialized_units_awaited` request with the materialized relay units it names, what the asking
@@ -4849,19 +4850,38 @@ revision at each stage is the highest observed branch-local revision, not a comm
 This request uses the ordinary bounded control-request transport and deadline. It neither requests
 publication nor changes replication progress or gossip.
 
-## Held Memory Observation
+## Node Memory Observation
 
-`DESCRIBE CLUSTER` and `SHOW NODES` show every live node's held memory, the bytes its graphs hold
-with every shared buffer counted once and a line for each kind of holder. The node that answers the
-command reads its own figures from its executor and sends every other live node a
-`describe_held_memory` request at once, in the Commands class. The answer is the node's report as it
-read it on arrival: a total and its lines. Gossip never carries these figures. Like every typed
-request, it has no timer of its own: it ends with the peer's answer, or when the transport's
-liveness gives up on the peer, and a node whose request fails shows why in place of figures. The
-`held-memory-wire` Bolero target checks the request and every answer through the production
-typed-request codec.
+`DESCRIBE CLUSTER` and `SHOW NODES` show what every live node's graphs hold, with every shared buffer
+counted once and a line for each kind of holder, and how much room the node's server has for more.
+The node that answers the command reads its own figures and sends every other live node a
+`describe_node_memory` request at once, in the Commands class. The answer is the reading the node
+takes when the request arrives:
 
-The request and its report are part of the [wire contract](#wire-contract-and-payloads). A node of
+- the incarnation of the run that takes it, and when it began;
+- the held total and its lines, and Data, the limit on that total;
+- the RAM the operating system reports as available;
+- each control group around the node's process that limits its memory: its hierarchy, its path, its
+  limit, what it uses and the file cache in that.
+
+A figure the server does not give carries a typed reason in its place. The operating system's
+figures come from files, which the node reads on a shared blocking thread that is free. When every
+one is taken it answers at once without them, so the request never waits behind calls that may be
+stuck. The receiver works out the room from the figures, as
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains.
+
+A request names a node and not one of its runs, and a node can restart while it is asked. The node
+that answers the command therefore reads the live runs again after the last answer has arrived and
+shows a reading only for the run that took it. For a run that did not take the reading it has, a
+node that joined after the question went out or a request that failed, it shows the reason in place
+of a reading.
+
+Gossip never carries these figures and no node publishes them on a timer. Like every typed request,
+this one has no timer of its own either: it ends with the peer's answer, or when the transport's
+liveness gives up on the peer. The `node-memory-wire` Bolero target checks the request and every
+answer through the production typed-request codec.
+
+The request and its answer are part of the [wire contract](#wire-contract-and-payloads). A node of
 another wire contract is refused at join, so a cluster moves to this observation through a
 coordinated stop and start with every node on the same version, never a rolling restart.
 

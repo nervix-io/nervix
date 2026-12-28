@@ -1149,6 +1149,13 @@
           "run": ["crowded-links"]
         },
         {
+          "id": "stopped-owner",
+          "shard": 17,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of confirmed readings a stopping node lost because it never moved the window beside a replicated placement group; budget estimated before the first CI measurement",
+          "run": ["stopped-owner"]
+        },
+        {
           "id": "crowded-sender",
           "shard": 13,
           "budget_minutes": 15,

@@ -26,7 +26,9 @@ public final class InspectionTests {
                 assertEquals(List.of("node-1"), nodes.names());
                 assertTrue(nodes.json().contains("\"architecture\":"));
                 assertTrue(nodes.json().contains("\"lost\":null"));
-                assertTrue(nodes.json().contains("\"held_memory\":{\"Reported\":{\"total_bytes\":"));
+                assertTrue(nodes.json().contains("\"physical_memory\":[{\"id\":\"host\","));
+                assertTrue(nodes.json().contains("\"memory\":{\"Reported\":{\"incarnation\":"));
+                assertTrue(nodes.json().contains("\"room\":{\"bytes\":"));
             }
             // ANCHOR_END: node_inspection
             try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {
