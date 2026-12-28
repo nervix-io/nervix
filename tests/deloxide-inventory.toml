@@ -8567,6 +8567,11 @@ selections = ["deloxide", "deloxide-order"]
 
 
 [[owner]]
+gap = "Each projection takes a single read guard on the applied consensus StateMachineData publication and releases it before returning, with no nested lock acquisition or wait. No Deloxide lane workload claims this immutable read path; read-versus-commit publication ordering is covered by the registered Shuttle check user_directory::tests::shuttle_user_directory_and_description_reads_hold_one_revision_against_label_commit and the public Cluster Users scenarios."
+path = "crates/consensus/src/user_directory.rs"
+workloads = []
+
+[[owner]]
 path = "crates/consensus/src/entity_labels.rs"
 workloads = [
   "scenario.entity-label-publication-1",
