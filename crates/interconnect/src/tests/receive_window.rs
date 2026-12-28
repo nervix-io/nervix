@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Assertions that a bulk response puts one whole bulk receive window in flight before
-//!   its reader takes a chunk, that the stream backs that window from the node's total
-//!   for exactly as long as it is open, and that a stream sends nothing until its window is backed.
+//!   its reader takes a chunk. The stream backs that window from the node's total before its
+//!   request leaves, and a reader can pass through the received bytes under the window's charge.
 //! - **Depends on.** The authenticated interconnect test fixture and the executor snapshot.
 //! - **Must not know.** What a bulk response carries.
 
@@ -184,6 +184,117 @@ async fn a_bulk_response_reads_in_exact_lengths_into_memory_its_reader_admitted(
     pair.transport_b
         .shutdown(crate::test_teardown_ceiling())
         .await;
+}
+
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct HandedOutStream;
+
+impl InterconnectStreamRequest for HandedOutStream {
+    const NAME: &'static str = "test_handed_out_stream";
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
+}
+
+/// A reader that passes a bulk response on, as to a file, takes each chunk as it lies in the
+/// stream's receive window. It reads a response twice as long as the window while nothing of its
+/// Transfer budget is free, so it needs no extra memory for the chunks. The stream gives the part of the
+/// window a chunk took back once its reader drops it and asks for the next one.
+#[nervix_primitives::test]
+async fn a_bulk_response_is_read_from_its_window_while_transfer_is_full() {
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        executor_b,
+        ..
+    } = connected_transports().await;
+    let window = PeerReceiveSettings::default()
+        .bulk_window_bytes
+        .value()
+        .as_u64();
+    let length = window
+        .checked_mul(2)
+        .assured("two fixture windows fit in u64");
+    let sent = (0..length)
+        .map(|index| u8::try_from(index % 251).assured("a remainder of 251 fits a byte"))
+        .collect::<Vec<_>>();
+    let body = sent.clone();
+    transport_b
+        .register_stream_handler::<HandedOutStream, _, _>(move |_context, _request| {
+            let executor = executor_b.clone();
+            let body = body.clone();
+            async move {
+                let chunks = futures_util::stream::once(async move {
+                    executor
+                        .charge_owned(MemoryClass::Commands, body)
+                        .await
+                        .map_err(StreamHandlerError::with_cause)
+                });
+                Ok(StreamingResponse::new(length, chunks))
+            }
+        })
+        .assured("the bulk stream handler registers once");
+    let mut response = transport_a
+        .request_stream(&node_b, HandedOutStream)
+        .await
+        .assured("the bulk stream opens");
+    use nervix_execution::DataKind;
+    let reader = transport_a.inner.executor().clone();
+    let free = reader.data_memory().available_bytes(DataKind::Transfer);
+    let everything = reader
+        .try_reserve(DataKind::Transfer, free)
+        .assured("nothing else on the idle reader takes Transfer");
+    let first = response
+        .next_received()
+        .await
+        .assured("the stream opens under pressure")
+        .assured("the first frame arrives");
+    assert!(
+        timeout(Duration::from_millis(50), response.next_received())
+            .await
+            .is_err(),
+        "the next read waits for the previous frame to leave the window"
+    );
+    let mut read = first.as_ref().to_vec();
+    drop(first);
+    let reading = async {
+        while let Some(chunk) = response
+            .next_received()
+            .await
+            .assured("the stream hands out its chunks")
+        {
+            nervix_primitives::task::consume_budget().await;
+            read.extend_from_slice(chunk.as_ref());
+        }
+    };
+    if timeout(Duration::from_secs(60), reading).await.is_err() {
+        panic!(
+            "the reader stopped after {} of {length} bytes while Transfer was full",
+            read.len()
+        );
+    }
+    assert_eq!(read, sent, "the chunks carry every byte once, in order");
+    drop(everything);
+    drop(response);
+    assert_eq!(reader.reserved(DataKind::Transfer), 0);
+    let mut second = transport_a
+        .request_stream(&node_b, HandedOutStream)
+        .await
+        .assured("another response opens");
+    let chunk = second
+        .next_received()
+        .await
+        .assured("the first frame arrives")
+        .assured("one frame is held by the reader");
+    drop(second);
+    assert_eq!(
+        reader.reserved(DataKind::Transfer),
+        window,
+        "dropping the stream keeps the window charged while the reader owns a frame"
+    );
+    drop(chunk);
+    assert_eq!(reader.reserved(DataKind::Transfer), 0);
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
 /// A replica fetching a guest save, or a node fetching a resource archive, reads a bulk response

@@ -1,9 +1,10 @@
 //! Bounded exchange of one native Kafka offset checkpoint.
 //!
 //! Layer: data plane.
-//! - **Owns.** Capturing a revision, staging its native encoding, transferring bounded chunks,
-//!   verifying a received checkpoint, and installing it through the replica's assignment token.
-//! - **Depends on.** Kafka offset state, admitted execution, quota-owned staging and interconnect.
+//! - **Owns.** Capturing a revision, encoding it into a staged file or in memory, transferring
+//!   bounded chunks, waiting for the room a received checkpoint lands in, verifying it, and
+//!   installing it through the replica's assignment token.
+//! - **Depends on.** Kafka offset state, admitted execution, the staging area and interconnect.
 //! - **Must not know.** Brokers, consumer groups, Plexus, or scheduling policy.
 
 #![cfg_attr(
@@ -21,20 +22,27 @@
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use futures_util::{StreamExt as _, stream};
+use futures_util::{
+    StreamExt as _,
+    stream::{self, BoxStream},
+};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{CpuForm, CpuSemaphore, DataKind};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, DataKind};
 use nervix_interconnect::{
-    DescribeKafkaOffsets, KafkaOffsetRevision, RemoteOperationFailure, RemoteOperationSubject,
-    StreamHandlerError, StreamingResponse, SyncKafkaOffsets,
+    DescribeKafkaOffsets, IncomingByteStream, KafkaOffsetRevision, RemoteOperationFailure,
+    RemoteOperationSubject, StreamHandlerError, StreamingResponse, SyncKafkaOffsets,
 };
 use nervix_models::{CheckpointLineage, CheckpointRevision, ClusterNodeName, ConnectorKind};
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
 
 use super::{
-    KafkaOffsetSnapshotInstaller, ReplicatedKafkaOffsetState, Runtime, RuntimeStatePlacement,
-    SnapshotStagingError,
+    KafkaOffsetSnapshotInstaller, RESTORE_STATE_CHUNK_BYTES, ReplicatedKafkaOffsetState, Runtime,
+    RuntimePersistenceError, RuntimeStatePlacement, RuntimeStateStore, SnapshotStagingError,
+    StagedSnapshotWriter, StagingAttempt, StagingReservation,
+    kafka_offset_state::{CapturedKafkaOffsets, KafkaOffsetBounds},
+    remote_dispatch::RemoteDispatcher,
+    state_checkpoint_transfer::CheckpointSource,
     state_replication::{StateReplicationError, routing::ReplicatedState},
 };
 
@@ -78,6 +86,22 @@ enum KafkaOffsetTransferError {
         connector = ConnectorKind::Kafka
     )]
     AdmissionSize { length: u64 },
+}
+
+/// One encoded checkpoint, as its stream carries it behind the header.
+struct EncodedOffsets {
+    revision: CheckpointRevision,
+    length: u64,
+    digest: [u8; 32],
+    payload: BoxStream<'static, Result<ChargedBytes, Report<StreamHandlerError>>>,
+}
+
+/// The owner's open checkpoint stream, and the room its payload lands in.
+struct OpenedOffsets {
+    body: IncomingByteStream,
+    /// How many bytes the payload declares.
+    length: u64,
+    room: StagingReservation,
 }
 
 /// The fixed header at the front of a received checkpoint stream, gathered from however many
@@ -218,43 +242,17 @@ impl Runtime {
             return Ok(StreamingResponse::new(0, stream::empty()));
         };
         let lsm = captured.lsm;
-        let lineage = captured.lineage;
         tracing::debug!(%placement, lsm, "encoding native Kafka offset checkpoint");
-        let (maximum, scratch) = captured.bounds().map_err(StreamHandlerError::with_cause)?;
-        let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64();
-        let charge = self
-            .inner
-            .executor
-            .reserve(
-                DataKind::Quiesce,
-                scratch.checked_add(chunk_bytes).ok_or_else(|| {
-                    StreamHandlerError::new("Kafka offset capture size overflowed")
-                })?,
-            )
-            .await
-            .map_err(StreamHandlerError::with_cause)?;
-        let (metadata, working) = charge
-            .split(scratch)
-            .verified("the charge includes the encoding scratch and the writer's chunk");
-        let writer = self
-            .inner
-            .snapshot_staging
-            .stage(maximum)
-            .await
-            .map_err(StreamHandlerError::with_cause)?;
-        let artifact = Arc::new(
-            writer
-                .encode_artifact(working, move |output, cancellation| {
-                    let _metadata = metadata;
-                    captured
-                        .write(output, cancellation)
-                        .change_context(SnapshotStagingError::Encode)
-                })
-                .await
-                .map_err(StreamHandlerError::with_cause)?,
-        );
-        let length = artifact
-            .length()
+        let bounds = captured.bounds().map_err(StreamHandlerError::with_cause)?;
+        // A node that serves a peer never waits for staging room of its own: the peer already holds
+        // the room this copy lands in, so two nodes copying from each other could wait for each
+        // other forever. A full staging area sends the bounded checkpoint save through the store.
+        let encoded = match self.inner.snapshot_staging.spare(bounds.encoded) {
+            Some(room) => self.stage_offsets(captured, bounds, room).await?,
+            None => self.store_offsets(&placement, captured, bounds).await?,
+        };
+        let length = encoded
+            .length
             .checked_add(HEADER_BYTES.arch_into())
             .ok_or_else(|| {
                 Report::new(StreamHandlerError::new(
@@ -262,20 +260,55 @@ impl Runtime {
                 ))
             })?;
         tracing::debug!(%placement, lsm, length, "encoded native Kafka offset checkpoint");
-        let mut header = lineage.raft_index().to_le_bytes().to_vec();
-        header.extend_from_slice(&lsm.to_le_bytes());
-        header.extend_from_slice(&artifact.digest());
+        let mut header = encoded.revision.lineage.raft_index().to_le_bytes().to_vec();
+        header.extend_from_slice(&encoded.revision.lsm.to_le_bytes());
+        header.extend_from_slice(&encoded.digest);
         let header = self
             .inner
             .executor
             .charge_owned(DataKind::Transfer, header)
             .await
             .map_err(StreamHandlerError::with_cause)?;
+        let chunks = stream::once(async move { Ok(header) }).chain(encoded.payload);
+        Ok(StreamingResponse::new(length, chunks))
+    }
+
+    /// Encodes `captured` into a file in `room`, which is read back in bounded chunks as the stream
+    /// takes them.
+    async fn stage_offsets(
+        &self,
+        captured: CapturedKafkaOffsets,
+        bounds: KafkaOffsetBounds,
+        room: StagingReservation,
+    ) -> Result<EncodedOffsets, Report<StreamHandlerError>> {
+        let revision = CheckpointRevision::new(captured.lineage, captured.lsm);
+        let executor = &self.inner.executor;
+        let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
+        let needed = bounds.scratch.checked_add(chunk_bytes).ok_or_else(|| {
+            StreamHandlerError::new("Kafka offset capture size exceeds address space")
+        })?;
+        let working = executor
+            .reserve(DataKind::Quiesce, needed)
+            .await
+            .map_err(StreamHandlerError::with_cause)?;
+        let writer = room.open().await.map_err(StreamHandlerError::with_cause)?;
+        let artifact = Arc::new(
+            writer
+                .encode_artifact(working, move |output, cancellation| {
+                    captured
+                        .write(output, cancellation)
+                        .change_context(SnapshotStagingError::Encode)
+                })
+                .await
+                .map_err(StreamHandlerError::with_cause)?,
+        );
         let reader = artifact
             .open_reader()
             .await
             .map_err(StreamHandlerError::with_cause)?;
-        let chunks = stream::once(async move { Ok(header) }).chain(stream::try_unfold(
+        let length = artifact.length();
+        let digest = artifact.digest();
+        let payload = stream::try_unfold(
             (artifact, reader),
             move |(artifact, mut reader)| async move {
                 let chunk = reader
@@ -284,8 +317,162 @@ impl Runtime {
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok::<_, Report<StreamHandlerError>>(chunk.map(|chunk| (chunk, (artifact, reader))))
             },
-        ));
-        Ok(StreamingResponse::new(length, chunks))
+        );
+        Ok(EncodedOffsets {
+            revision,
+            length,
+            digest,
+            payload: payload.boxed(),
+        })
+    }
+
+    /// Saves offsets in bounded database chunks when a staged file cannot be taken now.
+    async fn store_offsets(
+        &self,
+        placement: &RuntimeStatePlacement,
+        captured: CapturedKafkaOffsets,
+        bounds: KafkaOffsetBounds,
+    ) -> Result<EncodedOffsets, Report<StreamHandlerError>> {
+        let store = self.inner.state_store.as_ref().ok_or_else(|| {
+            StreamHandlerError::new("this node has no state store for its offset checkpoint")
+        })?;
+        let executor = &self.inner.executor;
+        let too_large = || StreamHandlerError::new("Kafka offset checkpoint exceeds address space");
+        let stable_bytes = captured.frozen_positions_bytes().ok_or_else(too_large)?;
+        let encoding = bounds
+            .scratch
+            .checked_add(StagedSnapshotWriter::encoding_buffer_bytes(executor))
+            .ok_or_else(too_large)?;
+        let chunk: u64 = RESTORE_STATE_CHUNK_BYTES.arch_into();
+        let peak = stable_bytes
+            .checked_add(encoding)
+            .and_then(|bytes| bytes.checked_add(chunk))
+            .ok_or_else(too_large)?;
+        let share = executor
+            .reserve_allowance(DataKind::Quiesce, peak)
+            .await
+            .map_err(StreamHandlerError::with_cause)?;
+        let stable = share
+            .reserve(DataKind::Quiesce, stable_bytes)
+            .await
+            .map_err(StreamHandlerError::with_cause)?;
+        let revision = CheckpointRevision::new(captured.lineage, captured.lsm);
+        let (captured, positions, stable) = share
+            .run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                stable,
+                move |stable, cancellation| {
+                    let positions = captured.frozen_positions(stable_bytes, cancellation)?;
+                    Ok::<_, Report<RuntimePersistenceError>>((
+                        Arc::new(captured),
+                        Arc::new(positions),
+                        Arc::new(stable),
+                    ))
+                },
+            )
+            .await
+            .map_err(StreamHandlerError::with_cause)?
+            .map_err(StreamHandlerError::with_cause)?;
+        RuntimeStateStore::save_encoded_in_chunks(
+            store,
+            placement,
+            revision,
+            &share,
+            encoding,
+            bounds.encoded,
+            move |writer, cancellation| {
+                let _stable = &stable;
+                captured
+                    .write_frozen(&positions, writer, cancellation)
+                    .change_context(SnapshotStagingError::Encode)
+            },
+        )
+        .await
+        .map_err(StreamHandlerError::with_cause)?;
+        drop(share);
+        let store = store.clone();
+        let placement = placement.clone();
+        let copy = executor
+            .run_blocking(executor.charge_nothing(DataKind::Transfer), move |_, _| {
+                store.selected_copy(&placement)
+            })
+            .await
+            .map_err(StreamHandlerError::with_cause)?
+            .map_err(StreamHandlerError::with_cause)?
+            .filter(|copy| copy.metadata.revision() >= revision)
+            .ok_or_else(|| Report::new(StreamHandlerError::PreconditionChanged))?;
+        let metadata = copy.metadata;
+        Ok(EncodedOffsets {
+            revision: metadata.revision(),
+            length: metadata.length,
+            digest: metadata.digest,
+            payload: self
+                .checkpoint_chunks(CheckpointSource::stored(copy))
+                .boxed(),
+        })
+    }
+
+    /// Opens `target`'s stream of the offsets after `after`, together with the room its checkpoint
+    /// lands in, or nothing when the owner has no newer ones.
+    ///
+    /// The owner tells the checkpoint's length only at the head of the stream. When this node has no
+    /// room for it now, it gives the stream back before it waits, because the stream takes the one
+    /// place this peer has for state copies, and asks again once it holds the room.
+    async fn open_kafka_offsets(
+        &self,
+        dispatcher: &RemoteDispatcher,
+        target: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        after: CheckpointRevision,
+    ) -> error_stack::Result<Option<OpenedOffsets>, StateReplicationError> {
+        let failure = || StateReplicationError::Request {
+            target: target.clone(),
+            placement: placement.clone(),
+        };
+        let staging = &self.inner.snapshot_staging;
+        let mut held: Option<StagingReservation> = None;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut body = dispatcher
+                .request_stream(
+                    target,
+                    SyncKafkaOffsets {
+                        placement: placement.to_remote(),
+                        after: Some(after),
+                    },
+                )
+                .await
+                .change_context_lazy(failure)?;
+            if body.content_length() == 0 {
+                // Read EOF too: an empty declaration does not excuse unexpected response bytes.
+                body.next_received().await.change_context_lazy(failure)?;
+                return Ok(None);
+            }
+            let length = match body.content_length().checked_sub(HEADER_BYTES.arch_into()) {
+                Some(length) if length > 0 => length,
+                _ => {
+                    return Err(Report::new(KafkaOffsetTransferError::StreamLength {
+                        declared: body.content_length(),
+                        minimum: u64::try_from(HEADER_BYTES)
+                            .assured("the fixed header fits a stream length")
+                            + 1,
+                    })
+                    .change_context(failure()));
+                }
+            };
+            let room = staging
+                .room_now(held.take(), length)
+                .change_context_lazy(failure)?;
+            match room {
+                StagingAttempt::Finished(room) => {
+                    return Ok(Some(OpenedOffsets { body, length, room }));
+                }
+                StagingAttempt::Short { needed } => {
+                    drop(body);
+                    held = Some(staging.reserve(needed).await.change_context_lazy(failure)?);
+                }
+            }
+        }
     }
 
     pub(in crate::runtime) async fn sync_kafka_offsets_from(
@@ -327,54 +514,30 @@ impl Runtime {
             // Report held progress again without encoding or transferring another checkpoint.
             return installer.acknowledged_revision();
         };
-        let mut body = dispatcher
-            .request_stream(
-                target,
-                SyncKafkaOffsets {
-                    placement: placement.to_remote(),
-                    after: Some(after),
-                },
-            )
-            .await
-            .change_context_lazy(failure)?;
-        if body.content_length() == 0 {
-            // Read EOF too: an empty declaration does not excuse unexpected response bytes.
-            body.next_chunk().await.change_context_lazy(failure)?;
+        let opened = self
+            .open_kafka_offsets(&dispatcher, target, placement, after)
+            .await?;
+        let Some(OpenedOffsets {
+            mut body,
+            length,
+            room,
+        }) = opened
+        else {
             return installer.acknowledged_revision();
-        }
-        let length = match body.content_length().checked_sub(HEADER_BYTES.arch_into()) {
-            Some(length) if length > 0 => length,
-            _ => {
-                return Err(Report::new(KafkaOffsetTransferError::StreamLength {
-                    declared: body.content_length(),
-                    minimum: u64::try_from(HEADER_BYTES)
-                        .assured("the fixed header fits a stream length")
-                        + 1,
-                })
-                .change_context(failure()));
-            }
         };
-        let mut writer = self
-            .inner
-            .snapshot_staging
-            .stage(length)
-            .await
-            .change_context_lazy(failure)?;
+        let mut writer = room.open().await.change_context_lazy(failure)?;
         tracing::debug!(%placement, ?after, ?described_revision, length, "receiving native Kafka offset checkpoint");
         let mut header = ReceivedHeader::new();
-        while let Some(chunk) = body.next_chunk().await.change_context_lazy(failure)? {
+        while let Some(chunk) = body.next_received().await.change_context_lazy(failure)? {
             nervix_primitives::task::consume_budget().await;
-            let taken = header.take(&chunk);
-            if taken < chunk.len() {
-                writer
-                    .write_chunk(
-                        chunk
-                            .slice(taken, chunk.len())
-                            .assured("the payload slice stays inside this admitted chunk"),
-                    )
-                    .await
-                    .change_context_lazy(failure)?;
-            }
+            let taken = header.take(chunk.as_ref());
+            let payload = chunk
+                .behind(taken)
+                .assured("the header takes no more than the chunk holds");
+            writer
+                .write_chunk(payload)
+                .await
+                .change_context_lazy(failure)?;
         }
         drop(body);
         let (revision, digest) = header
@@ -431,6 +594,10 @@ impl Runtime {
         Ok(revision)
     }
 }
+
+#[cfg(test)]
+#[path = "kafka_offset_transfer_tests.rs"]
+mod staging_tests;
 
 #[cfg(test)]
 #[cfg_attr(

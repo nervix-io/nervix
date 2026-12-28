@@ -24,7 +24,7 @@ use std::io::Read as _;
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use futures_util::stream;
+use futures_util::{Stream, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::taken_over_revision;
 use nervix_execution::{ChargedBytes, DataKind, Executor, Reservation};
@@ -486,10 +486,18 @@ impl Runtime {
     /// Send `source` in chunks of the bulk chunk size. Each chunk is read where it is held only as
     /// the transport asks for it. Its Transfer charge follows it through the send.
     pub(crate) fn stream_checkpoint_source(&self, source: CheckpointSource) -> StreamingResponse {
+        StreamingResponse::new(source.length(), self.checkpoint_chunks(source))
+    }
+
+    /// A checkpoint body also used by streams that place their own header before it.
+    pub(super) fn checkpoint_chunks(
+        &self,
+        source: CheckpointSource,
+    ) -> impl Stream<Item = Result<ChargedBytes, Report<StreamHandlerError>>> + Send + 'static {
         let length = source.length();
         let executor = self.inner.executor.clone();
         let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64().max(1);
-        let chunks = stream::unfold(Some((source, 0_u64)), move |state| {
+        stream::unfold(Some((source, 0_u64)), move |state| {
             let executor = executor.clone();
             async move {
                 let (source, offset) = state?;
@@ -523,8 +531,7 @@ impl Runtime {
                     Err(error) => Some((Err(StreamHandlerError::with_cause(error)), None)),
                 }
             }
-        });
-        StreamingResponse::new(length, chunks)
+        })
     }
 
     /// The source of the revision `descriptor` names when this node reads it from itself, checked
@@ -1038,6 +1045,14 @@ impl Runtime {
         })?;
         let admission_kind = executor.working_data_kind(DataKind::Source);
         if target != dispatcher.local_node_id() || matches!(read, StateCheckpointRead::Published) {
+            // A known length lets us take disk room before leasing a transfer window.
+            let room = self
+                .inner
+                .snapshot_staging
+                .reserve(descriptor.length)
+                .await
+                .change_context_lazy(failure)?;
+            let mut staged = room.open().await.change_context_lazy(failure)?;
             let mut body = dispatcher
                 .request_stream(
                     target,
@@ -1058,13 +1073,7 @@ impl Runtime {
                 })
                 .change_context(failure()));
             }
-            let mut staged = self
-                .inner
-                .snapshot_staging
-                .stage(descriptor.length)
-                .await
-                .change_context_lazy(failure)?;
-            while let Some(chunk) = body.next_chunk().await.change_context_lazy(failure)? {
+            while let Some(chunk) = body.next_received().await.change_context_lazy(failure)? {
                 nervix_primitives::task::consume_budget().await;
                 staged
                     .write_chunk(chunk)

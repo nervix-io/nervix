@@ -180,7 +180,7 @@ impl ThisHostProbes {
     }
 }
 
-/// What each probe is charged, taken from the bulk class in one admission.
+/// What each probe is charged, taken from the Commands class in one admission.
 ///
 /// A probe's libraries allocate what they need themselves, so its charge only admits it: the CPU
 /// model and GPU probes as a small startup job is admitted. The ONNX Runtime probe is charged one

@@ -1,10 +1,7 @@
 Feature: Deduplicator and window restore conversions held back by a full node
-  A restoring node whose data memory is full holds a deduplicator or window conversion back until
-  room frees, for longer than the node's restore admission wait, which bounds only a full
-  staging quota, and the restore completes instead of failing. A restore takes the memory of each
-  conversion from the share it holds, or gives back everything it holds of a class before it waits
-  for more of it, so a full class delays a restore and never stops it. A keyspace the class could
-  never hold is refused before anything changes.
+  When Data is full, restores wait for room, then complete with the same records. A conversion
+  draws memory from the room its restore reserved with the description. A keyspace that can never
+  fit is refused before anything changes.
 
   Background:
     Given these Plexus commands are saved as placeholder "branch_state_models"
@@ -59,10 +56,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       """
 
   Scenario Outline: A restore of a deduplicator keyspace waits for a full node and resumes exactly on <cluster_size> nodes
-    Given restored-1 starts with control-plane-restore-admission-wait = 1s
-    And restored-2 starts with control-plane-restore-admission-wait = 1s
-    And restored-3 starts with control-plane-restore-admission-wait = 1s
-    And runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -102,7 +96,6 @@ Feature: Deduplicator and window restore conversions held back by a full node
     When data memory on node "{{leader}}" keeps only "1" bytes free
     And restore "DOMAIN {{domain}} RESUME" of backup archive "held-keyspace.nvxb" is streamed to node "{{leader}}" under execution reference "held_keyspace" in the background with outcome recovery
     Then within "30s" a charge waits for data memory on node "{{leader}}"
-    # Data admission waits longer than the one-second staging quota wait.
     When physical time passes for "3s"
     And data memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
@@ -156,10 +149,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 3            | 1             | recovered      |
 
   Scenario Outline: A restore of a window waits for a full node and resumes exactly on <cluster_size> nodes
-    Given restored-1 starts with control-plane-restore-admission-wait = 1s
-    And restored-2 starts with control-plane-restore-admission-wait = 1s
-    And restored-3 starts with control-plane-restore-admission-wait = 1s
-    And runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -202,7 +192,6 @@ Feature: Deduplicator and window restore conversions held back by a full node
     When data memory on node "{{leader}}" keeps only "1" bytes free
     And restore "DOMAIN {{domain}} RESUME" of backup archive "held-window.nvxb" is streamed to node "{{leader}}" under execution reference "held_window" in the background with outcome recovery
     Then within "30s" a charge waits for data memory on node "{{leader}}"
-    # Data admission waits longer than the one-second staging quota wait.
     When physical time passes for "3s"
     And data memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
@@ -270,12 +259,10 @@ Feature: Deduplicator and window restore conversions held back by a full node
     Given the restore coordinator uses remote placement in a multi-node cluster
     And restoring domain "{{domain}}" pauses before it converts its second deduplicator or window state
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
-    When restore "DOMAIN {{domain}} RESUME" of backup archive "shared-class.nvxb" is streamed to node "{{leader}}" under execution reference "shared_class" in the background
+    When restore "DOMAIN {{domain}}" of backup archive "shared-class.nvxb" is streamed to node "{{leader}}" under execution reference "shared_class" in the background
     Then the restore of domain "{{domain}}" pauses before it converts its second deduplicator or window state
-    # The paused restore staged its first keyspace and holds its archive's description, which the
-    # operation waits for. The keys the restore converts next find no room behind the operation: the
-    # restore gives its description back, so the operation gets Data, and the restore goes on with
-    # its second keyspace after it.
+    # The paused restore still holds its description and conversion room. The pending request
+    # takes all of Data once the restore releases those holdings.
     When the whole data memory of node "{{leader}}" is asked for
     And the paused restore conversion of domain "{{domain}}" is released
     Then within "60s" node "{{leader}}" grants the data memory it was asked for
@@ -283,7 +270,11 @@ Feature: Deduplicator and window restore conversions held back by a full node
     When the command finalization pause on node "{{leader}}" is released
     Then the background restore stream's outcome is "completed" as "executed"
     And the restore stream's report shows every step applied
-    And within "60s" node "restored-1" accepts http payload for host "backup-branch-room-{{test_id}}.example.com" path "/metrics"
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    Then within "60s" node "restored-1" accepts http payload for host "backup-branch-room-{{test_id}}.example.com" path "/metrics"
       """
       {"tenant":"probe","latency":1}
       """

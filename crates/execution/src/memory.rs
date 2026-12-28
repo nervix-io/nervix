@@ -754,7 +754,7 @@ impl Reservation {
 
     /// Divide `bytes` off this charge, which keeps the rest. A charge that holds fewer bytes
     /// keeps them all and fails.
-    fn split_off(&mut self, bytes: u64) -> Result<Self, Report<AdmissionError>> {
+    pub fn split_off(&mut self, bytes: u64) -> Result<Self, Report<AdmissionError>> {
         let first = match &mut self.backing {
             Backing::Class(class) => Backing::Class(class.split_off(bytes)?),
             Backing::Data(data) => Backing::Data(data.split_off(bytes)?),

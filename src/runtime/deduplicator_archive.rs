@@ -1049,7 +1049,7 @@ mod tests {
         let native = super::super::deduplicator::encode_deduplicator_snapshot(keys)
             .assured("bounded current keys encode");
         let mut writer = staging
-            .try_stage(u64::try_from(native.len()).assured("bounded native bytes fit"))
+            .stage(u64::try_from(native.len()).assured("bounded native bytes fit"))
             .await
             .assured("the native view has disk quota");
         let native = executor

@@ -2952,3 +2952,6 @@ mod returned_identity_tests;
 
 #[path = "tests/placement_tests.rs"]
 mod placement_tests;
+
+#[path = "tests/staging_tests.rs"]
+mod staging_tests;

@@ -121,7 +121,7 @@ pub(super) struct Waiting {
 
 /// A state store and a staging area, which end with the test that opened them.
 pub(super) struct Storage {
-    pub(super) store: RuntimeStateStore,
+    pub(super) store: Arc<RuntimeStateStore>,
     pub(super) staging: SnapshotStaging,
     _directories: [TempDir; 2],
 }
@@ -737,13 +737,15 @@ impl Storage {
         let database = fjall::Database::builder(state.path())
             .open()
             .assured("the state database opens");
-        let store = RuntimeStateStore::from_database(
-            database,
-            executor.clone(),
-            RestoreStagingMaxBytes::default_value(&()).as_u64(),
-            LocalDatabaseFailures::unowned(LocalDatabase::Node),
-        )
-        .assured("the state store opens");
+        let store = Arc::new(
+            RuntimeStateStore::from_database(
+                database,
+                executor.clone(),
+                RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                LocalDatabaseFailures::unowned(LocalDatabase::Node),
+            )
+            .assured("the state store opens"),
+        );
         Self {
             store,
             staging,
@@ -785,7 +787,7 @@ impl ReplicatedCorrelatorState {
         revision: CheckpointRevision,
         executor: &Executor,
     ) -> Result<Vec<u8>, Report<CorrelatorSnapshotError>> {
-        // Records that retain more than the whole bulk budget can never be held whole, so they
+        // Records that retain more than Quiesce can admit cannot be held whole, so they
         // are refused before a section is encoded for nothing.
         let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         let Some(retained) = records.retained_within(capacity).await else {

@@ -541,8 +541,7 @@ again. The first scheduling pass delay derives from the gossip round. Failure de
 its first health round immediately. Membership starts its first pass as soon as its inputs are
 available. Derived values have no independent flag.
 
-Restore conversion admission has its own `--control-plane-*` capabilities, a 30s restore conversion
-wait retried every 50ms. A planned move's gate engagement, gate release, handoff confirmation and
+A planned move's gate engagement, gate release, handoff confirmation and
 preparation discards, and a forced recovery's preparation discards, have no retry cadence: one that
 fails on the way is sent again as soon as a connection to its node can carry it, one addressed to a
 node the live set no longer lists once that node is live again, and none after committed membership
@@ -553,7 +552,9 @@ a discard stops at once, so its discard waits for it to be live again. A change 
 heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each
 cut's budget. After the cut, a section waits for a stream while its owner is live.
-[The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
+[The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut) A backup and a restore wait
+for room in a node's staging area. No setting limits that wait.
+[Staging Room](backup-and-restore.md#staging-room)
 A clock-progress delivery, a receiver's clock attachment, a subscription's interest check and a
 joining node's clock probe that fail on the way are sent again on the interconnect's retry back-off
 as soon as a connection can carry them. [Sending A Request Again](./interconnect.md#sending-a-request-again)
@@ -1311,7 +1312,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round; a catalog with more of them takes further rounds, one right after the other |
 | `--state-replica-retained-catalog-removals` | 1024 | Catalog removals retained for incremental replication |
-| `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
+| `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Size of the node's [staging area](backup-and-restore.md#staging-room), which the temporary files of backups, restores and copied state share. An operation that needs room waits for it, and only one that needs more than the whole area is refused |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |
 | `--runtime-wasm-recovery-capacity` | 32 | Guest-state recovery requests awaiting a decision |
 | `--runtime-immediate-flush-minimum` | 100us | Minimum timer interval for immediate branch flushes |
@@ -1334,7 +1335,8 @@ failure; none of them takes a cadence from the node's settings
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot
-larger than the whole concurrent staging quota is refused at once, since it could never be staged.
+that another node sends and that is larger than the whole staging area is refused at once, since it
+could never be staged. A node's own saves never depend on that area.
 The snapshot staging quota must fit the volume holding the temporary directory, independently of
 the restore-staging quota on the database volume.
 Group size controls decoded grouping; sequential broker intake still requests exactly one message.

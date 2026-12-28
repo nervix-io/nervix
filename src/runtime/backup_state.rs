@@ -61,6 +61,7 @@ use super::{
         RuntimePersistenceError, StoredPlacement,
         checkpoint_reader::{AlignedCheckpoint, ListedCheckpoint},
         generation::CheckpointMetadata,
+        restored_uploads::{RestoredUploadIdentity, UploadStart},
     },
     wasm_state::GuestSave,
 };
@@ -671,14 +672,15 @@ impl Runtime {
         }
     }
 
-    /// Validates and stages one archive checkpoint without changing published runtime state.
-    pub(crate) fn stage_restored_domain_state(
+    /// Validates one archive checkpoint and starts its upload into the state store, whose chunks
+    /// follow. Published runtime state stays unchanged.
+    pub(crate) fn begin_restored_checkpoint(
         &self,
+        upload: nervix_models::CoordinationIdentity,
         authority: &nervix_models::RestoreStateAuthority,
         checkpoint: RestoredRuntimeState,
-        reader: impl Read,
         cancellation: &Cancellation,
-    ) -> error_stack::Result<(), BackupStateCaptureError> {
+    ) -> error_stack::Result<UploadStart, BackupStateCaptureError> {
         #[cfg(feature = "testing")]
         {
             use crate::fault_injection::RestoreStagingKind;
@@ -704,9 +706,7 @@ impl Runtime {
                 return Err(Report::new(BackupStateCaptureError::Storage));
             }
         }
-        let Some(store) = self.inner.state_store.as_ref() else {
-            return Err(Report::new(BackupStateCaptureError::Unavailable));
-        };
+        let store = self.restore_store()?;
         let placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
             .change_context(BackupStateCaptureError::Placement)?;
         if placement.branch_key.as_ref().map(BranchKey::fingerprint)
@@ -715,7 +715,8 @@ impl Runtime {
             return Err(Report::new(BackupStateCaptureError::BranchFingerprint));
         }
         store
-            .stage_restored_checkpoint(
+            .begin_restored_checkpoint(
+                upload,
                 authority,
                 &placement,
                 CheckpointMetadata {
@@ -724,15 +725,60 @@ impl Runtime {
                     length: checkpoint.length,
                     digest: checkpoint.digest,
                 },
-                reader,
                 || {
                     cancellation
                         .check()
                         .change_context(RuntimePersistenceError::Cancelled)
                 },
             )
-            .change_context(BackupStateCaptureError::Storage)?;
-        Ok(())
+            .change_context(BackupStateCaptureError::Storage)
+    }
+
+    /// Writes `chunk`, the bytes of `upload`'s checkpoint from `offset` on, into the state store.
+    pub(crate) fn append_restored_chunk(
+        &self,
+        upload: &RestoredUploadIdentity,
+        offset: u64,
+        chunk: &[u8],
+    ) -> error_stack::Result<(), BackupStateCaptureError> {
+        self.restore_store()?
+            .append_restored_chunk(upload, offset, chunk)
+            .change_context(BackupStateCaptureError::Storage)
+    }
+
+    /// Completes `upload`, whose checkpoint then waits in the state store for the publication of its
+    /// installation.
+    pub(crate) fn finish_restored_checkpoint(
+        &self,
+        upload: &RestoredUploadIdentity,
+    ) -> error_stack::Result<(), BackupStateCaptureError> {
+        self.restore_store()?
+            .finish_restored_checkpoint(upload)
+            .change_context(BackupStateCaptureError::Storage)
+    }
+
+    fn restore_store(
+        &self,
+    ) -> error_stack::Result<&super::Arc<RuntimeStateStore>, BackupStateCaptureError> {
+        self.inner
+            .state_store
+            .as_ref()
+            .ok_or_else(|| Report::new(BackupStateCaptureError::Unavailable))
+    }
+
+    /// The restored checkpoints the state store takes in now.
+    pub(crate) fn restored_uploads_in_progress(&self) -> Vec<RestoredUploadIdentity> {
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.restored_uploads_in_progress(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Ends `upload`, which nothing can continue, if it is still in progress.
+    pub(crate) fn end_restored_upload(&self, upload: &RestoredUploadIdentity) {
+        if let Some(store) = self.inner.state_store.as_ref() {
+            store.end_restored_upload(upload);
+        }
     }
 
     /// The caller holds the applied installation authority across this synchronous publication.
@@ -743,12 +789,7 @@ impl Runtime {
         inventory: nervix_interconnect::backup::RestoreStateInventory,
         cancellation: &Cancellation,
     ) -> error_stack::Result<(), BackupStateCaptureError> {
-        let store = self
-            .inner
-            .state_store
-            .as_ref()
-            .ok_or_else(|| Report::new(BackupStateCaptureError::Unavailable))?;
-        store
+        self.restore_store()?
             .publish_restored_state(domain, authority, inventory, || {
                 cancellation
                     .check()
@@ -2114,8 +2155,13 @@ mod tests {
                 | CapturedBranchStateKind::StoredWindow(checkpoint) => checkpoint,
                 _ => panic!("the stopped cut retains its unopened stored checkpoint"),
             };
+            let room = runtime
+                .snapshot_staging()
+                .reserve(checkpoint.stored_bytes())
+                .await
+                .assured("the untouched staging area has room for a small checkpoint");
             let refusal = {
-                let mut opening = std::pin::pin!(checkpoint.open(&runtime, &share));
+                let mut opening = std::pin::pin!(checkpoint.open(room, &share));
                 let polled = std::future::poll_fn(|context| {
                     std::task::Poll::Ready(std::future::Future::poll(opening.as_mut(), context))
                 })

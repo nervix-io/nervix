@@ -257,8 +257,6 @@ const SETTING_NAMES: &[&str] = &[
     "control-plane-runtime-state-retry-interval",
     "control-plane-transaction-recovery-concurrency",
     "control-plane-resource-replication-concurrency",
-    "control-plane-restore-admission-wait",
-    "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
     "control-plane-kafka-partition-watch-interval",
     "storage-keys-max-document-bytes",

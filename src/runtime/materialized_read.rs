@@ -625,10 +625,9 @@ impl Runtime {
     }
 
     /// Open the sealed snapshot this node persisted for `placement`, if it has one, within shares
-    /// of the state-read and bulk classes, which the read waits for while it holds nothing of
-    /// either. A share without room for the snapshot fails with the share it needs, and the open
-    /// runs again within it, so a full class holds the read back and never skips it. The shares
-    /// stay held for as long as the opened snapshot lives.
+    /// of state-read and Completion memory. An attempt that needs more room releases its shares
+    /// and runs again within the required size. The shares stay held for as long as the opened
+    /// snapshot lives.
     async fn open_stored_materialized_snapshot_within_shares(
         &self,
         routing: Option<&DomainRoutingSnapshot>,

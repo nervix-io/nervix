@@ -1,7 +1,8 @@
 //! Archive sections from one stopped relay's immutable checkpoint view.
 //!
 //! Layer: control plane.
-//! - **Owns.** Scalar identity conversion and quota-owned staging of each preserved Arrow group.
+//! - **Owns.** Scalar identity conversion, and writing each preserved Arrow group into the node's
+//!   share.
 //! - **Depends on.** Typed checkpoint readers, current archive contracts and committed placements.
 //! - **Must not know.** Database keys, native framing, row decoding or runtime publication.
 
@@ -14,7 +15,6 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use meticulous::ResultExt as _;
 use nervix_backup::{
     ArchiveRecord, MATERIALIZED_COLUMNS_BYTES, MATERIALIZED_IDENTITIES_BYTES,
     MaterializedIdentitiesRecord, MaterializedRecordIdentity, MaterializedRelayDescriptor,
@@ -22,27 +22,26 @@ use nervix_backup::{
 };
 use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
-use nervix_models::{DomainName, ScheduledDomain};
+use nervix_models::ScheduledDomain;
 
 use super::{
-    CaptureSectionKey, CapturedSection,
+    captured_sections::SectionCapture,
     interconnect::{CaptureDomainStateRequest, failure_context},
     state_sections::primary_node,
 };
 use crate::{
-    application::session_service::SessionServiceImpl,
-    runtime::{CapturedStoredMaterializedRelay, StagedArtifact},
+    application::session_service::SessionServiceImpl, runtime::CapturedStoredMaterializedRelay,
 };
 
 impl SessionServiceImpl {
     pub(super) async fn stage_stored_materialized_sections(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         captured: Vec<CapturedStoredMaterializedRelay>,
         scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
-        let mut staged = Vec::new();
+    ) -> Result<(), Report<RemoteOperationFailure>> {
         for captured in captured {
             nervix_primitives::task::consume_budget().await;
             let placement = captured.placement;
@@ -72,26 +71,21 @@ impl SessionServiceImpl {
                 record_count: header.records,
                 groups: header.groups,
             };
-            let key = |path: SectionPath| CaptureSectionKey {
-                coordination: request.coordination.clone(),
-                domain: request.domain.clone(),
-                path: path.to_string(),
-            };
             let bytes = descriptor.encode().change_context_lazy(|| {
                 failure_context(&request.domain, "backup state section operation failed")
             })?;
-            let artifact = self
-                .stage_captured_section(executor, bytes, &request.domain)
+            capture
+                .record(
+                    executor,
+                    SectionPath::materialized_descriptor(
+                        &request.domain,
+                        &placement.identifier,
+                        placement.unit,
+                    ),
+                    MaterializedRelayDescriptor::KIND,
+                    bytes,
+                )
                 .await?;
-            staged.push(CapturedSection {
-                key: key(SectionPath::materialized_descriptor(
-                    &request.domain,
-                    &placement.identifier,
-                    placement.unit,
-                )),
-                content: SectionContent::Record(MaterializedRelayDescriptor::KIND),
-                artifact,
-            });
             let mut index = 0;
             while let Some(group) = reader
                 .next_group(
@@ -155,56 +149,33 @@ impl SessionServiceImpl {
                             "backup state section operation failed",
                         ))
                     })?;
-                let artifact = self
-                    .stage_materialized_section(bytes, &request.domain)
+                capture
+                    .bytes(
+                        SectionPath::materialized_identities(
+                            &request.domain,
+                            &placement.identifier,
+                            placement.unit,
+                            index,
+                        ),
+                        SectionContent::Record(MaterializedIdentitiesRecord::KIND),
+                        bytes,
+                    )
                     .await?;
-                staged.push(CapturedSection {
-                    key: key(SectionPath::materialized_identities(
-                        &request.domain,
-                        &placement.identifier,
-                        placement.unit,
-                        index,
-                    )),
-                    content: SectionContent::Record(MaterializedIdentitiesRecord::KIND),
-                    artifact,
-                });
-                let artifact = self
-                    .stage_materialized_section(group.columns, &request.domain)
+                capture
+                    .bytes(
+                        SectionPath::materialized_columns(
+                            &request.domain,
+                            &placement.identifier,
+                            placement.unit,
+                            index,
+                        ),
+                        SectionContent::MaterializedColumns,
+                        group.columns,
+                    )
                     .await?;
-                staged.push(CapturedSection {
-                    key: key(SectionPath::materialized_columns(
-                        &request.domain,
-                        &placement.identifier,
-                        placement.unit,
-                        index,
-                    )),
-                    content: SectionContent::MaterializedColumns,
-                    artifact,
-                });
                 index += 1;
             }
         }
-        Ok(staged)
-    }
-
-    async fn stage_materialized_section(
-        &self,
-        bytes: ChargedBytes,
-        domain: &DomainName,
-    ) -> Result<StagedArtifact, Report<RemoteOperationFailure>> {
-        let mut writer = self
-            .inner
-            .runtime
-            .try_stage_artifact(u64::try_from(bytes.len()).verified("bounded group bytes fit"))
-            .await
-            .change_context_lazy(|| {
-                failure_context(domain, "backup state section operation failed")
-            })?;
-        writer.write_chunk(bytes).await.change_context_lazy(|| {
-            failure_context(domain, "backup state section operation failed")
-        })?;
-        writer.finish_artifact().await.change_context_lazy(|| {
-            failure_context(domain, "backup state section operation failed")
-        })
+        Ok(())
     }
 }

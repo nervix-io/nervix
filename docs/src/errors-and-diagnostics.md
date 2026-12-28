@@ -309,7 +309,7 @@ provides.
 | Connectors that resolve through a driver's DNS hook | `DnsLookupError::find_in` over the causes the driver wraps around the lookup | Keep the typed lookup failure beneath the connection failure |
 | Emitter host | The back-off hint an emitter attached to a transient publish failure | Extend the retry delay up to the configured `MAX` |
 | WASM runtime | The saved-state verdict of the guest-call failure, an invalid emission, or an exhausted execution limit | The stage the failure is reported under, whether rejected-state recovery starts, and whether the instance is discarded |
-| Restore conversion | An execution admission or staging refusal among the report's contexts | Release what the conversion holds and convert again within its wait for room |
+| Backup | `SnapshotStagingError::NoRoomNow` among the report's contexts | Give back what the backup staged on every node, ask for the room it needs and start over, in place of failing the backup |
 
 Emitter opening performs only local configuration and TLS preparation. `EmitterLifecycleError`
 names suspend, resume and close separately and retains the underlying typed report. A failed resume
@@ -4004,8 +4004,13 @@ the manifest. Each names the section path and the check as typed fields, and non
 bytes. The control plane's backup execution reports a `BackupError`: no configuration yet, no
 selected or no existing domain, models that are not a valid graph or do not render or parse back to
 themselves, a clock mapping that cannot be projected, a resource version that is missing on the
-leader or differs from its catalog entry, a record that does not encode, and an archive the
-staging area cannot hold. A quiesced capture also names its domain when the mutation lease, pause,
+leader or differs from its catalog entry, a record that does not encode, and an archive that could
+not be staged. A backup that waits for [staging
+room](./backup-and-restore-architecture.md#how-a-backup-takes-room) is refused as
+`LargerThanStagingArea`, with the node, the room it needs there and the size of the whole area, or
+as `StagingRoomWaitExpired` once its retry validity ended; `StagingRoomRefused` names a node that
+could not answer and keeps the request's cause beneath it. A quiesced capture also names its domain
+when the mutation lease, pause,
 drain, owner capture, or resume fails or times out, or when its coordinator loses the leader tenure
 under which it acquired the cut. `CaptureTimeout` carries a typed active phase, its elapsed time,
 the elapsed cut time and the ordered durations of completed phases. Lease admission and alteration
@@ -4013,10 +4018,12 @@ guard waits have their own phases; a capture held after the drain names `capture
 completed `drain` duration. These are measurements of the same cut budget, never fresh timeouts.
 An owner request remains a terminal operation: a coordinator waiting for owners names that phase,
 and owner-local administrative logs distinguish revision catch-up, cluster-state application,
-lifecycle checkpoints, storage capture and staging. No remote progress is inferred from elapsed
+lifecycle checkpoints, the wait for files that borrowed the capture's promised staging room, storage
+capture and staging. No remote progress is inferred from elapsed
 time. The command boundary reads a preserved `ConsensusError::LeadershipLost` beneath a capture or
-lifecycle context, or the cut's explicit `CoordinatorChanged`, as
-`OutcomeUnknown(LeadershipLost)`. The execution stays applying under its original reference,
+lifecycle context, the cut's explicit `CoordinatorChanged`, or `TenureLostBeforeCapture` from a wait
+for staging room, as `OutcomeUnknown(LeadershipLost)`. The execution stays applying under its
+original reference,
 including when the same leader could not confirm its lease during pause, resume or mutation lease
 release. A `CaptureTimeout` remains a definitive refusal even when its last lease-admission cause
 was leadership loss; storage failures likewise retain their definitive failure and full chain.
@@ -4132,10 +4139,10 @@ transport closes a call whose client broke its framing with the codec's close co
 download request with `1008`, an answer that does not fit a frame with `1011`, and every call when
 the node stops with `1001`.
 
-A captured-section opening refused only for Snapshot request capacity retains its inventory and
-retries within one 30-second opening deadline. The typed capacity classification determines this
-retry; other request failures end the fetch. Deadline expiry remains a capture failure, and an
-admitted or partially consumed response is never reopened by this admission retry.
+The opening of a captured section waits for its stream for as long as the section's owner lives. A
+failed transfer ends the backup and is never opened again: the failure names the domain and keeps
+the request's cause beneath it. A section whose length or digest differs from its inventory ends the
+backup the same way.
 
 Stored branch capture keeps storage and admission failures beneath `BackupStateCaptureError`,
 with `Keyspace` or `Window` naming the entity at native conversion. Mapping admission is decided
@@ -4149,8 +4156,11 @@ staged files and reservations, and the capture owner discards the incomplete sec
 A restore's failures are owned where they are decided, in the order the restore meets them. The
 restore stream refuses what its frames get wrong with a typed `RestoreUploadFailure`:
 `InvalidStream`, `InvalidStatement`, `SizeMismatch`, `DigestMismatch`, `QuotaExceeded`, or
-`StagingFailed`, and a call without valid credentials ends with `UNAUTHENTICATED`. The control
-plane's `RestoreRefusal` then names an archive the leader could not read, an unavailable or
+`StagingFailed`, and a call without valid credentials ends with `UNAUTHENTICATED`. `QuotaExceeded`
+is decided before a chunk is read: the archive is larger than the leader's whole staging area, or
+found no room there before the restore's retry validity ended. The control plane's `RestoreRefusal`
+then names an archive the leader could not read, one that holds state to convert and leaves no
+staging room beside it (`NoRoomBesideArchive`), an unavailable or
 unaddressable retained preparation reservation (`MetadataAdmission`, with the executor's typed
 admission failure beneath it), one that does not verify, with the archive format's
 `ArchiveReadError` beneath it, a domain whose `models.plexus` does not parse, with the line and the
@@ -4214,13 +4224,19 @@ mutation. The runtime store reports a stale or competing published generation as
 `RuntimePersistenceError::RestoreGeneration`.
 
 Native conversion keeps its codec failure beneath `SnapshotStagingError::Encode` and the restore
-step; cancellation and encoding beyond admitted disk quota discard the temporary artifact while
-retaining its memory and quota until the job actually exits. `NativeEncoding` identifies the native
+step. A cancelled conversion, and one that writes more than the room it took (`BeyondClaim`),
+discard what they wrote, and keep their memory and their staging room until the job actually exits.
+`Unrepeatable` refuses a checkpoint written [in
+pieces](./backup-and-restore-architecture.md#checkpoints-in-pieces) whose later run wrote other
+bytes than its first. `NativeEncoding` identifies the native
 state kind and retains the serializer's typed cause. Staging `Create`, `Write` and `Read` also
 retain the underlying I/O cause beneath a semantic context. `Window` reports the requested position
 and length and the artifact's exact length without overflowing a diagnostic sum or exposing
 checkpoint contents. `InvalidCheckpointChunks` covers a missing, misordered, truncated or
-digest-mismatched current chunk set or a conflicting publication inventory. `RestoreRead`,
+digest-mismatched current chunk set or a conflicting publication inventory. It also refuses an
+uploaded chunk that does not continue its checkpoint and an upload that ends short of its declared
+length or with another digest. `RestoredUploadNotInProgress` refuses a step of an upload that has
+ended on the node. `RestoreRead`,
 `Cancelled`, `Synchronize` and storage admission preserve their owning failure boundary.
 `CheckpointPlacementTooLarge` rejects an encoding beyond the bounded storage key allowance.
 `InvalidStorageFormat` requires recreation of the node state directory when the required current
@@ -4248,7 +4264,8 @@ Branches](shutdown.md#restoring-processor-branches)). No diagnostic includes a h
 order key.
 
 `RestoreStagingQuota` carries the node's unpublished checkpoint limit, current usage and incoming
-checkpoint footprint; `RestoreStagingSize` rejects an unrepresentable accounting sum. A quota
+checkpoint footprint, and is decided before a chunk of the checkpoint is taken; `RestoreStagingSize`
+rejects an unrepresentable accounting sum. A quota
 failure remains a storage failure beneath the admitted restore step and leaves its activation gate
 closed.
 

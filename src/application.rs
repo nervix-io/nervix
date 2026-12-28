@@ -1168,9 +1168,8 @@ impl Application {
                 resource_upload_executions: Default::default(),
                 resource_replication_executions: DashMap::with_hasher(RandomState::new()),
                 retained_backups: Default::default(),
-                captured_backup_sections: DashMap::with_hasher(RandomState::new()),
+                coordinated_captures: Default::default(),
                 backup_stage_additions: watch::channel(0).0,
-                restored_state_uploads: DashMap::with_hasher(RandomState::new()),
                 restore_archives: Default::default(),
                 continuations: crate::state_inspection_cursor::ContinuationSeal::new(
                     consensus.proposer().local_node_id().clone(),

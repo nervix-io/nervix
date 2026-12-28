@@ -351,7 +351,7 @@ impl InferenceSession {
     /// declaration it serves. The first branch on the node to need the session loads the model at
     /// `path` behind the node's data-path semaphore; a branch that needs it while that load runs
     /// waits for the load rather than loading a second session, and every later branch runs the
-    /// same session. A held permit or a full bulk memory class waits, because the branch already
+    /// same session. A held permit or a full Commands memory class waits, because the branch already
     /// holds the batch that needs the session.
     pub(in crate::runtime) async fn load(
         &mut self,

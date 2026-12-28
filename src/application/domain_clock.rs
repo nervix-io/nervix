@@ -1063,6 +1063,14 @@ pub(in crate::application) fn current_timestamp() -> Timestamp {
         .assured("node wall time fits the signed Unix-nanosecond coordinate")
 }
 
+/// How long it is until the wall-clock instant `due`, and nothing once it passed.
+pub(in crate::application) fn time_until(due: Timestamp) -> Duration {
+    due.as_datetime()
+        .signed_duration_since(current_timestamp().as_datetime())
+        .to_std()
+        .unwrap_or(Duration::ZERO)
+}
+
 pub(in crate::application) fn subtract_timestamp_duration(
     timestamp: Timestamp,
     duration: Duration,

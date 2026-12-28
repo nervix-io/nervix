@@ -27,14 +27,17 @@ use nervix_models::CorrelatorSide;
 use nervix_primitives::sync::StdArc;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use super::{CorrelatorSnapshotError, SavedIssue, SavedPart, WaitingRecords, tables::SavedTables};
+use super::{
+    CorrelatorSnapshotError, SavedIssue, SavedPart, WaitingRecords,
+    tables::{PlannedSections, SavedTables},
+};
 use crate::runtime::{
     BranchKey,
     materialized_snapshot::{
-        MaterializedGeneration, MaterializedGenerationRecord, SealedContainerPieces,
+        ContainerPlan, MaterializedGeneration, MaterializedGenerationRecord, SealedContainer,
         decode_aligned_rkyv,
     },
-    snapshot_staging::{SnapshotStaging, StagedArtifact, StagedPieces},
+    snapshot_staging::{LaidOutCheckpoint, StagedDestination, StagedSnapshotWriter},
     state_memory::slots,
 };
 
@@ -251,7 +254,7 @@ impl SavedCopy {
     }
 
     /// The copy whole in memory, with the charge of its bytes. Everything the encoding holds beside
-    /// them is drawn from `executor`, whose caller took one share of the bulk class for all of it.
+    /// them is drawn from `executor`, whose caller admitted the complete Quiesce working set.
     pub(super) async fn encode(
         &self,
         executor: &Executor,
@@ -306,79 +309,72 @@ impl SavedCopy {
         Ok(buffer.into_parts())
     }
 
-    /// The copy staged in pieces on quota-owned disk, each group of rows and each section admitted
-    /// by itself, so a branch larger than the bulk budget never exists whole in memory.
-    pub(super) async fn stage(
+    /// Lays out the copy before any of it is encoded, so a save writes it through a staged file
+    /// when the area has room and straight into its stored chunks otherwise.
+    pub(super) async fn plan(
         &self,
         executor: &Executor,
-        staging: &SnapshotStaging,
-    ) -> Result<StagedArtifact, Report<CorrelatorSnapshotError>> {
-        let left = self.stage_rows(&self.left, executor, staging).await?;
-        let right = self.stage_rows(&self.right, executor, staging).await?;
-        let planned = self.tables.plan(executor).await?;
-        let mut index = SectionIndex::default();
-        let mut sections = StagedPieces::new(staging.clone());
-        for plan in planned.sections {
-            nervix_primitives::task::consume_budget().await;
-            let rows = plan.rows();
-            let section = plan.encode(executor).await?;
-            index.list(rows, &section)?;
-            sections
-                .stage(section)
-                .await
-                .change_context(CorrelatorSnapshotError::Staging)?;
+    ) -> Result<PlannedCorrelatorCopy<'_>, Report<CorrelatorSnapshotError>> {
+        let unaddressable = || Report::new(CorrelatorSnapshotError::Admission);
+        let left =
+            self.left
+                .rows
+                .plan(executor)
+                .change_context(CorrelatorSnapshotError::Encode {
+                    part: self.left.part,
+                })?;
+        let right =
+            self.right
+                .rows
+                .plan(executor)
+                .change_context(CorrelatorSnapshotError::Encode {
+                    part: self.right.part,
+                })?;
+        let sections = self.tables.plan(executor).await?;
+        let header_len: u64 = self
+            .header(
+                &WrittenParts {
+                    left_bytes: 0,
+                    right_bytes: 0,
+                    waiting_sections: sections.waiting,
+                    observed_sections: sections.observed,
+                },
+                executor,
+            )?
+            .len()
+            .arch_into();
+        let section_count: u64 = sections.sections.len().arch_into();
+        let index_len = section_count
+            .checked_mul(INDEX_ENTRY_BYTES)
+            .ok_or_else(unaddressable)?;
+        let mut late = header_len
+            .checked_add(index_len)
+            .ok_or_else(unaddressable)?;
+        for _container in [&left, &right] {
+            late = late
+                .checked_add(SealedContainer::header_bytes())
+                .ok_or_else(unaddressable)?;
         }
-        let header = self.header(
-            &WrittenParts {
-                left_bytes: left.length(),
-                right_bytes: right.length(),
-                waiting_sections: planned.waiting,
-                observed_sections: planned.observed,
-            },
-            executor,
-        )?;
-        let mut pieces = StagedPieces::new(staging.clone());
-        Self::stage_framing(&mut pieces, header, executor).await?;
-        pieces.extend(left);
-        pieces.extend(right);
-        Self::stage_framing(&mut pieces, index.0, executor).await?;
-        pieces.extend(sections);
-        pieces
-            .concatenate(executor)
-            .await
-            .change_context(CorrelatorSnapshotError::Staging)
-    }
-
-    async fn stage_rows(
-        &self,
-        side: &SavedSide,
-        executor: &Executor,
-        staging: &SnapshotStaging,
-    ) -> Result<StagedPieces, Report<CorrelatorSnapshotError>> {
-        let unencoded = CorrelatorSnapshotError::Encode { part: side.part };
-        let mut container = SealedContainerPieces::new(staging, self.revision, self.incarnation);
-        container
-            .append_generation(executor, &side.rows)
-            .await
-            .change_context(unencoded)?;
-        container.finish(executor).await.change_context(unencoded)
-    }
-
-    /// Stages `framing`, the header or the index, whose charge is taken while nothing else of the
-    /// class is held.
-    async fn stage_framing(
-        pieces: &mut StagedPieces,
-        framing: Vec<u8>,
-        executor: &Executor,
-    ) -> Result<(), Report<CorrelatorSnapshotError>> {
-        let framing = executor
-            .charge_owned(nervix_execution::DataKind::Quiesce, framing)
-            .await
-            .change_context(CorrelatorSnapshotError::Admission)?;
-        pieces
-            .stage(framing)
-            .await
-            .change_context(CorrelatorSnapshotError::Staging)
+        let mut bound = late
+            .checked_add(left.groups_bound())
+            .ok_or_else(unaddressable)?
+            .checked_add(right.groups_bound())
+            .ok_or_else(unaddressable)?;
+        for section in &sections.sections {
+            bound = bound
+                .checked_add(section.bound())
+                .ok_or_else(unaddressable)?;
+        }
+        Ok(PlannedCorrelatorCopy {
+            copy: self,
+            left,
+            right,
+            sections,
+            header_len,
+            index_len,
+            late,
+            bound,
+        })
     }
 
     /// The framed header of the copy whose parts are `written`.
@@ -407,33 +403,179 @@ impl SavedCopy {
     }
 }
 
-/// Stages `copy`, a copy that is sealed already, as it is, one bulk chunk at a time.
-pub(super) async fn stage_sealed(
-    copy: &[u8],
-    executor: &Executor,
-    staging: &SnapshotStaging,
-) -> Result<StagedArtifact, Report<CorrelatorSnapshotError>> {
-    let mut staged = staging
-        .try_stage(copy.len().arch_into())
-        .await
-        .change_context(CorrelatorSnapshotError::Staging)?;
-    let chunk_bytes: usize = executor.limits().bulk_chunk_bytes.as_u64().arch_into();
-    for chunk in copy.chunks(chunk_bytes) {
-        nervix_primitives::task::consume_budget().await;
-        let charge = executor
-            .reserve(nervix_execution::DataKind::Quiesce, chunk.len().arch_into())
+/// A correlator copy laid out before any of it is encoded.
+pub(super) struct PlannedCorrelatorCopy<'c> {
+    copy: &'c SavedCopy,
+    left: ContainerPlan,
+    right: ContainerPlan,
+    sections: PlannedSections,
+    header_len: u64,
+    index_len: u64,
+    late: u64,
+    bound: u64,
+}
+
+impl PlannedCorrelatorCopy<'_> {
+    async fn seal_side<D: StagedDestination>(
+        &self,
+        side: &SavedSide,
+        plan: &ContainerPlan,
+        output: &mut StagedSnapshotWriter<D>,
+        executor: &Executor,
+    ) -> Result<u64, Report<CorrelatorSnapshotError>> {
+        let unencoded = CorrelatorSnapshotError::Encode { part: side.part };
+        let mut container =
+            SealedContainer::start(output, self.copy.revision, self.copy.incarnation)
+                .change_context(unencoded)?;
+        container
+            .append_planned(output, executor, &side.rows, plan.clone())
+            .await
+            .change_context(unencoded)?;
+        container
+            .finish(output, executor)
+            .await
+            .change_context(unencoded)
+    }
+}
+
+impl LaidOutCheckpoint for PlannedCorrelatorCopy<'_> {
+    type Error = CorrelatorSnapshotError;
+
+    fn bound(&self) -> u64 {
+        self.bound
+    }
+
+    fn late_bytes(&self) -> u64 {
+        self.late
+    }
+
+    fn working_bytes(&self, _executor: &Executor) -> Option<u64> {
+        let containers = self.left.working_bytes().max(self.right.working_bytes());
+        let mut peak = self.header_len;
+        for section in &self.sections.sections {
+            peak = peak.max(section.working_bytes()?);
+        }
+        Some(containers.max(peak.checked_add(self.index_len)?))
+    }
+
+    async fn write_into<D: StagedDestination>(
+        &self,
+        output: &mut StagedSnapshotWriter<D>,
+        executor: &Executor,
+    ) -> Result<(), Report<CorrelatorSnapshotError>> {
+        let header_slot = output
+            .leave_slot(self.header_len)
+            .change_context(CorrelatorSnapshotError::Staging)?;
+        let left_bytes = self
+            .seal_side(&self.copy.left, &self.left, output, executor)
+            .await?;
+        let right_bytes = self
+            .seal_side(&self.copy.right, &self.right, output, executor)
+            .await?;
+        let index_slot = if self.index_len > 0 {
+            Some(
+                output
+                    .leave_slot(self.index_len)
+                    .change_context(CorrelatorSnapshotError::Staging)?,
+            )
+        } else {
+            None
+        };
+        let kind = executor.working_data_kind(nervix_execution::DataKind::Quiesce);
+        let index_charge = executor
+            .reserve(kind, self.index_len)
             .await
             .change_context(CorrelatorSnapshotError::Admission)?;
-        let chunk = copy_in_units(chunk, charge, SavedPart::Sections).await?;
-        staged
-            .write_chunk(chunk)
+        let capacity: usize = self.index_len.arch_into();
+        let mut index = SectionIndex(Vec::with_capacity(capacity));
+        for plan in &self.sections.sections {
+            nervix_primitives::task::consume_budget().await;
+            let rows = plan.rows();
+            let section = plan.encode(executor).await?;
+            index.list(rows, &section)?;
+            output
+                .write_chunk(section)
+                .await
+                .change_context(CorrelatorSnapshotError::Staging)?;
+        }
+        let header = self.copy.header(
+            &WrittenParts {
+                left_bytes,
+                right_bytes,
+                waiting_sections: self.sections.waiting,
+                observed_sections: self.sections.observed,
+            },
+            executor,
+        )?;
+        let header = executor
+            .charge_owned(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                header,
+            )
+            .await
+            .change_context(CorrelatorSnapshotError::Admission)?;
+        output
+            .fill_slot(header_slot, header)
             .await
             .change_context(CorrelatorSnapshotError::Staging)?;
+        if let Some(index_slot) = index_slot {
+            let index = ChargedBytes::from_owned(index.0, index_charge);
+            output
+                .fill_slot(index_slot, index)
+                .await
+                .change_context(CorrelatorSnapshotError::Staging)?;
+        }
+        Ok(())
     }
-    staged
-        .finish_artifact()
-        .await
-        .change_context(CorrelatorSnapshotError::Staging)
+}
+
+/// A copy that is sealed already, written one bulk chunk at a time.
+pub(super) struct SealedCorrelatorCopy<'a>(pub(super) &'a [u8]);
+
+impl LaidOutCheckpoint for SealedCorrelatorCopy<'_> {
+    type Error = CorrelatorSnapshotError;
+
+    fn bound(&self) -> u64 {
+        self.0.len().arch_into()
+    }
+
+    fn late_bytes(&self) -> u64 {
+        0
+    }
+
+    fn working_bytes(&self, executor: &Executor) -> Option<u64> {
+        Some(
+            executor
+                .limits()
+                .bulk_chunk_bytes
+                .as_u64()
+                .min(self.bound()),
+        )
+    }
+
+    async fn write_into<D: StagedDestination>(
+        &self,
+        output: &mut StagedSnapshotWriter<D>,
+        executor: &Executor,
+    ) -> Result<(), Report<CorrelatorSnapshotError>> {
+        let chunk_bytes: usize = executor.limits().bulk_chunk_bytes.as_u64().arch_into();
+        for chunk in self.0.chunks(chunk_bytes) {
+            nervix_primitives::task::consume_budget().await;
+            let charge = executor
+                .reserve(
+                    executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                    chunk.len().arch_into(),
+                )
+                .await
+                .change_context(CorrelatorSnapshotError::Admission)?;
+            let chunk = copy_in_units(chunk, charge, SavedPart::Sections).await?;
+            output
+                .write_chunk(chunk)
+                .await
+                .change_context(CorrelatorSnapshotError::Staging)?;
+        }
+        Ok(())
+    }
 }
 
 /// `bytes`, part of a stored copy, copied into memory of its own under `charge`, one cooperative

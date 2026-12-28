@@ -1,5 +1,5 @@
 @snapshot_receive_admission @deloxide_stress_restore
-Feature: Snapshot receive decoding under overlapping bulk memory
+Feature: Snapshot decoding waits for shared memory
 
   # A full bulk class holds a snapshot receive's decoding back until it frees room; nothing refuses
   # the receive, and the exact checkpoint transfers once the class frees.

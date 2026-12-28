@@ -13,6 +13,9 @@
 //! from the description and no scan or encoding happens for it. A requester that needs bytes takes
 //! them through the bulk pool in bounded chunks, so a snapshot larger than the node's
 //! transfer-memory budget moves without either side holding it whole.
+//!
+//! A full staging area holds a transfer back on the requester's side only. The owner answers from
+//! a file where it has one or room for one, and otherwise encodes the state while it is taken.
 
 #![cfg_attr(
     nervix_lint,
@@ -43,7 +46,8 @@ use thiserror::Error;
 
 use super::{
     RestoredMaterializedSnapshot, Runtime, RuntimeStatePlacement, SealedSource,
-    materialized_state::MaterializedRelayStateRead,
+    materialized_state::{MaterializedRelayStateRead, OfferedSource},
+    remote_dispatch::RemoteDispatcher,
     state_snapshot_transfer::{
         DescribeStateSnapshot, DescribedStateSnapshot, FetchStateSnapshot, SealedSnapshotEnvelope,
     },
@@ -209,9 +213,11 @@ impl Runtime {
         let Some(state) = state else {
             return Err(RemoteOperationFailure::unavailable(subject));
         };
-        let sealed = if owner {
+        // Another node waits for this answer, so the description never waits for this node's staging
+        // room: a generation with no room for a file is described from its rows.
+        let described = if owner {
             state
-                .seal_after(
+                .describe_after(
                     &self.inner.executor,
                     &self.inner.snapshot_staging,
                     after_revision,
@@ -219,20 +225,20 @@ impl Runtime {
                 .await
         } else {
             state
-                .seal_after_installed(
+                .describe_after_installed(
                     &self.inner.executor,
                     &self.inner.snapshot_staging,
                     after_revision,
                 )
                 .await
         };
-        match sealed {
-            Ok(Some(sealed)) => Ok(DescribedStateSnapshot::Sealed(SealedSnapshotEnvelope {
-                length: sealed.descriptor.length,
-                digest: sealed.descriptor.digest,
-                lineage: sealed.descriptor.lineage,
-                revision: sealed.descriptor.revision,
-                branch_generation: sealed.descriptor.branch_generation,
+        match described {
+            Ok(Some(descriptor)) => Ok(DescribedStateSnapshot::Sealed(SealedSnapshotEnvelope {
+                length: descriptor.length,
+                digest: descriptor.digest,
+                lineage: descriptor.lineage,
+                revision: descriptor.revision,
+                branch_generation: descriptor.branch_generation,
             })),
             Ok(None) => Ok(DescribedStateSnapshot::Current),
             Err(error) => Err(RemoteOperationFailure::failed(subject, error.to_string())),
@@ -277,27 +283,51 @@ impl Runtime {
                 ),
             );
         };
-        let Some(sealed) = state.sealed_at(request.revision) else {
-            return Err(Report::new(StreamHandlerError::PreconditionChanged));
-        };
-        let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64();
-        let length = sealed.descriptor.length;
-        let reader = sealed
-            .artifact
-            .open_reader()
+        let offered = state
+            .offered_at(request.revision, &self.inner.executor)
             .await
             .map_err(StreamHandlerError::with_cause)?;
-        let chunks = stream::try_unfold(
-            (sealed.artifact, reader),
-            move |(artifact, mut reader)| async move {
-                let chunk = reader
-                    .next_chunk_for(chunk_bytes, nervix_execution::DataKind::Transfer)
+        let Some(offered) = offered else {
+            return Err(Report::new(StreamHandlerError::PreconditionChanged));
+        };
+        match offered.source {
+            OfferedSource::File(artifact) => {
+                let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64();
+                let reader = artifact
+                    .open_reader()
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
-                Ok::<_, Report<StreamHandlerError>>(chunk.map(|chunk| (chunk, (artifact, reader))))
-            },
-        );
-        Ok(StreamingResponse::new(length, chunks))
+                let chunks = stream::try_unfold(
+                    (artifact, reader),
+                    move |(artifact, mut reader)| async move {
+                        let chunk = reader
+                            .next_chunk_for(chunk_bytes, nervix_execution::DataKind::Transfer)
+                            .await
+                            .map_err(StreamHandlerError::with_cause)?;
+                        Ok::<_, Report<StreamHandlerError>>(
+                            chunk.map(|chunk| (chunk, (artifact, reader))),
+                        )
+                    },
+                );
+                Ok(StreamingResponse::new(offered.length, chunks))
+            }
+            // One group's section is held while its bytes are taken. A reader takes the disk and
+            // the memory it needs before it opens the transfer, so it always takes the next bytes.
+            OfferedSource::Rows(parts) => {
+                let executor = self.inner.executor.clone();
+                let parts =
+                    stream::try_unfold((executor, parts), |(executor, mut parts)| async move {
+                        let part = parts
+                            .next(&executor)
+                            .await
+                            .map_err(StreamHandlerError::with_cause)?;
+                        Ok::<_, Report<StreamHandlerError>>(
+                            part.map(|part| (part, (executor, parts))),
+                        )
+                    });
+                Ok(StreamingResponse::new(offered.length, parts))
+            }
+        }
     }
 
     /// Fetch one relay's sealed materialized snapshot from the node that owns it.
@@ -391,6 +421,9 @@ impl Runtime {
     /// Open and receive every chunk of one described generation into a freshly staged artifact,
     /// asking again over a replacement bulk connection when a connection to a live owner is lost
     /// before opening or midway through the stream.
+    ///
+    /// Each attempt waits for this node's staging room before it opens the transfer, and receives
+    /// into that room without asking for anything more.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -401,7 +434,7 @@ impl Runtime {
     )]
     async fn receive_described_materialized_snapshot(
         &self,
-        dispatcher: &super::remote_dispatch::RemoteDispatcher,
+        dispatcher: &RemoteDispatcher,
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
         envelope: SealedSnapshotEnvelope,
@@ -409,9 +442,19 @@ impl Runtime {
         super::snapshot_staging::StagedSnapshotWriter,
         MaterializedSnapshotExchangeError,
     > {
+        let staging_refused = || MaterializedSnapshotExchangeError::Stage {
+            target: target_node_id.clone(),
+            placement: placement.clone(),
+        };
         dispatcher
             .retry_stream::<FetchStateSnapshot>(target_node_id)
             .until_answered(|| async {
+                let room = self
+                    .inner
+                    .snapshot_staging
+                    .reserve(envelope.length)
+                    .await
+                    .change_context_lazy(staging_refused)?;
                 let mut body = dispatcher
                     .request_stream(
                         target_node_id,
@@ -438,22 +481,14 @@ impl Runtime {
                         },
                     ));
                 }
-                let mut staged = self
-                    .inner
-                    .snapshot_staging
-                    .stage(envelope.length)
-                    .await
-                    .change_context(MaterializedSnapshotExchangeError::Stage {
-                        target: target_node_id.clone(),
-                        placement: placement.clone(),
-                    })?;
+                let mut staged = room.open().await.change_context_lazy(staging_refused)?;
                 let mut held_first_chunk = false;
-                while let Some(chunk) = body.next_chunk().await.change_context(
+                while let Some(chunk) = body.next_received().await.change_context_lazy(|| {
                     MaterializedSnapshotExchangeError::Receive {
                         target: target_node_id.clone(),
                         placement: placement.clone(),
-                    },
-                )? {
+                    }
+                })? {
                     nervix_primitives::task::consume_budget().await;
                     if !held_first_chunk {
                         held_first_chunk = true;
@@ -471,12 +506,12 @@ impl Runtime {
                             )
                             .await;
                     }
-                    staged.write_chunk(chunk).await.change_context(
+                    staged.write_chunk(chunk).await.change_context_lazy(|| {
                         MaterializedSnapshotExchangeError::WriteChunk {
                             target: target_node_id.clone(),
                             placement: placement.clone(),
-                        },
-                    )?;
+                        }
+                    })?;
                 }
                 // EOF ends transport ownership. File verification and Arrow materialization are
                 // local work and must not retain a shared transfer request or connection-stream
@@ -490,6 +525,11 @@ impl Runtime {
     /// Receive and verify exactly a described generation. When publication replaced it before
     /// opening, re-describe and open the replacement while the owner lives. Return the envelope
     /// actually verified so a retained read never caches new contents under a preceding identity.
+    ///
+    /// The copy waits for this node's staging room before it opens the transfer, and receives into
+    /// that room without asking for anything more. An owner without staging room of its own encodes
+    /// its state while the transfer takes it, so a reader that kept it waiting could keep the
+    /// owner's memory from the very work this node's room waits for.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -601,19 +641,20 @@ impl Runtime {
                 .await?
             }
         };
-        let staged = staged.finish(envelope.digest).await.change_context(
-            MaterializedSnapshotExchangeError::Verify {
+        let staged = staged
+            .finish(envelope.digest)
+            .await
+            .change_context_lazy(|| MaterializedSnapshotExchangeError::Verify {
                 target: target_node_id.clone(),
                 placement: placement.clone(),
-            },
-        )?;
+            })?;
         let mut restored = RestoredMaterializedSnapshot::open_relay(
             &self.inner.executor,
             schema,
             SealedSource::staged(staged),
         )
         .await
-        .change_context(MaterializedSnapshotExchangeError::OpenSnapshot {
+        .change_context_lazy(|| MaterializedSnapshotExchangeError::OpenSnapshot {
             target: target_node_id.clone(),
             placement: placement.clone(),
         })?;

@@ -1,8 +1,8 @@
 //! Admitted storage work for a fenced restore installation.
 //!
 //! Layer: control plane.
-//! - **Owns.** The checkpoint byte source, bounded storage admission and the applied authority
-//!   guard through staging, durable publication, cleanup and runtime handle clearing.
+//! - **Owns.** Bounded storage admission and the applied authority guard through each step of a
+//!   checkpoint's upload, durable publication, cleanup and runtime handle clearing.
 //! - **Depends on.** Consensus installation authority, the executor and runtime checkpoint APIs.
 //! - **Must not know.** Database keys, checkpoint encoding or archive record encoding.
 
@@ -21,77 +21,34 @@
     )
 )]
 
-use std::{
-    collections::BTreeSet,
-    io::{self, Read},
-};
+use std::{collections::BTreeSet, io::Read as _};
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::DataKind;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::{Cancellation, DataKind, Reservation};
 use nervix_interconnect::RemoteOperationFailure;
 use nervix_models::{DomainName, RestoreStateAuthority};
 use nervix_primitives::sync::Arc;
 use tracing::warn;
 
-use super::interconnect::RestoreStateInventory;
+use super::interconnect::{RestoreStateInventory, failed, failure_context};
 use crate::{
     application::session_service::SessionServiceImpl,
-    node_files::NodeFileReader,
     runtime::{
-        RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState, SnapshotStagingError, StagedArtifact,
+        BackupStateCaptureError, RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES,
+        RestoredRuntimeState, RestoredUploadIdentity, Runtime, StagedArtifact, UploadStart,
     },
 };
 
-/// Native checkpoints and guest saves are read from quota-owned files.
-pub(in crate::application) enum RestoredStateSource {
-    Archive {
-        artifact: Arc<StagedArtifact>,
-        offset: u64,
-    },
-    Upload(StagedArtifact),
+/// The bytes of a restored checkpoint that one staged file holds.
+#[derive(Clone)]
+pub(in crate::application) struct StagedBytes {
+    pub(in crate::application) file: Arc<StagedArtifact>,
+    /// Where they start in the file.
+    pub(in crate::application) position: u64,
+    pub(in crate::application) length: u64,
 }
-
-enum RestoredStateReader {
-    Archive {
-        file: NodeFileReader<std::fs::File>,
-        _artifact: Arc<StagedArtifact>,
-    },
-    Upload {
-        file: NodeFileReader<std::fs::File>,
-        _artifact: StagedArtifact,
-    },
-}
-
-impl Read for RestoredStateReader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Archive { file, .. } | Self::Upload { file, .. } => file.read(buffer),
-        }
-    }
-}
-
-impl RestoredStateSource {
-    fn open(self) -> Result<RestoredStateReader, Report<SnapshotStagingError>> {
-        match self {
-            Self::Archive { artifact, offset } => {
-                let file = artifact.open_at(offset)?;
-                Ok(RestoredStateReader::Archive {
-                    file,
-                    _artifact: artifact,
-                })
-            }
-            Self::Upload(artifact) => {
-                let file = artifact.open_at(0)?;
-                Ok(RestoredStateReader::Upload {
-                    file,
-                    _artifact: artifact,
-                })
-            }
-        }
-    }
-}
-
-use super::interconnect::failure_context;
 
 impl SessionServiceImpl {
     /// Sweep restore staging in the store's bounded deletion batches. A sweep that fails is
@@ -189,55 +146,186 @@ impl SessionServiceImpl {
         }
     }
 
-    pub(in crate::application) async fn stage_restored_state_checkpoint(
+    /// Starts `upload`, the upload of `checkpoint`, in this node's state store.
+    pub(in crate::application) async fn begin_restored_checkpoint(
         &self,
-        authority: &RestoreStateAuthority,
+        upload: &RestoredUploadIdentity,
         checkpoint: RestoredRuntimeState,
-        source: RestoredStateSource,
     ) -> Result<(), Report<RemoteOperationFailure>> {
-        let domain = checkpoint.placement.domain.clone();
-        let charge = self
-            .inner
-            .runtime
-            .executor()
-            .reserve(DataKind::Quiesce, RESTORE_STATE_WORKING_BYTES)
+        let charge = self.restore_working_set(&upload.domain).await?;
+        let coordination = upload.upload.clone();
+        let authority = upload.authority.clone();
+        let start = self
+            .run_upload_step(upload, charge, move |runtime, cancellation| {
+                runtime.begin_restored_checkpoint(
+                    coordination,
+                    &authority,
+                    checkpoint,
+                    cancellation,
+                )
+            })
+            .await?;
+        match start {
+            UploadStart::Started => Ok(()),
+            UploadStart::AlreadyPublished => Err(failed(
+                &upload.domain,
+                "the installation of this restored checkpoint is already published",
+            )),
+        }
+    }
+
+    /// Appends `chunk`, which another node sent, to `upload`'s checkpoint in this node's state store.
+    pub(in crate::application) async fn append_restored_chunk(
+        &self,
+        upload: &RestoredUploadIdentity,
+        offset: u64,
+        chunk: Vec<u8>,
+    ) -> Result<(), Report<RemoteOperationFailure>> {
+        let executor = self.inner.runtime.executor();
+        let chunk = executor
+            .charge_owned(DataKind::Transfer, chunk)
             .await
-            .change_context_lazy(|| {
-                failure_context(&domain, "restore state installation failed")
-            })?;
-        let domain_owned = domain.clone();
-        let authority = authority.clone();
+            .change_context_lazy(|| installation_failure(&upload.domain))?;
+        let owned = upload.clone();
+        // The chunk is charged above, and its write takes nothing else.
+        let charge = executor.charge_nothing(DataKind::Transfer);
+        self.run_upload_step(upload, charge, move |runtime, _cancellation| {
+            runtime.append_restored_chunk(&owned, offset, chunk.as_ref())
+        })
+        .await
+    }
+
+    /// Appends `bytes`, which one of this node's staged files holds, to `upload`'s checkpoint in
+    /// this node's state store, from `offset` of the checkpoint on.
+    pub(in crate::application) async fn append_staged_bytes(
+        &self,
+        upload: &RestoredUploadIdentity,
+        offset: u64,
+        bytes: StagedBytes,
+    ) -> Result<(), Report<RemoteOperationFailure>> {
+        let charge = self.restore_working_set(&upload.domain).await?;
         let service = self.clone();
+        let owned = upload.clone();
         self.inner
             .runtime
             .executor()
             .run_blocking(charge, move |_charge, cancellation| {
-                cancellation.check().change_context_lazy(|| {
-                    failure_context(&domain_owned, "restore state installation failed")
-                })?;
-                let reader = source.open().change_context_lazy(|| {
-                    failure_context(&domain_owned, "restore state installation failed")
-                })?;
-                service
-                    .inner
-                    .consensus
-                    .with_restore_state_installation(&domain_owned, &authority, || {
-                        service.inner.runtime.stage_restored_domain_state(
-                            &authority,
-                            checkpoint,
-                            reader,
-                            cancellation,
-                        )
-                    })
-                    .change_context_lazy(|| {
-                        failure_context(&domain_owned, "restore state installation failed")
-                    })?
-                    .change_context_lazy(|| {
-                        failure_context(&domain_owned, "restore state installation failed")
-                    })
+                service.copy_staged_bytes(&owned, offset, &bytes, cancellation)
             })
             .await
-            .change_context_lazy(|| failure_context(&domain, "restore state installation failed"))?
+            .change_context_lazy(|| installation_failure(&upload.domain))?
+    }
+
+    /// Copies `bytes` chunk by chunk. The installation's grant is checked for each of them, so
+    /// neither the applied cluster state nor another writer of the store waits for more than one.
+    fn copy_staged_bytes(
+        &self,
+        upload: &RestoredUploadIdentity,
+        offset: u64,
+        bytes: &StagedBytes,
+        cancellation: &Cancellation,
+    ) -> Result<(), Report<RemoteOperationFailure>> {
+        let failure = || installation_failure(&upload.domain);
+        let mut reader = bytes
+            .file
+            .open_at(bytes.position)
+            .change_context_lazy(failure)?;
+        let mut chunk = vec![0; RESTORE_STATE_CHUNK_BYTES];
+        let whole: u64 = RESTORE_STATE_CHUNK_BYTES.arch_into();
+        let mut offset = offset;
+        let mut left = bytes.length;
+        while left > 0 {
+            let length = left.min(whole);
+            let size = usize::try_from(length).verified("a bounded chunk fits the address space");
+            reader
+                .read_exact(&mut chunk[..size])
+                .change_context_lazy(failure)?;
+            self.under_installation(upload, cancellation, |runtime| {
+                runtime.append_restored_chunk(upload, offset, &chunk[..size])
+            })?;
+            offset = offset
+                .checked_add(length)
+                .verified("the store took a chunk that lies within the checkpoint");
+            left = left
+                .checked_sub(length)
+                .verified("a chunk takes no more than the bytes that are left");
+        }
+        Ok(())
+    }
+
+    /// Completes `upload` in this node's state store.
+    pub(in crate::application) async fn finish_restored_checkpoint(
+        &self,
+        upload: &RestoredUploadIdentity,
+    ) -> Result<(), Report<RemoteOperationFailure>> {
+        let charge = self.restore_working_set(&upload.domain).await?;
+        let owned = upload.clone();
+        self.run_upload_step(upload, charge, move |runtime, _cancellation| {
+            runtime.finish_restored_checkpoint(&owned)
+        })
+        .await
+    }
+
+    /// The working set of one restore storage job.
+    async fn restore_working_set(
+        &self,
+        domain: &DomainName,
+    ) -> Result<Reservation, Report<RemoteOperationFailure>> {
+        self.inner
+            .runtime
+            .executor()
+            .reserve(DataKind::Quiesce, RESTORE_STATE_WORKING_BYTES)
+            .await
+            .change_context_lazy(|| installation_failure(domain))
+    }
+
+    /// Runs `step` of `upload` in one storage job charged with `charge`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "each caller supplies one bounded storage step of its upload")
+    )]
+    async fn run_upload_step<T: Send + 'static>(
+        &self,
+        upload: &RestoredUploadIdentity,
+        charge: Reservation,
+        step: impl FnOnce(&Runtime, &Cancellation) -> Result<T, Report<BackupStateCaptureError>>
+        + Send
+        + 'static,
+    ) -> Result<T, Report<RemoteOperationFailure>> {
+        let service = self.clone();
+        let owned = upload.clone();
+        self.inner
+            .runtime
+            .executor()
+            .run_blocking(charge, move |_charge, cancellation| {
+                service
+                    .under_installation(&owned, cancellation, |runtime| step(runtime, cancellation))
+            })
+            .await
+            .change_context_lazy(|| installation_failure(&upload.domain))?
+    }
+
+    /// Runs `step` while the grant of `upload`'s installation stands: the applied cluster state
+    /// cannot withdraw it before the step ends.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "each caller supplies one bounded storage step of its upload")
+    )]
+    fn under_installation<T>(
+        &self,
+        upload: &RestoredUploadIdentity,
+        cancellation: &Cancellation,
+        step: impl FnOnce(&Runtime) -> Result<T, Report<BackupStateCaptureError>>,
+    ) -> Result<T, Report<RemoteOperationFailure>> {
+        let failure = || installation_failure(&upload.domain);
+        cancellation.check().change_context_lazy(failure)?;
+        self.inner
+            .consensus
+            .with_restore_state_installation(&upload.domain, &upload.authority, || {
+                step(&self.inner.runtime)
+            })
+            .change_context_lazy(failure)?
+            .change_context_lazy(failure)
     }
 
     pub(in crate::application) async fn publish_restored_state_generation(
@@ -246,13 +334,7 @@ impl SessionServiceImpl {
         authority: &RestoreStateAuthority,
         inventory: RestoreStateInventory,
     ) -> Result<(), Report<RemoteOperationFailure>> {
-        let charge = self
-            .inner
-            .runtime
-            .executor()
-            .reserve(DataKind::Quiesce, RESTORE_STATE_WORKING_BYTES)
-            .await
-            .change_context_lazy(|| failure_context(domain, "restore state installation failed"))?;
+        let charge = self.restore_working_set(domain).await?;
         #[cfg(feature = "testing")]
         self.inner
             .runtime
@@ -265,9 +347,9 @@ impl SessionServiceImpl {
             .runtime
             .executor()
             .run_blocking(charge, move |_charge, cancellation| {
-                cancellation.check().change_context_lazy(|| {
-                    failure_context(&domain_owned, "restore state installation failed")
-                })?;
+                cancellation
+                    .check()
+                    .change_context_lazy(|| installation_failure(&domain_owned))?;
                 let publication = service.inner.consensus.with_restore_state_installation(
                     &domain_owned,
                     &authority,
@@ -297,13 +379,15 @@ impl SessionServiceImpl {
                         )));
                     }
                 };
-                state.change_context_lazy(|| {
-                    failure_context(&domain_owned, "restore state installation failed")
-                })
+                state.change_context_lazy(|| installation_failure(&domain_owned))
             })
             .await
-            .change_context_lazy(|| failure_context(domain, "restore state installation failed"))?
+            .change_context_lazy(|| installation_failure(domain))?
     }
+}
+
+fn installation_failure(domain: &DomainName) -> RemoteOperationFailure {
+    failure_context(domain, "restore state installation failed")
 }
 
 #[cfg(all(

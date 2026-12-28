@@ -74,13 +74,16 @@ const MANAGEMENT_LANES: [RequestSubquota; 9] = [
 /// 4. `BranchClaim`: cross-partition claims between parametrizer owners.
 /// 5. `BranchPublication`: partition-owner publications to followers.
 /// 6. `BranchTable`: branch-table pages fetched to install a table.
-const COMMANDS_LANES: [RequestSubquota; 6] = [
+/// 7. `StagingRoom`: backup staging-room reservations on a peer, which may wait for any operation
+///    above and which no command waits for.
+const COMMANDS_LANES: [RequestSubquota; 7] = [
     RequestSubquota::Shared,
     RequestSubquota::StateClaim,
     RequestSubquota::StateForget,
     RequestSubquota::BranchClaim,
     RequestSubquota::BranchPublication,
     RequestSubquota::BranchTable,
+    RequestSubquota::StagingRoom,
 ];
 
 /// Isolation lanes on one `Replication` connection.
@@ -188,6 +191,7 @@ struct CommandsStreamSlotQuotas {
     branch_claim: StdArc<Semaphore>,
     branch_publication: StdArc<Semaphore>,
     branch_table: StdArc<Semaphore>,
+    staging_room: StdArc<Semaphore>,
 }
 
 struct ReplicationStreamSlotQuotas {
@@ -355,6 +359,7 @@ impl StreamSlotPartition {
                 branch_claim: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
                 branch_publication: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
                 branch_table: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                staging_room: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
             }),
             PoolClass::Replication => Self::Replication(ReplicationStreamSlotQuotas {
                 shared: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
@@ -423,6 +428,7 @@ impl CommandsStreamSlotQuotas {
             &self.branch_claim,
             &self.branch_publication,
             &self.branch_table,
+            &self.staging_room,
         ])
     }
 
@@ -434,6 +440,7 @@ impl CommandsStreamSlotQuotas {
             RequestSubquota::BranchClaim => Some(&self.branch_claim),
             RequestSubquota::BranchPublication => Some(&self.branch_publication),
             RequestSubquota::BranchTable => Some(&self.branch_table),
+            RequestSubquota::StagingRoom => Some(&self.staging_room),
             RequestSubquota::Append
             | RequestSubquota::Transfer
             | RequestSubquota::Snapshot
@@ -493,7 +500,8 @@ impl ManagementStreamSlotQuotas {
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
             | RequestSubquota::StateClaim
-            | RequestSubquota::StateForget => None,
+            | RequestSubquota::StateForget
+            | RequestSubquota::StagingRoom => None,
         }
     }
 
@@ -532,7 +540,8 @@ impl ReplicationStreamSlotQuotas {
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
             | RequestSubquota::StateClaim
-            | RequestSubquota::StateForget => None,
+            | RequestSubquota::StateForget
+            | RequestSubquota::StagingRoom => None,
         }
     }
 
@@ -571,7 +580,8 @@ impl BulkStreamSlotQuotas {
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
             | RequestSubquota::StateClaim
-            | RequestSubquota::StateForget => None,
+            | RequestSubquota::StateForget
+            | RequestSubquota::StagingRoom => None,
         }
     }
 

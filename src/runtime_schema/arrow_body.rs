@@ -425,9 +425,9 @@ impl RuntimeRecordBatch {
     }
 
     /// Encode this batch as one Arrow section of a sealed runtime snapshot, as
-    /// [`Self::encode_arrow_snapshot_section`] does, into `charge`, bulk memory its caller already
-    /// holds for it, instead of waiting for room in the bulk class. The body grows past `charge`
-    /// only while the class can back it at once; otherwise the encoding ends with
+    /// [`Self::encode_arrow_snapshot_section`] does, into `charge`, memory its caller already
+    /// holds for it. The body grows past `charge` only when it can take more room immediately;
+    /// otherwise the encoding ends with
     /// [`ArrowBodyError::Admission`] rather than waiting for room while its caller holds memory.
     /// An encoding whose `charge` is larger than an inline job waits for a permit of `semaphore`,
     /// the semaphore of the work the section serves.
@@ -461,7 +461,7 @@ impl RuntimeRecordBatch {
     /// Projects and encodes one Arrow snapshot section under `charge`: what the projected columns,
     /// the IPC writer and the section's bytes take, admitted together so no step waits for a second
     /// grant while it holds the first. The projection and the writer run as one bounded CPU job,
-    /// and only the section survives it. A section that outgrows its charge while the bulk class
+    /// and only the section survives it. A section that outgrows its charge while the budget
     /// has no room for more drops its projection and runs again, projecting anew, once the whole
     /// larger charge is free.
     #[cfg_attr(
@@ -599,8 +599,8 @@ impl RuntimeRecordBatch {
     }
 
     /// Decode one Arrow section of a sealed runtime snapshot, which must carry exactly one section
-    /// of `expected_schema`. Charged to the bulk budget and bounded by the section limit rather
-    /// than by the relay body limit; `admission` says what a full bulk queue does with the job.
+    /// of `expected_schema`. The section limit bounds the decoder, and the caller's admission
+    /// governs what it may hold while decoding.
     pub async fn decode_arrow_snapshot_section(
         executor: &Executor,
         expected_schema: StdArc<ArrowSchema>,

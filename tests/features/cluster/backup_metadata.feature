@@ -30,7 +30,7 @@ Feature: Large native restore metadata
     And the restore stream's complete report matches placeholder "restore_report"
 
   @restore_installation @native_metadata_restore @deloxide_stress_restore @long_running
-  Scenario Outline: Native lifecycle and Kafka metadata above the bulk budget on <cluster_size> nodes restore exactly
+  Scenario Outline: Large native lifecycle and Kafka records restore exactly on <cluster_size> nodes
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -188,7 +188,7 @@ Feature: Large native restore metadata
 
   # This archive adds 1,024 live branches to the parametrizer and ingestor lifecycle records.
   @long_running
-  Scenario Outline: Native lifecycle and Kafka metadata above the bulk budget back up within it and resume exactly on <cluster_size> nodes
+  Scenario Outline: A backup preserves native lifecycle and Kafka records across 1,024 branches on <cluster_size> nodes
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured

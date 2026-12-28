@@ -603,7 +603,7 @@ Feature: Materialized backup and archived lifecycle resumption
 
 
   @restore_installation @deloxide_stress_restore @long_running @slots_6
-  Scenario Outline: A delayed coordinator cannot replace a resumed materialized generation larger than the bulk budget
+  Scenario Outline: A delayed coordinator cannot replace a resumed materialized generation above 32 MiB
     Given runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started

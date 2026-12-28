@@ -190,7 +190,7 @@ impl PublishedBranchState {
     /// Persist the selected owner's latest publication, including after its branch task ends.
     pub(super) async fn persist_published(
         &self,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {

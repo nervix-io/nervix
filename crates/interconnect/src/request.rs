@@ -349,7 +349,7 @@ pub enum RequestSubquota {
     Append,
     /// Bulk byte streams and streaming state inspections, bounded by receive-window memory.
     Transfer,
-    /// Raft snapshot and restore RPCs on the bulk pool.
+    /// Raft snapshot and restore RPCs on the bulk connection pool.
     Snapshot,
     /// Raft heartbeats, votes, pre-votes and leadership transfers on the management pool.
     Consensus,
@@ -375,6 +375,8 @@ pub enum RequestSubquota {
     StateClaim,
     /// What a processor unit asks another unit to forget once it stored a moved key.
     StateForget,
+    /// The staging room a backup reserves on a node, which answers once it promised the room.
+    StagingRoom,
 }
 
 impl RequestSubquota {
@@ -398,6 +400,7 @@ impl RequestSubquota {
             Self::BranchClaim => 14,
             Self::StateClaim => 15,
             Self::StateForget => 16,
+            Self::StagingRoom => 17,
         }
     }
 }
@@ -938,7 +941,8 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         | RequestSubquota::BranchPublication
         | RequestSubquota::BranchClaim
         | RequestSubquota::StateClaim
-        | RequestSubquota::StateForget => class == PoolClass::Commands,
+        | RequestSubquota::StateForget
+        | RequestSubquota::StagingRoom => class == PoolClass::Commands,
         RequestSubquota::Consensus
         | RequestSubquota::Discovery
         | RequestSubquota::Liveness

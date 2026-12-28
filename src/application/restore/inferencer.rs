@@ -1,6 +1,7 @@
 //! Layer: control plane.
 //! Owns: validating archived inference identity and wrapping exact tensor bits for installation.
-//! Depends on: archive records, validated schedule plans, the snapshot engine and admitted staging.
+//! Depends on: archive records, validated schedule plans, the snapshot engine and the outputs a
+//! conversion writes into.
 //! Must not know: database keys, native model execution, client framing or consensus activation.
 
 #![cfg_attr(
@@ -18,11 +19,15 @@ use nervix_backup::{BranchLifecycleRecord, DescribedSection, InferencerStateDesc
 use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_models::{ModelKind, NodeRef, PlacedNode, ScheduledDomain};
 
-use super::{prepare::VerifiedArchive, steps::remote_branch_key};
+use super::{
+    conversions::{CheckpointConversion, CheckpointOutputs, Converted, ExpectedLength},
+    prepare::VerifiedArchive,
+    steps::remote_branch_key,
+};
 use crate::{
     inferencer_state_snapshot::{BranchSnapshot, Snapshot, TensorSnapshot},
     registry::InferencerArchivePlan,
-    runtime::{BranchKey, Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter},
+    runtime::{BranchKey, SnapshotStagingError, StagedSnapshotWriter},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -49,130 +54,171 @@ pub(super) enum InferencerRestoreError {
     Staging,
 }
 
-pub(super) async fn prepare_inferencer_checkpoint(
-    runtime: &Runtime,
-    archive: &VerifiedArchive,
-    descriptor: &InferencerStateDescriptor,
-    values: &DescribedSection,
-    scheduled: Option<&ScheduledDomain>,
-    lifecycles: &[&BranchLifecycleRecord],
-) -> Result<StagedArtifact, Report<InferencerRestoreError>> {
-    let reference = NodeRef::new(ModelKind::Inferencer, descriptor.entity.clone());
-    let scheduled = scheduled.ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
-    let PlacedNode { node, placement } = scheduled
-        .node(&reference)
-        .ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
-    // A parametrizer's partitions place an archived key's state in the unit the restored count
-    // gives the key, whichever unit archived it: a holding unit a shrinking count dropped included.
-    if placement.unit(descriptor.unit).is_none() && node.partition_parametrizer().is_none() {
-        return Err(Report::new(InferencerRestoreError::Unit));
-    }
-    if node.schema_fingerprint != descriptor.schema {
-        return Err(Report::new(InferencerRestoreError::Schema));
-    }
-    let plan = InferencerArchivePlan::of_scheduled(node, &scheduled.schedule)
-        .ok_or_else(|| Report::new(InferencerRestoreError::Model))?;
-    if plan.model != descriptor.model {
-        return Err(Report::new(InferencerRestoreError::Model));
-    }
-    if plan.shapes() != descriptor.shapes.as_slice()
-        || plan.bytes_per_branch != descriptor.byte_length
-    {
-        return Err(Report::new(InferencerRestoreError::Shapes));
-    }
-    let branch = BranchKey::from_remote_key(remote_branch_key(&descriptor.branch))
-        .change_context(InferencerRestoreError::Branch)?;
-    if branch.as_ref().map(BranchKey::fingerprint) != descriptor.branch_fingerprint {
-        return Err(Report::new(InferencerRestoreError::Branch));
-    }
-    let lifetime_matches = lifecycles.iter().any(|lifecycle| {
-        lifecycle.owner_kind == ModelKind::Inferencer
-            && lifecycle.entity == descriptor.entity
-            && lifecycle.unit == descriptor.unit
-            && lifecycle.schema == descriptor.schema
-            && lifecycle.branches.iter().any(|entry| {
-                entry.key == descriptor.branch && entry.incarnation == descriptor.incarnation
-            })
-    });
-    if !lifetime_matches {
-        return Err(Report::new(InferencerRestoreError::Incarnation));
-    }
-    descriptor
-        .validate(values.path.as_str())
-        .change_context(InferencerRestoreError::Values)?;
-    if values.length != descriptor.byte_length || values.digest != descriptor.digest {
-        return Err(Report::new(InferencerRestoreError::Values));
-    }
-    let maximum = plan.snapshot_bytes;
-    crate::inferencer_state_snapshot::check_bound(
-        maximum,
-        runtime.executor().limits().snapshot_section_bytes.as_u64(),
-    )
-    .change_context(InferencerRestoreError::Shapes)?;
-    let input = archive.artifact();
-    if values
-        .offset
-        .checked_add(values.length)
-        .is_none_or(|end| end > input.length())
-    {
-        return Err(Report::new(InferencerRestoreError::Values));
-    }
-    let offset = values.offset;
-    let length = values.length;
-    crate::inferencer_state_snapshot::check_bound(length, maximum)
-        .change_context(InferencerRestoreError::Shapes)?;
-    let chunk_bytes = usize::try_from(
-        StagedSnapshotWriter::encoding_buffer_bytes(runtime.executor()).min(length),
-    )
-    .change_context(InferencerRestoreError::Admission)?;
-    let charge =
-        VerifiedArchive::reserve_inferencer_encoding(archive.conversions(), maximum).await?;
-    let writer = runtime
-        .try_stage_artifact(maximum)
-        .await
-        .change_context(InferencerRestoreError::Staging)?;
-    let descriptor = descriptor.clone();
-    let path = values.path.to_string();
-    writer
-        .encode_artifact(charge, move |output, cancellation| {
-            cancellation
-                .check()
-                .change_context(SnapshotStagingError::Cancelled)?;
-            let file = input.open_at(offset)?;
-            let decoded = nervix_backup::read_tensor_values(
-                &path,
-                &mut TensorSectionReader::buffered(file.take(length), chunk_bytes, cancellation),
-                &descriptor,
-                descriptor.byte_length,
-            );
-            cancellation
-                .check()
-                .change_context(SnapshotStagingError::Cancelled)?;
-            let tensors = decoded.change_context(SnapshotStagingError::Encode)?;
-            let tensors = descriptor
-                .shapes
-                .into_iter()
-                .zip(tensors)
-                .map(|(shape, values)| TensorSnapshot {
-                    shape,
-                    values: std::borrow::Cow::Owned(values),
+/// The tensors of one archived inferencer branch, whose archived identity matches the restored
+/// schedule, as the native snapshot of that branch.
+pub(super) struct InferencerConversion<'a> {
+    executor: &'a Executor,
+    archive: &'a VerifiedArchive,
+    descriptor: &'a InferencerStateDescriptor,
+    values: &'a DescribedSection,
+    /// The most bytes the snapshot of a branch takes under the restored `STATE` shapes.
+    maximum: u64,
+}
+
+impl<'a> InferencerConversion<'a> {
+    /// Refuses an archived branch that is not the state the restored schedule declares.
+    pub(super) fn of(
+        executor: &'a Executor,
+        archive: &'a VerifiedArchive,
+        descriptor: &'a InferencerStateDescriptor,
+        values: &'a DescribedSection,
+        scheduled: Option<&ScheduledDomain>,
+        lifecycles: &[&BranchLifecycleRecord],
+    ) -> Result<Self, Report<InferencerRestoreError>> {
+        let reference = NodeRef::new(ModelKind::Inferencer, descriptor.entity.clone());
+        let scheduled =
+            scheduled.ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
+        let PlacedNode { node, placement } = scheduled
+            .node(&reference)
+            .ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
+        // A parametrizer's partitions place an archived key's state in the unit the restored count
+        // gives the key, whichever unit archived it: a holding unit a shrinking count dropped included.
+        if placement.unit(descriptor.unit).is_none() && node.partition_parametrizer().is_none() {
+            return Err(Report::new(InferencerRestoreError::Unit));
+        }
+        if node.schema_fingerprint != descriptor.schema {
+            return Err(Report::new(InferencerRestoreError::Schema));
+        }
+        let plan = InferencerArchivePlan::of_scheduled(node, &scheduled.schedule)
+            .ok_or_else(|| Report::new(InferencerRestoreError::Model))?;
+        if plan.model != descriptor.model {
+            return Err(Report::new(InferencerRestoreError::Model));
+        }
+        if plan.shapes() != descriptor.shapes.as_slice()
+            || plan.bytes_per_branch != descriptor.byte_length
+        {
+            return Err(Report::new(InferencerRestoreError::Shapes));
+        }
+        let branch = BranchKey::from_remote_key(remote_branch_key(&descriptor.branch))
+            .change_context(InferencerRestoreError::Branch)?;
+        if branch.as_ref().map(BranchKey::fingerprint) != descriptor.branch_fingerprint {
+            return Err(Report::new(InferencerRestoreError::Branch));
+        }
+        let lifetime_matches = lifecycles.iter().any(|lifecycle| {
+            lifecycle.owner_kind == ModelKind::Inferencer
+                && lifecycle.entity == descriptor.entity
+                && lifecycle.unit == descriptor.unit
+                && lifecycle.schema == descriptor.schema
+                && lifecycle.branches.iter().any(|entry| {
+                    entry.key == descriptor.branch && entry.incarnation == descriptor.incarnation
                 })
-                .collect();
-            let payload = Snapshot {
-                revision: descriptor.revision,
-                branch: Some(BranchSnapshot {
-                    incarnation: descriptor.incarnation,
-                    tensors,
-                }),
-            }
-            .encode(maximum, cancellation)
-            .change_context(SnapshotStagingError::Encode)?;
-            output
-                .write_all(&payload)
-                .change_context(SnapshotStagingError::Write)
+        });
+        if !lifetime_matches {
+            return Err(Report::new(InferencerRestoreError::Incarnation));
+        }
+        descriptor
+            .validate(values.path.as_str())
+            .change_context(InferencerRestoreError::Values)?;
+        if values.length != descriptor.byte_length || values.digest != descriptor.digest {
+            return Err(Report::new(InferencerRestoreError::Values));
+        }
+        let maximum = plan.snapshot_bytes;
+        crate::inferencer_state_snapshot::check_bound(
+            maximum,
+            executor.limits().snapshot_section_bytes.as_u64(),
+        )
+        .change_context(InferencerRestoreError::Shapes)?;
+        let input = archive.artifact();
+        if values
+            .offset
+            .checked_add(values.length)
+            .is_none_or(|end| end > input.length())
+        {
+            return Err(Report::new(InferencerRestoreError::Values));
+        }
+        crate::inferencer_state_snapshot::check_bound(values.length, maximum)
+            .change_context(InferencerRestoreError::Shapes)?;
+        Ok(Self {
+            executor,
+            archive,
+            descriptor,
+            values,
+            maximum,
         })
-        .await
-        .change_context(InferencerRestoreError::Staging)
+    }
+}
+
+impl CheckpointConversion for InferencerConversion<'_> {
+    type Error = InferencerRestoreError;
+
+    fn late_bytes(&self) -> u64 {
+        0
+    }
+
+    async fn convert<O: CheckpointOutputs>(
+        &self,
+        outputs: &O,
+    ) -> Result<Option<Converted<O>>, Report<InferencerRestoreError>> {
+        let maximum = self.maximum;
+        let offset = self.values.offset;
+        let length = self.values.length;
+        let chunk_bytes =
+            usize::try_from(StagedSnapshotWriter::encoding_buffer_bytes(self.executor).min(length))
+                .change_context(InferencerRestoreError::Admission)?;
+        let output = outputs
+            .open(ExpectedLength::of(maximum))
+            .await
+            .change_context(InferencerRestoreError::Staging)?;
+        let charge = VerifiedArchive::reserve_inferencer_encoding(self.executor, maximum).await?;
+        let input = self.archive.artifact();
+        let descriptor = self.descriptor.clone();
+        let path = self.values.path.to_string();
+        output
+            .encode_artifact(charge, move |output, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                let file = input.open_at(offset)?;
+                let decoded = nervix_backup::read_tensor_values(
+                    &path,
+                    &mut TensorSectionReader::buffered(
+                        file.take(length),
+                        chunk_bytes,
+                        cancellation,
+                    ),
+                    &descriptor,
+                    descriptor.byte_length,
+                );
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                let tensors = decoded.change_context(SnapshotStagingError::Encode)?;
+                let tensors = descriptor
+                    .shapes
+                    .into_iter()
+                    .zip(tensors)
+                    .map(|(shape, values)| TensorSnapshot {
+                        shape,
+                        values: std::borrow::Cow::Owned(values),
+                    })
+                    .collect();
+                let payload = Snapshot {
+                    revision: descriptor.revision,
+                    branch: Some(BranchSnapshot {
+                        incarnation: descriptor.incarnation,
+                        tensors,
+                    }),
+                }
+                .encode(maximum, cancellation)
+                .change_context(SnapshotStagingError::Encode)?;
+                output
+                    .write_all(&payload)
+                    .change_context(SnapshotStagingError::Write)
+            })
+            .await
+            .map(Some)
+            .change_context(InferencerRestoreError::Staging)
+    }
 }
 
 impl VerifiedArchive {

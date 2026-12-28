@@ -57,7 +57,7 @@ pub(super) struct StagedUsage {
 }
 
 impl StagedUsage {
-    fn with(self, added: Self) -> error_stack::Result<Self, RuntimePersistenceError> {
+    pub(super) fn with(self, added: Self) -> error_stack::Result<Self, RuntimePersistenceError> {
         let bytes = self
             .bytes
             .checked_add(added.bytes)
@@ -68,6 +68,19 @@ impl StagedUsage {
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
         Ok(Self { bytes, keys })
     }
+
+    /// What is left of this usage once `part`, which it includes, is written.
+    pub(super) fn without(self, part: Self) -> Self {
+        let bytes = self
+            .bytes
+            .checked_sub(part.bytes)
+            .assured("a usage includes the bytes of its parts");
+        let keys = self
+            .keys
+            .checked_sub(part.keys)
+            .assured("a usage includes the keys of its parts");
+        Self { bytes, keys }
+    }
 }
 
 /// The last measurement of unpublished restore staging, kept for as long as it is exact.
@@ -75,9 +88,9 @@ impl StagedUsage {
 /// Measuring reads every staged entry, so it costs what the staging holds, and it runs under the
 /// installation barrier that every checkpoint writer of the node takes. Everything that writes or
 /// removes a key the measurement counts runs under that barrier too and forgets the measurement
-/// first; a checkpoint that stages completely then keeps the usage it was admitted to. An
-/// admission or a sweep that finds a measurement here therefore reads no staged entry, however
-/// much another restore left unpublished.
+/// first; an upload's write that completed then keeps it with what the write added. An admission
+/// or a sweep that finds a measurement here therefore reads no staged entry, however much another
+/// restore left unpublished.
 #[derive(Default)]
 pub(super) struct StagedUsageMeasurement {
     kept: ArcSwapOption<StagedUsage>,
@@ -90,8 +103,8 @@ impl StagedUsageMeasurement {
     }
 
     /// Keep `usage` as what the unpublished namespaces hold now: a fresh measurement, or the one
-    /// kept before a checkpoint was staged with that checkpoint's footprint added.
-    pub(super) fn keep(&self, usage: StagedUsage) {
+    /// kept before a write with what that write added.
+    fn keep(&self, usage: StagedUsage) {
         self.kept.store(Some(StdArc::new(usage)));
     }
 
@@ -100,6 +113,26 @@ impl StagedUsageMeasurement {
     /// its completed write leaves.
     pub(super) fn forget(&self) {
         self.kept.store(None);
+    }
+
+    /// Run `write`, which adds `added` to the counted keys, and keep the measurement exact through
+    /// it. A write that failed may have landed, so it leaves none.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the admitted storage caller supplies one bounded write")
+    )]
+    pub(super) fn adding(
+        &self,
+        added: StagedUsage,
+        write: impl FnOnce() -> error_stack::Result<(), RuntimePersistenceError>,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let before = self.kept();
+        self.forget();
+        write()?;
+        if let Some(before) = before {
+            self.keep(before.with(added)?);
+        }
+        Ok(())
     }
 }
 
@@ -222,6 +255,8 @@ impl RuntimeStateStore {
     ) -> error_stack::Result<RestoreStagingObservation, RuntimePersistenceError> {
         self.latest_snapshot_writer().with_installation(|| {
             check()?;
+            // Nothing continues an upload into a generation that is about to be reclaimed.
+            self.restored_uploads.end_unretained(&retains);
             let view = self.db.snapshot();
             let mut reclaimed = 0_u64;
             for kind in MaintenanceKeyspace::ALL {
@@ -290,10 +325,9 @@ impl RuntimeStateStore {
     }
 
     /// Reclaim the chunk sets at `addresses`, whose last holds were released, whose writes were cut
-    /// short or whose headers a purge removed, where a whole sweep would: each lies in its domain's
-    /// active namespace, no header selects it and nothing holds it again. A set a header selects, a
-    /// set held again and a set of a restored namespace stay; a restored namespace is reclaimed
-    /// whole by a sweep once nothing retains it. Returns the bytes removed.
+    /// short or whose headers a purge removed. A set that a header selects and a set held again
+    /// stay. This reaches what an ended upload left in a generation its restore has not published,
+    /// which a whole sweep keeps for as long as that restore applies. Returns the bytes removed.
     ///
     /// Each set takes the installation barrier for itself, so however many sets one purge left, a
     /// checkpoint writer waits for the removal of one of them.
@@ -342,11 +376,6 @@ impl RuntimeStateStore {
             return Ok(0);
         }
         let view = self.db.snapshot();
-        let (namespace, tail) = physical_namespace(address)?;
-        let domain = Self::restore_key_domain(tail)?;
-        if self.active_namespace(&view, &domain)? != namespace {
-            return Ok(0);
-        }
         let Some(item) = view
             .range::<&[u8], _>(&self.checkpoint_chunks, address..)
             .next()
@@ -363,6 +392,12 @@ impl RuntimeStateStore {
         let chunks = CheckpointChunkSet::try_from(key.as_ref())?;
         if chunks.is_selected(&self.failures, &view, &self.latest)? {
             return Ok(0);
+        }
+        let (namespace, tail) = physical_namespace(address)?;
+        let domain = Self::restore_key_domain(tail)?;
+        if namespace != self.active_namespace(&view, &domain)? {
+            // The kept measurement may count these keys.
+            self.restore_staging_usage.forget();
         }
         remove_bounded(
             &self.failures,
@@ -428,9 +463,9 @@ impl RuntimeStateStore {
         Ok(reclaimed)
     }
 
-    /// Admit one checkpoint's complete footprint against the staging allowance, and return the
-    /// usage staging it completely leaves: what the unpublished namespaces hold now and the keys
-    /// and bytes this checkpoint writes, which is what a measurement would count afterwards.
+    /// Admit one checkpoint's complete footprint against the staging allowance, beside what the
+    /// unpublished namespaces hold and what the uploads in progress still write there. Returns the
+    /// keys and bytes this checkpoint writes, as a measurement counts them.
     pub(super) fn admit_restore_checkpoint(
         &self,
         placement_key: &[u8],
@@ -476,23 +511,25 @@ impl RuntimeStateStore {
         let requested = requested
             .checked_add(encoded_metadata)
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
-        let used = self.staged_usage(check)?;
         // The chunks, and the header, index entry and receipt committed after them.
         let keys = chunks
             .checked_add(3)
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
-        let staged = used.with(StagedUsage {
+        let requested = StagedUsage {
             bytes: requested,
             keys,
-        })?;
-        if staged.bytes > self.restore_staging_max_bytes {
+        };
+        let used = self
+            .staged_usage(check)?
+            .with(self.restored_uploads.unwritten()?)?;
+        if used.with(requested)?.bytes > self.restore_staging_max_bytes {
             return Err(Report::new(RuntimePersistenceError::RestoreStagingQuota {
                 limit: self.restore_staging_max_bytes,
                 used: used.bytes,
-                requested,
+                requested: requested.bytes,
             }));
         }
-        Ok(staged)
+        Ok(requested)
     }
 }
 
@@ -560,7 +597,10 @@ pub(in crate::runtime::state_store) mod tests {
     use super::*;
     use crate::runtime::RestoreStagingMaxBytes;
 
-    pub(super) fn store(path: &std::path::Path, limit: u64) -> RuntimeStateStore {
+    pub(in crate::runtime::state_store) fn store(
+        path: &std::path::Path,
+        limit: u64,
+    ) -> RuntimeStateStore {
         RuntimeStateStore::from_database(
             Database::builder(path)
                 .open()
@@ -572,7 +612,7 @@ pub(in crate::runtime::state_store) mod tests {
         .assured("the current store opens")
     }
 
-    pub(super) fn placement(domain: &str) -> RuntimeStatePlacement {
+    pub(in crate::runtime::state_store) fn placement(domain: &str) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse(domain).assured("the test domain is valid"),
@@ -584,7 +624,9 @@ pub(in crate::runtime::state_store) mod tests {
         }
     }
 
-    pub(super) fn authority(generation: u64) -> nervix_models::RestoreStateAuthority {
+    pub(in crate::runtime::state_store) fn authority(
+        generation: u64,
+    ) -> nervix_models::RestoreStateAuthority {
         nervix_models::RestoreStateAuthority {
             leader: ClusterNodeName::parse("node-1").assured("the test node is valid"),
             term: 4,
@@ -617,7 +659,31 @@ pub(in crate::runtime::state_store) mod tests {
             .assured("the checkpoint stages");
     }
 
-    fn observe(store: &RuntimeStateStore) -> RestoreStagingObservation {
+    /// Replaces the state of `placement`'s domain with `payload`, the one checkpoint of the restore
+    /// that publishes it.
+    pub(in crate::runtime::state_store) fn publish_restored(
+        store: &RuntimeStateStore,
+        placement: &RuntimeStatePlacement,
+        payload: &[u8],
+    ) {
+        let generation = 19;
+        stage(store, generation, placement, payload);
+        store
+            .publish_restored_state(
+                &placement.domain,
+                &authority(generation),
+                RestoreStateInventory {
+                    checkpoints: 1,
+                    payload_bytes: u64::try_from(payload.len()).verified("test payload fits u64"),
+                },
+                || Ok(()),
+            )
+            .assured("the restored state is published");
+    }
+
+    pub(in crate::runtime::state_store) fn observe(
+        store: &RuntimeStateStore,
+    ) -> RestoreStagingObservation {
         store
             .restore_staging_observation(&mut || Ok(()))
             .assured("storage is measurable")
@@ -736,11 +802,11 @@ pub(in crate::runtime::state_store) mod tests {
             &payload[..RESTORE_STATE_CHUNK_BYTES],
             || Ok(()),
         ) else {
-            panic!("the reader ends before the declared checkpoint length");
+            panic!("an upload that ends before its declared length is not complete");
         };
         assert!(matches!(
             error.current_context(),
-            RuntimePersistenceError::RestoreRead
+            RuntimePersistenceError::InvalidCheckpointChunks
         ));
         let usage = observe(&store);
         assert_eq!(usage.staged_keys, 1);
@@ -988,7 +1054,9 @@ pub(in crate::runtime::state_store) mod tests {
 
     /// The usage the store answers admission and sweeps with is the one a fresh read of every
     /// staged entry gives.
-    fn assert_kept_measurement_is_exact(store: &RuntimeStateStore) {
+    pub(in crate::runtime::state_store) fn assert_kept_measurement_is_exact(
+        store: &RuntimeStateStore,
+    ) {
         let answered = store
             .staged_usage(&mut || Ok(()))
             .assured("the store answers with its staging usage");

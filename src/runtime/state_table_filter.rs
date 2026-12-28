@@ -410,7 +410,7 @@ pub(in crate::runtime) struct FilterChunk<'a> {
 }
 
 impl FilterChunk<'_> {
-    /// The bulk memory the condition is evaluated within.
+    /// The memory the condition is evaluated within.
     pub(in crate::runtime) fn bytes(&self) -> u64 {
         self.batch.payload_bytes().unwrap_or(0).max(1)
     }

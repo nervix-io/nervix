@@ -1,8 +1,8 @@
 //! The store operations a backup cut and a restore installation use for one domain.
 //!
 //! Layer: infrastructure.
-//! - **Owns.** Reading one published generation, streaming restore checkpoints into an invisible
-//!   namespace and durably selecting its complete inventory.
+//! - **Owns.** Reading one published generation, and durably selecting the complete inventory of
+//!   checkpoints a restore uploaded into an invisible namespace.
 //! - **Depends on.** Typed placement encoding, bounded generation storage and Fjall snapshots.
 //! - **Must not know.** Archive records, consensus authority grants or client restore options.
 
@@ -18,8 +18,6 @@
     )
 )]
 
-use std::io::Read;
-
 use nervix_interconnect::backup::RestoreStateInventory;
 use nervix_models::{LocalDatabaseOperation, RestoreStateAuthority};
 
@@ -32,10 +30,11 @@ pub(in crate::runtime) struct BackupCheckpointView {
     pub(in crate::runtime) checkpoints: Vec<checkpoint_reader::ListedCheckpoint>,
 }
 
+/// The receipt of one checkpoint a restore uploaded completely.
 #[derive(Debug, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
-struct StagedRestoreCheckpoint {
-    authority: RestoreStateAuthority,
-    metadata: CheckpointMetadata,
+pub(super) struct StagedRestoreCheckpoint {
+    pub(super) authority: RestoreStateAuthority,
+    pub(super) metadata: CheckpointMetadata,
 }
 
 #[derive(Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -124,158 +123,20 @@ impl RuntimeStateStore {
         Ok(published)
     }
 
-    /// The completed receipt and checkpoint header are committed only after every bounded chunk
-    /// has arrived and its digest matches. The active namespace remains unchanged throughout.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the admitted storage owner supplies a synchronous file or \
-                                   slice reader and checks cancellation between bounded chunks")
-    )]
-    /// Non-security BLAKE3: checks restored checkpoint bytes; restore authority is separate.
-    pub(in crate::runtime) fn stage_restored_checkpoint(
+    /// Whether the installation `authority` names is published already. Refuses one that a newer
+    /// generation superseded.
+    pub(super) fn has_published(
         &self,
+        domain: &DomainName,
         authority: &RestoreStateAuthority,
-        placement: &RuntimeStatePlacement,
-        metadata: CheckpointMetadata,
-        mut reader: impl Read,
-        mut check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let outcome = self.latest_snapshot_writer().with_installation(|| {
-            check()?;
-            if self
-                .check_restore_authority(&placement.domain, authority)?
-                .is_some_and(|record| record.authority == *authority)
-            {
-                return Ok(());
-            }
-            let CheckpointMetadata {
-                lsm: _,
-                length,
-                digest,
-                ..
-            } = metadata;
-            let checkpoint = StoredCheckpoint::Segmented(metadata);
-            let placement_key = StateNamespace::Restored(authority.generation).key(placement)?;
-            let header = checkpoint.encode()?;
-            let receipt = StagedRestoreCheckpoint {
-                authority: authority.clone(),
-                metadata,
-            };
-            let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&receipt)
-                .change_context(RuntimePersistenceError::EncodeState)?;
-            if encoded.len() > RESTORE_STATE_CHUNK_BYTES {
-                return Err(Report::new(
-                    RuntimePersistenceError::CheckpointPlacementTooLarge,
-                ));
-            }
-            let receipt_key = placement_key.clone();
-            // An earlier attempt at this checkpoint is about to be removed, whole or cut short,
-            // and nothing tells how much of it there is.
-            if self.holds_staged_attempt(&placement_key)? {
-                self.restore_staging_usage.forget();
-            }
-            // A failed retry cannot leave the receipt of a different byte stream marked complete.
-            self.restore_staging
-                .remove(&receipt_key)
-                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
-                .map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-                })?;
-            let mut all_chunks = placement_key.clone();
-            all_chunks.push(0);
-            self.latest
-                .remove(&placement_key)
-                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
-                .map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-                })?;
-            remove_bounded(
-                &self.failures,
-                &self.db,
-                &self.lsm_index,
-                &all_chunks,
-                |_| Ok(true),
-                &mut check,
-            )?;
-            remove_bounded(
-                &self.failures,
-                &self.db,
-                &self.checkpoint_chunks,
-                &all_chunks,
-                |_| Ok(true),
-                &mut check,
-            )?;
-            let staged = self.admit_restore_checkpoint(
-                &placement_key,
-                metadata,
-                header.len(),
-                encoded.len(),
-                &mut check,
-            )?;
-            // From its first chunk until its receipt is committed this checkpoint is entries no
-            // measurement accounts for, and a write cut short leaves them behind.
-            self.restore_staging_usage.forget();
-            let prefix = chunk_prefix(&placement_key, &metadata);
-            let mut buffer = vec![0; RESTORE_STATE_CHUNK_BYTES];
-            let mut offset = 0_u64;
-            let mut hasher = blake3::Hasher::new();
-            while offset < length {
-                check()?;
-                let size = usize::try_from(
-                    (length - offset)
-                        .min(u64::try_from(buffer.len()).verified("bounded buffer fits")),
-                )
-                .verified("a bounded chunk fits the address space");
-                reader
-                    .read_exact(&mut buffer[..size])
-                    .change_context(RuntimePersistenceError::RestoreRead)?;
-                hasher.update(&buffer[..size]);
-                let mut key = prefix.clone();
-                key.extend_from_slice(&offset.to_be_bytes());
-                let mut batch = self.db.batch();
-                batch.insert(&self.checkpoint_chunks, key, &buffer[..size]);
-                batch
-                    .commit()
-                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
-                    .map_err(|cause| {
-                        Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-                    })?;
-                offset = offset
-                    .checked_add(u64::try_from(size).verified("bounded chunk fits"))
-                    .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
-            }
-            check()?;
-            if hasher.finalize().as_bytes() != &digest {
-                return Err(Report::new(
-                    RuntimePersistenceError::InvalidCheckpointChunks,
-                ));
-            }
-            let mut batch = self.db.batch();
-            batch.insert(&self.latest, placement_key.clone(), header);
-            batch.insert(
-                &self.lsm_index,
-                super::generation::revision_index_key(&placement_key, metadata.revision()),
-                placement_key,
-            );
-            batch.insert(&self.restore_staging, receipt_key, encoded.to_vec());
-            batch
-                .commit()
-                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
-                .map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-                })?;
-            // The admitted footprint is exactly the keys and values written above.
-            self.restore_staging_usage.keep(staged);
-            Ok(())
-        });
-        // Whatever the outcome, what the restore namespaces hold changed: a whole sweep is owed.
-        self.staging_signals.sweep_owed();
-        outcome
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let published = self.check_restore_authority(domain, authority)?;
+        Ok(published.is_some_and(|record| record.authority == *authority))
     }
 
     /// Whether an earlier attempt left anything staged under `placement_key`: a receipt, a header,
     /// or index and chunk entries.
-    fn holds_staged_attempt(
+    pub(super) fn holds_staged_attempt(
         &self,
         placement_key: &[u8],
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
@@ -414,7 +275,12 @@ impl RuntimeStateStore {
             // Selecting this generation ends its place in unpublished staging, and the cleanup
             // below removes what the selection supersedes. Either can be cut short.
             self.restore_staging_usage.forget();
-            match self.check_restore_authority(domain, authority)? {
+            let published = self.check_restore_authority(domain, authority)?;
+            // An installation is published once its uploads are finished. One still in progress
+            // belongs to an attempt that ended, and must not write into the namespace selected
+            // here.
+            self.restored_uploads.end_in(domain);
+            match published {
                 Some(record) if record.authority == *authority => {
                     if record.inventory != expected {
                         return Err(Report::new(
@@ -645,6 +511,7 @@ mod tests {
         malformed_current_namespace_keys_and_oversize_placements_fail_at_the_storage_boundary();
         super::super::tests::diagnostic_installation_writers_and_purges();
         super::super::maintenance::tests::diagnostic_restore_reclamation();
+        super::super::restored_uploads::tests::diagnostic_restored_uploads();
     }
 
     #[derive(Debug, bolero::TypeGenerator)]
@@ -1665,8 +1532,9 @@ mod tests {
         );
         let length = 40 * 1024 * 1024_u64;
         let buffer = vec![7; RESTORE_STATE_CHUNK_BYTES];
+        let chunks = usize::try_from(length).verified("the test length fits usize") / buffer.len();
         let mut hasher = blake3::Hasher::new();
-        for _ in 0..length / u64::try_from(buffer.len()).verified("bounded buffer size fits") {
+        for _ in 0..chunks {
             hasher.update(&buffer);
         }
         let digest = *hasher.finalize().as_bytes();
@@ -1696,7 +1564,7 @@ mod tests {
                 );
                 let began = nervix_primitives::time::Instant::now();
                 let (allocations, result) = alloc_count::alloc_count!({
-                    work_store.stage_restored_checkpoint(
+                    work_store.stage_restored_chunks(
                         &authority,
                         &guest,
                         CheckpointMetadata {
@@ -1705,7 +1573,7 @@ mod tests {
                             length,
                             digest,
                         },
-                        std::io::repeat(7).take(length),
+                        std::iter::repeat_n(buffer.as_slice(), chunks),
                         || {
                             cancellation
                                 .check()

@@ -257,18 +257,24 @@ impl PlannedSection {
         self.rows.len()
     }
 
+    pub(super) fn bound(&self) -> u64 {
+        self.encoding.encoded
+    }
+
+    /// The section and the encoder that writes it.
+    pub(super) fn working_bytes(&self) -> Option<u64> {
+        self.encoding.working()?.checked_add(self.encoding.encoded)
+    }
+
     /// The section's rows as one Arrow section.
     pub(super) async fn encode(
-        self,
+        &self,
         executor: &Executor,
     ) -> Result<ChargedBytes, Report<CorrelatorSnapshotError>> {
-        let Self {
-            table,
-            rows,
-            encoding,
-        } = self;
+        let table = self.table.clone();
+        let rows = self.rows.clone();
         let part = table.part();
-        RuntimeRecordBatch::encode_arrow_snapshot_projection(executor, encoding, move || {
+        RuntimeRecordBatch::encode_arrow_snapshot_projection(executor, self.encoding, move || {
             table.batch(rows.clone())
         })
         .await

@@ -698,7 +698,7 @@ impl SessionServiceImpl {
         tracing::debug!(
             node = %processor.name,
             model_file = %processor.file,
-            "ONNX metadata inspection waiting for bulk memory"
+            "ONNX metadata inspection waiting for Commands admission"
         );
         // The model's load, optimization and release stay on this admitted worker, in the ONNX
         // Runtime environment the node loaded when it started: the inspection loads no library.
@@ -879,7 +879,7 @@ mod tests {
         let capacity = before.commands_memory.capacity_bytes;
         let held = executor
             .try_reserve(MemoryClass::Commands, capacity)
-            .assured("the test occupies the untouched bulk budget");
+            .assured("the test occupies the untouched Commands budget");
         let processor = inferencer();
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/onnx/matrix_identity.onnx");

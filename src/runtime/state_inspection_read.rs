@@ -90,8 +90,8 @@ impl Runtime {
     }
 
     /// Names the key of every record `unit` of `relay` holds on this node, within `max_bytes` of
-    /// memory. The caller runs it within an allowance of the bulk class: the catalog's charge draws
-    /// from a share the caller waited for while it held nothing.
+    /// memory. The catalog draws its charge from a share the caller waited for while it held
+    /// nothing.
     pub(crate) async fn materialized_key_catalog(
         &self,
         executor: &Executor,

@@ -370,7 +370,7 @@ impl BranchSnapshotCodec for InferencerSnapshotCodec {
     async fn persist_after(
         state: &ReplicatedInferencerState,
         after_lsm: u64,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         _staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {

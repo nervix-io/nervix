@@ -212,7 +212,16 @@ impl RemoteGenerationFixture {
     }
 
     fn replace_generation(&self, round: i64, count: usize) -> Vec<MaterializedGenerationRecord> {
-        let owner = Runtime::new();
+        self.replace_generation_in(Runtime::new(), round, count)
+    }
+
+    /// Makes `owner` the relay's owner, holding `count` rows.
+    fn replace_generation_in(
+        &self,
+        owner: Runtime,
+        round: i64,
+        count: usize,
+    ) -> Vec<MaterializedGenerationRecord> {
         let mut assignment = owner.replicated_materialized_stream_state(
             self.placement.clone(),
             self.schema.arrow_schema(),
@@ -671,6 +680,32 @@ async fn a_replaced_described_generation_is_refetched_without_losing_its_rows() 
     fixture.assert_records(&actual, &expected);
     assert_eq!(restored.revision, 2);
     drop(restored);
+    fixture.shutdown().await;
+}
+
+/// A relay's owner answers another node's read from memory. A full staging area on the owner never
+/// fails that read or holds it back, so no row that depends on it is refused.
+#[nervix_primitives::test]
+async fn an_owner_without_staging_room_answers_a_read() {
+    let fixture = RemoteGenerationFixture::new().await;
+    let owner = Runtime::with_staging_area(1, None);
+    let held = owner
+        .snapshot_staging()
+        .stage(1)
+        .await
+        .assured("an empty staging area has room for one file");
+    let expected = fixture.replace_generation_in(owner, 10, 6);
+
+    let mut routing = DomainRoutingCache::new(fixture.routing.shared());
+    let mut cache = MaterializedGenerationReadCache::default();
+    let read = nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(20),
+        fixture.read(&mut routing, &mut cache),
+    )
+    .await
+    .expect("the owner answers while its staging area is full");
+    fixture.assert_records(&read, &expected);
+    drop((read, held));
     fixture.shutdown().await;
 }
 

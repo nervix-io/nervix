@@ -44,11 +44,12 @@ pub(in crate::application) async fn run_restore_staging_maintenance(
             .record_maintenance_pass(MaintenanceLoop::RestoreStaging);
         let work = service.inner.runtime.take_restore_staging_work();
         service.report_replaced_restore_chunks();
-        if sweep_owed || work.sweep {
-            // A full sweep covers every released chunk set too.
-            service.sweep_restore_checkpoint_staging().await;
-        } else if !work.released.is_empty() {
+        // Reclaim explicitly released sets before measuring what an active restore still owns.
+        if !work.released.is_empty() {
             service.reclaim_released_copies(work.released).await;
+        }
+        if sweep_owed || work.sweep {
+            service.sweep_restore_checkpoint_staging().await;
         }
         sweep_owed = false;
         nervix_primitives::select! {

@@ -17,6 +17,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_execution::{Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Reservation};
 use nervix_primitives::sync::Arc;
+use nervix_staging_room::HeldRoom;
 
 use super::{SnapshotStagingError, StagedArtifact};
 use crate::node_files::{NodeFile, NodeFileOperation as Op};
@@ -32,7 +33,7 @@ struct MappedArtifactData {
     bytes: memmap2::Mmap,
     executor: nervix_execution::Executor,
     _memory: Reservation,
-    _disk: nervix_primitives::sync::OwnedSemaphorePermit,
+    _disk: HeldRoom,
 }
 
 impl StagedArtifact {
@@ -67,7 +68,8 @@ impl StagedArtifact {
                     .check()
                     .change_context(SnapshotStagingError::Cancelled)?;
                 let files = self.files;
-                let (file, path) = self.file.into_parts();
+                let disk = self.staged.room;
+                let (file, path) = self.staged.file.into_parts();
                 files
                     .attempt(NodeFile::StagedArtifact, Op::Remove, || path.close())
                     .map_err(Report::new)
@@ -88,7 +90,7 @@ impl StagedArtifact {
                         bytes,
                         executor: mapped_executor,
                         _memory: memory,
-                        _disk: self._reservation,
+                        _disk: disk,
                     }),
                 })
             })
@@ -181,6 +183,7 @@ impl MappedArtifact {
 mod tests {
     use std::time::Duration;
 
+    use meticulous::OptionExt as _;
     use nervix_execution::{ADMISSION_TOKEN_BYTES, ExecutionConfig, Executor};
 
     use super::*;
@@ -192,7 +195,7 @@ mod tests {
         bytes: Vec<u8>,
     ) -> StagedArtifact {
         let mut writer = staging
-            .try_stage(u64::try_from(bytes.len()).assured("bounded fixture fits"))
+            .stage(u64::try_from(bytes.len()).assured("bounded fixture fits"))
             .await
             .assured("fixture has disk quota");
         let chunk_bytes = usize::try_from(executor.limits().bulk_chunk_bytes.as_u64())
@@ -247,8 +250,8 @@ mod tests {
         ));
         assert_eq!(executor.data_memory().total_bytes, 0);
         let replacement = staging
-            .try_stage(u64::try_from(length).assured("length fits"))
-            .await
+            .reserve_now(u64::try_from(length).assured("length fits"))
+            .assured("the whole area is a possible size")
             .assured("the refused conversion released all of its disk quota");
         drop(replacement);
     }

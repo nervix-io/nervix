@@ -1,8 +1,8 @@
-Feature: Guest saves above the bulk budget
-  A public backup stages complete guest saves within every owner's bulk budget.
+Feature: Backups of large guest saves
+  Each owner streams its complete guest saves through a bounded buffer during backup.
 
   @restore_installation @deloxide_stress_restore @long_running
-  Scenario Outline: Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes with <replicas> replicas
+  Scenario Outline: Guest saves of 40 MiB stream, retry and resume on <cluster_size> nodes with <replicas> replicas
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured

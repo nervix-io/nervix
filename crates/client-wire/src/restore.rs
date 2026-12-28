@@ -227,7 +227,8 @@ pub enum RestoreUploadFailure {
     SizeMismatch,
     /// The chunks do not have the declared digest.
     DigestMismatch,
-    /// The declared size exceeds what the leader stages for one archive.
+    /// The declared size exceeds the leader's whole staging area, or that area had no room for the
+    /// archive before the retry validity of its execution reference ended.
     QuotaExceeded,
     /// The leader could not stage the archive.
     StagingFailed,

@@ -559,7 +559,7 @@ sequenceDiagram
     L->>R: assign version 2 (applying)
     L->>L: verify, install, and promote its copy
     L->>R: publish version 2 with the leader's ready replica
-    N->>L: fetch the archive over the bulk class
+    N->>L: fetch the archive over the bulk connection
     N->>N: verify, install, and promote
     N->>L: ready replica for this incarnation
     L->>R: record the replicas, then version 2 completed

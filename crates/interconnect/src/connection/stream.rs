@@ -26,6 +26,7 @@ use http::{Request, Response, StatusCode, Version};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{BudgetedBuffer, ChargeReturn, ChargedBytes, Executor, Reservation};
 use nervix_models::ClusterNodeName;
+use nervix_primitives::sync::oneshot;
 
 use super::{
     BODY_CHUNK_BYTES, RawRequest, STREAM_PATH, StreamLease, TransportState, declared_length,
@@ -96,11 +97,57 @@ pub struct IncomingByteStream {
     /// A whole frame stays backed by the window if its reader cancels a wait for chunk room.
     pending_chunk: Option<Bytes>,
     chunk_room: Option<ChunkRoom>,
+    handed_out: Option<(usize, oneshot::Receiver<Reservation>)>,
 }
 
 enum ChunkRoom {
     Available(Reservation),
     InUse(ChargeReturn),
+}
+
+/// One chunk of a stream that still lies in the stream's receive window, which already pays for
+/// it. [`IncomingByteStream::next_received`] hands it out.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the reader of a stream takes each chunk where the receive window holds it"
+    )
+)]
+#[derive(Debug)]
+pub struct ReceivedChunk {
+    bytes: Bytes,
+    window: Option<(Reservation, oneshot::Sender<Reservation>)>,
+}
+
+impl ReceivedChunk {
+    /// What the chunk holds behind its first `taken` bytes, for a reader that took those, such as a
+    /// header, on its own; `None` when the chunk is shorter.
+    pub fn behind(mut self, taken: usize) -> Option<Self> {
+        if taken > self.bytes.len() {
+            return None;
+        }
+        self.bytes = self.bytes.slice(taken..);
+        Some(self)
+    }
+}
+
+impl AsRef<[u8]> for ReceivedChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for ReceivedChunk {
+    fn drop(&mut self) {
+        self.bytes = Bytes::new();
+        if let Some((window, returned)) = self.window.take() {
+            // When the stream has already ended, the charge returns to the node.
+            if let Err(window) = returned.send(window) {
+                drop(window);
+            }
+        }
+    }
 }
 
 pub(crate) struct OutboundByteStreamRequest {
@@ -121,13 +168,7 @@ impl IncomingByteStream {
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<ChargedBytes>, Report<RequestError>> {
-        if self.pending.is_some() {
-            return Err(Report::new(RequestError::Stream {
-                node: self.node.clone(),
-                request: self.request,
-                reason: "a stream read in exact lengths was read by chunk".to_string(),
-            }));
-        }
+        self.read_by_chunk()?;
         if self.pending_chunk.is_none() {
             self.pending_chunk = self.next_data().await?;
         }
@@ -169,6 +210,60 @@ impl IncomingByteStream {
         Ok(Some(ChargedBytes::from_owned(bytes, reservation)))
     }
 
+    /// The next chunk of the stream as it lies in the receive window, taking no memory for it, so a
+    /// reader that passes the bytes on, as to a file, never waits for memory while its sender waits
+    /// for it. The chunk keeps the window charged until it is dropped, even if the stream ends
+    /// while a storage worker still holds the chunk.
+    pub async fn next_received(&mut self) -> Result<Option<ReceivedChunk>, Report<RequestError>> {
+        self.read_by_chunk()?;
+        let Some(chunk) = self.take_next_frame().await? else {
+            return Ok(None);
+        };
+        let window = self
+            .lease
+            ._receive_window
+            .take()
+            .ok_or_else(|| RequestError::Stream {
+                node: self.node.clone(),
+                request: self.request,
+                reason: "reading directly from a bulk window requires a stream with a backed \
+                         window"
+                    .to_string(),
+            })?;
+        let (returned, waiter) = oneshot::channel();
+        self.handed_out = Some((chunk.len(), waiter));
+        self.lease.state.observations.bulk_transferred(
+            self.class,
+            TransferDirection::Received,
+            u64::try_from(chunk.len())
+                .verified("the chunk's length was measured when it was received"),
+        );
+        Ok(Some(ReceivedChunk {
+            bytes: chunk,
+            window: Some((window, returned)),
+        }))
+    }
+
+    /// Takes a frame preserved by a cancelled charged read before polling the transport.
+    async fn take_next_frame(&mut self) -> Result<Option<Bytes>, Report<RequestError>> {
+        match self.pending_chunk.take() {
+            Some(chunk) => Ok(Some(chunk)),
+            None => self.next_data().await,
+        }
+    }
+
+    /// Refuses to go on by chunk behind a read that ended inside one.
+    fn read_by_chunk(&self) -> Result<(), Report<RequestError>> {
+        if self.pending.is_none() {
+            return Ok(());
+        }
+        Err(Report::new(RequestError::Stream {
+            node: self.node.clone(),
+            request: self.request,
+            reason: "a stream read in exact lengths was read by chunk".to_string(),
+        }))
+    }
+
     /// Copies exactly `length` bytes of the stream into `buffer`, whose room the caller already
     /// admitted, and takes no memory of its own: every chunk goes from the stream's receive window
     /// straight into the buffer, so the read never waits for memory while its caller holds the
@@ -184,11 +279,7 @@ impl IncomingByteStream {
             let (chunk, read) = match self.pending.take() {
                 Some(pending) => pending,
                 None => {
-                    let chunk = match self.pending_chunk.take() {
-                        Some(chunk) => Some(chunk),
-                        None => self.next_data().await?,
-                    };
-                    let Some(chunk) = chunk else {
+                    let Some(chunk) = self.take_next_frame().await? else {
                         return Err(Report::new(RequestError::Stream {
                             node: self.node.clone(),
                             request: self.request,
@@ -264,8 +355,18 @@ impl IncomingByteStream {
     }
 
     /// The next chunk the stream received, checked against its bounds and counted, with its
-    /// receive-window capacity not yet given back; `None` once the stream ended.
+    /// receive-window capacity not yet given back; `None` once the stream ended. A chunk handed out
+    /// before it gives its part of the window back.
     async fn next_data(&mut self) -> Result<Option<Bytes>, Report<RequestError>> {
+        if let Some((length, returned)) = &mut self.handed_out {
+            let window = returned
+                .await
+                .assured("the received chunk returns its window");
+            let length = *length;
+            self.handed_out = None;
+            self.lease._receive_window = Some(window);
+            self.release(length)?;
+        }
         if self.finished {
             return Ok(None);
         }
@@ -492,6 +593,7 @@ impl TransportState {
             pending: None,
             pending_chunk: None,
             chunk_room: chunk_room.map(ChunkRoom::Available),
+            handed_out: None,
         })
     }
 }

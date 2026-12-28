@@ -1,6 +1,7 @@
 //! Layer: control plane.
-//! Owns: checking a cut's inference identity and staging its descriptor and exact raw values.
-//! Depends on: typed capture handles, the archive plan, quota-owned staging and archive records.
+//! Owns: checking a cut's inference identity and writing its descriptor and exact raw values into the
+//! node's share.
+//! Depends on: typed capture handles, the archive plan, the share and archive records.
 //! Must not know: native snapshot encodings, model execution or client framing.
 
 #![cfg_attr(
@@ -18,7 +19,7 @@ use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
 use nervix_models::{ScheduledDomain, ScheduledNode};
 
 use super::{
-    CaptureSectionKey, CapturedSection,
+    captured_sections::SectionCapture,
     interconnect::{CaptureDomainStateRequest, failed, failure_context},
 };
 use crate::{
@@ -31,11 +32,12 @@ impl SessionServiceImpl {
     pub(super) async fn stage_inferencer_sections(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         captured: CapturedBranchState,
         node: &ScheduledNode,
         scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
+    ) -> Result<(), Report<RemoteOperationFailure>> {
         let domain = &request.domain;
         let placement = captured.placement;
         let Some(plan) = scheduled
@@ -57,23 +59,22 @@ impl SessionServiceImpl {
                 "the captured inferencer model differs from its scheduled identity",
             ));
         }
-        let capture = match captured.state {
-            CapturedBranchStateKind::Inferencer(capture) => capture,
+        let inferencer = match captured.state {
+            CapturedBranchStateKind::Inferencer(inferencer) => inferencer,
             CapturedBranchStateKind::StoredInferencer(checkpoint) => {
-                let limit = plan.snapshot_bytes;
-                let capture =
-                    CapturedInferencer::stored(checkpoint, &self.inner.runtime, executor, limit)
-                        .await
-                        .change_context_lazy(|| {
-                            failure_context(
-                                domain,
-                                "the stored inferencer snapshot could not be read",
-                            )
-                        })?;
-                let Some(capture) = capture else {
-                    return Ok(Vec::new());
+                let Some(room) = capture.checkpoint_room(checkpoint.stored_bytes())? else {
+                    return Ok(());
                 };
-                capture
+                let limit = plan.snapshot_bytes;
+                let stored = CapturedInferencer::stored(checkpoint, room, executor, limit)
+                    .await
+                    .change_context_lazy(|| {
+                        failure_context(domain, "the stored inferencer snapshot could not be read")
+                    })?;
+                let Some(stored) = stored else {
+                    return Ok(());
+                };
+                stored
             }
             _ => {
                 return Err(failed(
@@ -82,19 +83,20 @@ impl SessionServiceImpl {
                 ));
             }
         };
-        let snapshot_bytes = plan.snapshot_bytes;
-        let (values, metadata) = capture
-            .stage(
-                &self.inner.runtime,
+        let written = inferencer
+            .write_values(
+                capture.volume(),
                 executor,
                 plan.bytes_per_branch,
-                snapshot_bytes,
+                plan.snapshot_bytes,
             )
             .await
             .change_context_lazy(|| {
                 failure_context(domain, "the inferencer tensors could not be staged")
             })?;
-        if metadata.shapes.as_slice() != plan.shapes() || values.length() != plan.bytes_per_branch {
+        let values = written.part;
+        let metadata = written.result;
+        if metadata.shapes.as_slice() != plan.shapes() || values.length != plan.bytes_per_branch {
             return Err(failed(
                 domain,
                 "the captured inferencer tensors differ from their declared shapes",
@@ -111,8 +113,8 @@ impl SessionServiceImpl {
             incarnation: metadata.incarnation,
             revision: metadata.revision,
             shapes: metadata.shapes,
-            byte_length: values.length(),
-            digest: SectionDigest::from_bytes(values.digest()),
+            byte_length: values.length,
+            digest: SectionDigest::from_bytes(values.digest),
         };
         let record_path = SectionPath::inferencer_descriptor(
             domain,
@@ -134,23 +136,15 @@ impl SessionServiceImpl {
         let bytes = descriptor.encode().change_context_lazy(|| {
             failure_context(domain, "the inferencer descriptor could not be encoded")
         })?;
-        let record = self.stage_captured_section(executor, bytes, domain).await?;
-        let key = |path: SectionPath| CaptureSectionKey {
-            coordination: request.coordination.clone(),
-            domain: domain.clone(),
-            path: path.to_string(),
-        };
-        Ok(vec![
-            CapturedSection {
-                key: key(record_path),
-                content: SectionContent::Record(InferencerStateDescriptor::KIND),
-                artifact: record,
-            },
-            CapturedSection {
-                key: key(values_path),
-                content: SectionContent::InferencerTensorValues,
-                artifact: values,
-            },
-        ])
+        capture
+            .record(
+                executor,
+                record_path,
+                InferencerStateDescriptor::KIND,
+                bytes,
+            )
+            .await?;
+        capture.add(values_path, SectionContent::InferencerTensorValues, values);
+        Ok(())
     }
 }

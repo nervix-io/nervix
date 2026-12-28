@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** Taking rows into a page within its bounds, naming the branches they belong to, and
 //!   what the page sets aside for a reply to another node.
-//! - **Depends on.** What a kind of state says a row costs, the page's bulk memory and the bounds
+//! - **Depends on.** What a kind of state says a row costs, the page's working memory and the bounds
 //!   of a page descriptor.
 //! - **Must not know.** How rows are found or judged, what other units hold, or how a reply is
 //!   encoded.
@@ -84,9 +84,9 @@ impl RemoteStateTableReply {
     pub(in crate::runtime) const DIGEST_JOB_BYTES: u64 = 1;
 
     /// The encoded bodies a page's reader prefers now. It holds them beside what their decoded
-    /// batches keep, one byte for each encoded byte by the decoder's own charge, so they take at
-    /// most half the bulk memory it has free. The decoded schema and arrays come on top, which the
-    /// reader admits with the bodies once it knows their lengths.
+    /// batches keep. The preference leaves the decoder's per-byte working space within the page's
+    /// scratch limit. The reader admits the bodies and decoded arrays together once it knows
+    /// their lengths.
     pub(crate) fn preferred_body_bytes(executor: &Executor) -> u32 {
         let available = u64::from(StateTableReply::scratch_limit(executor));
         let per_byte = SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE

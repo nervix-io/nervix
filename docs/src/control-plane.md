@@ -1002,9 +1002,10 @@ Data reservation for archive descriptions, parsing, planning copies and native
 conversion scratch. Its ceiling is the node's configured Data limit. Raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
 retain until they finish, including cancellation. Parsing and the pure restore planner run behind
-the node's control semaphore. Native checkpoints stream into quota-owned files and use the same
-bounded installation path as guest saves. Writer buffers are bounded by the configured chunk size
-with a 2 MiB working-set floor. Installation uses fixed 2 MiB storage jobs. [Restore Intake And
+the node's control semaphore. Native checkpoints are converted in the staging room the restore was
+promised before it read its archive, and use the same bounded installation path as guest saves. The
+description and conversion buffers are admitted together in Data. Installation uses fixed
+2 MiB storage jobs. [Restore Intake And
 Preparation](backup-and-restore-architecture.md#restore-intake-and-preparation) owns the preparation
 estimate, and [Backup And Restore](backup-and-restore.md#limits) its allocation limits.
 

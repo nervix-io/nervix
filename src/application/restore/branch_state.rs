@@ -2,13 +2,13 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Decoding each archived key or row group under the exact shape the restored models
-//!   give it, one bounded group at a time, converting them into the native keyspace or window
-//!   checkpoint a quota-owned file holds for the streamed installer, each conversion within its own
-//!   admitted room beside the archive description, and converting again what the staging quota had
-//!   no room for.
+//!   give it, one bounded group at a time, and converting them into the native keyspace or window
+//!   checkpoint, each conversion within its own bulk share and the restore metadata room its restore
+//!   has for it.
 //! - **Depends on.** Archive-owned records, the decision layer's restored shapes, the runtime's
 //!   keyspace and window checkpoint codecs, and the bounded executor.
-//! - **Must not know.** Database keys, placement ownership or consensus activation.
+//! - **Must not know.** Database keys, placement ownership or consensus activation, or what a
+//!   checkpoint is written into.
 
 #![cfg_attr(
     nervix_lint,
@@ -18,8 +18,6 @@
     )
 )]
 
-use std::time::Duration;
-
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::{
@@ -27,39 +25,25 @@ use nervix_backup::{
     WindowAccumulatorRecord, WindowCopyRecord, WindowStateDescriptor,
 };
 use nervix_execution::{ChargedBytes, Executor, Reservation, Shortfall};
-use nervix_primitives::{sync::StdArc, time::Instant};
+use nervix_primitives::sync::StdArc;
 use thiserror::Error;
 
-use super::prepare::{ArchiveSectionReadError, VerifiedArchive};
+use super::{
+    conversions::{CheckpointConversion, CheckpointOutputs, Converted, ExpectedLength},
+    prepare::{ArchiveSectionReadError, VerifiedArchive},
+};
 use crate::{
     registry::{WindowAccumulatorShape, WindowStateSchemas},
     runtime::{
         ArchivedDeduplicatorKeys, ArchivedRows, ArchivedWindow, BranchKey,
-        DeduplicatorArchiveError, PendingArguments, Runtime, SnapshotStagingError, StagedArtifact,
-        StagedSnapshotWriter, WindowAccumulatorState, WindowArchiveError, WindowCheckpointBuilder,
-        WindowCopy, WindowDelayedRemoval,
+        DeduplicatorArchiveError, SnapshotStagingError, StagedDestination, StagedSnapshotWriter,
+        WindowAccumulatorState, WindowArchiveError, WindowArgumentsBuilder,
+        WindowCheckpointBuilder, WindowConversion, WindowCopy, WindowDelayedRemoval,
     },
     runtime_schema::{ArrowBodyError, RuntimeRecordBatch},
 };
 
-/// Immutable local conversion policy captured at the restore boundary: how long a conversion
-/// waits for room in the staging quota.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RestoreAdmissionPolicy {
-    wait: Duration,
-    retry: Duration,
-}
-impl RestoreAdmissionPolicy {
-    pub(super) fn new(settings: &nervix_models::ControlPlaneCapabilities) -> Self {
-        Self {
-            wait: settings.restore_admission_wait(),
-            retry: settings.restore_admission_retry_interval(),
-        }
-    }
-}
-
-/// The Data a restore admitted for conversion together with its archive description. Work in this
-/// room either draws on it immediately or gives the restore the size of the working set it needs.
+/// Data admitted for conversion together with the archive description.
 pub(super) struct ConversionRoom {
     executor: Executor,
     /// The most Data one conversion can use beside the archive description.
@@ -108,11 +92,6 @@ pub(super) enum BranchStateRestoreError {
          hold {room} beside the archive description"
     )]
     ConversionTooLarge { needed: u64, room: u64 },
-    #[error(
-        "the staging quota had no room for a deduplicator or window restore conversion for \
-         {waited:?}"
-    )]
-    NoRoom { waited: Duration },
     #[error("deduplicator or window restore conversion was cancelled")]
     Cancelled,
     #[error("an archived deduplicator or window group is longer than its bound")]
@@ -204,70 +183,10 @@ impl From<&WindowArchiveError> for BranchStateRestoreError {
     }
 }
 
-/// Whether `failure` ended a conversion only because the staging quota cannot hold another piece
-/// now. Such a refusal judged nothing of the archive. If the memory allowance runs out, the
-/// restore returns everything it holds before waiting for a larger working set.
-fn refused_for_room(failure: &Report<BranchStateRestoreError>) -> bool {
-    // A refusal that already outlasted the wait is not waited for again.
-    if let BranchStateRestoreError::NoRoom { .. } = failure.current_context() {
-        return false;
-    }
-    // A report holds one frame for each layer the failure crossed.
-    for frame in failure.frames() {
-        let staging = frame.downcast_ref::<SnapshotStagingError>();
-        if let Some(SnapshotStagingError::Full { .. }) = staging {
-            return true;
-        }
-    }
-    false
-}
-
-/// The bounded wait of one conversion for room in the staging quota.
-///
-/// A conversion the staging quota refused releases what it holds, its shares of memory included,
-/// and is converted again rather than failing the restore, because the refusal judged nothing.
-/// The wait is bounded because the room may never come: what the restore itself stages can be
-/// what fills the quota.
-#[derive(Debug)]
-struct AdmissionWait {
-    policy: RestoreAdmissionPolicy,
-    /// When the node first refused the unit.
-    refused_since: Option<Instant>,
-}
-
-impl AdmissionWait {
-    fn new(policy: RestoreAdmissionPolicy) -> Self {
-        Self {
-            policy,
-            refused_since: None,
-        }
-    }
-    /// Waits before the unit is converted again after `failure`, or returns the failure that ends
-    /// the conversion: any failure but a refusal for room, and a refusal for room once the unit
-    /// has been refused for its captured wait, which is then reported as the node having had no
-    /// room, whatever the layer that met the refusal called it.
-    async fn retry_after(
-        &mut self,
-        failure: Report<BranchStateRestoreError>,
-    ) -> Result<(), Report<BranchStateRestoreError>> {
-        if !refused_for_room(&failure) {
-            return Err(failure);
-        }
-        let now = Instant::now();
-        let refused_since = *self.refused_since.get_or_insert(now);
-        if now.duration_since(refused_since) >= self.policy.wait {
-            return Err(failure.change_context(BranchStateRestoreError::NoRoom {
-                waited: self.policy.wait,
-            }));
-        }
-        nervix_primitives::expect_lint!(
-            nervix::undeclared_timer,
-            "Converts again what the staging quota refused. https://app.clickup.com/t/86bd5y0r2",
-            nervix_primitives::time::sleep(self.policy.retry)
-        )
-        .await;
-        Ok(())
-    }
+/// A failure to convert an archived window, as what it means for the restore.
+fn window_failure(error: Report<WindowArchiveError>) -> Report<BranchStateRestoreError> {
+    let context = BranchStateRestoreError::from(error.current_context());
+    error.change_context(context)
 }
 
 /// Reads one archived group and decodes it as exactly `schema`, charging through `executor`.
@@ -337,52 +256,55 @@ async fn retain_group(
         .change_context(BranchStateRestoreError::Admission)
 }
 
-/// The native keyspace checkpoint of one archived deduplicator branch, every key normalized as the
+/// One archived deduplicator branch as its native keyspace checkpoint, every key normalized as the
 /// restored branch task normalizes the fields its key program constructs.
 ///
-/// The resident keys, one decoded group at a time, and the streaming encoder draw from `room`.
-/// The restore releases its description before waiting for a larger allowance. A conversion the
-/// staging quota refused is attempted again after a wait.
-pub(super) async fn prepare_deduplicator_checkpoint(
-    runtime: &Runtime,
-    archive: &VerifiedArchive,
-    room: &ConversionRoom,
-    descriptor: &DeduplicatorStateDescriptor,
-    groups: &[DescribedSection],
-    key_schema: &StdArc<arrow_schema::Schema>,
-    policy: RestoreAdmissionPolicy,
-) -> Result<StagedArtifact, Report<BranchStateRestoreError>> {
-    let mut wait = AdmissionWait::new(policy);
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let converted = convert_keyspace(
-            runtime,
-            &room.executor,
-            archive,
-            descriptor,
-            groups,
-            key_schema,
-        )
-        .await;
+/// The resident keys, one decoded group at a time and the streaming encoder draw from `room`.
+/// When a conversion needs more, the restore releases its description and the conversion's
+/// holdings before waiting for room for both together.
+pub(super) struct KeyspaceConversion<'a> {
+    pub(super) archive: &'a VerifiedArchive,
+    pub(super) room: &'a ConversionRoom,
+    pub(super) descriptor: &'a DeduplicatorStateDescriptor,
+    pub(super) groups: &'a [DescribedSection],
+    pub(super) key_schema: &'a StdArc<arrow_schema::Schema>,
+}
+
+impl CheckpointConversion for KeyspaceConversion<'_> {
+    type Error = BranchStateRestoreError;
+
+    fn late_bytes(&self) -> u64 {
+        0
+    }
+
+    async fn convert<O: CheckpointOutputs>(
+        &self,
+        outputs: &O,
+    ) -> Result<Option<Converted<O>>, Report<BranchStateRestoreError>> {
+        let converted = convert_keyspace(self, &self.room.executor, outputs).await;
         match converted {
-            Ok(checkpoint) => return Ok(checkpoint),
-            Err(failure) => wait.retry_after(room.judged(failure)).await?,
+            Ok(checkpoint) => Ok(Some(checkpoint)),
+            Err(failure) => Err(self.room.judged(failure)),
         }
     }
 }
 
 /// One attempt to convert an archived keyspace, charging everything through `executor`, which
-/// draws from the restore's conversion room. Everything it holds ends with it.
-async fn convert_keyspace(
-    runtime: &Runtime,
+/// draws from the admitted conversion room. Everything it holds ends with it.
+async fn convert_keyspace<O: CheckpointOutputs>(
+    conversion: &KeyspaceConversion<'_>,
     executor: &Executor,
-    archive: &VerifiedArchive,
-    descriptor: &DeduplicatorStateDescriptor,
-    groups: &[DescribedSection],
-    key_schema: &StdArc<arrow_schema::Schema>,
-) -> Result<StagedArtifact, Report<BranchStateRestoreError>> {
+    outputs: &O,
+) -> Result<Converted<O>, Report<BranchStateRestoreError>> {
+    let KeyspaceConversion {
+        archive,
+        room: _,
+        descriptor,
+        groups,
+        key_schema,
+    } = conversion;
     let mut keys = ArchivedDeduplicatorKeys::new(executor);
-    for group in groups {
+    for group in *groups {
         nervix_primitives::task::consume_budget().await;
         let batch = decode_group(
             executor,
@@ -450,8 +372,11 @@ async fn convert_keyspace(
     keys.admit_encoding()
         .change_context(BranchStateRestoreError::Admission)?;
     keys.release_spare(executor);
-    // The keyspace has charged its resident entries and serializer scratch. Staging adds only
-    // the writer's one chunk buffer. The database working set is needed later, at installation.
+    let output = outputs
+        .open(ExpectedLength::of(keys.encoded_bound()))
+        .await
+        .change_context(BranchStateRestoreError::Storage)?;
+    // The resident keys already cover serializer allocations. Only the writer's chunk is extra.
     let charge = executor
         .reserve(
             nervix_execution::DataKind::Source,
@@ -459,12 +384,8 @@ async fn convert_keyspace(
         )
         .await
         .change_context(BranchStateRestoreError::Admission)?;
-    let writer = runtime
-        .stage_artifact(keys.encoded_bound())
-        .await
-        .change_context(BranchStateRestoreError::Storage)?;
     let incarnation = descriptor.incarnation;
-    writer
+    output
         .encode_artifact(charge, move |output, cancellation| {
             keys.write_checkpoint(incarnation, output, cancellation)
                 .change_context(SnapshotStagingError::Encode)
@@ -503,154 +424,177 @@ async fn read_rows(
     Ok(ArchivedRows { bytes, batch })
 }
 
-/// The native window checkpoint of one archived window branch. The restored branch task re-admits
-/// its rows in order to rebuild every aggregate structure, then applies the delayed removals.
+/// One archived window branch as its native checkpoint. The restored branch task re-admits its rows
+/// in order to rebuild every aggregate structure, then applies the delayed removals.
 ///
-/// Each group is sealed into quota-owned pieces, and its Data goes back to the conversion room
-/// before the next group. A window can exceed the node's memory as long as each group fits. The
-/// restore retries when it needs more room, and a conversion refused by the staging quota is
-/// attempted again after a wait.
-pub(super) async fn prepare_window_checkpoint(
-    runtime: &Runtime,
-    archive: &VerifiedArchive,
-    room: &ConversionRoom,
-    descriptor: &WindowStateDescriptor,
-    groups: &[DescribedWindowGroup],
-    schemas: &WindowStateSchemas,
-    policy: RestoreAdmissionPolicy,
-) -> Result<StagedArtifact, Report<BranchStateRestoreError>> {
-    let mut wait = AdmissionWait::new(policy);
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let converted = convert_window(
-            runtime,
-            &room.executor,
+/// The checkpoint holds the input rows of every group and then their argument columns, so the
+/// conversion goes through the archived groups twice. Each section is written as it is admitted, so
+/// only one decoded group is held at a time and a window larger than Data converts.
+///
+/// The window converts within the Data a restore admits with its description, and every group
+/// releases its charges back into the share before the next.
+/// A window that needs more than the share gives everything back and is converted again from its
+/// first group within a larger one, so a full class holds the conversion back and never refuses
+/// it.
+pub(super) struct WindowStateConversion<'a> {
+    executor: &'a Executor,
+    archive: &'a VerifiedArchive,
+    groups: &'a [DescribedWindowGroup],
+    schemas: &'a WindowStateSchemas,
+    window: WindowConversion,
+}
+
+impl<'a> WindowStateConversion<'a> {
+    /// Refuses an archived window whose aggregates or branch key are not the restored window's.
+    pub(super) fn of(
+        executor: &'a Executor,
+        archive: &'a VerifiedArchive,
+        descriptor: &WindowStateDescriptor,
+        groups: &'a [DescribedWindowGroup],
+        schemas: &'a WindowStateSchemas,
+    ) -> Result<Self, Report<BranchStateRestoreError>> {
+        let accumulators = window_accumulators(descriptor, schemas)?;
+        let branch = super::steps::remote_branch_key(&descriptor.branch);
+        let branch = BranchKey::from_remote_key(branch)
+            .change_context(BranchStateRestoreError::BranchKey)?;
+        let window = ArchivedWindow {
+            revision: descriptor.revision,
+            incarnation: descriptor.incarnation,
+            branch,
+            first_sequence: descriptor.first_sequence,
+            next_sequence: descriptor.next_sequence,
+            rows: descriptor.rows.clone(),
+            accumulators,
+            copy: match descriptor.copy {
+                WindowCopyRecord::Final => WindowCopy::Final,
+                WindowCopyRecord::Running { published_at } => WindowCopy::Running { published_at },
+            },
+        };
+        Ok(Self {
+            executor,
             archive,
-            descriptor,
             groups,
             schemas,
-        )
-        .await;
-        match converted {
-            Ok(checkpoint) => return Ok(checkpoint),
-            Err(failure) => wait.retry_after(room.judged(failure)).await?,
+            window: window.conversion().map_err(window_failure)?,
+        })
+    }
+
+    /// The archived sections of every group.
+    fn sections(&self) -> impl Iterator<Item = &DescribedSection> {
+        self.groups
+            .iter()
+            .flat_map(|group| [&group.input, &group.arguments])
+    }
+
+    /// About how many bytes the checkpoint takes, which keeps the archived column sections.
+    fn expected_length(&self) -> Result<ExpectedLength, Report<BranchStateRestoreError>> {
+        let beside_columns = self
+            .window
+            .bytes_beside_columns(self.executor)
+            .map_err(window_failure)?;
+        let mut expected = ExpectedLength::of(beside_columns);
+        for section in self.sections() {
+            expected.add(1, section.length);
         }
+        Ok(expected)
+    }
+}
+
+impl CheckpointConversion for WindowStateConversion<'_> {
+    type Error = BranchStateRestoreError;
+
+    fn late_bytes(&self) -> u64 {
+        WindowConversion::most_late_bytes(self.executor)
+    }
+
+    async fn convert<O: CheckpointOutputs>(
+        &self,
+        outputs: &O,
+    ) -> Result<Option<Converted<O>>, Report<BranchStateRestoreError>> {
+        let expected = self.expected_length()?;
+        convert_window(self, expected, self.executor, outputs)
+            .await
+            .map(Some)
     }
 }
 
 /// One attempt to convert an archived window, charging everything through `executor`, which
 /// draws from the conversion's share. Everything it holds ends with it.
-async fn convert_window(
-    runtime: &Runtime,
+async fn convert_window<O: CheckpointOutputs>(
+    conversion: &WindowStateConversion<'_>,
+    expected: ExpectedLength,
     executor: &Executor,
-    archive: &VerifiedArchive,
-    descriptor: &WindowStateDescriptor,
-    groups: &[DescribedWindowGroup],
-    schemas: &WindowStateSchemas,
-) -> Result<StagedArtifact, Report<BranchStateRestoreError>> {
-    let accumulators = window_accumulators(descriptor, schemas)?;
-    let branch = super::steps::remote_branch_key(&descriptor.branch);
-    let branch =
-        BranchKey::from_remote_key(branch).change_context(BranchStateRestoreError::BranchKey)?;
-    let mut checkpoint = runtime.restored_window_checkpoint(ArchivedWindow {
-        revision: descriptor.revision,
-        incarnation: descriptor.incarnation,
-        branch,
-        first_sequence: descriptor.first_sequence,
-        next_sequence: descriptor.next_sequence,
-        rows: descriptor.rows.clone(),
-        accumulators,
-        copy: match descriptor.copy {
-            WindowCopyRecord::Final => WindowCopy::Final,
-            WindowCopyRecord::Running { published_at } => WindowCopy::Running { published_at },
-        },
-    });
-    for group in groups {
+    outputs: &O,
+) -> Result<Converted<O>, Report<BranchStateRestoreError>> {
+    let WindowStateConversion {
+        executor: _,
+        archive,
+        groups,
+        schemas,
+        window,
+    } = conversion;
+    let mut output = outputs
+        .open(expected)
+        .await
+        .change_context(BranchStateRestoreError::Storage)?;
+    let mut rows = window
+        .checkpoint(executor, &mut output)
+        .map_err(window_failure)?;
+    for group in *groups {
         nervix_primitives::task::consume_budget().await;
-        // The input rows are sealed and released before the argument columns are read, so a
-        // conversion holds one archived section and its decoded batch at a time.
-        let pending = seal_input_rows(
+        write_input_rows(executor, archive, &mut rows, &group.input, &schemas.input).await?;
+    }
+    let mut arguments = rows.arguments(executor).await.map_err(window_failure)?;
+    for group in *groups {
+        nervix_primitives::task::consume_budget().await;
+        write_argument_columns(
             executor,
             archive,
-            &mut checkpoint,
-            &group.input,
-            &schemas.input,
-        )
-        .await?;
-        seal_argument_columns(
-            executor,
-            archive,
-            &mut checkpoint,
-            &pending,
+            &mut arguments,
             &group.arguments,
             &schemas.arguments,
         )
         .await?;
     }
-    {
-        let mapping_input = checkpoint.finish(executor).await;
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let context = BranchStateRestoreError::from(error.current_context());
-                error.change_context(context)
-            }),
-        }
-    }
+    arguments.finish(executor).await.map_err(window_failure)?;
+    output
+        .finish_written(executor)
+        .await
+        .change_context(BranchStateRestoreError::Encoding)
 }
 
-/// Seals one group's input rows into `checkpoint`. The archived bytes, the decoded batch and its
-/// charge end before this returns, and a failure leaves `checkpoint` as it was.
-async fn seal_input_rows(
+/// Writes one group's input rows into the checkpoint. The archived bytes, the decoded batch and its
+/// charge end before this returns.
+async fn write_input_rows<D: StagedDestination>(
     executor: &Executor,
     archive: &VerifiedArchive,
-    checkpoint: &mut WindowCheckpointBuilder,
+    checkpoint: &mut WindowCheckpointBuilder<'_, D>,
     section: &DescribedSection,
     schema: &StdArc<arrow_schema::Schema>,
-) -> Result<PendingArguments, Report<BranchStateRestoreError>> {
+) -> Result<(), Report<BranchStateRestoreError>> {
     let input = read_rows(executor, archive, section, schema).await?;
-    let retained = retain_group(executor, &input.batch).await?;
-    let admitted = checkpoint.admit_input(executor, input).await;
-    drop(retained);
-    {
-        let mapping_input = admitted;
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let context = BranchStateRestoreError::from(error.current_context());
-                error.change_context(context)
-            }),
-        }
-    }
+    let _retained = retain_group(executor, &input.batch).await?;
+    checkpoint
+        .admit_input(executor, input)
+        .await
+        .map_err(window_failure)
 }
 
-/// Seals the argument columns of the group `pending` names into `checkpoint`. The archived bytes,
-/// the decoded batch and its charge end before this returns, and a failure leaves `checkpoint` as
-/// it was.
-async fn seal_argument_columns(
+/// Writes the argument columns of the next group into the checkpoint. The archived bytes, the
+/// decoded batch and its charge end before this returns.
+async fn write_argument_columns<D: StagedDestination>(
     executor: &Executor,
     archive: &VerifiedArchive,
-    checkpoint: &mut WindowCheckpointBuilder,
-    pending: &PendingArguments,
+    checkpoint: &mut WindowArgumentsBuilder<'_, D>,
     section: &DescribedSection,
     schema: &StdArc<arrow_schema::Schema>,
 ) -> Result<(), Report<BranchStateRestoreError>> {
     let arguments = read_rows(executor, archive, section, schema).await?;
-    let retained = retain_group(executor, &arguments.batch).await?;
-    let admitted = checkpoint
-        .admit_arguments(executor, pending, arguments)
-        .await;
-    drop(retained);
-    {
-        let mapping_input = admitted;
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let context = BranchStateRestoreError::from(error.current_context());
-                error.change_context(context)
-            }),
-        }
-    }
+    let _retained = retain_group(executor, &arguments.batch).await?;
+    checkpoint
+        .admit_arguments(executor, arguments)
+        .await
+        .map_err(window_failure)
 }
 
 /// The archived aggregate state of each demand, checked against the restored window's demands:
@@ -695,103 +639,8 @@ fn window_accumulators(
 }
 
 #[cfg(test)]
-impl Default for AdmissionWait {
-    fn default() -> Self {
-        Self::new(RestoreAdmissionPolicy::new(
-            &nervix_models::ControlPlaneCapabilities::default(),
-        ))
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use nervix_execution::{AdmissionError, ExecutionError};
-
     use super::*;
-
-    fn staging_full() -> Report<BranchStateRestoreError> {
-        Report::new(SnapshotStagingError::Full { requested: 8 })
-            .change_context(BranchStateRestoreError::Encoding)
-    }
-
-    /// A conversion is converted again after a wait only when the staging quota is full now, a
-    /// refusal that judged nothing. A memory class never refuses a conversion for room, so a
-    /// memory refusal that reaches here is not waited for. A request no budget can ever hold, a
-    /// closed pool and archived content of another shape end it.
-    #[test]
-    fn only_a_refusal_for_room_is_converted_again() {
-        assert!(refused_for_room(&staging_full()));
-        let out_of_memory = Report::new(AdmissionError::BudgetExhausted {
-            class: "bulk",
-            requested: 8,
-        })
-        .change_context(BranchStateRestoreError::Encoding);
-        assert!(!refused_for_room(&out_of_memory));
-
-        let beyond_the_budget = Report::new(AdmissionError::ExceedsBudget {
-            class: "bulk",
-            requested: 9,
-            capacity: 8,
-        })
-        .change_context(BranchStateRestoreError::Admission);
-        assert!(!refused_for_room(&beyond_the_budget));
-        let closed = Report::new(ExecutionError::PoolClosed { class: "bulk" })
-            .change_context(BranchStateRestoreError::Admission);
-        assert!(!refused_for_room(&closed));
-        let beyond_the_quota = Report::new(SnapshotStagingError::QuotaExceeded {
-            actual: 9,
-            limit: 8,
-        })
-        .change_context(BranchStateRestoreError::Encoding);
-        assert!(!refused_for_room(&beyond_the_quota));
-        assert!(!refused_for_room(&Report::new(
-            BranchStateRestoreError::Rows
-        )));
-    }
-
-    /// A conversion the staging quota refused for room is converted again until it has been
-    /// refused for the whole wait. The refusal then ends the conversion and is reported as the
-    /// quota having had no room, whatever the layer that met it called it. Any other failure ends
-    /// the conversion at once.
-    #[nervix_primitives::test(start_paused = true)]
-    async fn a_refusal_for_room_is_retried_until_its_wait_ends() {
-        let mut wait = AdmissionWait::default();
-        wait.retry_after(staging_full())
-            .await
-            .assured("the first refusal is retried");
-        wait.retry_after(staging_full())
-            .await
-            .assured("a refusal inside the wait is retried");
-        nervix_primitives::time::advance(
-            nervix_models::ControlPlaneCapabilities::default().restore_admission_wait(),
-        )
-        .await;
-        let ended = wait
-            .retry_after(staging_full())
-            .await
-            .expect_err("a refusal that outlasts the wait ends the conversion");
-        assert!(matches!(
-            ended.current_context(),
-            BranchStateRestoreError::NoRoom { waited } if *waited == nervix_models::ControlPlaneCapabilities::default().restore_admission_wait()
-        ));
-        assert!(
-            ended.contains::<SnapshotStagingError>(),
-            "the report still names the refusal that ended it"
-        );
-        assert!(
-            !refused_for_room(&ended),
-            "the conversion the unit belongs to does not wait for the same refusal again"
-        );
-
-        let shape = AdmissionWait::default()
-            .retry_after(Report::new(BranchStateRestoreError::Keys))
-            .await
-            .expect_err("archived keys of another shape are not retried");
-        assert!(matches!(
-            shape.current_context(),
-            BranchStateRestoreError::Keys
-        ));
-    }
 
     /// A keyspace conversion the node refused, cancelled or could not encode is reported as that,
     /// so that only archived keys the restored shape does not accept read as a damaged archive.

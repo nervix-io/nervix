@@ -21,18 +21,23 @@ use super::{generation::*, *};
 pub(in crate::runtime) struct CheckpointStreamWriter {
     writer: LatestSnapshotWriter,
     chunks: Keyspace,
+    /// When what it writes replaces the checkpoint its placement selects.
+    when: copies::CopySelection,
 }
 
 impl RuntimeStateStore {
+    /// A writer whose checkpoint replaces only an older one.
     pub(in crate::runtime) fn checkpoint_stream_writer(&self) -> CheckpointStreamWriter {
         CheckpointStreamWriter {
             writer: self.latest_snapshot_writer(),
             chunks: self.checkpoint_chunks.clone(),
+            when: copies::CopySelection::Newer,
         }
     }
 
     /// Publish the sealed checkpoint `artifact` holds as the checkpoint of `placement` at
     /// `revision`, in bounded segments whose data is durable before the header that selects them.
+    /// The placement keeps the checkpoint it selects where `when` says so.
     ///
     /// The namespace is pinned before the write waits for admission. The write runs on the storage
     /// workers under the fixed restore working reservation and retains the artifact until it ends,
@@ -42,30 +47,12 @@ impl RuntimeStateStore {
         placement: &RuntimeStatePlacement,
         revision: nervix_models::CheckpointRevision,
         artifact: Arc<crate::runtime::StagedArtifact>,
+        when: copies::CopySelection,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        self.write_checkpoint_artifact(placement, revision, artifact, PersistMode::SyncAll)
-            .await
-    }
-
-    /// Persist a frozen owner's sealed checkpoint with the handoff's buffered write contract.
-    pub(in crate::runtime) async fn persist_handoff_artifact(
-        &self,
-        placement: &RuntimeStatePlacement,
-        revision: nervix_models::CheckpointRevision,
-        artifact: Arc<crate::runtime::StagedArtifact>,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        self.write_checkpoint_artifact(placement, revision, artifact, PersistMode::Buffer)
-            .await
-    }
-
-    async fn write_checkpoint_artifact(
-        &self,
-        placement: &RuntimeStatePlacement,
-        revision: nervix_models::CheckpointRevision,
-        artifact: Arc<crate::runtime::StagedArtifact>,
-        mode: PersistMode,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let writer = self.checkpoint_stream_writer();
+        let writer = CheckpointStreamWriter {
+            when,
+            ..self.checkpoint_stream_writer()
+        };
         let placement = placement.clone();
         let reservation = self
             .executor
@@ -82,7 +69,7 @@ impl RuntimeStateStore {
                 let file = artifact
                     .open_at(0)
                     .change_context(RuntimePersistenceError::RestoreRead)?;
-                writer.write_checkpoint_stream(
+                writer.publish_checkpoint_stream(
                     &placement,
                     CheckpointMetadata {
                         lineage: revision.lineage,
@@ -91,7 +78,6 @@ impl RuntimeStateStore {
                         digest: artifact.digest(),
                     },
                     file,
-                    mode,
                     || {
                         cancellation
                             .check()
@@ -115,24 +101,12 @@ impl CheckpointStreamWriter {
                       cancellation between bounded chunks"
         )
     )]
-    #[cfg(test)]
+    /// Non-security BLAKE3: checks checkpoint consistency; installation authority is separate.
     pub(in crate::runtime) fn publish_checkpoint_stream(
         &self,
         placement: &RuntimeStatePlacement,
         metadata: CheckpointMetadata,
-        reader: impl Read,
-        check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        self.write_checkpoint_stream(placement, metadata, reader, PersistMode::SyncAll, check)
-    }
-
-    /// Non-security BLAKE3: detects changed or incomplete bytes in the selected local checkpoint.
-    fn write_checkpoint_stream(
-        &self,
-        placement: &RuntimeStatePlacement,
-        metadata: CheckpointMetadata,
         mut reader: impl Read,
-        mode: PersistMode,
         mut check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let writer = &self.writer;
@@ -144,32 +118,8 @@ impl CheckpointStreamWriter {
             }
             let placement_key = namespace.key(placement)?;
             let current = writer.selected(&writer.db.snapshot(), &placement_key)?;
-            if current
-                .revision
-                .is_some_and(|revision| revision >= metadata.revision())
-            {
+            if self.when.keeps(&current, &metadata) {
                 return Ok(());
-            }
-            let chunk_bytes = u64::try_from(RESTORE_STATE_CHUNK_BYTES)
-                .verified("a bounded checkpoint chunk fits u64");
-            if matches!(mode, PersistMode::Buffer) && metadata.length <= chunk_bytes {
-                let length = usize::try_from(metadata.length)
-                    .verified("a length bounded by the chunk fits usize");
-                let mut payload = vec![0; length];
-                reader
-                    .read_exact(&mut payload)
-                    .change_context(RuntimePersistenceError::RestoreRead)?;
-                check_checkpoint_end(&mut reader, blake3::hash(&payload), metadata)?;
-                writer.select_payload(
-                    &placement_key,
-                    current,
-                    PersistedRuntimeStateEntry {
-                        lineage: metadata.lineage,
-                        lsm: metadata.lsm,
-                        payload,
-                    },
-                )?;
-                return writer.persist(mode);
             }
             let prefix = chunk_prefix(&placement_key, &metadata);
             let mut buffer = vec![0; RESTORE_STATE_CHUNK_BYTES];
@@ -201,10 +151,18 @@ impl CheckpointStreamWriter {
                     .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
             }
             check()?;
-            check_checkpoint_end(&mut reader, hasher.finalize(), metadata)?;
-            if matches!(mode, PersistMode::SyncAll) {
-                writer.persist(mode)?;
+            let mut trailing = [0];
+            if hasher.finalize().as_bytes() != &metadata.digest
+                || reader
+                    .read(&mut trailing)
+                    .change_context(RuntimePersistenceError::RestoreRead)?
+                    != 0
+            {
+                return Err(Report::new(
+                    RuntimePersistenceError::InvalidCheckpointChunks,
+                ));
             }
+            writer.persist(PersistMode::SyncAll)?;
             writer.select_header(
                 &placement_key,
                 current,
@@ -212,29 +170,9 @@ impl CheckpointStreamWriter {
                 StoredCheckpoint::Segmented(metadata).encode()?,
                 Some(metadata),
             )?;
-            writer.persist(mode)
+            writer.persist(PersistMode::SyncAll)
         })
     }
-}
-
-/// Verify the artifact's digest and that the advertised bytes were its whole contents.
-/// Non-security BLAKE3: matches the bytes read against the local checkpoint's recorded checksum.
-fn check_checkpoint_end(
-    reader: &mut impl Read,
-    digest: blake3::Hash,
-    metadata: CheckpointMetadata,
-) -> error_stack::Result<(), RuntimePersistenceError> {
-    if digest.as_bytes() == &metadata.digest
-        && reader
-            .read(&mut [0])
-            .change_context(RuntimePersistenceError::RestoreRead)?
-            == 0
-    {
-        return Ok(());
-    }
-    Err(Report::new(
-        RuntimePersistenceError::InvalidCheckpointChunks,
-    ))
 }
 
 #[cfg(test)]
@@ -380,13 +318,7 @@ pub(super) mod tests {
         };
         let next = vec![17; 100];
         store
-            .stage_restored_checkpoint(
-                &authority,
-                &placement,
-                metadata(1, &next),
-                Cursor::new(&next),
-                || Ok(()),
-            )
+            .stage_restored_checkpoint(&authority, &placement, metadata(1, &next), &next, || Ok(()))
             .assured("a complete restore generation stages");
         store
             .publish_restored_state(

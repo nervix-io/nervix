@@ -1,10 +1,11 @@
 //! Bounded conversion from archive materialized sections to a native sealed checkpoint.
 //!
 //! Layer: control plane.
-//! - **Owns.** Verifying exact-schema Arrow groups and translating archive scalar identities
-//!   once, then assembling a quota-owned checkpoint file from bounded pieces.
+//! - **Owns.** Verifying exact-schema Arrow groups and translating archive scalar identities, one
+//!   group at a time, each written as it is converted.
 //! - **Depends on.** Archive-owned records, the runtime snapshot codec and bounded executor.
-//! - **Must not know.** Database keys, placement ownership or consensus activation.
+//! - **Must not know.** Database keys, placement ownership or consensus activation, or what the
+//!   checkpoint is written into.
 
 #![cfg_attr(
     nervix_lint,
@@ -14,9 +15,10 @@
     )
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 use ahash::HashSetExt as _;
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::{
@@ -24,23 +26,19 @@ use nervix_backup::{
     MATERIALIZED_COLUMNS_BYTES, MATERIALIZED_IDENTITIES_BYTES, MaterializedIdentitiesRecord,
     MaterializedRelayDescriptor, SectionPath,
 };
-use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor};
-use nervix_models::{
-    BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, RemoteRuntimeRecordMetadata, Unit,
-};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, Reservation};
+use nervix_models::{BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, Unit};
 use nervix_primitives::sync::{Arc, StdArc};
 use thiserror::Error;
 
 use super::{
+    conversions::{CheckpointConversion, CheckpointOutputs, Converted, ExpectedLength},
     partitions::RestoredPartitions,
     prepare::{ArchiveSectionReadError, RestoredParametrizations, VerifiedArchive},
     steps::remote_branch_key,
 };
 use crate::{
-    runtime::{
-        Runtime, StagedArtifact, materialized_columns_frame, materialized_container_header,
-        materialized_identity_section,
-    },
+    runtime::{IdentitySection, SealedContainer, StagedSnapshotWriter},
     runtime_schema::{ArrowBodyError, RuntimeRecordBatch},
 };
 
@@ -107,104 +105,98 @@ async fn read_section(
     }
 }
 
-async fn stage_piece(
-    runtime: &Runtime,
-    bytes: ChargedBytes,
-) -> Result<StagedArtifact, Report<MaterializedRestoreError>> {
-    let mut writer = runtime
-        .try_stage_artifact(u64::try_from(bytes.len()).verified("bounded piece fits"))
-        .await
-        .change_context(MaterializedRestoreError::Storage)?;
-    writer
-        .write_chunk(bytes)
-        .await
-        .change_context(MaterializedRestoreError::Storage)?;
-    writer
-        .finish_artifact()
-        .await
-        .change_context(MaterializedRestoreError::Storage)
+/// One archived materialized relay as the native sealed checkpoint of the restored relay, whose
+/// parametrizer no partitions divide.
+///
+/// Every record identity's branch key is admitted under `declarations`, the parametrization of the
+/// restored relay, before it is written.
+pub(super) struct MaterializedConversion<'a> {
+    pub(super) executor: &'a Executor,
+    pub(super) archive: &'a VerifiedArchive,
+    pub(super) descriptor: &'a MaterializedRelayDescriptor,
+    pub(super) groups: &'a [DescribedMaterializedGroup],
+    pub(super) schema: StdArc<arrow_schema::Schema>,
+    pub(super) declarations: Arc<RestoredParametrizations>,
 }
 
-/// The native sealed checkpoint of one archived materialized relay. Every record identity's branch
-/// key is admitted under `declarations`, the parametrization of the restored relay, before it is staged.
-pub(super) async fn convert_materialized_checkpoint(
-    runtime: &Runtime,
-    archive: &VerifiedArchive,
-    descriptor: &MaterializedRelayDescriptor,
-    groups: &[DescribedMaterializedGroup],
-    schema: StdArc<arrow_schema::Schema>,
-    declarations: Arc<RestoredParametrizations>,
-) -> Result<StagedArtifact, Report<MaterializedRestoreError>> {
-    let executor = archive.conversions();
-    let identity_bytes = groups
-        .iter()
-        .try_fold(0_u64, |total, group| {
-            total.checked_add(group.identities.length)
-        })
-        .ok_or_else(|| Report::new(MaterializedRestoreError::MetadataTooLarge))?;
-    let identity_bytes = identity_bytes
-        .checked_mul(8)
-        .ok_or_else(|| Report::new(MaterializedRestoreError::MetadataTooLarge))?;
-    let table_bytes = descriptor
-        .record_count
-        .checked_mul(BRANCH_TABLE_ENTRY_BYTES)
-        .ok_or_else(|| Report::new(MaterializedRestoreError::MetadataTooLarge))?;
-    let identity_bytes = identity_bytes
-        .checked_add(table_bytes)
-        .ok_or_else(|| Report::new(MaterializedRestoreError::MetadataTooLarge))?;
-    if identity_bytes > executor.limits().snapshot_section_bytes.as_u64() {
-        return Err(Report::new(MaterializedRestoreError::MetadataTooLarge));
+impl MaterializedConversion<'_> {
+    /// What the conversion keeps of the archive's identities while it converts the groups.
+    fn identity_working_bytes(&self) -> Result<u64, Report<MaterializedRestoreError>> {
+        let too_large = || Report::new(MaterializedRestoreError::MetadataTooLarge);
+        let mut identity_bytes = 0_u64;
+        for group in self.groups {
+            identity_bytes = identity_bytes
+                .checked_add(group.identities.length)
+                .ok_or_else(too_large)?;
+        }
+        let identity_bytes = identity_bytes.checked_mul(8).ok_or_else(too_large)?;
+        let table_bytes = self
+            .descriptor
+            .record_count
+            .checked_mul(BRANCH_TABLE_ENTRY_BYTES)
+            .ok_or_else(too_large)?;
+        let identity_bytes = identity_bytes
+            .checked_add(table_bytes)
+            .ok_or_else(too_large)?;
+        if identity_bytes > self.executor.limits().snapshot_section_bytes.as_u64() {
+            return Err(too_large());
+        }
+        Ok(identity_bytes.max(1))
     }
-    // The groups convert within one share of bulk memory, which the conversion waits for while it
-    // holds nothing of the class, and each group releases its charges back into the share before
-    // the next. A conversion that needs more gives everything back and runs again from its first
-    // group within a larger share, so a full class holds the conversion back and never refuses it.
-    let share = materialized_bulk_share(
-        executor,
-        groups
-            .iter()
-            .map(|group| (&group.identities, &group.columns)),
-        identity_bytes.max(1),
-    );
-    let schema = &schema;
-    let declarations = &declarations;
-    executor
-        .within_allowance(
-            nervix_execution::DataKind::Source,
-            share,
-            |bulk| async move {
-                let _identity_charge = bulk
-                    .reserve(nervix_execution::DataKind::Source, identity_bytes.max(1))
-                    .await
-                    .change_context(MaterializedRestoreError::Admission)?;
-                prepare_materialized_checkpoint(
-                    runtime,
-                    &bulk,
-                    archive,
-                    descriptor,
-                    groups,
-                    schema,
-                    declarations,
-                )
-                .await
-            },
-        )
-        .await
-        .change_context(MaterializedRestoreError::Admission)?
+}
+
+impl CheckpointConversion for MaterializedConversion<'_> {
+    type Error = MaterializedRestoreError;
+
+    fn late_bytes(&self) -> u64 {
+        SealedContainer::header_bytes()
+    }
+
+    async fn convert<O: CheckpointOutputs>(
+        &self,
+        outputs: &O,
+    ) -> Result<Option<Converted<O>>, Report<MaterializedRestoreError>> {
+        let identity_bytes = self.identity_working_bytes()?;
+        let _identity_charge = self
+            .executor
+            .reserve(nervix_execution::DataKind::Source, identity_bytes)
+            .await
+            .change_context(MaterializedRestoreError::Admission)?;
+        prepare_materialized_checkpoint(self, self.executor, outputs)
+            .await
+            .map(Some)
+    }
+}
+
+/// About how many bytes `groups` take in a native checkpoint, which keeps their Arrow sections and
+/// names each record in about as many bytes as the archive does.
+fn expected_length<'a>(
+    groups: impl IntoIterator<Item = &'a DescribedMaterializedGroup>,
+) -> ExpectedLength {
+    let mut expected = ExpectedLength::of(SealedContainer::header_bytes());
+    for group in groups {
+        expected.add(2, group.identities.length);
+        expected.add(1, group.columns.length);
+    }
+    expected
 }
 
 /// One attempt to convert an archived materialized relay's groups into its native sealed
-/// checkpoint, charging bulk memory through `executor`, which draws from the conversion's share.
+/// checkpoint, charging Data through `executor`, which draws from the conversion's share.
 /// Everything it holds ends with it.
-async fn prepare_materialized_checkpoint(
-    runtime: &Runtime,
+async fn prepare_materialized_checkpoint<O: CheckpointOutputs>(
+    conversion: &MaterializedConversion<'_>,
     executor: &Executor,
-    archive: &VerifiedArchive,
-    descriptor: &MaterializedRelayDescriptor,
-    groups: &[DescribedMaterializedGroup],
-    schema: &StdArc<arrow_schema::Schema>,
-    declarations: &Arc<RestoredParametrizations>,
-) -> Result<StagedArtifact, Report<MaterializedRestoreError>> {
+    outputs: &O,
+) -> Result<Converted<O>, Report<MaterializedRestoreError>> {
+    let MaterializedConversion {
+        executor: _,
+        archive,
+        descriptor,
+        groups,
+        schema,
+        declarations,
+    } = conversion;
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -213,19 +205,17 @@ async fn prepare_materialized_checkpoint(
         )
     )]
     let mut branches = ahash::HashSet::new();
-    let header = materialized_container_header(
+    let mut output = outputs
+        .open(expected_length(*groups))
+        .await
+        .change_context(MaterializedRestoreError::Storage)?;
+    let mut container = SealedContainer::start(
+        &mut output,
         descriptor.revision,
         descriptor.branch_generation,
-        descriptor.record_count,
-        descriptor.groups,
     )
     .change_context(MaterializedRestoreError::Encoding)?;
-    let header = executor
-        .charge_owned(nervix_execution::DataKind::Source, header)
-        .await
-        .change_context(MaterializedRestoreError::Admission)?;
-    let mut pieces = vec![stage_piece(runtime, header).await?];
-    for group in groups {
+    for group in *groups {
         nervix_primitives::task::consume_budget().await;
         let identities = read_section(
             executor,
@@ -281,18 +271,18 @@ async fn prepare_materialized_checkpoint(
                             identity.watermarks,
                         ));
                     }
-                    let bytes = materialized_identity_section(native_identities)
+                    let identities = IdentitySection::encode(native_identities, charge)
                         .change_context(MaterializedRestoreError::Encoding)?;
-                    Ok::<_, Report<MaterializedRestoreError>>((
-                        ChargedBytes::from_owned(bytes, charge),
-                        branches,
-                    ))
+                    Ok::<_, Report<MaterializedRestoreError>>((identities, branches))
                 },
             )
             .await
             .change_context(MaterializedRestoreError::Admission)??;
         branches = decoded.1;
-        pieces.push(stage_piece(runtime, decoded.0).await?);
+        let identities = container
+            .append_identities(&mut output, decoded.0)
+            .await
+            .change_context(MaterializedRestoreError::Storage)?;
         let columns = read_section(
             executor,
             archive,
@@ -300,128 +290,32 @@ async fn prepare_materialized_checkpoint(
             MATERIALIZED_COLUMNS_BYTES,
         )
         .await?;
-        let batch = {
-            let mapping_input = RuntimeRecordBatch::decode_arrow_snapshot_section(
-                executor,
-                schema.clone(),
-                columns.clone(),
-            )
-            .await;
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let context = match error.current_context() {
-                        ArrowBodyError::Admission | ArrowBodyError::Execution => {
-                            MaterializedRestoreError::Admission
-                        }
-                        ArrowBodyError::Cancelled => MaterializedRestoreError::Cancelled,
-                        _ => MaterializedRestoreError::Columns,
-                    };
-                    error.change_context(context)
-                }),
-            }
-        }?;
+        let batch = RuntimeRecordBatch::decode_arrow_snapshot_section(
+            executor,
+            schema.clone(),
+            columns.clone(),
+        )
+        .await
+        .map_err(MaterializedRestoreError::columns)?;
         if u64::try_from(batch.batch().num_rows()).ok() != Some(group.record_count) {
             return Err(Report::new(MaterializedRestoreError::RecordCount));
         }
         drop(batch);
-        let frame = materialized_columns_frame(columns.len())
-            .change_context(MaterializedRestoreError::Encoding)?;
-        let frame = executor
-            .charge_owned(nervix_execution::DataKind::Source, frame)
-            .await
-            .change_context(MaterializedRestoreError::Admission)?;
-        pieces.push(stage_piece(runtime, frame).await?);
-        pieces.push(stage_piece(runtime, columns).await?);
-    }
-    assemble_checkpoint(runtime, executor, pieces).await
-}
-
-/// The bulk share a materialized relay conversion starts from: its largest group's identities
-/// with their decoded record, or its columns with their decoded and regrouped copies, with the
-/// chunk the checkpoint is assembled through, and `held` more for what the conversion keeps
-/// across its groups, up to the whole class. A conversion that needs more runs again within a
-/// larger share.
-fn materialized_bulk_share<'a>(
-    executor: &Executor,
-    groups: impl IntoIterator<Item = (&'a DescribedSection, &'a DescribedSection)>,
-    held: u64,
-) -> u64 {
-    let identity_working = MATERIALIZED_IDENTITIES_BYTES
-        .checked_mul(4)
-        .verified("the fixed identity working size fits 64 bits");
-    let mut largest = 0_u64;
-    for (identities, columns) in groups {
-        let identities = nervix_primitives::expect_lint!(
-            nervix::clamped_arithmetic,
-            "a first share beyond u64 bytes is capped at the class below",
-            identities.length.saturating_add(identity_working)
-        );
-        let columns = nervix_primitives::expect_lint!(
-            nervix::clamped_arithmetic,
-            "a first share beyond u64 bytes is capped at the class below",
-            columns.length.saturating_mul(3)
-        );
-        largest = largest.max(identities).max(columns);
-    }
-    let chunk = u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
-        .verified("one bounded chunk fits 64 bits");
-    let share = nervix_primitives::expect_lint!(
-        nervix::clamped_arithmetic,
-        "a first share beyond u64 bytes is capped at the class below",
-        largest.saturating_add(chunk)
-    );
-    nervix_primitives::expect_lint!(
-        nervix::clamped_arithmetic,
-        "a first share beyond u64 bytes is capped at the class below",
-        share.saturating_add(held)
-    )
-    .min(executor.budget_capacity(nervix_execution::DataKind::Source))
-}
-
-/// Writes `pieces`, a checkpoint's header and sections in order, into one staged checkpoint file,
-/// reading them back through `executor`.
-async fn assemble_checkpoint(
-    runtime: &Runtime,
-    executor: &Executor,
-    pieces: Vec<StagedArtifact>,
-) -> Result<StagedArtifact, Report<MaterializedRestoreError>> {
-    let total = pieces
-        .iter()
-        .try_fold(0_u64, |total, piece| total.checked_add(piece.length()))
-        .ok_or_else(|| Report::new(MaterializedRestoreError::Encoding))?;
-    let mut writer = runtime
-        .try_stage_artifact(total)
-        .await
-        .change_context(MaterializedRestoreError::Storage)?;
-    for piece in pieces {
-        nervix_primitives::task::consume_budget().await;
-        let mut reader = piece
-            .open_reader_with(executor)
+        container
+            .append_columns(&mut output, executor, identities, columns)
             .await
             .change_context(MaterializedRestoreError::Storage)?;
-        while let Some(chunk) = reader
-            .next_chunk(
-                u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
-                    .verified("chunk size fits"),
-            )
-            .await
-            .change_context(MaterializedRestoreError::Storage)?
-        {
-            nervix_primitives::task::consume_budget().await;
-            writer
-                .write_chunk(chunk)
-                .await
-                .change_context(MaterializedRestoreError::Storage)?;
-        }
     }
-    writer
-        .finish_artifact()
+    container
+        .finish(&mut output, executor)
+        .await
+        .change_context(MaterializedRestoreError::Encoding)?;
+    output
+        .finish_written(executor)
         .await
         .change_context(MaterializedRestoreError::Storage)
 }
 
-/// One archived unit of a materialized relay.
 pub(super) struct ArchivedMaterializedUnit<'a> {
     pub(super) descriptor: &'a MaterializedRelayDescriptor,
     pub(super) groups: &'a [DescribedMaterializedGroup],
@@ -459,16 +353,18 @@ impl<'a> ArchivedMaterializedUnit<'a> {
     }
 }
 
-/// The rows of one archived group a regrouped checkpoint keeps, with the identity of each.
+/// The rows of one archived group a regrouped checkpoint keeps, with the identity record that names
+/// them.
 struct SelectedRows {
     /// The kept rows' places in the group's Arrow order.
     rows: Vec<usize>,
-    identities: Vec<(nervix_models::RemoteBranchKey, RemoteRuntimeRecordMetadata)>,
+    identities: IdentitySection,
 }
 
-/// What a group's identity scan hands back: its kept rows, and the keys kept and seen so far.
+/// What a group's identity scan hands back: its kept rows, if it has any, and the keys kept and seen
+/// so far.
 struct ScannedIdentities {
-    selected: SelectedRows,
+    selected: Option<SelectedRows>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -616,95 +512,113 @@ async fn inherited_row_owners(
     Ok(Some(Arc::new(owners)))
 }
 
-/// The native sealed checkpoint of `unit` of the materialized relay `node`, a node a
-/// parametrizer's partitions divide: every row archived in any of `archived` whose key the restored
-/// count places in `unit`. `archived` lists the archived unit that is `unit` first, so a key
-/// archived in two units keeps the row of its own unit, where its claim installed it. None when no
-/// archived row lands in `unit`. Every kept row's key is admitted under `declarations` before it is
-/// staged.
-pub(super) async fn regroup_materialized_checkpoint(
-    runtime: &Runtime,
-    archive: &VerifiedArchive,
-    archived: &[ArchivedMaterializedUnit<'_>],
-    unit: Unit,
-    node: PlacedNode<'_>,
-    schema: StdArc<arrow_schema::Schema>,
-    declarations: Arc<RestoredParametrizations>,
-) -> Result<Option<StagedArtifact>, Report<MaterializedRestoreError>> {
-    let executor = archive.conversions();
-    // The census of inherited owners keeps every identity group it read, about four times its
-    // bytes, while the regrouping reads each group again: both are one attempt within one share of
-    // bulk memory, which the conversion waits for while it holds nothing of the class. A
-    // conversion that needs more gives everything back and runs again within a larger share.
-    let mut census = 0_u64;
-    for source in archived {
-        for group in source.groups {
-            let group_census = nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "a census beyond u64 bytes asks for the largest share, which no budget grants",
-                group.identities.length.saturating_mul(4)
-            );
-            census = nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "a census beyond u64 bytes asks for the largest share, which no budget grants",
-                census.saturating_add(group_census)
-            );
-        }
-    }
-    let share = materialized_bulk_share(
-        executor,
-        archived.iter().flat_map(|source| {
-            source
-                .groups
-                .iter()
-                .map(|group| (&group.identities, &group.columns))
-        }),
-        census,
-    );
-    let target = RegroupTarget { unit, node };
-    let schema = &schema;
-    let declarations = &declarations;
-    executor
-        .within_allowance(
-            nervix_execution::DataKind::Source,
-            share,
-            |bulk| async move {
-                prepare_regrouped_materialized_checkpoint(
-                    runtime,
-                    &bulk,
-                    archive,
-                    archived,
-                    target,
-                    schema,
-                    declarations,
-                )
-                .await
-            },
-        )
-        .await
-        .change_context(MaterializedRestoreError::Admission)?
-}
-
 /// The restored unit a regrouping selects rows for, and the node it belongs to.
 #[derive(Clone, Copy)]
-struct RegroupTarget<'a> {
-    unit: Unit,
-    node: PlacedNode<'a>,
+pub(super) struct RegroupTarget<'a> {
+    pub(super) unit: Unit,
+    pub(super) node: PlacedNode<'a>,
+}
+
+/// The native sealed checkpoint of one restored unit of a materialized relay a parametrizer's
+/// partitions divide: every row archived in any of `archived` whose key the restored count places in
+/// the unit.
+///
+/// `archived` lists the archived unit that is the restored one first, so a key archived in two units
+/// keeps the row of its own unit, where its claim installed it. There is no checkpoint when no
+/// archived row lands in the unit. Every kept row's key is admitted under `declarations` before it
+/// is written.
+pub(super) struct RegroupedMaterializedConversion<'a> {
+    pub(super) executor: &'a Executor,
+    pub(super) archive: &'a VerifiedArchive,
+    pub(super) archived: &'a [ArchivedMaterializedUnit<'a>],
+    pub(super) target: RegroupTarget<'a>,
+    pub(super) schema: StdArc<arrow_schema::Schema>,
+    pub(super) declarations: Arc<RestoredParametrizations>,
+}
+
+impl RegroupedMaterializedConversion<'_> {
+    /// Every group of every archived unit.
+    fn groups(&self) -> impl Iterator<Item = &DescribedMaterializedGroup> {
+        self.archived.iter().flat_map(|source| source.groups)
+    }
+
+    /// About how many bytes the restored unit takes. Keys never spread evenly, so it is given twice
+    /// its even share of everything the relay archived, or what the unit itself archived where that is
+    /// more.
+    fn expected_length(&self) -> ExpectedLength {
+        let everything = expected_length(self.groups());
+        let units: u64 = self.target.node.placement.units.len().arch_into();
+        let Some(half) = NonZeroU64::new(units.div_ceil(2)) else {
+            return everything;
+        };
+        let mut expected = everything.divided_among(half);
+        for source in self.archived {
+            if source.descriptor.unit == self.target.unit {
+                expected = expected.max(expected_length(source.groups));
+            }
+        }
+        expected
+    }
+
+    /// The revision and the branch generation of the checkpoint, the newest among the archived units.
+    fn newest(&self) -> NewestArchivedUnit {
+        let mut newest = NewestArchivedUnit {
+            revision: 0,
+            branch_generation: 0,
+        };
+        for source in self.archived {
+            let descriptor = source.descriptor;
+            newest.revision = newest.revision.max(descriptor.revision);
+            newest.branch_generation = newest.branch_generation.max(descriptor.branch_generation);
+        }
+        newest
+    }
+}
+
+/// How new the archived units of one relay are.
+struct NewestArchivedUnit {
+    revision: u64,
+    branch_generation: u64,
+}
+
+impl CheckpointConversion for RegroupedMaterializedConversion<'_> {
+    type Error = MaterializedRestoreError;
+
+    fn late_bytes(&self) -> u64 {
+        SealedContainer::header_bytes()
+    }
+
+    async fn convert<O: CheckpointOutputs>(
+        &self,
+        outputs: &O,
+    ) -> Result<Option<Converted<O>>, Report<MaterializedRestoreError>> {
+        prepare_regrouped_materialized_checkpoint(self, self.executor, outputs).await
+    }
+}
+
+/// A regrouped checkpoint that keeps at least one row.
+struct RegroupedCheckpoint<D> {
+    output: StagedSnapshotWriter<D>,
+    container: SealedContainer,
 }
 
 /// One attempt to regroup archived materialized units into the native sealed checkpoint of one
-/// restored unit, charging bulk memory through `executor`, which draws from the conversion's
+/// restored unit, charging Data through `executor`, which draws from the conversion's
 /// share. Everything it holds ends with it.
-async fn prepare_regrouped_materialized_checkpoint(
-    runtime: &Runtime,
+async fn prepare_regrouped_materialized_checkpoint<O: CheckpointOutputs>(
+    conversion: &RegroupedMaterializedConversion<'_>,
     executor: &Executor,
-    archive: &VerifiedArchive,
-    archived: &[ArchivedMaterializedUnit<'_>],
-    target: RegroupTarget<'_>,
-    schema: &StdArc<arrow_schema::Schema>,
-    declarations: &Arc<RestoredParametrizations>,
-) -> Result<Option<StagedArtifact>, Report<MaterializedRestoreError>> {
-    let RegroupTarget { unit, node } = target;
+    outputs: &O,
+) -> Result<Option<Converted<O>>, Report<MaterializedRestoreError>> {
+    let RegroupedMaterializedConversion {
+        executor: _,
+        archive,
+        archived,
+        target: RegroupTarget { unit, node },
+        schema,
+        declarations,
+    } = conversion;
+    let (unit, node) = (*unit, *node);
     let owners = inherited_row_owners(executor, archive, archived, node, declarations).await?;
     #[cfg_attr(
         nervix_lint,
@@ -714,14 +628,8 @@ async fn prepare_regrouped_materialized_checkpoint(
         )
     )]
     let mut kept = ahash::HashSet::new();
-    let mut pieces = Vec::new();
-    let mut records = 0_u64;
-    let mut groups = 0_u32;
-    let mut revision = 0_u64;
-    let mut branch_generation = 0_u64;
-    for source in archived {
-        revision = revision.max(source.descriptor.revision);
-        branch_generation = branch_generation.max(source.descriptor.branch_generation);
+    let mut checkpoint = None;
+    for source in *archived {
         // One archived unit holds each key once; a second row of one key in it is a damaged
         // archive.
         #[cfg_attr(
@@ -754,10 +662,7 @@ async fn prepare_regrouped_materialized_checkpoint(
             let owners = owners.clone();
             let archived_unit = source.descriptor.unit;
             let scan = ScannedIdentities {
-                selected: SelectedRows {
-                    rows: Vec::new(),
-                    identities: Vec::new(),
-                },
+                selected: None,
                 kept,
                 seen,
             };
@@ -765,7 +670,7 @@ async fn prepare_regrouped_materialized_checkpoint(
                 .run(
                     CpuForm::Behind(CpuSemaphore::Control),
                     charge,
-                    move |_charge, cancellation| {
+                    move |charge, cancellation| {
                         scan.select(
                             &identities,
                             &section,
@@ -776,6 +681,7 @@ async fn prepare_regrouped_materialized_checkpoint(
                                 archived_unit,
                                 owners: owners.as_deref(),
                             },
+                            charge,
                             cancellation,
                         )
                     },
@@ -784,10 +690,30 @@ async fn prepare_regrouped_materialized_checkpoint(
                 .change_context(MaterializedRestoreError::Admission)??;
             kept = scanned.kept;
             seen = scanned.seen;
-            let selected = scanned.selected;
-            if selected.rows.is_empty() {
+            let Some(selected) = scanned.selected else {
                 continue;
-            }
+            };
+            let RegroupedCheckpoint { output, container } = match &mut checkpoint {
+                Some(open) => open,
+                None => {
+                    let mut output = outputs
+                        .open(conversion.expected_length())
+                        .await
+                        .change_context(MaterializedRestoreError::Storage)?;
+                    let newest = conversion.newest();
+                    let container = SealedContainer::start(
+                        &mut output,
+                        newest.revision,
+                        newest.branch_generation,
+                    )
+                    .change_context(MaterializedRestoreError::Encoding)?;
+                    checkpoint.insert(RegroupedCheckpoint { output, container })
+                }
+            };
+            let identities = container
+                .append_identities(output, selected.identities)
+                .await
+                .change_context(MaterializedRestoreError::Storage)?;
             let columns = read_section(
                 executor,
                 archive,
@@ -813,54 +739,40 @@ async fn prepare_regrouped_materialized_checkpoint(
                 .encode_arrow_snapshot_section(executor)
                 .await
                 .map_err(MaterializedRestoreError::columns)?;
-            let identity_section = materialized_identity_section(selected.identities)
-                .change_context(MaterializedRestoreError::Encoding)?;
-            let identity_section = executor
-                .charge_owned(nervix_execution::DataKind::Source, identity_section)
+            container
+                .append_columns(output, executor, identities, encoded)
                 .await
-                .change_context(MaterializedRestoreError::Admission)?;
-            pieces.push(stage_piece(runtime, identity_section).await?);
-            let frame = materialized_columns_frame(encoded.len())
-                .change_context(MaterializedRestoreError::Encoding)?;
-            let frame = executor
-                .charge_owned(nervix_execution::DataKind::Source, frame)
-                .await
-                .change_context(MaterializedRestoreError::Admission)?;
-            pieces.push(stage_piece(runtime, frame).await?);
-            pieces.push(stage_piece(runtime, encoded).await?);
-            let rows = u64::try_from(selected.rows.len())
-                .verified("a group holds no more rows than its record count, a u64");
-            records = records
-                .checked_add(rows)
-                .ok_or_else(|| Report::new(MaterializedRestoreError::MetadataTooLarge))?;
-            groups = groups
-                .checked_add(1)
-                .ok_or_else(|| Report::new(MaterializedRestoreError::MetadataTooLarge))?;
+                .change_context(MaterializedRestoreError::Storage)?;
         }
     }
-    if records == 0 {
+    let Some(RegroupedCheckpoint {
+        mut output,
+        container,
+    }) = checkpoint
+    else {
         return Ok(None);
-    }
-    let header = materialized_container_header(revision, branch_generation, records, groups)
+    };
+    container
+        .finish(&mut output, executor)
+        .await
         .change_context(MaterializedRestoreError::Encoding)?;
-    let header = executor
-        .charge_owned(nervix_execution::DataKind::Source, header)
+    output
+        .finish_written(executor)
         .await
-        .change_context(MaterializedRestoreError::Admission)?;
-    pieces.insert(0, stage_piece(runtime, header).await?);
-    assemble_checkpoint(runtime, executor, pieces)
-        .await
+        .change_context(MaterializedRestoreError::Storage)
         .map(Some)
 }
 
 impl ScannedIdentities {
     /// Decodes one archived group's identities and keeps every row whose key the restored count
-    /// places in `unit` and no earlier archived unit kept.
+    /// places in `unit` and no earlier archived unit kept. The identity record of the kept rows
+    /// keeps `charge`.
     fn select(
         mut self,
         identities: &ChargedBytes,
         section: &SectionPath,
         selection: RestoredRowSelection<'_>,
+        charge: Reservation,
         cancellation: &nervix_execution::Cancellation,
     ) -> Result<Self, Report<MaterializedRestoreError>> {
         let RestoredRowSelection {
@@ -875,6 +787,8 @@ impl ScannedIdentities {
             .change_context(MaterializedRestoreError::Cancelled)?;
         let record = MaterializedIdentitiesRecord::decode(section.as_str(), identities)
             .change_context(MaterializedRestoreError::Identities)?;
+        let mut rows = Vec::new();
+        let mut native_identities = Vec::new();
         for (index, identity) in record.identities.into_iter().enumerate() {
             cancellation
                 .check()
@@ -916,10 +830,13 @@ impl ScannedIdentities {
             if !self.kept.insert(fingerprint) {
                 continue;
             }
-            self.selected.rows.push(index);
-            self.selected
-                .identities
-                .push((remote_branch_key(&identity.branch), identity.watermarks));
+            rows.push(index);
+            native_identities.push((remote_branch_key(&identity.branch), identity.watermarks));
+        }
+        if !rows.is_empty() {
+            let identities = IdentitySection::encode(native_identities, charge)
+                .change_context(MaterializedRestoreError::Encoding)?;
+            self.selected = Some(SelectedRows { rows, identities });
         }
         Ok(self)
     }

@@ -233,7 +233,7 @@ an instruction to recreate the stored state; there is no second frame version an
 Decoding checks the frame length against its bound before alignment, the frame's revision against
 the one it is stored under and the archived lengths before allocating any owned tensor, and the
 decoded tensors before installation. Encoding and decoding run
-behind the node's data-path semaphore under a bulk memory charge of twice the snapshot footprint, the two
+behind the node's data-path semaphore under a Quiesce charge of twice the snapshot footprint, the two
 representations held at once, and check cancellation between tensors.
 
 ### The Bound

@@ -67,8 +67,57 @@ pub(super) struct HeldPortion {
 pub(super) struct LaidOutPortion {
     pub(super) rows: MaterializedGeneration,
     pub(super) order: MaterializedGeneration,
-    pub(super) row_count: u64,
     _charge: Reservation,
+}
+
+/// Which of a copy's two containers a portion is laid out for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PortionSide {
+    /// The rows as their relay held them.
+    Rows,
+    /// Each row's arrival sequence, received time and order key.
+    Order,
+}
+
+/// One side of a portion as its container seals it. The charge covers its row views and, for the
+/// order, its columns.
+pub(super) struct LaidOutSide {
+    pub(super) generation: MaterializedGeneration,
+    charge: Reservation,
+}
+
+impl LaidOutSide {
+    /// What the side holds of the state-read class.
+    pub(super) fn held_bytes(&self) -> u64 {
+        self.charge.bytes()
+    }
+}
+
+impl PortionSide {
+    /// The section of a copy this side becomes.
+    pub(super) fn section(self) -> ReordererSnapshotSection {
+        match self {
+            Self::Rows => ReordererSnapshotSection::Rows,
+            Self::Order => ReordererSnapshotSection::Order,
+        }
+    }
+}
+
+/// What the generations of a copy have in common.
+struct SideLayout {
+    schemas: Arc<HeldRowSchemas>,
+    revision: u64,
+    incarnation: u64,
+}
+
+impl SideLayout {
+    fn of(generation: &ReordererGeneration, revision: u64) -> Self {
+        Self {
+            schemas: Arc::clone(&generation.schemas),
+            revision,
+            incarnation: generation.incarnation,
+        }
+    }
 }
 
 impl HeldPortion {
@@ -133,6 +182,13 @@ impl HeldPortion {
             .assured("the views of rows held in memory fit beside them in u64")
     }
 
+    /// The row view of one row in one container.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(fixed, reason = "a container seals each row as one record")
+    )]
+    const SIDE_VIEW_BYTES: usize = size_of::<MaterializedGenerationRecord>();
+
     /// The row views of one row: one in each container.
     #[cfg_attr(
         nervix_lint,
@@ -141,7 +197,12 @@ impl HeldPortion {
             reason = "a copy seals each row as one record of each of its two containers"
         )
     )]
-    const ROW_VIEW_BYTES: usize = 2 * size_of::<MaterializedGenerationRecord>();
+    const ROW_VIEW_BYTES: usize = 2 * Self::SIDE_VIEW_BYTES;
+
+    /// How many rows the portion holds.
+    pub(super) fn row_count(&self) -> u64 {
+        self.rows.arch_into()
+    }
 
     /// Whether `bytes` more fit this portion's section. An empty portion takes any batch.
     fn has_room(&self, bytes: u64, section: u64) -> bool {
@@ -169,7 +230,7 @@ impl HeldPortion {
         });
     }
 
-    /// Whether the bulk class can hold everything encoding this portion in memory takes at once.
+    /// Whether Quiesce can hold everything encoding this portion in memory takes at once.
     pub(super) fn fits_in_memory(&self, executor: &Executor) -> bool {
         let section = executor.limits().snapshot_section_bytes.as_u64();
         let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
@@ -180,7 +241,7 @@ impl HeldPortion {
             }
     }
 
-    /// The share of the bulk class encoding this portion in memory starts from. An encoding that
+    /// The Quiesce share encoding this portion in memory starts from. An encoding that
     /// needs more gives everything back and runs again within what it needed.
     pub(super) fn resident_share(&self, executor: &Executor) -> u64 {
         let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
@@ -201,16 +262,19 @@ impl HeldPortion {
     /// Lay the portion's rows and their order out as two row-aligned generations at `revision`.
     ///
     /// The order columns and the row views are charged to the state-read class before either is
-    /// allocated, while the caller holds nothing of it and nothing of the bulk class.
+    /// allocated, before the caller takes the memory to encode them.
     pub(super) async fn lay_out(
         self,
         generation: &ReordererGeneration,
         revision: u64,
         executor: &Executor,
     ) -> SnapshotResult<LaidOutPortion> {
-        let schemas = Arc::clone(&generation.schemas);
-        let incarnation = generation.incarnation;
-        let bytes = self.layout_bytes(&schemas).await?;
+        let layout = SideLayout::of(generation, revision);
+        let rows = self.side_bytes(PortionSide::Rows, &layout.schemas).await?;
+        let order = self.side_bytes(PortionSide::Order, &layout.schemas).await?;
+        let bytes = rows
+            .checked_add(order)
+            .ok_or_else(|| Report::new(ReordererSnapshotError::Admission))?;
         let charge = executor
             .reserve(MemoryClass::StateRead, bytes)
             .await
@@ -220,18 +284,76 @@ impl HeldPortion {
                 CpuForm::BySize(CpuSemaphore::DataPath),
                 charge,
                 move |charge, cancellation| {
-                    self.laid_out(&schemas, revision, incarnation, charge, cancellation)
+                    Ok(LaidOutPortion {
+                        rows: self.side(PortionSide::Rows, &layout, cancellation)?,
+                        order: self.side(PortionSide::Order, &layout, cancellation)?,
+                        _charge: charge,
+                    })
                 },
             )
             .await
             .change_context(ReordererSnapshotError::Execution)?
     }
 
-    /// What laying this portion out holds: the order columns at the exact sizes their parts take,
-    /// the list that flattens nested key values, and both lists of row views.
+    /// Lay one side of `portion` out at `revision`, for a copy that seals every row before it seals
+    /// any of their order.
+    ///
+    /// Charges the side to the save's Quiesce allowance before any of it is allocated.
+    pub(super) async fn lay_out_side(
+        portion: &Arc<Self>,
+        side: PortionSide,
+        generation: &ReordererGeneration,
+        revision: u64,
+        executor: &Executor,
+    ) -> SnapshotResult<LaidOutSide> {
+        let layout = SideLayout::of(generation, revision);
+        let bytes = portion.side_bytes(side, &layout.schemas).await?;
+        let charge = executor
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                bytes,
+            )
+            .await
+            .change_context(ReordererSnapshotError::Admission)?;
+        let portion = Arc::clone(portion);
+        executor
+            .run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                charge,
+                move |charge, cancellation| {
+                    Ok(LaidOutSide {
+                        generation: portion.side(side, &layout, cancellation)?,
+                        charge,
+                    })
+                },
+            )
+            .await
+            .change_context(ReordererSnapshotError::Execution)?
+    }
+
+    /// What laying one side of this portion out holds: its list of row views and, for the order,
+    /// its columns.
+    async fn side_bytes(&self, side: PortionSide, schemas: &HeldRowSchemas) -> SnapshotResult<u64> {
+        let too_large = || Report::new(ReordererSnapshotError::Admission);
+        let view_bytes: u64 = Self::SIDE_VIEW_BYTES.arch_into();
+        let views = self
+            .row_count()
+            .checked_mul(view_bytes)
+            .ok_or_else(too_large)?;
+        match side {
+            PortionSide::Rows => Ok(views),
+            PortionSide::Order => {
+                let columns = self.order_column_bytes(schemas).await?;
+                columns.checked_add(views).ok_or_else(too_large)
+            }
+        }
+    }
+
+    /// The order columns at the exact sizes their parts take, and the list that flattens nested key
+    /// values.
     ///
     /// The parts are counted on the calling task in cooperative units.
-    async fn layout_bytes(&self, schemas: &HeldRowSchemas) -> SnapshotResult<u64> {
+    async fn order_column_bytes(&self, schemas: &HeldRowSchemas) -> SnapshotResult<u64> {
         let too_large = || Report::new(ReordererSnapshotError::Admission);
         let rows: u64 = self.rows.arch_into();
         let key = schemas.key_fields();
@@ -265,62 +387,58 @@ impl HeldPortion {
         let columns = layout.direct_projection_bytes().ok_or_else(too_large)?;
         let flattened: u64 = size_of::<&ReorderKeyPart>().arch_into();
         let flattened = child_slots.checked_mul(flattened).ok_or_else(too_large)?;
-        let view_bytes: u64 = Self::ROW_VIEW_BYTES.arch_into();
-        let views = rows.checked_mul(view_bytes).ok_or_else(too_large)?;
-        let columns = columns.checked_add(flattened).ok_or_else(too_large)?;
-        columns.checked_add(views).ok_or_else(too_large)
+        columns.checked_add(flattened).ok_or_else(too_large)
     }
 
-    fn laid_out(
+    /// One side of this portion, a row view for each of its rows in the order they arrived.
+    fn side(
         &self,
-        schemas: &HeldRowSchemas,
-        revision: u64,
-        incarnation: u64,
-        charge: Reservation,
+        side: PortionSide,
+        layout: &SideLayout,
         cancellation: &Cancellation,
-    ) -> SnapshotResult<LaidOutPortion> {
-        let shape = || ReordererSnapshotIssue::OrderShape.report();
-        let encode = ReordererSnapshotError::Encode {
-            section: ReordererSnapshotSection::Order,
+    ) -> SnapshotResult<MaterializedGeneration> {
+        let (schema, order_columns) = match side {
+            PortionSide::Rows => (layout.schemas.rows(), None),
+            PortionSide::Order => {
+                let columns = Arc::new(self.order_columns(&layout.schemas)?);
+                (StdArc::clone(&layout.schemas.order), Some(columns))
+            }
         };
-        let order_columns = Arc::new(self.order_columns(schemas)?);
-        let mut rows = Vec::with_capacity(self.rows);
-        let mut order = Vec::with_capacity(self.rows);
+        let encode = ReordererSnapshotError::Encode {
+            section: side.section(),
+        };
+        let mut records = Vec::with_capacity(self.rows);
         for run in &self.runs {
             cancellation
                 .check()
                 .change_context(ReordererSnapshotError::Execution)?;
             for row in run.rows.clone() {
-                let watermarks = run.batch.metadata.row(row).ok_or_else(shape)?;
-                let order_row =
-                    RuntimeRow::new(Arc::clone(&order_columns), order.len(), watermarks.clone())
-                        .change_context(encode)?;
-                let held_row = RuntimeRow::new(Arc::clone(&run.batch.batch), row, watermarks)
-                    .change_context(ReordererSnapshotError::Encode {
-                        section: ReordererSnapshotSection::Rows,
-                    })?;
-                order.push(MaterializedGenerationRecord {
+                let watermarks = run
+                    .batch
+                    .metadata
+                    .row(row)
+                    .ok_or_else(|| ReordererSnapshotIssue::OrderShape.report())?;
+                let row = match &order_columns {
+                    Some(columns) => {
+                        RuntimeRow::new(Arc::clone(columns), records.len(), watermarks)
+                    }
+                    None => RuntimeRow::new(Arc::clone(&run.batch.batch), row, watermarks),
+                }
+                .change_context(encode)?;
+                records.push(MaterializedGenerationRecord {
                     branch: None,
-                    row: order_row,
-                    standing: Default::default(),
-                    _identity: None,
-                });
-                rows.push(MaterializedGenerationRecord {
-                    branch: None,
-                    row: held_row,
+                    row,
                     standing: Default::default(),
                     _identity: None,
                 });
             }
         }
-        let rows_schema = schemas.rows();
-        let order_schema = StdArc::clone(&schemas.order);
-        Ok(LaidOutPortion {
-            rows: MaterializedGeneration::new(revision, incarnation, rows_schema, rows),
-            order: MaterializedGeneration::new(revision, incarnation, order_schema, order),
-            row_count: self.rows.arch_into(),
-            _charge: charge,
-        })
+        Ok(MaterializedGeneration::new(
+            layout.revision,
+            layout.incarnation,
+            schema,
+            records,
+        ))
     }
 
     /// The arrival sequence, the received time and every key field of the portion's rows.

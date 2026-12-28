@@ -1,8 +1,8 @@
 //! How a reorderer branch's copy is saved and opened again.
 //!
 //! Layer: harness.
-//! - **Owns.** The form a copy is saved in at the edges of a snapshot section and of the bulk
-//!   class, saving before another node reads, and what an ended branch leaves.
+//! - **Owns.** The form a copy is saved in at the edges of a snapshot section, of the bulk class
+//!   and of the staging area, saving before another node reads, and what an ended branch leaves.
 //! - **Depends on.** The replicated state of held rows, a state store in a temporary directory and
 //!   numbered held rows.
 //! - **Must not know.** When a branch publishes, or which node reads a copy.
@@ -13,10 +13,12 @@ use nervix_models::{CheckpointLineage, ModelKind, SchemaFingerprint, SettingDefi
 use ubyte::ByteUnit;
 
 use super::{
-    fixture::{HeldBatch, HeldRowsFixture, assert_same_rows, executor_with, staging},
+    fixture::{HeldBatch, HeldRowsFixture, assert_same_rows, executor_with, staging_within},
     *,
 };
-use crate::runtime::{RestoreStagingMaxBytes, RuntimeState, domain, named, string_branch_key};
+use crate::runtime::{
+    RestoreStagingMaxBytes, RuntimeState, SnapshotStagingLimits, domain, named, string_branch_key,
+};
 
 const LIFETIME: u64 = 41;
 
@@ -24,14 +26,19 @@ const LIFETIME: u64 = 41;
 struct SavedBranch {
     executor: Executor,
     staging: SnapshotStaging,
-    store: RuntimeStateStore,
+    store: Arc<RuntimeStateStore>,
     state: ReplicatedReordererState,
     _directories: [tempfile::TempDir; 2],
 }
 
 impl SavedBranch {
     fn new(executor: Executor) -> Self {
-        let (staging_directory, staging) = staging(&executor);
+        Self::within(executor, SnapshotStagingLimits::default())
+    }
+
+    /// A branch on a node whose staging area is as large as `limits` say.
+    fn within(executor: Executor, limits: SnapshotStagingLimits) -> Self {
+        let (staging_directory, staging) = staging_within(&executor, limits);
         let directory = tempfile::tempdir().assured("the store's directory opens");
         let database = Database::builder(directory.path())
             .open()
@@ -61,7 +68,7 @@ impl SavedBranch {
         Self {
             executor,
             staging,
-            store,
+            store: Arc::new(store),
             state,
             _directories: [staging_directory, directory],
         }
@@ -102,19 +109,14 @@ impl SavedBranch {
     /// The form the newest generation is saved in, and its bytes.
     async fn encoded(&self) -> (SavedForm, Vec<u8>) {
         let newest = self.state.generations.load();
-        let copy = ReordererCopy::of(
-            newest.value.as_ref(),
-            newest.revision,
-            &self.executor,
-            &self.staging,
-        )
-        .await
-        .assured("the branch's rows encode");
+        let copy = ReordererCopy::of(newest.value.as_ref(), newest.revision, &self.executor)
+            .await
+            .assured("the branch's rows encode");
         let form = match &copy {
             ReordererCopy::Resident { .. } => SavedForm::InMemory,
-            ReordererCopy::Sealed(_) => SavedForm::InPieces,
+            ReordererCopy::LaidOut(_) => SavedForm::PartByPart,
         };
-        (form, copy.into_bytes())
+        (form, copy.into_bytes(&self.executor).await)
     }
 
     async fn save_newest(&self) -> CheckpointRevision {
@@ -152,20 +154,20 @@ struct HeldShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SavedForm {
     InMemory,
-    InPieces,
+    PartByPart,
 }
 
-/// A branch whose rows fit one snapshot section is saved in memory. One that holds more is sealed
-/// in pieces, whether its rows arrived one at a time or in a batch that alone takes several
+/// A branch whose rows fit one snapshot section is saved in memory. One that holds more is written
+/// part by part, whether its rows arrived one at a time or in a batch that alone takes several
 /// sections, and either copy restores every row.
 #[nervix_primitives::test]
-async fn rows_beyond_one_section_are_saved_in_pieces_however_they_arrived() {
+async fn rows_beyond_one_section_are_saved_part_by_part_however_they_arrived() {
     let fixture = HeldRowsFixture::sequence();
     for (rows, one_batch, form) in [
         (2, false, SavedForm::InMemory),
         (2, true, SavedForm::InMemory),
-        (300, false, SavedForm::InPieces),
-        (300, true, SavedForm::InPieces),
+        (300, false, SavedForm::PartByPart),
+        (300, true, SavedForm::PartByPart),
     ] {
         nervix_primitives::task::consume_budget().await;
         let branch = SavedBranch::new(executor_with(8192, 1024));
@@ -213,11 +215,11 @@ async fn a_batch_larger_than_a_section_divides_into_parts_of_its_rows() {
     let mut next_arrival = 0;
     for portion in portions {
         nervix_primitives::task::consume_budget().await;
+        assert!(portion.row_count() > 0, "no part is empty");
         let laid_out = portion
             .lay_out(&held, 1, &branch.executor)
             .await
             .assured("one part's columns are admitted");
-        assert!(laid_out.row_count > 0, "no part is empty");
         for record in laid_out.order.records() {
             let arrival = record
                 .row
@@ -233,7 +235,7 @@ async fn a_batch_larger_than_a_section_divides_into_parts_of_its_rows() {
     assert_eq!(next_arrival, 300);
 }
 
-/// A branch can hold more than the bulk class of its node: its copy is sealed one portion at a
+/// A branch can hold more than the bulk class of its node: its copy is written one portion at a
 /// time, so no step ever needs the whole of it, and the store then holds every byte.
 #[nervix_primitives::test]
 async fn a_branch_larger_than_its_nodes_bulk_memory_is_saved() {
@@ -268,7 +270,7 @@ async fn a_branch_larger_than_its_nodes_bulk_memory_is_saved() {
         },
     );
     let (form, payload) = branch.encoded().await;
-    assert_eq!(form, SavedForm::InPieces);
+    assert_eq!(form, SavedForm::PartByPart);
     let length: u64 = payload.len().arch_into();
     assert!(length > bulk, "the copy takes {length} of {bulk} bytes");
 
@@ -281,6 +283,62 @@ async fn a_branch_larger_than_its_nodes_bulk_memory_is_saved() {
     assert_eq!(selected.metadata.revision(), revision);
     assert_eq!(selected.metadata.length, length);
     assert_eq!(branch.executor.data_memory().total_bytes, 0);
+}
+
+/// A copy too large for memory is saved while other files fill the staging area, both by the
+/// branch's periodic save and before another node reads it. Neither waits for one of those files,
+/// and the store then holds every row.
+#[nervix_primitives::test]
+async fn a_large_copy_is_saved_while_the_staging_area_is_full() {
+    let fixture = HeldRowsFixture::sequence();
+    let branch = SavedBranch::within(
+        executor_with(8192, 1024),
+        SnapshotStagingLimits {
+            staging_bytes: 1024 * 1024,
+        },
+    );
+    let other = branch
+        .staging
+        .stage(1)
+        .await
+        .assured("an empty area has room for one file");
+    let one_at_a_time = HeldShape {
+        rows: 300,
+        note_bytes: 100,
+        one_batch: false,
+    };
+    let held = branch.hold(&fixture, one_at_a_time);
+    let saved = branch
+        .state
+        .persist_published(&branch.store, &branch.executor, &branch.staging)
+        .await
+        .assured("a periodic save needs no room for a file");
+    assert_eq!(saved, Some(1));
+    let stored = branch
+        .stored_rows(&fixture)
+        .await
+        .assured("the stored branch had not ended");
+    assert_same_rows(&stored, &held);
+
+    let in_one_batch = HeldShape {
+        rows: 200,
+        one_batch: true,
+        ..one_at_a_time
+    };
+    let held = branch.hold(&fixture, in_one_batch);
+    assert_eq!(branch.save_newest().await.lsm, 2);
+    let stored = branch
+        .stored_rows(&fixture)
+        .await
+        .assured("the stored branch had not ended");
+    assert_same_rows(&stored, &held);
+    assert_eq!(
+        branch
+            .executor
+            .reserved(nervix_execution::DataKind::Quiesce),
+        0
+    );
+    drop(other);
 }
 
 /// Another node reads a copy from the store alone, so the newest generation is saved before it is

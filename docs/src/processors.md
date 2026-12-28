@@ -643,7 +643,7 @@ instead of reporting the branches it has not restored as empty.
 
 A continuation names the last row the read looked at by its route and its arrival number, which a
 row keeps for as long as it is held. The next reply goes on behind that row, whatever its branch has
-taken in or released since. The rows a reply returns are copied within the owner's bulk memory, and
+taken in or released since. The rows a reply returns are copied into the owner's bounded inspection page, and
 one that finds no room now is read next, as [Bounds And
 Memory](state-inspection.md#bounds-and-memory) describes for every table.
 
@@ -847,9 +847,9 @@ Panes are merged only from rows still in the active window and are rebuilt after
 Published branch snapshots share the retained Arrow input and argument columns, seal them in bounded
 sections, and rebuild the same sketches from those columns when ownership moves, a node recovers or
 a [backup](backup-and-restore.md) is restored. A window whose retained rows exceed one 8 MiB
-snapshot section persists through bounded pieces on quota-owned disk rather than in memory, so the
-window a node persists is bounded by its own `WIDTH` and `MAX STATE SIZE` and by the node's snapshot
-staging quota. Sealing uses bounded working memory. Histogram delayed removals travel in bounded
+snapshot section persists section by section, through one staged file or, while the node's [staging
+area](backup-and-restore-architecture.md#staging-room) has no room, straight into the node's state
+store. The window's own `WIDTH` and `MAX STATE SIZE` bound the state it persists. Histogram delayed removals travel in bounded
 typed sections beside the columns. A restored window continues only under the archived window model
 and branch lifetime; otherwise it starts empty and the restore reports a warning.
 
@@ -972,8 +972,7 @@ Two additional tables describe the window each selected branch has published, al
 branch, or one row for each accumulator of a branch. A continuation names a retained row by its
 `sequence` and an accumulator by its `structure`. The next reply goes on behind it, whatever the
 window has taken in or evicted since. Each table is read by a statement of its own, so two of them
-can show the same window at different moments. A row that finds no room in the owner's bulk memory
-now is read next, as [Bounds And Memory](state-inspection.md#bounds-and-memory) describes for every
+can show the same window at different moments. A row that does not fit the current page is read next, as [Bounds And Memory](state-inspection.md#bounds-and-memory) describes for every
 table. Read through another node, a single row whose encoded columns exceed the owner's snapshot
 section bound, 8 MiB, is refused as `reply_too_large`. Conditions, formats, owner routing and
 refusals follow the [shared inspection contract](state-inspection.md). While a node restores the
@@ -1362,7 +1361,7 @@ read a redacted field. There is no implicit leakage exception.
 
 `LIMIT` counts the table's rows, one for each branch, and a continuation names the last branch the
 read looked at. The next reply goes on behind that branch, whatever the inferencer has carried
-since. A record that finds no room in the owner's bulk memory now is read next, as [Bounds And
+since. A record that does not fit the current page is read next, as [Bounds And
 Memory](state-inspection.md#bounds-and-memory) describes for every table. While a node restores the
 branches it kept, a read of them is refused as `not_ready`. During repartitioning, the installed
 claimant or its holder supplies each key exactly once. `SHOW INFERENCER <name> STATE` leaves inference, publication cadence,

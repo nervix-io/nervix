@@ -247,8 +247,8 @@ pub struct FetchStateCheckpoint {
     pub read: StateCheckpointRead,
 }
 
-/// Kafka checkpoints may exceed either the replication message or bulk memory ceiling. The
-/// request selects a retained state handle once, and its response streams the current native
+/// Kafka checkpoints may exceed the replication message limit or the memory a transfer can use.
+/// The request selects a retained state handle once, and its response streams the current native
 /// checkpoint rather than carrying that checkpoint inside a control response.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct SyncKafkaOffsets {

@@ -1,0 +1,12 @@
+# Each staged file takes at least 1 MiB of a node's snapshot staging area, so this one holds six files:
+# fewer than the eight partitions of the scenario's materialized relay, whose saved copies share it.
+services:
+  nervix-1:
+    environment:
+      NERVIX_RUNTIME_SNAPSHOT_STAGING_BYTES: 6MiB
+  nervix-2:
+    environment:
+      NERVIX_RUNTIME_SNAPSHOT_STAGING_BYTES: 6MiB
+  nervix-3:
+    environment:
+      NERVIX_RUNTIME_SNAPSHOT_STAGING_BYTES: 6MiB
