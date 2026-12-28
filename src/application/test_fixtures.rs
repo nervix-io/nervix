@@ -417,6 +417,16 @@ fn test_session_service(
         );
     let traffic = super::client_traffic::ClientTraffic::new(runtime.metrics().client_traffic());
     let licensing = crate::licensing::PolicyHandle::new(&consensus.observer());
+    let run = nervix_models::ClusterNodeIdentity::new(
+        consensus.proposer().local_node_id().clone(),
+        cluster.local_incarnation(),
+    );
+    let node_memory = super::node_memory::NodeMemoryReader::new(
+        run.clone(),
+        Vec::new(),
+        crate::capacity::HostMemorySource::default(),
+        runtime.clone(),
+    );
     SessionServiceImpl {
         inner: Arc::new(SessionServiceInner {
             licensing,
@@ -434,11 +444,9 @@ fn test_session_service(
             resource_store,
             https_certificates,
             runtime,
+            node_memory,
             runtime_admission: Arc::new(super::runtime_admission::RuntimeAdmission::new(
-                nervix_models::ClusterNodeIdentity::new(
-                    consensus.proposer().local_node_id().clone(),
-                    cluster.local_incarnation(),
-                ),
+                run,
                 nervix_models::NodeOperationalCapabilities::default()
                     .control_plane
                     .runtime_state_retry_interval(),
@@ -990,6 +998,7 @@ pub(in crate::application) async fn build_test_service_inner(
                         .bounds(),
                     cpu_count: Some(std::num::NonZeroU64::MIN),
                     memory_bytes: Some(std::num::NonZeroU64::MIN),
+                    host_memory_bytes: None,
                     database_volume_bytes: 1 << 40,
                     receive: interconnect.local_receive_bounds(),
                 },
