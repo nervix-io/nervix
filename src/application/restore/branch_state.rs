@@ -154,9 +154,12 @@ impl BranchStateRestoreError {
     }
 
     fn source_shortfall<C>(failure: &Report<C>) -> Option<u64> {
-        Shortfall::beneath(failure)
-            .filter(|shortfall| shortfall.charge == nervix_execution::DataKind::Source.into())
-            .map(|shortfall| shortfall.needed)
+        let shortfall = Shortfall::beneath(failure)?;
+        if shortfall.charge == nervix_execution::DataKind::Source.into() {
+            Some(shortfall.needed)
+        } else {
+            None
+        }
     }
 }
 

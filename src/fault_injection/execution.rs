@@ -82,9 +82,7 @@ impl FaultInjection {
         let places = snapshot.semaphore(semaphore).permits;
         let started = Arc::new(AtomicUsize::new(0));
         for _ in 0..places {
-            let reservation = executor
-                .try_reserve(MemoryClass::Commands, 0)
-                .unwrap_or_else(|error| panic!("the executor must accept a zero charge: {error}"));
+            let reservation = executor.charge_nothing(MemoryClass::Commands);
             let (holder, held) = nervix_primitives::sync::blocking::mpsc::channel();
             holders.lock().push(HeldWorker {
                 semaphore,

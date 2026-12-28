@@ -210,8 +210,8 @@ impl StorageCharge {
 /// wait for storage. Commands working sets therefore take one of the store's turns before they ask
 /// the class, and the store has as many turns as the class holds working sets with room left
 /// beside them. A working set that waits for a turn holds no place in the class's queue.
-/// Bulk working sets use independent turns for the same reason: snapshot chunks and staging work
-/// must retain the room beside an admitted storage job.
+/// Snapshot working sets use an independent turn. A waiting section takes its turn before it
+/// reserves against the node's total as Quiesce work.
 struct WorkingSetAdmission {
     /// Shared with each turn a working set takes, because a log chunk keeps its turn beyond the
     /// read that took it.
@@ -222,10 +222,19 @@ struct WorkingSetAdmission {
 }
 
 impl WorkingSetAdmission {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the ordered storage worker handles exactly one snapshot section at a time"
+        )
+    )]
+    const SNAPSHOT_TURNS: usize = 1;
+
     fn new(executor: &Executor) -> io::Result<Self> {
         Ok(Self {
             commands_turns: Self::turns(executor, StorageCharge::Commands)?,
-            snapshot_turn: StdArc::new(Semaphore::new(1)),
+            snapshot_turn: StdArc::new(Semaphore::new(Self::SNAPSHOT_TURNS)),
         })
     }
 
