@@ -17,7 +17,7 @@ use crate::{ReadMessageVerdict, ReturnedSuffix, SkippedMessage, split_read_into}
 /// never-admissible verdicts before and after the first `PAUSE` refusal.
 const MAX_BATCH_LEN: usize = 6;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, kani::Arbitrary)]
 enum SymbolicVerdict {
     Accepted,
     Paused,
@@ -26,17 +26,7 @@ enum SymbolicVerdict {
 }
 
 impl SymbolicVerdict {
-    fn from_tag(tag: u8) -> Self {
-        match tag & 3 {
-            0 => Self::Accepted,
-            1 => Self::Paused,
-            2 => Self::Skipped,
-            _ => Self::NeverAdmissible,
-        }
-    }
-
-    fn into_verdict(self, index: usize) -> ReadMessageVerdict<u8, u8> {
-        let marker = index as u8;
+    fn into_verdict(self, marker: u8) -> ReadMessageVerdict<u8, u8> {
         match self {
             Self::Accepted => ReadMessageVerdict::Accepted,
             Self::Paused => ReadMessageVerdict::Paused(marker),
@@ -52,8 +42,7 @@ fn split_read_partitions_every_verdict_sequence_in_order() {
     let len = usize::from(kani::any_where(|len: &u8| {
         usize::from(*len) <= MAX_BATCH_LEN
     }));
-    let raw_tags: [u8; MAX_BATCH_LEN] = kani::any();
-    let verdicts = raw_tags.map(SymbolicVerdict::from_tag);
+    let verdicts: [SymbolicVerdict; MAX_BATCH_LEN] = kani::any();
 
     let mut judged = [false; MAX_BATCH_LEN];
     let mut accepted = [0usize; MAX_BATCH_LEN];
@@ -61,6 +50,7 @@ fn split_read_partitions_every_verdict_sequence_in_order() {
     let mut skipped_index = [0usize; MAX_BATCH_LEN];
     let mut skipped_refusal = [0u8; MAX_BATCH_LEN];
     let mut skipped_len = 0usize;
+    let mut next_marker = 0u8;
 
     let returned = match split_read_into::<u8, u8, Infallible>(
         len,
@@ -68,7 +58,13 @@ fn split_read_partitions_every_verdict_sequence_in_order() {
             kani::assert(index < len, "split_read only judges indices within 0..len");
             kani::assert(!judged[index], "split_read judges each index at most once");
             judged[index] = true;
-            Ok(verdicts[index].into_verdict(index))
+            let marker = next_marker;
+            kani::assert(
+                usize::from(marker) == index,
+                "split_read judges indices in ascending order from zero",
+            );
+            next_marker += 1;
+            Ok(verdicts[index].into_verdict(marker))
         },
         |index| {
             kani::assert(accepted_len < MAX_BATCH_LEN, "accepted fits within batch");
@@ -86,25 +82,27 @@ fn split_read_partitions_every_verdict_sequence_in_order() {
         Err(never) => match never {},
     };
 
-    let mut first_pause: Option<usize> = None;
-    let mut scan = 0;
+    let mut first_pause: Option<(usize, u8)> = None;
+    let mut scan = 0usize;
+    let mut scan_marker = 0u8;
     while scan < len {
         if verdicts[scan] == SymbolicVerdict::Paused {
-            first_pause = Some(scan);
+            first_pause = Some((scan, scan_marker));
             break;
         }
         scan += 1;
+        scan_marker += 1;
     }
 
     let prefix_len = accepted_len + skipped_len;
     match first_pause {
-        Some(pause_index) => {
+        Some((pause_index, pause_marker)) => {
             kani::assert(
                 returned
                     == Some(ReturnedSuffix {
                         start: pause_index,
                         count: len - pause_index,
-                        pause: pause_index as u8,
+                        pause: pause_marker,
                     }),
                 "returned suffix starts at the first PAUSE refusal and holds every remaining item",
             );
@@ -129,7 +127,7 @@ fn split_read_partitions_every_verdict_sequence_in_order() {
     let mut pos = 0usize;
     while pos < len {
         match first_pause {
-            Some(pause_index) if pos >= pause_index => {
+            Some((pause_index, _)) if pos >= pause_index => {
                 kani::assert(
                     judged[pos] == (pos == pause_index),
                     "judging stops at the first PAUSE refusal and never touches later items",
