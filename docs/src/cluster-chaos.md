@@ -490,6 +490,23 @@ authenticated datasets read, `SELECT 1`, and `GetWriteStream` for the prepared t
 to `_default`. The fixture self-test validates the rendered images, network and port bindings, and
 certificate names with `bash scripts/chaos/tests/bigquery-fixture-self-test.sh`.
 
+### Elasticsearch Fixture
+
+Packaged-image runs that need an Elasticsearch service can source
+`scripts/chaos/fixtures/elasticsearch.sh`, call `prepare_elasticsearch_fixture` with the run's
+artifact directory, and add `scripts/chaos/compose.elasticsearch.yaml` with the `elasticsearch`
+profile. The helper reads the same image pin as the
+[Rust test dependency](./integration-test-lifecycle.md#elasticsearch), generates a synthetic
+per-run `ELASTIC_PASSWORD`, and creates a disposable certificate authority and server certificate
+valid for `elasticsearch`, `localhost`, and `127.0.0.1`. The container runs single-node
+Elasticsearch `9.6.0` with its built-in Basic license, a 1 GiB memory limit (`-Xms512m -Xmx512m`),
+machine learning and GeoIP downloading disabled, and HTTP TLS and security enabled. Nodes on the
+run network use `https://elasticsearch:9200` and trust `elasticsearch-tls/ca.pem`. Host probes get
+the dynamic `127.0.0.1` loopback port for `9200` from Compose; transport port `9300` is not
+published. The fixture self-test validates the rendered image, settings, memory limit, network and
+port bindings, and certificate names with
+`bash scripts/chaos/tests/elasticsearch-fixture-self-test.sh`.
+
 ### Node Settings
 
 Every node listens for:
