@@ -79,6 +79,7 @@ use super::{
 };
 use crate::{cluster, registry::RegistryError, resource::ResourceStore, runtime::Runtime};
 
+mod command_submission;
 mod opening;
 mod runtime_application;
 mod state_table_completion;
@@ -1686,34 +1687,6 @@ impl SessionServiceImpl {
             return stale_suggest_outcome();
         }
         page_basis.page(&req, response_suggestions)
-    }
-
-    /// Serves one command request of a session, from its text to its typed result.
-    ///
-    /// `admission` is decided immediately before the command's first effect: a request cancelled
-    /// before that point returns [`CancelledBeforeAdmission`] having changed nothing.
-    pub(in crate::application) async fn process_command(
-        &self,
-        req: CommandRequest,
-        subscriptions: &mut SessionSubscriptions,
-        admission: &RequestAdmission,
-        authenticated_at: Option<nervix_models::CredentialRevision>,
-        output: &mut super::command_result::CommandRecordOutput<'_>,
-    ) -> Result<CommandResponse, CancelledBeforeAdmission> {
-        let response = Box::pin(self.process_command_with_reference(
-            req,
-            subscriptions,
-            admission,
-            authenticated_at,
-            output,
-        ))
-        .await?;
-        #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .pause_command_response_delivery_if_armed(self.inner.consensus.local_node_id())
-            .await;
-        Ok(response)
     }
 
     async fn process_command_with_reference(
