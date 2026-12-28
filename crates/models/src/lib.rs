@@ -127,6 +127,7 @@ mod sync_report;
 mod timestamp;
 mod udf;
 mod unit_placement;
+mod user_inspection;
 mod vhost_hostnames;
 mod wasm_state_generation;
 mod wasm_state_inspection;
@@ -624,6 +625,12 @@ pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
 pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
+};
+pub use user_inspection::{
+    CurrentUserInspection, DescribeUser, REDACTED_USER_PASSWORD_MARKER, ShowCreateUser,
+    ShowCurrentUser, ShowUsers, UserAccessStatus, UserCreateDeclaration, UserDescription,
+    UserDirectoryEntry, UserDirectoryPage, UserDirectoryPageRequest, UserInspection,
+    UserInspectionError, UserInspectionRefusal, UserInspectionRefused, redacted_create_user_plexus,
 };
 pub use vhost_hostnames::{
     HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,

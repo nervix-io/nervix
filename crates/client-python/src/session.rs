@@ -738,6 +738,15 @@ impl Outcome {
     }
 
     #[getter]
+    fn user_inspection(&self) -> PyResult<Option<crate::user_inspection::UserInspection>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .user_inspection()
+                .map(crate::user_inspection::UserInspection::new)
+        })
+    }
+
+    #[getter]
     fn drop_report(&self) -> PyResult<Option<crate::command_reports::DropReport>> {
         crate::errors::guarded_value(None, || {
             self.outcome

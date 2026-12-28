@@ -552,6 +552,7 @@ impl SessionShared {
                     || outcome.state.is_some()
                     || outcome.node_inspection.is_some()
                     || outcome.sync_report.is_some()
+                    || outcome.user_inspection.is_some()
             }
             _ => false,
         };
@@ -1478,7 +1479,14 @@ async fn serve_command(
     let Ok(response) = processed else {
         return None;
     };
-    let state_format = response.result.state.as_ref().map(|state| state.format);
+    let state_format = match (
+        response.result.state.as_ref(),
+        response.result.user_inspection.as_ref(),
+    ) {
+        (Some(state), _) => Some(state.format),
+        (None, Some(inspection)) => Some(inspection.format),
+        (None, None) => None,
+    };
     let outcome = command_outcome(execution_reference, response);
     #[cfg(not(feature = "testing"))]
     let body = ReplyBody::Command(Box::new(outcome));
@@ -1720,18 +1728,30 @@ fn encode_presented_state_reply(
     let ReplyBody::Command(outcome) = &mut reply.body else {
         return reply.encode(limits);
     };
-    let Some(state) = &mut outcome.state else {
+    if let Some(state) = &mut outcome.state {
+        state.result = nervix_client_wire::StateInspectionResult::Rejected(
+            nervix_models::StateInspectionRejection::ReplyTooLarge.into(),
+        );
+        outcome.message = match format {
+            Some(nervix_models::InspectionFormat::Json) => state.to_json(),
+            _ => state
+                .display_text()
+                .assured("a refusal contains no Row frames and only infallible String writes"),
+        };
+        outcome.disposition = nervix_client_wire::CommandDisposition::Failed;
         return reply.encode(limits);
-    };
-    state.result = nervix_client_wire::StateInspectionResult::Rejected(
-        nervix_models::StateInspectionRejection::ReplyTooLarge.into(),
-    );
-    outcome.message = match format {
-        Some(nervix_models::InspectionFormat::Json) => state.to_json(),
-        _ => state
-            .display_text()
-            .assured("a refusal contains no Row frames and only infallible String writes"),
-    };
-    outcome.disposition = nervix_client_wire::CommandDisposition::Failed;
+    }
+    if let Some(user_inspection) = &mut outcome.user_inspection {
+        let refused =
+            nervix_models::UserInspection::Refused(nervix_models::UserInspectionRefused {
+                reason: nervix_models::UserInspectionRefusal::ReplyTooLarge,
+                detail: Some("user inspection reply exceeds the session limit".to_string()),
+            });
+        let format = format.unwrap_or(nervix_models::InspectionFormat::Text);
+        outcome.message = refused.render(format);
+        **user_inspection = refused;
+        outcome.disposition = nervix_client_wire::CommandDisposition::Failed;
+        return reply.encode(limits);
+    }
     reply.encode(limits)
 }

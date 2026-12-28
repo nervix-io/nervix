@@ -41,6 +41,7 @@ pub(super) fn completed() -> CommandOutcome {
         state: None,
         entity_labels: None,
         node_inspection: None,
+        user_inspection: None,
         resource: None,
         subscription: None,
         resource_upload: None,

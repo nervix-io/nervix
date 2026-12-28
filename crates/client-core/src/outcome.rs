@@ -81,6 +81,9 @@ pub struct CommandOutcome {
     /// How far each partition a `SYNC` covered came, and which state has no saved form. Present
     /// whether the statement completed, was cancelled or failed.
     pub sync_report: Option<Box<SyncReport>>,
+    /// Typed cluster user directory, current login, single-user description, redacted creation
+    /// declaration or refusal.
+    pub user_inspection: Option<Box<nervix_models::UserInspection>>,
 }
 
 /// What became of a resource upload.
@@ -141,6 +144,7 @@ impl CommandOutcome {
             state_change: None,
             cluster_status: None,
             sync_report: None,
+            user_inspection: None,
         }
     }
 
@@ -288,6 +292,7 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             state_change: outcome.state_change,
             cluster_status: outcome.cluster_status,
             sync_report: outcome.sync_report,
+            user_inspection: outcome.user_inspection,
         }
     }
 }

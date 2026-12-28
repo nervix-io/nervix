@@ -5061,6 +5061,7 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         statements,
         node_inspection,
         state_change,
+        user_inspection,
         ..
     } = outcome;
     if !statements.is_empty() {
@@ -5095,8 +5096,8 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         | CommandDisposition::ExecutionReferenceConflict(_)
         | CommandDisposition::ExecutionReferenceExpired
         | CommandDisposition::PreviewStale { .. } => {
-            // The message of a state change tells how each partition ended, so no cause is missing.
-            if state_change.is_some() && diagnostics.is_empty() {
+            // The message of a state change or user inspection refusal tells its own cause.
+            if (state_change.is_some() || user_inspection.is_some()) && diagnostics.is_empty() {
                 return vec![TermLine::error(message)];
             }
             failed_lines(message, diagnostics, query)
@@ -14946,6 +14947,7 @@ mod tests {
             state_change: None,
             cluster_status: None,
             sync_report: None,
+            user_inspection: None,
         }
     }
 

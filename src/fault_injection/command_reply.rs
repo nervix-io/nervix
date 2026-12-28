@@ -269,6 +269,7 @@ impl CommandReplyScript {
         CommandOutcome {
             entity_labels: None,
             node_inspection: None,
+            user_inspection: None,
             execution_reference: foreign,
             origin: OutcomeOrigin::Executed,
             disposition: CommandDisposition::Failed,

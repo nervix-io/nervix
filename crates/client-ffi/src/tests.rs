@@ -1109,6 +1109,7 @@ fn command_outcome(disposition: CommandDisposition, subscription: bool) -> Comma
         state_change: None,
         cluster_status: None,
         sync_report: None,
+        user_inspection: None,
     }
 }
 

@@ -50,6 +50,7 @@ mod schema;
 mod session;
 mod state_change;
 mod sync_report;
+mod user_inspection;
 mod values;
 
 use pyo3::prelude::*;
@@ -66,6 +67,7 @@ fn nervix_client(module: &Bound<'_, PyModule>) -> PyResult<()> {
     inspection::register(module)?;
     entity_labels::register(module)?;
     node_inspection::register(module)?;
+    user_inspection::register(module)?;
     command_reports::register(module)?;
     state_change::register(module)?;
     cluster_status::register(module)?;

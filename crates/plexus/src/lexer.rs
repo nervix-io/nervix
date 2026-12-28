@@ -197,6 +197,8 @@ pub enum Identifier {
     Neutral,
     Any,
     User,
+    Users,
+    Current,
     Password,
     Period,
     Skew,

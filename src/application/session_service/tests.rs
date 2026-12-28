@@ -1,9 +1,9 @@
-//! Unit tests for the session service, completion pagination, and transaction binding.
+//! Unit tests for the session service command, completion, and choice pipelines.
 //!
-//! Layer: test harness.
-//! - **Owns.** Session service unit tests and completion/continuation regressions.
+//! Layer: test harness, outside the product layer order.
+//! - **Owns.** Session service completion, choice, and command unit tests and child test modules.
 //! - **Depends on.** The parent `session_service` module and application test fixtures.
-//! - **Must not know.** Network transport or storage implementation details.
+//! - **Must not know.** Transport framing or external harness internals.
 
 #![cfg_attr(
     nervix_lint,

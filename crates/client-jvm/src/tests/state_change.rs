@@ -43,6 +43,7 @@ fn outcome(report: Option<StateChangeReport>) -> host::Outcome {
         state_change: report.map(Box::new),
         cluster_status: None,
         sync_report: None,
+        user_inspection: None,
     })
 }
 

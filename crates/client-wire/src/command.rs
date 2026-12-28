@@ -362,6 +362,9 @@ pub struct CommandOutcome {
     /// How a SYNC that began ended, for each partition it covered, whether it reached its level,
     /// was called off or failed.
     pub sync_report: Option<Box<SyncReport>>,
+    /// Typed cluster user directory, current login, single-user description, redacted creation
+    /// declaration or refusal.
+    pub user_inspection: Option<Box<nervix_models::UserInspection>>,
 }
 
 impl CommandOutcome {
@@ -442,6 +445,7 @@ impl CommandOutcome {
                 state_change: reports.state_change,
                 cluster_status: reads.cluster_status,
                 sync_report: reports.sync_report,
+                user_inspection: reads.user_inspection,
             },
         ))
     }
@@ -521,6 +525,7 @@ impl CommandOutcome {
             state_change: reports.state_change,
             cluster_status: reads.cluster_status,
             sync_report: reports.sync_report,
+            user_inspection: reads.user_inspection,
         })
     }
 }

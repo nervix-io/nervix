@@ -27,7 +27,7 @@ use nervix_models::{
     BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, KeyedProcessor,
     Model, ModelIndex, ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion,
     ReportedError, RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus,
-    SchemaField, SemanticReference, Setting, Statement, TransactionPosition,
+    SchemaField, SemanticReference, Setting, Statement, TransactionPosition, UserName,
 };
 use nervix_plexus::{
     Token, Word,
@@ -556,11 +556,43 @@ struct CompletionSnapshot<'a> {
     models: &'a ModelIndex<RequestedResourceVersion>,
     resources: &'a ResourceVersionStatus,
     domains: &'a [DomainName],
+    users: &'a [UserName],
     queued_resources: &'a [String],
     subscriptions: &'a [String],
 }
 
 impl CompletionSnapshot<'_> {
+    fn resolve_cluster_reference(
+        &self,
+        reference: &SemanticReference,
+        prefix: &str,
+    ) -> Option<Vec<String>> {
+        match reference {
+            SemanticReference::Domain => Some(
+                self.domains
+                    .iter()
+                    .filter(|domain| domain.as_str().starts_with(prefix))
+                    .map(ToString::to_string)
+                    .collect(),
+            ),
+            SemanticReference::User => Some(
+                self.users
+                    .iter()
+                    .filter(|user| user.as_str().starts_with(prefix))
+                    .map(|user| user.as_str().to_string())
+                    .collect(),
+            ),
+            SemanticReference::SessionSubscription => Some(
+                self.subscriptions
+                    .iter()
+                    .filter(|name| name.starts_with(prefix))
+                    .cloned()
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     fn resolve(
         &self,
         reference: SemanticReference,
@@ -569,21 +601,8 @@ impl CompletionSnapshot<'_> {
         rebound_resource: Option<&ResourceName>,
     ) -> Vec<String> {
         let prefix = prefix.to_ascii_lowercase();
-        if reference == SemanticReference::Domain {
-            return self
-                .domains
-                .iter()
-                .filter(|domain| domain.as_str().starts_with(&prefix))
-                .map(ToString::to_string)
-                .collect();
-        }
-        if reference == SemanticReference::SessionSubscription {
-            return self
-                .subscriptions
-                .iter()
-                .filter(|name| name.starts_with(&prefix))
-                .cloned()
-                .collect();
+        if let Some(cluster_matches) = self.resolve_cluster_reference(&reference, &prefix) {
+            return cluster_matches;
         }
         let Some(domain) = self.domain else {
             return Vec::new();
@@ -738,7 +757,9 @@ impl CompletionSnapshot<'_> {
             SemanticReference::RuntimeNode => {
                 placement_runtime_node_ref_suggestions(self.models.models(), &prefix)
             }
-            SemanticReference::Domain | SemanticReference::SessionSubscription => Vec::new(),
+            SemanticReference::Domain
+            | SemanticReference::User
+            | SemanticReference::SessionSubscription => Vec::new(),
         }
     }
 }
@@ -1602,7 +1623,9 @@ impl SessionServiceImpl {
                 && references.iter().any(|reference| {
                     !matches!(
                         reference,
-                        SemanticReference::Domain | SemanticReference::SessionSubscription
+                        SemanticReference::Domain
+                            | SemanticReference::User
+                            | SemanticReference::SessionSubscription
                     )
                 })
             {
@@ -1635,6 +1658,13 @@ impl SessionServiceImpl {
             };
             let resources = self.inner.consensus.current_resources().await;
             let domain_names = domains.into_keys().collect::<Vec<_>>();
+            let users = if references.contains(&SemanticReference::User) {
+                self.inner
+                    .consensus
+                    .user_names_with_prefix(&context.prefix.to_ascii_lowercase())
+            } else {
+                Vec::new()
+            };
             let queued_resources = queued.resource_suggestions("");
             let subscriptions = session.matching_subscription_names("");
             let snapshot = CompletionSnapshot {
@@ -1646,6 +1676,7 @@ impl SessionServiceImpl {
                 models: &models,
                 resources: &resources,
                 domains: &domain_names,
+                users: &users,
                 queued_resources: &queued_resources,
                 subscriptions: &subscriptions,
             };
@@ -1770,6 +1801,8 @@ impl SessionServiceImpl {
                 ClientStatement::Server(
                     Statement::ShowClusterStatus(_)
                         | Statement::ShowNodes(_)
+                        | Statement::ShowUsers(_)
+                        | Statement::ShowCurrentUser(_)
                         | Statement::DescribeCluster(_)
                         | Statement::DescribeLicense(_)
                 )

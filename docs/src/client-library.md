@@ -790,6 +790,22 @@ node's server once each, by the identities [Physical Memory](node-settings.md#ph
 defines. A selector that matches no nodes returns an empty report. A selector error on an individual
 node leaves its diagnostic on the outcome. See [Selecting nodes](placement.md#selecting-nodes).
 
+## Inspect Cluster Users
+
+Read `CommandOutcome::user_inspection` after `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`, or
+`SHOW CREATE USER` to consume the typed `UserInspection` in either presentation format:
+
+- `UserInspection::Directory(UserDirectoryPage)` holds the applied `revision()`, ordered
+  `users()` (`UserDirectoryEntry { name, status }`), and `next_after()` cursor for keyset paging.
+- `UserInspection::CurrentUser(CurrentUserInspection)` holds the authenticated session's own
+  `current_user`, kept distinct from any inspected target.
+- `UserInspection::Description(UserDescription)` holds the target's `name()`, `status()`,
+  `revision()`, exact `labels()`, and captured `policy()`.
+- `UserInspection::CreateDeclaration(UserCreateDeclaration)` adds the password-redacted
+  `declaration()` (`WITH PASSWORD <redacted>`) beside the account's `status()`.
+- `UserInspection::Refused(UserInspectionRefused)` reports `InvalidLimit`, `UserNotFound`, or
+  `ReplyTooLarge` on a `Failed` outcome without truncating single-user labels.
+
 ## Read The Cluster Status
 
 `CommandOutcome::cluster_status` says, after `SHOW CLUSTER STATUS`, which committed graphs the node

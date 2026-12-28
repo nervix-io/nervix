@@ -55,6 +55,7 @@ pub(in crate::application) fn command_outcome(
         state_change,
         cluster_status,
         sync_report,
+        user_inspection,
     } = result;
     let origin = match origin {
         CommandOrigin::Executed => OutcomeOrigin::Executed,
@@ -81,6 +82,7 @@ pub(in crate::application) fn command_outcome(
         state_change,
         cluster_status,
         sync_report,
+        user_inspection: user_inspection.map(|rendered| Box::new(rendered.inspection)),
     }
 }
 

@@ -635,7 +635,7 @@ impl<'a> PrintedOutcome<'a> {
             disposition: outcome.disposition.clone(),
             message: &outcome.message,
             diagnostics: &outcome.diagnostics,
-            tells_each_part: outcome.state_change.is_some(),
+            tells_each_part: outcome.state_change.is_some() || outcome.user_inspection.is_some(),
         }
     }
 
@@ -1289,6 +1289,7 @@ mod tests {
             state_change: None,
             cluster_status: None,
             sync_report: None,
+            user_inspection: None,
         }
     }
 

@@ -47,6 +47,7 @@ fn view(report: StateChangeReport) -> crate::state_change::StateChangeReport {
         state_change: Some(Box::new(report)),
         cluster_status: None,
         sync_report: None,
+        user_inspection: None,
     });
     let report = outcome
         .state_change()

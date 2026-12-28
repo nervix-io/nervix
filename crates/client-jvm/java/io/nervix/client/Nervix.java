@@ -289,6 +289,29 @@ public final class Nervix {
         EntityLabelViewKind(int code) { this.code = code; }
         public int code() { return code; }
     }
+    /** Which cluster user inspection result an outcome carries. */
+    public enum UserInspectionKind implements Coded {
+        DIRECTORY(1), CURRENT_USER(2), DESCRIPTION(3), CREATE_DECLARATION(4), REFUSED(5);
+        private final int code;
+        UserInspectionKind(int code) { this.code = code; }
+        public int code() { return code; }
+    }
+    /** Effective access status of a committed cluster user account. */
+    public enum UserAccessStatus implements Coded {
+        ENABLED(1);
+        private final int code;
+        UserAccessStatus(int code) { this.code = code; }
+        public int code() { return code; }
+    }
+    /** Typed refusal reason for a cluster user inspection command. */
+    public enum UserInspectionRefusal implements Coded {
+        INVALID_LIMIT(1), USER_NOT_FOUND(2), REPLY_TOO_LARGE(3);
+        private final int code;
+        UserInspectionRefusal(int code) { this.code = code; }
+        public int code() { return code; }
+    }
+    /** One entry in a committed cluster user directory page. */
+    public record UserDirectoryEntry(String name, UserAccessStatus status) {}
     public enum InspectionStage implements Coded {
         LIVE(1), STORED(2);
         private final int code;
@@ -1339,6 +1362,49 @@ public final class Nervix {
         }
         public NodeInspection nodeInspection() {
             return read(p -> { long handle = Native.outcomeNodeInspection(p); return handle == 0 ? null : new NodeInspection(handle); });
+        }
+        public UserInspection userInspection() {
+            return read(p -> { long handle = Native.outcomeUserInspection(p); return handle == 0 ? null : new UserInspection(handle); });
+        }
+    }
+    /** A cluster user inspection retained independently of the originating outcome. */
+    public static final class UserInspection extends Handle {
+        private UserInspection(long pointer) { super(pointer); }
+        public UserInspectionKind kind() { return read(p -> decode(UserInspectionKind.values(), Native.userInspectionKind(p))); }
+        public String json() { return read(Native::userInspectionJson); }
+        public Long revision() { return read(p -> (Long) Native.userInspectionRevision(p)); }
+        public String currentUser() { return read(Native::userInspectionCurrentUser); }
+        public String name() { return read(Native::userInspectionName); }
+        public UserAccessStatus status() { return read(p -> optional(UserAccessStatus.values(), Native.userInspectionStatus(p))); }
+        public String declaration() { return read(Native::userInspectionDeclaration); }
+        public String nextAfter() { return read(Native::userInspectionNextAfter); }
+        public Long policyRevision() { return read(p -> (Long) Native.userInspectionPolicyRevision(p)); }
+        public UserInspectionRefusal refusal() { return read(p -> optional(UserInspectionRefusal.values(), Native.userInspectionRefusal(p))); }
+        public String refusalDetail() { return read(Native::userInspectionRefusalDetail); }
+        public List<UserDirectoryEntry> users() {
+            return read(p -> {
+                Object[] entries = Native.userInspectionUsers(p);
+                var result = new ArrayList<UserDirectoryEntry>(entries.length / 2);
+                for (int index = 0; index < entries.length; index += 2) {
+                    String entryName = (String) entries[index];
+                    String entryStatus = (String) entries[index + 1];
+                    UserAccessStatus status = "enabled".equals(entryStatus) ? UserAccessStatus.ENABLED : null;
+                    if (status == null) throw new IllegalStateException("unknown user access status: " + entryStatus);
+                    result.add(new UserDirectoryEntry(entryName, status));
+                }
+                return List.copyOf(result);
+            });
+        }
+        public Map<String, String> labels() {
+            return read(p -> {
+                Object[] entries = Native.userInspectionLabels(p);
+                if (entries == null) return null;
+                var labels = new java.util.LinkedHashMap<String, String>(entries.length / 2);
+                for (int index = 0; index < entries.length; index += 2) {
+                    labels.put((String) entries[index], (String) entries[index + 1]);
+                }
+                return java.util.Collections.unmodifiableMap(labels);
+            });
         }
     }
     /** A cluster node inspection retained independently of the originating outcome. */

@@ -740,6 +740,76 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_user_create.nxsm",
+            reply(
+                44,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.user_inspection = Some(Box::new(
+                        crate::user_inspection::tests::create_declaration_sample(),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_user_current.nxsm",
+            reply(
+                45,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.user_inspection = Some(Box::new(
+                        crate::user_inspection::tests::current_user_sample(),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_user_description.nxsm",
+            reply(
+                46,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.user_inspection =
+                        Some(Box::new(crate::user_inspection::tests::description_sample()));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_user_directory.nxsm",
+            reply(
+                47,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.user_inspection =
+                        Some(Box::new(crate::user_inspection::tests::directory_sample()));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_user_refused.nxsm",
+            reply(
+                48,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Failed);
+                    outcome.user_inspection =
+                        Some(Box::new(crate::user_inspection::tests::refused_sample()));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_redirect.nxsm",
             command(
                 2,
@@ -2869,6 +2939,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(labels) = &outcome.entity_labels {
         render_entity_labels(labels, lines);
     }
+    if let Some(user_inspection) = &outcome.user_inspection {
+        render_user_inspection(user_inspection, lines);
+    }
     if let Some(inspection) = &outcome.node_inspection {
         for row in &inspection.nodes {
             lines.push(format!(
@@ -3570,6 +3643,85 @@ fn render_entity_labels(value: &nervix_models::EntityLabelsInspection, lines: &m
             text(key.as_str()),
             text(value)
         ));
+    }
+}
+
+fn render_user_inspection(value: &nervix_models::UserInspection, lines: &mut Vec<String>) {
+    match value {
+        nervix_models::UserInspection::Directory(page) => {
+            lines.push(format!(
+                "USER_DIRECTORY revision={} next_after={}",
+                page.revision(),
+                page.next_after().map_or("none", |name| name.as_str())
+            ));
+            for entry in page.users() {
+                lines.push(format!(
+                    "USER_ENTRY name={} status={}",
+                    entry.name.as_str(),
+                    schema_name(wire::UserAccessStatus::from(entry.status).variant_name())
+                ));
+            }
+        }
+        nervix_models::UserInspection::CurrentUser(current) => {
+            lines.push(format!(
+                "USER_CURRENT current_user={}",
+                current.current_user.as_str()
+            ));
+        }
+        nervix_models::UserInspection::Description(description) => {
+            let policy = description.policy();
+            lines.push(format!(
+                "USER_DESCRIPTION name={} status={} revision={} policy={} limits={}/{}/{}/{}",
+                description.name().as_str(),
+                schema_name(wire::UserAccessStatus::from(description.status()).variant_name()),
+                description.revision(),
+                policy.revision,
+                policy.limits.count,
+                policy.limits.key_bytes,
+                policy.limits.value_bytes,
+                policy.limits.bytes
+            ));
+            for (key, value) in description.labels().iter() {
+                lines.push(format!(
+                    "USER_LABEL key={} value={}",
+                    text(key.as_str()),
+                    text(value)
+                ));
+            }
+        }
+        nervix_models::UserInspection::CreateDeclaration(created) => {
+            let policy = created.policy();
+            lines.push(format!(
+                "USER_CREATE_DECLARATION name={} status={} revision={} policy={} \
+                 limits={}/{}/{}/{} declaration={}",
+                created.name().as_str(),
+                schema_name(wire::UserAccessStatus::from(created.status()).variant_name()),
+                created.revision(),
+                policy.revision,
+                policy.limits.count,
+                policy.limits.key_bytes,
+                policy.limits.value_bytes,
+                policy.limits.bytes,
+                text(created.declaration())
+            ));
+            for (key, value) in created.labels().iter() {
+                lines.push(format!(
+                    "USER_LABEL key={} value={}",
+                    text(key.as_str()),
+                    text(value)
+                ));
+            }
+        }
+        nervix_models::UserInspection::Refused(refused) => {
+            let detail = match &refused.detail {
+                Some(detail) => text(detail),
+                None => "none".to_string(),
+            };
+            lines.push(format!(
+                "USER_REFUSED reason={} detail={detail}",
+                schema_name(wire::UserInspectionRefusal::from(refused.reason).variant_name())
+            ));
+        }
     }
 }
 

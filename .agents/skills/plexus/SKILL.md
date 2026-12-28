@@ -1477,6 +1477,11 @@ bytes, the [password profile](../../../docs/src/cryptography.md#the-password-pro
 Prefer interactive entry over TLS rather than shell arguments, source files, or `?auth=` browser URLs;
 `nervix-cli` and the web console omit password-bearing commands from REPL history and redact passwords in
 diagnostics, previews, and autocomplete.
+Inspect committed cluster accounts without selecting a domain using `SHOW USERS [LIMIT <n> [AFTER <name>]]`,
+`SHOW CURRENT USER`, `DESCRIBE USER <name>`, and `SHOW CREATE USER <name>` (all accepting optional
+`FORMAT TEXT | JSON`, defaulting to `TEXT`; see [Plexus Overview](../../../docs/src/plexus-overview.md)).
+`SHOW CREATE USER` prints an unquoted `<redacted>` password marker that must be replaced with a valid
+password before executing.
 
 For node CPU semaphore permits, memory ceilings, native runtime threads and derived
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)

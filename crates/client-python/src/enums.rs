@@ -51,6 +51,24 @@ host_enum! { EntityLabelViewKind from EntityLabelViewKind {
     Staged = 2 as "STAGED",
 } }
 
+host_enum! { UserInspectionKind from UserInspectionKind {
+    Directory = 1 as "DIRECTORY",
+    CurrentUser = 2 as "CURRENT_USER",
+    Description = 3 as "DESCRIPTION",
+    CreateDeclaration = 4 as "CREATE_DECLARATION",
+    Refused = 5 as "REFUSED",
+} }
+
+host_enum! { UserAccessStatus from UserAccessStatus {
+    Enabled = 1 as "ENABLED",
+} }
+
+host_enum! { UserInspectionRefusal from UserInspectionRefusal {
+    InvalidLimit = 1 as "INVALID_LIMIT",
+    UserNotFound = 2 as "USER_NOT_FOUND",
+    ReplyTooLarge = 3 as "REPLY_TOO_LARGE",
+} }
+
 host_enum! { DiscardedWorkKind from DiscardedWorkKind {
     UndeliveredRecords = 1 as "UNDELIVERED_RECORDS",
     HeldRows = 2 as "HELD_ROWS",
@@ -555,6 +573,9 @@ fn register_inspection_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<InspectionColumnScope>()?;
     module.add_class::<InspectionStage>()?;
     module.add_class::<InspectionUnitKind>()?;
+    module.add_class::<UserInspectionKind>()?;
+    module.add_class::<UserAccessStatus>()?;
+    module.add_class::<UserInspectionRefusal>()?;
     Ok(())
 }
 
