@@ -1478,6 +1478,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
             task: None,
             requests: Some(request_rx),
         },
+        None,
     ));
 
     inputs

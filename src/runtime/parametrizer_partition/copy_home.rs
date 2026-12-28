@@ -78,7 +78,7 @@ pub(in crate::runtime) struct KeyInUse {
     pub(in crate::runtime) unit: Unit,
     pub(in crate::runtime) key: BranchKey,
     /// The lifetime the table names the key in.
-    pub(super) incarnation: u64,
+    pub(in crate::runtime) incarnation: u64,
 }
 
 /// One candidate materialized row examined during an origin-selected read for a record in
@@ -816,7 +816,7 @@ impl Runtime {
         if self.inner.remote_dispatcher.load_full().is_none() {
             return Ok(());
         }
-        self.refresh_view_of(&service).await
+        self.refresh_partition_view(&service).await
     }
 
     /// Refreshes every other partition's branch table in `transition` from its owner so a stale
@@ -1164,10 +1164,7 @@ mod tests {
             in_use.key.inherited_origin().map(|o| o.unit),
             Some(Unit::partition(1))
         );
-        assert_eq!(
-            in_use.key.inherited_origin().map(|o| o.epoch),
-            Some(epoch2)
-        );
+        assert_eq!(in_use.key.inherited_origin().map(|o| o.epoch), Some(epoch2));
         assert_eq!(in_use.incarnation, 5);
     }
 
