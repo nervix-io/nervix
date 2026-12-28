@@ -3374,9 +3374,8 @@ the metrics pages behind them. The accepted fill records are in
 `traffic/chaos_life_fill.json`.
 
 The life records wait at their source when the owner dies, so only the run without `--fill-data`
-crashes the owner under a flowing life load. No fill record is larger than half of Data. A source
-counts a record it has read and then waits for the same room again to decode it, so a larger one
-would wait for itself, which [Node Memory 42](https://app.clickup.com/t/1k5v1m79dhg) repairs.
+crashes the owner under a flowing life load. Each fill record is larger than half of Data, so the
+run also verifies that a source admits a record once and never waits on room held by its own read.
 
 ### Domain Time
 
@@ -9618,7 +9617,6 @@ These limits are tracked as open work:
 | The runner's own budgets and fixtures for a loaded worker | [Cluster Chaos 53](https://app.clickup.com/t/86bcdkckc) |
 | A leader spins more than one CPU while a voter is unreachable | [Cluster Chaos 54](https://app.clickup.com/t/86bcdkcm8) |
 | Every load record opens its own broker connection | [Cluster Chaos 55](https://app.clickup.com/t/86bcdkcpu) |
-| No record that fills a node is larger than half of its Data | [Node Memory 42](https://app.clickup.com/t/1k5v1m79dhg) |
 
 ## Qualification Evidence
 

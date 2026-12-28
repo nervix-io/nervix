@@ -3,7 +3,7 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Counting a batch's raw payloads as read and held, taking the batch in under the
+//! - **Owns.** Recording a batch's raw payloads as read, taking the batch in under the
 //!   ingestor's acknowledgement mode, which ends the read that returned it, waiting for its
 //!   acknowledgement trees, and confirming or rejecting its positions, with what a failed
 //!   settlement leaves pending for the loop.
@@ -38,8 +38,6 @@ where
 {
     let bytes = raw_payload_bytes(messages.iter().map(|message| message.payload()));
     host.record_read_payloads(messages.len(), bytes);
-    // The batch's payloads are held, undecoded, until this batch is settled.
-    let _payloads = host.hold_read_payloads(bytes);
     let settlement = BatchSettlement {
         position_class: policy.position_class,
         retry,
@@ -69,6 +67,7 @@ where
                 .intake_unacknowledged(intake_messages, connector.hold_maintenance())
                 .await;
             host.end_read();
+            drop(messages);
             if let Err(error) = intake {
                 if error.current_context().stopped() {
                     settlement.record_unconfirmed_stop(host, positions.len());
@@ -85,6 +84,7 @@ where
                 .intake_acknowledged(intake_messages, connector.hold_maintenance())
                 .await;
             host.end_read();
+            drop(messages);
             let acknowledgement = match intake {
                 Ok(acknowledgement) => acknowledgement,
                 Err(error) => {

@@ -15,12 +15,11 @@ source "${script_dir}/burst-load.sh"
 
 lifetimes_fill_entities=('INGESTOR chaos_life_fill_ingestor' 'RELAY chaos_life_filled'
     'EMITTER chaos_life_fill_emitter')
-# The fill's records, and the bytes of content each carries. Three of them stay on the node: the one
-# the emitter inserts, the one behind it, and the one the source has read and cannot decode. Each is
-# more than a quarter of Data, so the third finds no room to be decoded. Each is less than half of
-# it, because a source holds a record as it read it while it decodes it.
+# The fill's records, and the bytes of content each carries. Each record is larger than half of
+# Data (1 MiB), so the first record decodes and enters the locked emitter without waiting on its own
+# raw bytes, and the next record the source reads finds no room in Data while the first is held.
 lifetimes_fill_records=6
-lifetimes_fill_content_bytes=327680
+lifetimes_fill_content_bytes=614400
 # The life records that must wait behind the fill while the node is full, two of each branch.
 lifetimes_fill_life_records=8
 # External budget, in seconds, for one observation of the filled node.

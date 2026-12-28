@@ -2653,6 +2653,7 @@ async fn given_node_has_http_receiver_tls_files(
 /// `ReceiverResponse` parses: `respond <status>` with `;`-separated clauses, `lose response`,
 /// `hold response`, and `raw <bytes>`.
 #[given(expr = "HTTP receiver {string} answers with")]
+#[when(expr = "HTTP receiver {string} answers with")]
 async fn given_http_receiver_answers_with(
     world: &mut ScenarioWorld,
     name: String,
@@ -37026,6 +37027,50 @@ async fn when_these_kafka_messages_are_rapidly_published(
         .publish_kafka_payloads(&topic, &payloads)
         .await
         .expect("failed to publish kafka messages");
+}
+
+/// Publishes each JSON object line of the docstring padded with a `"pad"` string field so that
+/// every serialized payload is at least `target_bytes` bytes long, through one producer so an
+/// ingestor can read them together.
+#[when(expr = "these Kafka messages padded to {int} bytes are rapidly published to topic {string}")]
+async fn when_these_padded_kafka_messages_are_rapidly_published(
+    world: &mut ScenarioWorld,
+    target_bytes: usize,
+    topic: String,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let payloads = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let mut value: serde_json::Value =
+                serde_json::from_str(line).expect("padded Kafka line must be valid JSON");
+            let object = value
+                .as_object_mut()
+                .expect("padded Kafka line must be a JSON object");
+            object.insert("pad".to_string(), serde_json::Value::String(String::new()));
+            let base_len = serde_json::to_vec(object)
+                .expect("padded Kafka JSON must serialize")
+                .len();
+            let pad_len = target_bytes.saturating_sub(base_len);
+            object.insert(
+                "pad".to_string(),
+                serde_json::Value::String("x".repeat(pad_len)),
+            );
+            serde_json::to_vec(object).expect("padded Kafka JSON must serialize")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !payloads.is_empty(),
+        "at least one Kafka payload is required"
+    );
+    world
+        .cluster()
+        .publish_kafka_payloads(&topic, &payloads)
+        .await
+        .expect("failed to publish padded kafka messages");
 }
 
 /// Publishes each JSON line of the docstring encoded in a schemaful wire format, through one

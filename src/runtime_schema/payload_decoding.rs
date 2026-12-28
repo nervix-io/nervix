@@ -122,6 +122,13 @@ pub(crate) struct PayloadDecoding {
     /// The kind of work its charges are in the node's total: new work from a source, unless its
     /// caller already holds the payload's room, as an endpoint holds an admitted request's body.
     kind: DataKind,
+    /// The held-memory line the decoding shows its granted charge in, when the caller wants the
+    /// admitted bytes reported on a line such as `HeldMemoryHolder::Ingest`.
+    held_in: Option<nervix_execution::HeldLine>,
+    /// Whether the raw payload bytes are already counted in the node's total by the caller (for
+    /// example, a pause buffer replaying a retained payload), so the decoding reserves only
+    /// additional working-set bytes beyond the raw piece and checks the Source ceiling once.
+    already_held: bool,
 }
 
 enum DecodingInput {
@@ -531,6 +538,8 @@ impl PayloadDecoding {
             program,
             input,
             kind: DataKind::Source,
+            held_in: None,
+            already_held: false,
         })
     }
 
@@ -565,6 +574,21 @@ impl PayloadDecoding {
     /// holds its own.
     pub(crate) fn reserving_as(mut self, kind: DataKind) -> Self {
         self.kind = kind;
+        self
+    }
+
+    /// Reports the decoding's admitted charge on `line` while a job runs or waits for a CPU
+    /// permit.
+    pub(crate) fn held_in(mut self, line: Option<nervix_execution::HeldLine>) -> Self {
+        self.held_in = line;
+        self
+    }
+
+    /// Marks the payload's raw bytes as already counted in the node's total by the caller (such as
+    /// a pause buffer keeping a retained payload). The decoding still refuses a piece larger than
+    /// Data, and reserves only additional working-set memory beyond the already-counted piece.
+    pub(crate) fn already_held(mut self, already_held: bool) -> Self {
+        self.already_held = already_held;
         self
     }
 
@@ -844,7 +868,11 @@ impl PayloadDecoding {
         charge: &mut Reservation,
         cancellation: Option<&Cancellation>,
     ) -> UnfoldStep {
-        let piece_bytes: u64 = piece.len().arch_into();
+        let piece_bytes: u64 = if self.already_held {
+            0
+        } else {
+            piece.len().arch_into()
+        };
         let mut charge = JobCharge {
             piece: piece_bytes,
             held: piece_bytes,
@@ -1328,6 +1356,22 @@ pub(crate) enum DecodingStopped {
     Execution(Report<ExecutionError>),
     /// The executor cancelled the job before it read a value.
     Cancelled,
+    /// The node's total has no room right now while the caller already holds decoded rows in the
+    /// open group, so the caller should flush those rows before waiting for room.
+    NeedsRoom,
+}
+
+/// What reserving room in Data for one unfolding piece decided.
+enum PieceReservation {
+    /// Room was granted for the job.
+    Granted(Reservation),
+    /// A streaming piece exceeded the class ceiling; try again with this ceiling.
+    TrySmaller(u64),
+    /// The payload or value exceeds the whole budget and is refused.
+    Refused(UnfoldedSet),
+    /// The decoding stopped before reserving (either because the open group must flush first or
+    /// because admission closed).
+    Stopped(DecodingStopped),
 }
 
 /// Why a payload read through a [`PayloadSource`] produced no further set.
@@ -1342,14 +1386,30 @@ pub(crate) enum SourcedStop<E> {
 impl PayloadDecoding {
     /// Runs the next job of the payload in `decoding`, the payload `payload` holds in memory, as
     /// [`Self::next_set_from`] does.
+    #[cfg(test)]
     pub(crate) async fn next_set(
         executor: &Executor,
         decoding: &mut Option<Self>,
         payload: &[u8],
         limit: SetLimit,
     ) -> Result<ChargedSet, DecodingStopped> {
+        Self::next_set_yielding(executor, decoding, payload, limit, false).await
+    }
+
+    /// Runs the next job of the payload in `decoding`, the payload `payload` holds in memory. When
+    /// `yield_if_full` is true and Data has no room immediately, returns
+    /// [`DecodingStopped::NeedsRoom`] without waiting so the caller can flush decoded rows it
+    /// already holds before waiting for room.
+    pub(crate) async fn next_set_yielding(
+        executor: &Executor,
+        decoding: &mut Option<Self>,
+        payload: &[u8],
+        limit: SetLimit,
+        yield_if_full: bool,
+    ) -> Result<ChargedSet, DecodingStopped> {
         let mut source = payload;
-        match Self::next_set_from(executor, decoding, &mut source, limit).await {
+        match Self::next_set_from_inner(executor, decoding, &mut source, limit, yield_if_full).await
+        {
             Ok(charged) => Ok(charged),
             Err(SourcedStop::Decoding(stopped)) => Err(stopped),
             Err(SourcedStop::Source(never)) => match never {},
@@ -1378,6 +1438,22 @@ impl PayloadDecoding {
         source: &mut S,
         limit: SetLimit,
     ) -> Result<ChargedSet, SourcedStop<S::Error>> {
+        Self::next_set_from_inner(executor, decoding, source, limit, false).await
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the source the payload's pieces are read from"
+        )
+    )]
+    async fn next_set_from_inner<S: PayloadSource>(
+        executor: &Executor,
+        decoding: &mut Option<Self>,
+        source: &mut S,
+        limit: SetLimit,
+        yield_if_full: bool,
+    ) -> Result<ChargedSet, SourcedStop<S::Error>> {
         // The charge an attempt that ran short needed, which every later attempt starts from.
         let mut share = 0_u64;
         // The most the class can hold, once a charge found it.
@@ -1398,28 +1474,23 @@ impl PayloadDecoding {
                 }
             };
             let piece_bytes: u64 = span.bytes.arch_into();
-            let reservation = match executor.reserve(kind, share.max(piece_bytes)).await {
-                Ok(reservation) => reservation,
-                Err(report) => {
-                    let AdmissionError::ExceedsBudget {
-                        requested,
-                        capacity,
-                        ..
-                    } = *report.current_context()
-                    else {
-                        return Err(SourcedStop::Decoding(DecodingStopped::Admission(report)));
-                    };
-                    // A payload read in pieces reads a piece the class can hold; a whole payload,
-                    // or a piece already chosen within what the class holds, is refused.
-                    if state.reads_in_pieces() && ceiling != Some(capacity) {
-                        ceiling = Some(capacity);
-                        continue;
-                    }
-                    let set = state.refused(requested, capacity);
+            let reservation = match state
+                .reserve_for_piece(executor, piece_bytes, share, ceiling, yield_if_full)
+                .await
+            {
+                PieceReservation::Granted(reservation) => reservation,
+                PieceReservation::TrySmaller(capacity) => {
+                    ceiling = Some(capacity);
+                    continue;
+                }
+                PieceReservation::Refused(set) => {
                     return Ok(ChargedSet {
                         set,
                         charge: executor.charge_nothing(kind),
                     });
+                }
+                PieceReservation::Stopped(stopped) => {
+                    return Err(SourcedStop::Decoding(stopped));
                 }
             };
             let piece = match source.piece(span.start, span.bytes).await {
@@ -1464,6 +1535,69 @@ impl PayloadDecoding {
                 }
             }
         }
+    }
+
+    /// Reserves room in Data for one unfolding job of `piece_bytes`, or reports that the caller
+    /// should try a smaller piece, refuse an oversized payload, or flush its open group first.
+    async fn reserve_for_piece(
+        &mut self,
+        executor: &Executor,
+        piece_bytes: u64,
+        share: u64,
+        ceiling: Option<u64>,
+        yield_if_full: bool,
+    ) -> PieceReservation {
+        let kind = self.kind;
+        if self.already_held {
+            if let Some(source_ceiling) = executor.data_memory().limits.ceiling(DataKind::Source)
+                && piece_bytes > source_ceiling
+            {
+                if self.reads_in_pieces() && ceiling != Some(source_ceiling) {
+                    return PieceReservation::TrySmaller(source_ceiling);
+                }
+                let _ = executor.try_reserve(DataKind::Source, piece_bytes);
+                return PieceReservation::Refused(self.refused(piece_bytes, source_ceiling));
+            }
+            if yield_if_full
+                && executor.data_memory().total_bytes >= executor.data_memory().limits.data.as_u64()
+            {
+                return PieceReservation::Stopped(DecodingStopped::NeedsRoom);
+            }
+        }
+        let needed = if self.already_held {
+            share
+        } else {
+            share.max(piece_bytes)
+        };
+        let reserved = if yield_if_full {
+            executor.try_reserve(kind, needed)
+        } else {
+            executor.reserve(kind, needed).await
+        };
+        let reservation = match reserved {
+            Ok(reservation) => reservation,
+            Err(report) => match *report.current_context() {
+                AdmissionError::BudgetExhausted { .. } if yield_if_full => {
+                    return PieceReservation::Stopped(DecodingStopped::NeedsRoom);
+                }
+                AdmissionError::ExceedsBudget {
+                    requested,
+                    capacity,
+                    ..
+                } => {
+                    if self.reads_in_pieces() && ceiling != Some(capacity) {
+                        return PieceReservation::TrySmaller(capacity);
+                    }
+                    return PieceReservation::Refused(self.refused(requested, capacity));
+                }
+                _ => return PieceReservation::Stopped(DecodingStopped::Admission(report)),
+            },
+        };
+        let reservation = match &self.held_in {
+            Some(line) if !self.already_held => reservation.held_as(line),
+            _ => reservation,
+        };
+        PieceReservation::Granted(reservation)
     }
 }
 

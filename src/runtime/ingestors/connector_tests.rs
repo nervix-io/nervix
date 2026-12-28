@@ -181,15 +181,6 @@ impl IngestorLoopServices for FakeHost {
             .push((payloads, bytes));
     }
 
-    fn hold_read_payloads(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
-        let memory = self.held_memory.as_ref()?;
-        Some(
-            memory
-                .line(nervix_models::HeldMemoryHolder::Ingest)
-                .hold(bytes),
-        )
-    }
-
     async fn intake_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
@@ -464,10 +455,10 @@ async fn run_policy(policy: IngestorAckPolicy) -> Arc<Mutex<IngestorLoopObservat
     run_policy_with_refresh(policy, false).await
 }
 
-/// The loop counts the payloads it read in the node's line for ingest, as the node's own bytes,
-/// from the read until their batch is settled, and gives them back once it is.
+/// The broker loop hands raw read payloads to intake without counting them in Data first, so
+/// decoding admits each payload once while the source holds nothing of Data.
 #[nervix_primitives::test]
-async fn a_read_batch_counts_its_payloads_in_the_ingest_line_until_it_is_settled() {
+async fn a_read_batch_holds_nothing_in_data_before_decoding_admits_it() {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
     connector.queued().extend(three_messages());
@@ -489,11 +480,9 @@ async fn a_read_batch_counts_its_payloads_in_the_ingest_line_until_it_is_settled
     let intakes = held_at_intake.lock().clone();
     let mut taken = 0;
     for (messages, held) in intakes {
-        // Every fixture payload is one byte long.
-        let carried = u64::try_from(messages).assured("a test batch's message count fits in u64");
         assert_eq!(
-            held, carried,
-            "a batch's undecoded payloads count while the loop takes it in"
+            held, 0,
+            "unadmitted raw payloads do not occupy Data before decoding admits them"
         );
         taken += messages;
     }
@@ -502,7 +491,6 @@ async fn a_read_batch_counts_its_payloads_in_the_ingest_line_until_it_is_settled
     assert_eq!(
         report.bytes_of(nervix_models::HeldMemoryHolder::Ingest),
         Some(0),
-        "settled batches give their payloads back"
     );
     assert_eq!(report.total_bytes, 0);
 }

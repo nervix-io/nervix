@@ -90,6 +90,16 @@ pub(in crate::runtime) enum DecodeEvent {
 #[error("the node's bounded execution did not unfold the payload")]
 pub(in crate::runtime) struct UnfoldingNotAdmitted;
 
+/// What admitting one schemaful payload into Data decided.
+enum SchemafulAdmission {
+    /// The payload may be decoded now, under the optional Data reservation.
+    Admitted(Option<nervix_execution::Reservation>),
+    /// The open group already holds decoded rows and Data has no room now; flush it first.
+    NeedsFlush,
+    /// The payload alone exceeds all of Data and is refused once.
+    Refused(DecodeEvent),
+}
+
 /// The payload of a batch being decoded.
 struct PayloadInProgress<'p> {
     payload: usize,
@@ -129,6 +139,12 @@ pub(in crate::runtime) struct BatchDecoding<'p> {
     /// The kind of work the decoding reserves in the node's total: new work from a source, unless
     /// its caller already holds the payloads' room.
     kind: DataKind,
+    /// The held-memory line the decoding shows its admitted charge on, when reporting to a node's
+    /// held memory (such as `HeldMemoryHolder::Ingest`).
+    held_in: Option<nervix_execution::HeldLine>,
+    /// Whether the payloads' raw bytes are already counted in the node's total by the caller (for
+    /// example, a pause buffer replaying retained payloads).
+    already_held: bool,
 }
 
 impl<'p> BatchDecoding<'p> {
@@ -164,6 +180,8 @@ impl<'p> BatchDecoding<'p> {
             refused_bytes,
             value_limit: None,
             kind: DataKind::Source,
+            held_in: None,
+            already_held: false,
         }
     }
 
@@ -176,6 +194,21 @@ impl<'p> BatchDecoding<'p> {
         self
     }
 
+    /// Shows the decoding's admitted charge on `line` while a payload is being decoded or waits
+    /// for a data-path permit.
+    pub(in crate::runtime) fn held_in(mut self, line: nervix_execution::HeldLine) -> Self {
+        self.held_in = Some(line);
+        self
+    }
+
+    /// Marks the payloads' raw bytes as already counted in the node's total by the caller (such as
+    /// a pause buffer replaying retained payloads), so decoding refuses any payload larger than
+    /// Data without reserving its raw bytes a second time.
+    pub(in crate::runtime) fn already_held(mut self) -> Self {
+        self.already_held = true;
+        self
+    }
+
     /// Bounds every value of each payload a codec reads value by value by `limit`: a larger value
     /// fails its payload at that value.
     pub(in crate::runtime) fn with_value_limit(mut self, limit: Option<ValueLimit>) -> Self {
@@ -185,12 +218,13 @@ impl<'p> BatchDecoding<'p> {
 
     /// Whether the batch is work in motion once `event` happened, so its caller accepts what it
     /// decoded and no newer quiesce decision decides it again: a batch read in pieces from its
-    /// first run of messages, whose messages move on as they are decoded, and a batch read whole
-    /// once every payload of it is decoded, as such a batch always was.
+    /// first run of messages, whose messages move on as they are decoded, a batch whose open group
+    /// must flush before admitting later payloads, and a batch read whole once every payload of it
+    /// is decoded.
     pub(in crate::runtime) fn in_motion_after(&self, event: &DecodeEvent) -> bool {
         match event {
-            DecodeEvent::Finished => true,
-            DecodeEvent::Run { .. } | DecodeEvent::GroupFull => self.in_pieces,
+            DecodeEvent::Finished | DecodeEvent::GroupFull => true,
+            DecodeEvent::Run { .. } => self.in_pieces,
             DecodeEvent::Ended { .. } | DecodeEvent::Failed { .. } => false,
         }
     }
@@ -226,7 +260,9 @@ impl<'p> BatchDecoding<'p> {
                 .checked_sub(held)
                 .verified("the open group holds fewer rows than its bound, as checked above");
             if self.current.is_some() {
-                self.advance(runtime, collector, room).await?;
+                if self.advance(runtime, collector, room).await? {
+                    return Ok(DecodeEvent::GroupFull);
+                }
                 continue;
             }
             let Some((payload, next)) = self.waiting.pop_front() else {
@@ -236,34 +272,102 @@ impl<'p> BatchDecoding<'p> {
                 self.start(collector, payload, next);
                 continue;
             }
-            // A schemaful payload is decoded at once, as the one message it holds. Its decoding
-            // first reserves the payload's bytes in the node's total, holding nothing while it
-            // waits, as an unfolding does for each piece it reads: a source's read waits here while
-            // Data has no room, which holds the source back.
-            let payload_bytes: u64 = next.bytes().len().arch_into();
-            let charge = match runtime.executor().reserve(self.kind, payload_bytes).await {
-                Ok(charge) => charge,
-                Err(report) => {
-                    let AdmissionError::ExceedsBudget { .. } = report.current_context() else {
-                        return Err(report.change_context(UnfoldingNotAdmitted));
-                    };
-                    // A payload larger than all of Data could never be decoded, as a value of an
-                    // unfolding larger than its whole budget could not.
-                    let report = report.change_context(CodecError::ValueExceedsMemory {
-                        codec: self.codec.name.as_str().to_string(),
-                    });
-                    let bytes = next.refused(self.refused_bytes, ValueBytes::WHOLE);
-                    self.events.push_back(DecodeEvent::Failed {
-                        payload,
-                        ran: false,
-                        report,
-                        bytes,
-                    });
-                    continue;
+            match self
+                .admit_schemaful_payload(runtime, held > 0, payload, &next)
+                .await?
+            {
+                SchemafulAdmission::Admitted(charge) => {
+                    self.start(collector, payload, next);
+                    drop(charge);
                 }
-            };
-            self.start(collector, payload, next);
-            drop(charge);
+                SchemafulAdmission::NeedsFlush => {
+                    self.waiting.push_front((payload, next));
+                    return Ok(DecodeEvent::GroupFull);
+                }
+                SchemafulAdmission::Refused(event) => {
+                    self.events.push_back(event);
+                }
+            }
+        }
+    }
+
+    /// Admits one schemaful payload into Data, holding nothing of Data while waiting. When the
+    /// open group already holds decoded rows (`group_has_rows`) and Data has no immediate room,
+    /// returns [`SchemafulAdmission::NeedsFlush`] so the caller flushes the group before waiting.
+    async fn admit_schemaful_payload(
+        &self,
+        runtime: &Runtime,
+        group_has_rows: bool,
+        payload: usize,
+        next: &BatchPayload<'p>,
+    ) -> Result<SchemafulAdmission, Report<UnfoldingNotAdmitted>> {
+        let payload_bytes: u64 = next.bytes().len().arch_into();
+        if self.already_held {
+            let memory = runtime.executor().data_memory();
+            if let Some(ceiling) = memory.limits.ceiling(DataKind::Source)
+                && payload_bytes > ceiling
+            {
+                let report = match runtime
+                    .executor()
+                    .try_reserve(DataKind::Source, payload_bytes)
+                {
+                    Err(report) => report,
+                    Ok(_) => Report::new(AdmissionError::ExceedsBudget {
+                        class: nervix_execution::Charge::from(DataKind::Source).as_str(),
+                        requested: payload_bytes,
+                        capacity: ceiling,
+                    }),
+                };
+                return Ok(SchemafulAdmission::Refused(
+                    self.oversized_event(payload, next, report),
+                ));
+            }
+            if group_has_rows && memory.total_bytes >= memory.limits.data.as_u64() {
+                return Ok(SchemafulAdmission::NeedsFlush);
+            }
+            return Ok(SchemafulAdmission::Admitted(None));
+        }
+        let reserved = if group_has_rows {
+            runtime.executor().try_reserve(self.kind, payload_bytes)
+        } else {
+            runtime.executor().reserve(self.kind, payload_bytes).await
+        };
+        let charge = match reserved {
+            Ok(charge) => charge,
+            Err(report) => match report.current_context() {
+                AdmissionError::BudgetExhausted { .. } if group_has_rows => {
+                    return Ok(SchemafulAdmission::NeedsFlush);
+                }
+                AdmissionError::ExceedsBudget { .. } => {
+                    return Ok(SchemafulAdmission::Refused(
+                        self.oversized_event(payload, next, report),
+                    ));
+                }
+                _ => return Err(report.change_context(UnfoldingNotAdmitted)),
+            },
+        };
+        let charge = match &self.held_in {
+            Some(line) => charge.held_as(line),
+            None => charge,
+        };
+        Ok(SchemafulAdmission::Admitted(Some(charge)))
+    }
+
+    fn oversized_event(
+        &self,
+        payload: usize,
+        next: &BatchPayload<'p>,
+        report: Report<AdmissionError>,
+    ) -> DecodeEvent {
+        let report = report.change_context(CodecError::ValueExceedsMemory {
+            codec: self.codec.name.as_str().to_string(),
+        });
+        let bytes = next.refused(self.refused_bytes, ValueBytes::WHOLE);
+        DecodeEvent::Failed {
+            payload,
+            ran: false,
+            report,
+            bytes,
         }
     }
 
@@ -305,7 +409,9 @@ impl<'p> BatchDecoding<'p> {
                     decoding: Some(
                         decoding
                             .with_value_limit(self.value_limit)
-                            .reserving_as(self.kind),
+                            .reserving_as(self.kind)
+                            .held_in(self.held_in.clone())
+                            .already_held(self.already_held),
                     ),
                     ran: false,
                 });
@@ -323,27 +429,31 @@ impl<'p> BatchDecoding<'p> {
     }
 
     /// Runs the next job of the payload in progress, appends every message it produced to the open
-    /// group with `room` rows left, and gives the job's charge back.
+    /// group with `room` rows left, and gives the job's charge back. Answers `true` when the open
+    /// group already holds decoded rows and must flush before this job waits for room in Data.
     async fn advance(
         &mut self,
         runtime: &Runtime,
         collector: &mut IngestRouteCollector,
         room: usize,
-    ) -> Result<(), Report<UnfoldingNotAdmitted>> {
+    ) -> Result<bool, Report<UnfoldingNotAdmitted>> {
         let limit = self.limit(runtime, room).await;
+        let yield_if_full = collector.decoded_rows() > 0;
         let current = self
             .current
             .as_mut()
             .verified("the caller advances only a payload in progress");
-        let next = PayloadDecoding::next_set(
+        let next = PayloadDecoding::next_set_yielding(
             runtime.executor(),
             &mut current.decoding,
             current.bytes.bytes(),
             limit,
+            yield_if_full,
         )
         .await;
         let ChargedSet { mut set, charge } = match next {
             Ok(charged) => charged,
+            Err(DecodingStopped::NeedsRoom) => return Ok(true),
             Err(stopped) => return Err(stopped_decoding(stopped)),
         };
         let (messages, failed) = if set.is_whole() {
@@ -367,7 +477,7 @@ impl<'p> BatchDecoding<'p> {
         let failure = match failed {
             Some(failed) => Some(failed),
             None => match set.into_end() {
-                SetEnd::More => return Ok(()),
+                SetEnd::More => return Ok(false),
                 SetEnd::Ended => None,
                 SetEnd::Failed(failed) => Some(failed),
             },
@@ -383,7 +493,7 @@ impl<'p> BatchDecoding<'p> {
         };
         self.finish_payload();
         self.events.push_back(event);
-        Ok(())
+        Ok(false)
     }
 
     /// Ends the payload in progress, keeping what its pieces read for the batch's next payload.
@@ -468,8 +578,11 @@ pub(in crate::runtime) struct ArrivingDecoding {
     /// or a job that panicked took it.
     decoding: Option<PayloadDecoding>,
     /// The bytes that arrived and were not read yet, from where the next job starts reading.
+    /// Bounded by the ingestor's declared value limit; admitted once per piece into Data.
     held: BytesMut,
-    /// What `held` counts in the node's held memory: payload bytes held before decoding.
+    /// `held.len()`, in the node's line for ingest while waiting for more input from the sender,
+    /// cleared to zero before `PayloadDecoding` reserves room in Data so an arriving value never
+    /// waits for room held by its own unread bytes.
     counted: nervix_execution::HeldBytes,
     /// The rows at which the open group is executed while the payload arrives.
     row_bound: usize,
@@ -492,7 +605,8 @@ impl ArrivingDecoding {
         refused_bytes: RefusedPayloadBytes,
         line: &nervix_execution::HeldLine,
     ) -> Result<Self, Report<CodecError>> {
-        let decoding = PayloadDecoding::arriving(codec, PieceHistory::default(), limit)?;
+        let decoding =
+            PayloadDecoding::arriving(codec, PieceHistory::default(), limit)?.held_in(Some(line.clone()));
         Ok(Self {
             codec: codec.clone(),
             decoding: Some(decoding),
@@ -508,7 +622,7 @@ impl ArrivingDecoding {
     /// Hands over `bytes`, which the transport delivered after the bytes before them.
     pub(in crate::runtime) fn received(&mut self, bytes: &[u8]) {
         self.held.extend_from_slice(bytes);
-        self.count_held();
+        self.counted.resize(self.held.len().arch_into());
         self.arrived = self
             .arrived
             .checked_add(bytes.len())
@@ -580,16 +694,27 @@ impl ArrivingDecoding {
                 messages: room,
                 before_position: None,
             };
-            let next = PayloadDecoding::next_set(
+            // Drop our unread-bytes count before PayloadDecoding reserves room in Data, so an
+            // arriving value never waits on room held by its own unread bytes.
+            self.counted.resize(0);
+            let next = PayloadDecoding::next_set_yielding(
                 runtime.executor(),
                 &mut self.decoding,
                 &self.held,
                 limit,
+                held_rows > 0,
             )
             .await;
             let ChargedSet { mut set, charge } = match next {
                 Ok(charged) => charged,
-                Err(stopped) => return Err(stopped_decoding(stopped)),
+                Err(DecodingStopped::NeedsRoom) => {
+                    self.counted.resize(self.held.len().arch_into());
+                    return Ok(ArrivingEvent::GroupFull);
+                }
+                Err(stopped) => {
+                    self.counted.resize(self.held.len().arch_into());
+                    return Err(stopped_decoding(stopped));
+                }
             };
             let (messages, failed) = if set.is_whole() {
                 match collector.append_whole_set(&self.codec, &mut set) {
@@ -644,11 +769,6 @@ impl ArrivingDecoding {
         };
         let read = decoding.discard_read();
         self.held.advance(read);
-        self.count_held();
-    }
-
-    /// Counts the bytes that arrived and were not read yet as what this payload holds now.
-    fn count_held(&mut self) {
         self.counted.resize(self.held.len().arch_into());
     }
 }
@@ -661,7 +781,9 @@ pub(in crate::runtime) fn stopped_decoding(
     match stopped {
         DecodingStopped::Execution(report) => report.change_context(UnfoldingNotAdmitted),
         DecodingStopped::Admission(report) => report.change_context(UnfoldingNotAdmitted),
-        DecodingStopped::Cancelled => Report::new(UnfoldingNotAdmitted),
+        DecodingStopped::Cancelled | DecodingStopped::NeedsRoom => {
+            Report::new(UnfoldingNotAdmitted)
+        }
     }
 }
 

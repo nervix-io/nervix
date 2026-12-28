@@ -93,9 +93,15 @@ impl UnfoldingDomain {
     }
 
     pub(super) async fn start_with_format(wire_format: nervix_models::CodecWireFormat) -> Self {
+        Self::start_with_executor(single_worker_executor(), wire_format).await
+    }
+
+    pub(super) async fn start_with_executor(
+        executor: Executor,
+        wire_format: nervix_models::CodecWireFormat,
+    ) -> Self {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("event_source");
-        let executor = single_worker_executor();
         let runtime = Runtime::with_executor(executor.clone());
         // The fixture places its relay on node-1, so the runtime joins as node-1 to own it and
         // hand what a host delivers to the relay's subscribers.
@@ -451,10 +457,11 @@ async fn a_polls_payloads_count_in_the_ingest_line_until_they_are_taken_in() {
     fixture.finish().await;
 }
 
-/// A poll's line gives back each intake batch's payloads once that batch is taken in, so while a
-/// later batch waits, the line counts only the batches not taken in yet.
+/// A poll admits one batch at a time into Data: while the first batch waits for a data-path
+/// permit, only that admitted batch's bytes count in the ingest line and node total, never the
+/// unadmitted batches waiting behind it.
 #[nervix_primitives::test]
-async fn a_polls_line_counts_only_the_batches_not_taken_in_yet() {
+async fn a_polls_line_counts_only_the_admitted_batch_in_flight() {
     let mut fixture = UnfoldingDomain::start().await;
     let memory = fixture.executor.held_memory().clone();
     let (_shutdown_tx, shutdown) = watch::channel(false);
@@ -492,8 +499,13 @@ async fn a_polls_line_counts_only_the_batches_not_taken_in_yet() {
     .await;
     assert_eq!(
         ingest_bytes(&memory),
-        26,
-        "both batches' 13 undecoded bytes count while the first waits for a permit"
+        13,
+        "only the admitted first batch's 13 bytes count while it waits for a permit"
+    );
+    assert_eq!(
+        memory.report().total_bytes,
+        13,
+        "the admitted batch counts once in the node total"
     );
 
     // A job queued behind the first batch takes the permit once that batch is decoded, so the
@@ -1809,6 +1821,155 @@ async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_a
     assert_eq!(
         fixture.delivered_user_ids(1).await,
         vec![Some(RuntimeValue::I64(7))]
+    );
+    fixture.finish().await;
+}
+
+fn small_data_single_worker_executor(data_kib: u64) -> Executor {
+    let one = std::num::NonZeroUsize::MIN;
+    Executor::new(nervix_execution::ExecutionConfig {
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Kibibyte(data_kib),
+            ..nervix_execution::ExecutionConfig::default().data
+        },
+        limits: nervix_execution::OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(4),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(4),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(4),
+            ..nervix_execution::OperationLimits::default()
+        },
+        permits: nervix_execution::CpuPermitCounts {
+            data_path: one,
+            password: one,
+            control: one,
+        },
+        connector_blocking_permits: Some(one),
+        ..nervix_execution::ExecutionConfig::default()
+    })
+    .assured("a single-worker executor with 64 KiB Data and 4 KiB relay bounds is consistent")
+}
+
+/// A pause buffer retains a payload larger than half of Data while counting it once in the node's
+/// held memory, and replays it after the pause ends without reserving its raw bytes a second time.
+#[nervix_primitives::test]
+async fn a_pause_buffer_replays_a_retained_payload_above_half_of_data_without_self_wait() {
+    let mut fixture = UnfoldingDomain::start_with_executor(
+        small_data_single_worker_executor(64),
+        unfolding_wire_format(),
+    )
+    .await;
+    let memory = fixture.executor.held_memory().clone();
+    let quiesce = held_quiesce_control(
+        &fixture,
+        IngestQuiesceMode::Buffer {
+            max_size: "128KiB".to_string(),
+            overflow: IngestQuiesceOverflow::DropNewest,
+        },
+    );
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let mut host = fixture.host(quiesce.clone(), shutdown, WAITING_INTAKE).await;
+
+    let mut payload = br#"{"user_id":19}"#.to_vec();
+    payload.resize(40 * 1024, b' ');
+    let payload_bytes: u64 = payload.len().arch_into();
+
+    quiesce.engage(IngestorQuiesceCause::EntityHold);
+    host.intake_unacknowledged(
+        vec![IngestorIntakeMessage {
+            payload: &payload,
+            metadata: IngestMetadataRow::headers(
+                &NoIngestHeaders,
+                &nervix_connector::NoIngestMetadata(payload.len()),
+            ),
+        }],
+        None,
+    )
+    .await
+    .expect("the pause buffer retains the payload");
+    assert_eq!(quiesce.counters().buffered_records, 1);
+    assert_eq!(
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Ingest),
+        Some(payload_bytes),
+        "the retained payload counts once in the ingest line while buffered"
+    );
+
+    quiesce.release(IngestorQuiesceCause::EntityHold);
+    let replayed = nervix_primitives::time::timeout(Duration::from_secs(5), host.replay_buffered())
+        .await
+        .expect("replaying a retained payload above half of Data never waits for itself")
+        .expect("replaying succeeds");
+    assert!(replayed);
+    host.flush().await.expect("flushing replayed rows succeeds");
+    assert_eq!(
+        fixture.delivered_user_ids(1).await,
+        vec![Some(RuntimeValue::I64(19))]
+    );
+    assert_eq!(fixture.executor.data_memory().refused, 0);
+    assert_eq!(
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Ingest),
+        Some(0),
+        "held memory returns to zero once the replayed payload is delivered"
+    );
+    fixture.finish().await;
+}
+
+/// An arriving answer read whole for a pause carries a held-memory count into
+/// `intake_unacknowledged_payload`. If the pause ended while the answer was read, that count is
+/// released before decoding admits the payload into Data, so a payload above half of Data never
+/// waits for itself.
+#[nervix_primitives::test]
+async fn a_retained_arriving_answer_dispatched_after_pause_ends_releases_its_pre_admission_hold() {
+    let mut fixture = UnfoldingDomain::start_with_executor(
+        small_data_single_worker_executor(64),
+        unfolding_wire_format(),
+    )
+    .await;
+    let memory = fixture.executor.held_memory().clone();
+    let quiesce = held_quiesce_control(
+        &fixture,
+        IngestQuiesceMode::Buffer {
+            max_size: "128KiB".to_string(),
+            overflow: IngestQuiesceOverflow::DropNewest,
+        },
+    );
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+
+    let mut payload_bytes = br#"{"user_id":23}"#.to_vec();
+    payload_bytes.resize(40 * 1024, b' ');
+    let count = host.held_payloads.hold(payload_bytes.len().arch_into());
+    let payload = BufferedIngestPayload::batch(
+        vec![(
+            payload_bytes,
+            BufferedIngestMetadata::without_headers(),
+        )],
+        actual_utc_now(),
+    )
+    .counted_by(count);
+
+    let entered = nervix_primitives::time::timeout(
+        Duration::from_secs(5),
+        host.intake_unacknowledged_payload(payload, None),
+    )
+    .await
+    .expect("dispatching a pre-counted payload above half of Data never waits for itself")
+    .expect("intake succeeds");
+    assert!(entered);
+    host.flush().await.expect("flush succeeds");
+    assert_eq!(
+        fixture.delivered_user_ids(1).await,
+        vec![Some(RuntimeValue::I64(23))]
+    );
+    assert_eq!(fixture.executor.data_memory().refused, 0);
+    assert_eq!(
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Ingest),
+        Some(0)
     );
     fixture.finish().await;
 }
