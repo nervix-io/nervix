@@ -840,7 +840,7 @@ class InventoryTests(unittest.TestCase):
             "wasm-stored-checkpoints-malformed": 7,
             "backup-partition-topology": 3,
             "benchmark-metrics-report": 1,
-            "ingestor-describe-envelope": 41,
+            "ingestor-describe-envelope": 42,
             "codec-schemaful-rows": 37,
             "codec-schemaful-payload-groups": 37,
             "codec-native-decimals": 2,
