@@ -2211,7 +2211,7 @@ mod tests {
                 asked_for: None,
             },
         ));
-        tracker.publish_keys(&[key.clone()], 0, 0);
+        tracker.publish_keys(std::slice::from_ref(&key), 0, 0);
         tracker.leave_once_replicated(12, |_| false);
         tracker.observe_stored(12);
 
