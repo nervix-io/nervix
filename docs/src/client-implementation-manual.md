@@ -593,7 +593,9 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   without sending `UnsubscribeRequest`, because the server keeps an ended name only until it is
   reused or its session ends.
 - **S-5.** A client MUST surface `SubscriptionDeliveryLost` and `SubscriptionRowsSkipped` as gaps
-  with their counts, and MUST NOT present the rows around a gap as continuous.
+  with their counts, and MUST NOT present the rows around a gap as continuous. It MUST expect
+  `SubscriptionDeliveryLost` from a `BLOCKING` subscription as well: the server discards rows the
+  client left unread when their branch ended.
 - **S-6.** After `UnsubscribeOutcome` reports `SubscriptionDeleted`, nothing about that generation
   follows, and the client MAY reuse the name at once.
 - **S-7.** A client that keeps a subscription across sessions MUST open it again as a new generation
@@ -620,8 +622,9 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   the transport. The native client uses its typed capabilities for subscription and notice
   retention, its request, upload and restore queues and its restoration waits; see
   [Connection Capabilities](client-tools-cli.md#connection-capabilities).
-- **S-9.** A client that stops reading a `BLOCKING` subscription holds back the relay it reads. A
-  client that cannot keep up SHOULD use `DROPPING` delivery.
+- **S-9.** A client that stops reading a `BLOCKING` subscription holds back the relay it reads for
+  as long as the branches of the unread rows take records, and keeps none of them alive. A client
+  that cannot keep up SHOULD use `DROPPING` delivery.
 
 ## Reading Rows
 
@@ -1727,6 +1730,21 @@ Clients preserve command diagnostics even on a successful read because a diagnos
 identify a node the selector failed to evaluate. Follow the ordinary reply-transfer contract for
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
+
+## Reading Cluster Users
+
+Clients MUST preserve the typed `CommandOutcome.user_inspection` independently of the command's
+display message, including on a `Failed` outcome carrying `UserInspectionRefused`
+(`InvalidLimit`, `UserNotFound`, or `ReplyTooLarge`). Clients MUST NOT parse displayed text to
+extract user names, access statuses, labels, or declarations, and MUST keep `CurrentUserInspection`
+(`current_user`) distinct from an inspected target (`name`).
+
+Decoders MUST reject unordered or duplicate `UserDirectoryPage.users`, a `next_after` cursor that
+does not match the last entry of a non-empty page, unknown `UserAccessStatus` or
+`UserInspectionRefusal` values, labels violating the captured `EntityLabelPolicy`, and any
+`UserCreateDeclaration.declaration` that does not match the canonical redacted `CREATE USER`
+template for that user and label map. Reads may run on any ready node without a selected domain
+and beside an attached transaction without altering the transaction binding.
 
 ## Reading The Cluster Status
 

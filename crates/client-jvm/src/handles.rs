@@ -58,6 +58,7 @@ objects! {
     Outcome => outcome: host::Outcome,
     Inspection => inspection: host::Inspection,
     NodeInspection => node_inspection: host::NodeInspection,
+    UserInspection => user_inspection: host::UserInspection,
     EntityLabels => entity_labels: host::EntityLabelsInspection,
     InspectionFrame => inspection_frame: host::InspectionFrame,
     Event => event: host::Event,

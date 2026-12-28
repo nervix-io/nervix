@@ -595,11 +595,20 @@ async fn a_batch_without_room_for_all_of_it_reaches_another_nodes_subscribers_in
     let rows = NumberedRows::new(0..WHOLE);
     let batch = rows.batch.clone();
     let mut fan_out = spawn(async move {
+        let domain = domain("default");
+        let relay = named::<RelayName>("orders");
+        let channels = services.subscription_channels(
+            &batch.key,
+            Unit::SINGLE,
+            dispatcher.subscription_interests(),
+            &domain,
+            &relay,
+        );
         dispatcher
             .dispatch_subscription_fanout(
-                &services,
-                &domain("default"),
-                &named("orders"),
+                &channels,
+                &domain,
+                &relay,
                 Unit::SINGLE,
                 &batch,
                 &BTreeSet::new(),
