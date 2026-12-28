@@ -1813,3 +1813,434 @@ Feature: Deleting rows of a state table while the graph keeps running
       | cluster_size |
       | 1            |
       | 3            |
+
+  # node-3 keeps the records and node-1 the list of branches, which stays where the relay began. The two
+  # lose each other, and node-1 hears of no node by gossip any more, while node-2 still reaches both. So
+  # node-1 begins the branch of "beta" without telling node-3, and node-2 brings node-3 its first record.
+  # A statement that went by the list node-3 has would pass over that record and report that it is done.
+  Scenario: A statement waits for the list that names a branch its server has not heard of, and records go on
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-2"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE PLACEMENT first_node DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
+      CREATE SCHEMA payment ( tenant STRING, amount I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA payment_wire MODE STRICT ( tenant string, amount integer );
+      CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge state-changes-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/payments';
+      CREATE HTTP ENDPOINT INGESTOR payments_in FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
+        TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE PLACEMENT records_node FOR payments REQUIRE NODES WHERE node.name = 'node-3';
+      CREATE SUBSCRIPTION payments_seen TO payments;
+      START;
+      """
+    And http payload is posted to node "node-2" with host "state-changes-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","amount":1}
+      """
+    Then within "60s" node "node-2" eventually reports materialized state for relay "payments" containing
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","amount":1}}
+      """
+    When application health probes from node "node-1" to node "node-3" fail
+    And application health probes from node "node-3" to node "node-1" fail
+    And gossip exchanges involving node "node-1" are blocked with a "0s" send delay
+    Then within "60s" node "node-1" omits node "node-3" from its live interconnect targets
+    And within "60s" node "node-3" omits node "node-1" from its live interconnect targets
+    And node "node-2" lists node "node-3" among its live interconnect targets
+    When http payload is posted to node "node-2" with host "state-changes-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"beta","amount":2}
+      """
+    Then within "60s" node "node-2" eventually reports describe relay as "rows: 2"
+      """
+      DESCRIBE RELAY payments;
+      """
+    # The limit of the statement ends the wait, and nothing is changed by then.
+    Given client "operator" is connected to node "node-2" with cluster seeds
+    When client "operator" submits this Plexus command request
+      """
+      UPDATE RELAY payments MATERIALIZED STATE record SET amount = 0 CANCEL AFTER 2s;
+      """
+    Then the typed state change report is
+      """
+      update record of relay payments
+      single unit: cancelled limit_passed, examined 0, changed 0, rows 0, in flight 0
+      """
+    When client "operator" begins this state change in the background
+      """
+      UPDATE RELAY payments MATERIALIZED STATE record SET amount = state.amount + 100;
+      """
+    Then the background state change is still running after "2s"
+    # Only the statement waits. The next record of "alpha" passes the relay and becomes its row.
+    When http payload is posted to node "node-2" with host "state-changes-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","amount":3}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      key={"tenant":"alpha"} payload={"amount":1,"tenant":"alpha"}
+      key={"tenant":"beta"} payload={"amount":2,"tenant":"beta"}
+      key={"tenant":"alpha"} payload={"amount":3,"tenant":"alpha"}
+      """
+    And the background state change is still running after "1s"
+    When gossip exchanges involving node "node-1" are restored
+    And application health probes from node "node-1" to node "node-3" are restored
+    And application health probes from node "node-3" to node "node-1" are restored
+    Then within "60s" the background state change ends
+    And the typed state change report is
+      """
+      update record of relay payments
+      single unit: applied, examined 2, changed 2, rows 2, in flight 0
+      """
+    When client "operator" executes these Plexus commands
+      """
+      SHOW RELAY payments MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then the last command output is a state table with exactly these rows in this order
+      | partition | branch.tenant | state.amount |
+      | 0         | alpha         | 103          |
+      | 0         | beta          | 102          |
+    When client "operator" executes these Plexus commands
+      """
+      DELETE RELAY payments MATERIALIZED STATE record;
+      """
+    Then the typed state change report is
+      """
+      delete record of relay payments
+      single unit: applied, examined 2, changed 2, rows 2, in flight 0
+      """
+    And within "30s" a client of every node sees relay "payments" hold 0 materialized rows
+
+  # Under eight partitions xi and beta move from partitions 0 and 1 into 4 and 5, and zeta is new in 5.
+  # node-3 keeps the records, node-2 the lists of the partitions the keys leave, and node-1 those of the
+  # added ones. A new list goes to the node with most relays of its partition, so node-1 has two that
+  # nothing uses. node-1 and node-3 have lost each other when the keys move, so node-3 hears of it from
+  # node-2 alone.
+  Scenario: A delete reaches the records of keys that moved to partitions whose lists its server cannot hear of
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When leadership is transferred to node "node-2"
+    And these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-1;
+      CORDON NODE node-3;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA profile ( tenant STRING, tier I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA profile_wire MODE STRICT ( tenant string, tier integer );
+      CREATE WIRE JSON CODEC profile_codec FROM WIRE SCHEMA profile_wire TO SCHEMA profile;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY first_spare SCHEMA profile PARAMETRIZED BY by_tenant;
+      CREATE RELAY second_spare SCHEMA profile PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge state-changes-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/profiles';
+      CREATE HTTP ENDPOINT INGESTOR profiles_in FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec
+        TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      UNCORDON NODE node-1;
+      UNCORDON NODE node-3;
+      RELOCATE RELAY profiles ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE RELAY first_spare, RELAY second_spare ONTO NODE node-1 IGNORE PREFERENCES;
+      CREATE PLACEMENT records_node FOR profiles REQUIRE NODES WHERE node.name = 'node-3';
+      CREATE PLACEMENT spares_node FOR first_spare, second_spare REQUIRE NODES WHERE node.name = 'node-1';
+      """
+    And these events are posted to node "node-2" host "state-changes-{{test_id}}.example.com" path "/profiles"
+      """
+      {"tenant":"xi","tier":1}
+      {"tenant":"beta","tier":2}
+      """
+    Then within "30s" a client of every node sees relay "profiles" hold 2 materialized rows
+    Given the takeovers of moved keys by parametrizer "by_tenant" are held back
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And these events are posted to node "node-2" host "state-changes-{{test_id}}.example.com" path "/profiles"
+      """
+      {"tenant":"zeta","tier":3}
+      """
+    Then within "30s" a client of every node sees relay "profiles" hold 3 materialized rows
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      previous partitions: 4
+      parametrizer by_tenant partition 0: owner=node-2 held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 1: owner=node-2 held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 4: owner=node-1 held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 5: owner=node-1 held=0 claiming=0 waiting=0 claimed=0
+      """
+    When application health probes from node "node-1" to node "node-3" fail
+    And application health probes from node "node-3" to node "node-1" fail
+    And gossip exchanges involving node "node-1" are blocked with a "0s" send delay
+    Then within "60s" node "node-1" omits node "node-3" from its live interconnect targets
+    And within "60s" node "node-3" omits node "node-1" from its live interconnect targets
+    When the takeovers of moved keys by parametrizer "by_tenant" go on
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      parametrizer by_tenant partition 4: owner=node-1 held=0 claiming=0 waiting=0 claimed=1
+      parametrizer by_tenant partition 5: owner=node-1 held=0 claiming=0 waiting=0 claimed=1
+      """
+    Given client "operator" is connected to node "node-2" with cluster seeds
+    When client "operator" executes these Plexus commands
+      """
+      SHOW RELAY profiles MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then the last command output is a state table with exactly these rows in this order
+      | branch.tenant | state.tier |
+      | xi            | 1          |
+      | beta          | 2          |
+      | zeta          | 3          |
+    # node-1 has not answered yet, so the statement cannot know that it has every branch.
+    When client "operator" begins this state change in the background
+      """
+      DELETE RELAY profiles MATERIALIZED STATE record;
+      """
+    Then the background state change is still running after "2s"
+    When gossip exchanges involving node "node-1" are restored
+    And application health probes from node "node-1" to node "node-3" are restored
+    And application health probes from node "node-3" to node "node-1" are restored
+    Then within "60s" the background state change ends
+    And the last command output contains
+      """
+      deleted 3 rows of table 'record' of relay 'profiles'
+      """
+    And within "30s" a client of every node sees relay "profiles" hold 0 materialized rows
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" reports no partition transition
+
+  # The producer decides where a key lies when a parametrizer inherits its partitions from Kafka. node-3
+  # keeps the records, node-2 the lists of the partitions the topic starts with, and node-1, which has
+  # most relays of it, the list of partition 2, which the growth adds. The state replica of that list is
+  # on node-3. Once node-1 and node-3 have lost each other, "beta" moves from partition 1 to partition 2
+  # with a new record, which node-2 brings to node-3. It lies in partition 2, and the list of partition 2
+  # that node-3 has does not name "beta". A statement that went by that list alone would pass over the
+  # record and report that it is done. The list of partition 1 still says that "beta" left, as long as
+  # the replica on node-3 does not know where it went.
+  Scenario: A delete reaches the record of a key that moved with its Kafka partition while its server was cut off
+    Given Kafka is running
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Kafka topic "missed_moves_{{test_id}}" exists with 2 partitions
+    When leadership is transferred to node "node-2"
+    And these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-1;
+      CORDON NODE node-3;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA profile ( tenant STRING, tier I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA profile_wire MODE STRICT ( tenant string, tier integer );
+      CREATE WIRE JSON CODEC profile_codec FROM WIRE SCHEMA profile_wire TO SCHEMA profile;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY first_spare SCHEMA profile PARAMETRIZED BY by_tenant;
+      CREATE RELAY second_spare SCHEMA profile PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR reader
+        FROM broker TOPIC 'missed_moves_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'readers_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING profile_codec
+        TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE PLACEMENT intake_node FOR reader REQUIRE NODES WHERE node.name = 'node-2';
+      START;
+      """
+    Then within "60s" node "node-2" eventually reports status containing "kind=relay name=profiles unit=partition:1 owner=node-2"
+    When these Plexus commands are executed on the leader node
+      """
+      UNCORDON NODE node-1;
+      UNCORDON NODE node-3;
+      RELOCATE RELAY profiles ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE RELAY first_spare, RELAY second_spare ONTO NODE node-1 IGNORE PREFERENCES;
+      CREATE PLACEMENT records_node FOR profiles REQUIRE NODES WHERE node.name = 'node-3';
+      CREATE PLACEMENT spares_node FOR first_spare, second_spare REQUIRE NODES WHERE node.name = 'node-1';
+      """
+    Then within "60s" every instance of ingestor "reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "missed_moves_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","tier":1}
+      """
+    And Kafka message is published to topic "missed_moves_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","tier":2}
+      """
+    Then within "30s" a client of every node sees relay "profiles" hold 2 materialized rows
+    When Kafka topic "missed_moves_{{test_id}}" partition count is changed to 3
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      partitions: 3
+      external partitions: 3
+      previous partitions: 2
+      parametrizer by_tenant partition 0: owner=node-2 held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 1: owner=node-2 held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=0
+      """
+    And within "60s" every instance of ingestor "reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "missed_moves_{{test_id}}" partition 2
+      """
+      {"tenant":"acme","tier":10}
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      parametrizer by_tenant partition 0: owner=node-2 held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=1
+      relay profiles partition 0: owner=node-3 held=0 claiming=0 waiting=0 claimed=0
+      relay profiles partition 2: owner=node-3 held=0 claiming=0 waiting=0 claimed=1
+      """
+    When application health probes from node "node-1" to node "node-3" fail
+    And application health probes from node "node-3" to node "node-1" fail
+    And gossip exchanges involving node "node-1" are blocked with a "0s" send delay
+    Then within "60s" node "node-1" omits node "node-3" from its live interconnect targets
+    And within "60s" node "node-3" omits node "node-1" from its live interconnect targets
+    When Kafka message is published to topic "missed_moves_{{test_id}}" partition 2
+      """
+      {"tenant":"beta","tier":20}
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      parametrizer by_tenant partition 1: owner=node-2 held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=2
+      relay profiles partition 1: owner=node-3 held=0 claiming=0 waiting=0 claimed=0
+      relay profiles partition 2: owner=node-3 held=0 claiming=0 waiting=0 claimed=2
+      """
+    Given client "operator" is connected to node "node-2" with cluster seeds
+    When client "operator" begins this state change in the background
+      """
+      DELETE RELAY profiles MATERIALIZED STATE record;
+      """
+    Then the background state change is still running after "2s"
+    When gossip exchanges involving node "node-1" are restored
+    And application health probes from node "node-1" to node "node-3" are restored
+    And application health probes from node "node-3" to node "node-1" are restored
+    Then within "60s" the background state change ends
+    And the last command output contains
+      """
+      deleted 2 rows of table 'record' of relay 'profiles'
+      """
+    And within "30s" a client of every node sees relay "profiles" hold 0 materialized rows
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" reports no partition transition
+
+  # The nodes and the lists are those of the scenario above, without a state replica. Here "beta" moves
+  # with a note, which passes the records by, so its record stays where it is. node-2 tells node-3 that
+  # "beta" left partition 1, and then forgets it. No list on node-3 names "beta" any more.
+  Scenario: A read shows the record of a key whose server heard only that it left
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Kafka topic "missed_moves_{{test_id}}" exists with 2 partitions
+    When leadership is transferred to node "node-2"
+    And these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-1;
+      CORDON NODE node-3;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA profile ( tenant STRING, kind STRING, tier I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA profile_wire MODE STRICT ( tenant string, kind string, tier integer );
+      CREATE WIRE JSON CODEC profile_codec FROM WIRE SCHEMA profile_wire TO SCHEMA profile;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY notes SCHEMA profile PARAMETRIZED BY by_tenant;
+      CREATE RELAY spare SCHEMA profile PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR reader
+        FROM broker TOPIC 'missed_moves_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'readers_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING profile_codec
+        TO profiles INHERIT ALL WHERE message.kind = 'profile'
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE
+        TO notes INHERIT ALL WHERE message.kind = 'note'
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE;
+      CREATE PLACEMENT intake_node FOR reader REQUIRE NODES WHERE node.name = 'node-2';
+      START;
+      """
+    Then within "60s" node "node-2" eventually reports status containing "kind=relay name=profiles unit=partition:1 owner=node-2"
+    When these Plexus commands are executed on the leader node
+      """
+      UNCORDON NODE node-1;
+      UNCORDON NODE node-3;
+      RELOCATE RELAY profiles ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE RELAY notes, RELAY spare ONTO NODE node-1 IGNORE PREFERENCES;
+      CREATE PLACEMENT records_node FOR profiles REQUIRE NODES WHERE node.name = 'node-3';
+      CREATE PLACEMENT notes_node FOR notes, spare REQUIRE NODES WHERE node.name = 'node-1';
+      """
+    Then within "60s" every instance of ingestor "reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "missed_moves_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","kind":"profile","tier":1}
+      """
+    And Kafka message is published to topic "missed_moves_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","kind":"profile","tier":2}
+      """
+    Then within "30s" a client of every node sees relay "profiles" hold 2 materialized rows
+    When Kafka topic "missed_moves_{{test_id}}" partition count is changed to 3
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      partitions: 3
+      external partitions: 3
+      previous partitions: 2
+      parametrizer by_tenant partition 1: owner=node-2 held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=0
+      """
+    And within "60s" every instance of ingestor "reader" reports running and ready on its scheduled owner
+    When application health probes from node "node-1" to node "node-3" fail
+    And application health probes from node "node-3" to node "node-1" fail
+    And gossip exchanges involving node "node-1" are blocked with a "0s" send delay
+    Then within "60s" node "node-1" omits node "node-3" from its live interconnect targets
+    And within "60s" node "node-3" omits node "node-1" from its live interconnect targets
+    When Kafka message is published to topic "missed_moves_{{test_id}}" partition 2
+      """
+      {"tenant":"beta","kind":"note","tier":0}
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      parametrizer by_tenant partition 0: owner=node-2 held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 1: owner=node-2 held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=1
+      relay profiles partition 1: owner=node-3 held=1 claiming=0 waiting=0 claimed=0
+      """
+    Given client "operator" is connected to node "node-2" with cluster seeds
+    When client "operator" executes these Plexus commands
+      """
+      SHOW RELAY profiles MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then the last command output is a state table with exactly these rows in this order
+      | branch.tenant | state.tier |
+      | acme          | 1          |
+      | beta          | 2          |
+    When gossip exchanges involving node "node-1" are restored
+    And application health probes from node "node-1" to node "node-3" are restored
+    And application health probes from node "node-3" to node "node-1" are restored
+    And client "operator" executes these Plexus commands
+      """
+      DELETE RELAY profiles MATERIALIZED STATE record;
+      """
+    Then the last command output contains
+      """
+      deleted 2 rows of table 'record' of relay 'profiles'
+      """
+    And within "30s" a client of every node sees relay "profiles" hold 0 materialized rows

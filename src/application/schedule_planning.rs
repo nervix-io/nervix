@@ -26,7 +26,7 @@ use nervix_consensus::{
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName, DomainSchedule,
-    ScheduledDomain,
+    ModelKind, ScheduledDomain,
 };
 use sorted_vec::SortedSet;
 use thiserror::Error;
@@ -230,7 +230,12 @@ impl DomainSchedulePlanningSnapshot {
                     &self.live_voters,
                 );
                 prefer_former_owners_as_replicas(current, &mut schedule, &self.live_voters);
-                leave_lost_owners_to_failover(current, &mut schedule, &self.live_voters);
+                leave_lost_assignments_to_failover(
+                    current,
+                    &mut schedule,
+                    &self.live_voters,
+                    self.executing && restored.is_none(),
+                );
                 if self.executing {
                     let candidates = self.cluster_nodes.iter().cloned().collect();
                     let judgement = graph.judge_node_rules(
@@ -501,23 +506,26 @@ impl SessionServiceImpl {
     }
 }
 
-/// Keeps each unit whose committed owner no longer keeps its work, a voter whose run is recorded lost
-/// and that this node's probes no longer reach, where `current` places it.
+/// Leaves unreachable assignments for failover to repair.
 ///
-/// A change plans no move off such an owner: failover moves its units through forced recovery once
-/// the change has ended. A planned handoff from it could never complete. The owner can neither drain
-/// nor hand its state over, so the handoff refuses it once the hold is engaged, and the hold would
-/// first wait, until its gate deadline, for work in motion to that owner, which no answer ends. A
-/// node whose unit layout changes, as an inherited ingestor's does when it regroups, is left as
-/// planned.
-fn leave_lost_owners_to_failover(
+/// An owner whose run is recorded lost and whose probes fail can neither drain nor hand its
+/// state over. A planned handoff would wait for work in motion to that owner. Failover instead
+/// moves its units through forced recovery once the change has ended. A change to a node's unit
+/// layout, such as regrouping an inherited ingestor, keeps its planned assignments.
+///
+/// In a running domain, an unrelated model change also leaves a lost replica's replacement to
+/// failover. Replacing the replica in the model run would otherwise pause its live owner and wait
+/// for work still in motion to the lost node. Every-node listeners keep their live-node assignments.
+fn leave_lost_assignments_to_failover(
     current: Option<&ScheduledDomain>,
     planned: &mut ScheduledDomain,
     live_voters: &[ClusterNodeName],
+    defer_replica_repairs: bool,
 ) {
     let Some(current) = current else {
         return;
     };
+    let mut same_placement_definition = None;
     for (identity, planned_placement) in planned.placement.nodes_mut() {
         let current_placement = current.placement.of(identity);
         if !planned_placement
@@ -527,32 +535,67 @@ fn leave_lost_owners_to_failover(
         {
             continue;
         }
-        let units = planned_placement.units.keys().copied().collect::<Vec<_>>();
-        for unit in units {
-            let Some(current_unit) = current_placement.unit(unit) else {
+        for (unit, planned_unit) in &mut planned_placement.units {
+            let Some(current_unit) = current_placement.unit(*unit) else {
                 continue;
             };
             let Some(owner) = current_unit.primary_node.as_ref() else {
                 continue;
             };
-            let planned_owner = planned_placement
-                .unit(unit)
-                .and_then(|planned_unit| planned_unit.primary_node.as_ref());
-            if live_voters.contains(owner) || planned_owner == Some(owner) {
+            if planned_unit.primary_node.as_ref() != Some(owner) {
+                if !live_voters.contains(owner) {
+                    planned_unit
+                        .primary_node
+                        .clone_from(&current_unit.primary_node);
+                    planned_unit
+                        .assigned_nodes
+                        .clone_from(&current_unit.assigned_nodes);
+                    planned_unit
+                        .ownership_transition
+                        .clone_from(&current_unit.ownership_transition);
+                }
                 continue;
             }
-            planned_placement.place_unit(
-                unit,
-                current_unit.primary_node.clone(),
-                current_unit.assigned_nodes.clone(),
-            );
-            if let Some(planned_unit) = planned_placement.units.get_mut(&unit) {
+
+            if !defer_replica_repairs
+                || planned_unit.assigned_nodes == current_unit.assigned_nodes
+                || !live_voters.contains(owner)
+            {
+                continue;
+            }
+            let lost_replica = current_unit
+                .assigned_nodes
+                .iter()
+                .any(|replica| replica != owner && !live_voters.contains(replica));
+            if lost_replica
+                && planned
+                    .schedule
+                    .nodes
+                    .get(identity)
+                    .is_some_and(|node| !node.executes_on_every_cluster_node())
+                && *same_placement_definition.get_or_insert_with(|| {
+                    placement_definition_is_unchanged(&current.schedule, &planned.schedule)
+                })
+            {
                 planned_unit
-                    .ownership_transition
-                    .clone_from(&current_unit.ownership_transition);
+                    .assigned_nodes
+                    .clone_from(&current_unit.assigned_nodes);
             }
         }
     }
+}
+
+fn placement_definition_is_unchanged(current: &DomainSchedule, planned: &DomainSchedule) -> bool {
+    if current.placement_groups != planned.placement_groups
+        || current.partition_epochs != planned.partition_epochs
+        || current.partition_topology != planned.partition_topology
+    {
+        return false;
+    }
+    current
+        .nodes_defined_otherwise_than(planned)
+        .into_iter()
+        .all(|node| !node.kind.is_schedulable() && node.kind != ModelKind::Placement)
 }
 
 #[cfg(test)]
@@ -566,7 +609,7 @@ mod tests {
     };
     use nervix_recovery::Discarded as _;
 
-    use super::{SchedulePlanningStale, leave_lost_owners_to_failover};
+    use super::{SchedulePlanningStale, leave_lost_assignments_to_failover};
     use crate::application::{
         ownership_handoff::planned_relocation_count,
         test_fixtures::{TestService, build_test_service, node_named, scheduled_node, single_unit},
@@ -906,10 +949,11 @@ mod tests {
     fn a_change_leaves_the_units_of_a_lost_owner_to_failover() {
         let (current, mut planned) = junction_and_deduplicator_moved();
 
-        leave_lost_owners_to_failover(
+        leave_lost_assignments_to_failover(
             Some(&current),
             &mut planned,
             &[node_named("node-1"), node_named("node-3")],
+            true,
         );
 
         let junction = single_unit(&planned, 0);
@@ -933,7 +977,7 @@ mod tests {
             node_named("node-3"),
         ];
 
-        leave_lost_owners_to_failover(Some(&current), &mut planned, &live_voters);
+        leave_lost_assignments_to_failover(Some(&current), &mut planned, &live_voters, true);
 
         assert_eq!(
             single_unit(&planned, 0).primary_node,

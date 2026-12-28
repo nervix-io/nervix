@@ -118,6 +118,7 @@ codes!(field_kind(host::FieldType) {
 codes!(disposition(host::Disposition) {
     Completed=1,Failed=2,NotLeader=3,TransactionDetached=4,TransactionTakenOver=5,OutcomeUnknown=6,
     ExecutionReferenceConflict=7,ExecutionReferenceExpired=8,PreviewStale=9,
+    UserNotFound=10,PasswordTooShort=11,PasswordTooLong=12,
 });
 codes!(upload_failure(host::UploadFailure) {
     InvalidStream=1,ResourceNotDeclared=2,SizeMismatch=3,QuotaExceeded=4,

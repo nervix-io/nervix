@@ -71,8 +71,12 @@ The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `lo
 or CBOR `array` is bare; the codec's `ENCODE <field> AS ...` rule on a list field governs its
 innermost elements.
 
-A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
-most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+A `CREATE USER` or `ALTER USER … SET PASSWORD` password needs at least 15 characters, each Unicode
+code point counted once, and at most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+Submit a password change on its own, outside a domain transaction. Any signed-in user can change
+their own password or reset one for another existing account. The account keeps its labels and work.
+Each server ends the account's earlier sessions when it applies the change, so a person or program
+using the account signs in again. Repeating the same password still ends earlier sessions.
 
 To inspect committed cluster accounts without exposing password material, Plexus provides four
 cluster-scoped read statements that work without `USE`, including beside an attached transaction:
@@ -112,6 +116,7 @@ unit rule.
 
 ```plexus,ignore
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
+ALTER USER <name> SET PASSWORD '<new password>';
 
 CREATE [IF NOT EXISTS] SCHEMA <name> (<field> <type> [OPTIONAL], ...);
 CREATE [IF NOT EXISTS] WIRE JSON SCHEMA <name> MODE STRICT|LOOSE (<field> <json_type> [OPTIONAL], ...);
@@ -932,11 +937,19 @@ read files, such as TLS material.
 ```plexus,ignore
 CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>
   [MOUNT <resource> VERSION <n>|LATEST]
-  CONFIG { '<key>' = '<value>' [, ...] }
-  [INGESTOR { '<key>' = '<value>' [, ...] }]
-  [EMITTER { '<key>' = '<value>' [, ...] }]
-  [QUERY { '<key>' = '<value>' [, ...] }];
+  CONFIG { <key> = '<value>' [, ...] }
+  [INGESTOR { <key> = '<value>' [, ...] }]
+  [EMITTER { <key> = '<value>' [, ...] }]
+  [QUERY { <key> = '<value>' [, ...] }];
 ```
+
+Nervix-owned setting names that are Plexus words are written without quotes in exact lower case
+(for example `endpoint = 'https://api.example.com'`, `timeout_ms = 5000`). Driver-owned
+properties, delegated driver namespaces (every `KAFKA` key; `s3.*`, `client.*`, `gcs.*`,
+`adls.*`, `header.*`), `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`)
+stay quoted. Writing an unknown name, another letter case, a key in the wrong block, a repeated
+unquoted name, or a disallowed quoted key (including a quoted Nervix key) is a syntax error at
+that key.
 
 A Kafka client can give an ingestor a fetch size and an emitter a queue limit while both use
 the same broker address and reply size limit.
@@ -1008,7 +1021,7 @@ CREATE [IF NOT EXISTS] SIGNALING PROTOCOL <name>
 CREATE [IF NOT EXISTS] WEBSOCKETS CLIENT <name>
   WITH SIGNALING PROTOCOL <name>
   CONFIG {
-    'endpoint' = 'wss://example.com/ws'
+    endpoint = 'wss://example.com/ws'
   };
 ```
 
@@ -1384,7 +1397,7 @@ General notes:
 
 - keywords are case-insensitive
 - autocomplete is derived from the parser surface
-- client CONFIG is a declared, lowercase, case-sensitive string key/value surface; [Connector Capabilities](connector-capabilities.md#clients) generates every current key, type, owner and confidentiality rule. Only explicitly delegated driver namespaces accept other property names. CREATE validates keys before storage, including network-free driver parsing; public inspection masks secrets while complete configuration remains available to backup serialization
+- client `CONFIG`, `INGESTOR`, `EMITTER`, and `QUERY` blocks write Nervix-owned Plexus-word keys without quotes in exact lower case, while driver-owned keys, delegated driver namespaces, `HTTP` `'secret.<name>'` keys, and non-word keys stay quoted; [Connector Capabilities](connector-capabilities.md#clients) generates every current key, written form, type, owner and confidentiality rule. Unknown, wrong-case, misplaced-block, repeated unquoted, and disallowed quoted keys are syntax errors at the key; CREATE and ALTER also validate values before storage, including network-free driver parsing; public inspection masks secrets while complete configuration remains available to backup serialization
 - native schema fields may use the `SENSITIVE` modifier; session subscription output masks those values as `<masked>`, while emitters may send sensitive values to their configured external emitter
 - `CREATE SUBSCRIPTION` and `DELETE SUBSCRIPTION` are not persisted in the registry
 - `ATTACH DOMAIN CLOCK` and `DETACH DOMAIN CLOCK` follow and stop following the active domain's

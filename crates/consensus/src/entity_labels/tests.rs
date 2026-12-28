@@ -78,17 +78,14 @@ fn publication(
         .resources
         .ensure_catalog(&entity.domain, &resource(), &labels);
     let user = user();
-    state.users.insert(
-        user.clone(),
-        crate::UserRecord {
-            name: user,
-            password_credential: nervix_models::PasswordCredential::from_parts(
-                210000, [11; 16], [17; 64],
-            )
-            .assured("the synthetic credential has a bounded cost"),
-            labels,
-        },
-    );
+    state.install_user(crate::UserRecord {
+        name: user,
+        password_credential: nervix_models::PasswordCredential::from_parts(
+            210000, [11; 16], [17; 64],
+        )
+        .assured("the synthetic credential has a bounded cost"),
+        labels,
+    });
     state.parameters = Some(ClusterParameterRecord {
         revision: policy_revision,
         values: parameters,
@@ -181,6 +178,7 @@ fn replaying_a_user_label_edit_preserves_later_labels_and_the_credential() {
         .users
         .get(&user)
         .assured("the fixture has a user")
+        .record
         .password_credential
         .clone();
     let admitted_at = Timestamp::from_unix_nanos(1);
@@ -220,8 +218,8 @@ fn replaying_a_user_label_edit_preserves_later_labels_and_the_credential() {
     );
     assert_eq!(outcome.response, ConsensusResponse::Applied);
     let record = state.users.get(&user).assured("the user still exists");
-    assert_eq!(record.labels.get("owner"), Some("Operations"));
-    assert_eq!(record.password_credential, original);
+    assert_eq!(record.record.labels.get("owner"), Some("Operations"));
+    assert_eq!(record.record.password_credential, original);
 }
 
 #[cfg(feature = "shuttle")]

@@ -42,6 +42,13 @@
           "run": ["credential-renewal"]
         },
         {
+          "id": "password-rotation",
+          "shard": 1,
+          "budget_minutes": 7,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["password-rotation", "--nodes", "3"]
+        },
+        {
           "id": "lifetimes-fill-3-owner-crash",
           "shard": 1,
           "budget_minutes": 25,
@@ -452,6 +459,13 @@
           "budget_minutes": 12,
           "note": "An MQTT load with no subscriber backlog while the ingestor changes running copies",
           "run": ["kept-records", "--kept-records-session", "clean"]
+        },
+        {
+          "id": "altered-instances",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "An MQTT load with no subscriber backlog while ALTER changes INSTANCES up and down under ON QUIESCE BUFFER",
+          "run": ["altered-instances"]
         },
         {
           "id": "mixed-seed-136",
@@ -1223,6 +1237,13 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of a node that deleted the state of branches which had moved, with their producer's records, to partitions it could not hear of yet",
           "run": ["missed-inherited-move"]
+        },
+        {
+          "id": "missed-rows",
+          "shard": 16,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a statement that deleted a relay's rows by a list of branches that lacked one that had moved; budget estimated before the first CI measurement",
+          "run": ["missed-rows"]
         },
         {
           "id": "moved-branch-claimant-loss",

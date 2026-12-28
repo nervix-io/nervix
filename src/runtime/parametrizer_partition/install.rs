@@ -262,7 +262,7 @@ impl Runtime {
         domain: &DomainName,
         expected: &[DomainNodeUnitRef],
     ) {
-        let stale = self
+        let mut stale = self
             .inner
             .parametrizer_partitions
             .all()
@@ -270,6 +270,7 @@ impl Runtime {
             .filter(|key| &key.entity.domain == domain && !expected.contains(key))
             .cloned()
             .collect::<Vec<_>>();
+        stale.sort_unstable();
         for key in stale {
             self.set_partition_service_aside(&key);
         }
@@ -638,13 +639,10 @@ impl Runtime {
             UnitPartitionTransition::of(partition.node, partition.subject.unit)
         {
             // What this node knew of the same partition under another owner still holds.
-            let former = match &existing {
-                Some(existing) if existing.subject == partition.subject => {
-                    Some(existing.view.load_full())
-                }
-                Some(_) | None => None,
-            };
-            self.note_departures(&service, transition, former.as_deref());
+            let former = existing
+                .as_deref()
+                .filter(|existing| existing.subject == partition.subject);
+            self.note_departures(&service, transition, former);
         }
         self.install_partition_service(&service);
         self.start_parametrizer_partition_tasks(&service, runs_here);

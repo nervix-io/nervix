@@ -110,6 +110,8 @@ pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use hostname_transfer::{
     HeldHostname, HostnameTransfers, ServedHostnames, UnfinishedPass, UnfinishedPassQuestion,
 };
+#[cfg(test)]
+pub(crate) use ingestor_plan::IngestorClientSpec;
 pub(crate) use ingestor_plan::{
     ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,

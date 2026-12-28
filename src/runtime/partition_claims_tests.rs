@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Deterministic tests for [`PartitionClaimant`], [`ReadCatalog`], [`ForgetPages`],
-//!   [`UnitPartitionTransition`] and claim step routing and waiting.
+//!   [`UnitPartitionTransition`], claim step routing and waiting, and what holds for the branch
+//!   tables on the claimant's node as a holder is asked.
 //! - **Depends on.** The production partition-claim types and loopback test fixtures.
 //! - **Must not know.** Processor branch execution or materialized relay storage.
 
@@ -13,14 +14,20 @@
 )]
 
 use nervix_interconnect::{RuntimeState, Transport};
-use nervix_models::{CheckpointLineage, DeduplicatorName, FieldName, ModelName, SchemaFingerprint};
+use nervix_models::{
+    CheckpointLineage, DeduplicatorName, FieldName, ModelName, ResolvedParametrizerPartitions,
+    SchemaFingerprint,
+};
 use nervix_primitives::sync::mpsc;
 
 use super::*;
 use crate::{
     runtime::{
         RuntimeStatePlacement,
-        parametrizer_partition::follower_tests::OwnerAndFollower,
+        parametrizer_partition::{
+            follower_tests::OwnerAndFollower,
+            transition_tests::{direct, inherited},
+        },
         test_fixtures::{
             attach_loopback_cluster, domain, install_test_domain_revision, named, place_test_units,
             test_execution_revision,
@@ -35,6 +42,40 @@ fn tenant(name: &str) -> BranchKey {
         RuntimeValue::String(name.to_string()),
     )])
     .assured("one field forms a branch key")
+}
+
+/// A key's partition is the remainder of its fingerprint's seed under each count. So a branch comes
+/// to a partition only from the ones whose number leaves the same remainder under the greatest
+/// common divisor of both counts. Where external partitions decide, it can come from any.
+#[test]
+fn a_branch_comes_to_a_unit_only_from_units_that_share_its_remainder() {
+    type Partitions = ResolvedParametrizerPartitions;
+
+    let moving_to = |unit: u32, from: u16, to: u16, count: fn(u16) -> Partitions| {
+        let change = UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST,
+            current: RelayPartitioning::of_partitions(count(to)),
+            previous: RelayPartitioning::of_partitions(count(from)),
+            holding: BTreeSet::new(),
+            unit: Unit::partition(unit),
+        };
+        change.units_moving_here()
+    };
+    let partitions = |numbers: &[u32]| {
+        let units = numbers.iter().map(|number| Unit::partition(*number));
+        units.collect::<BTreeSet<_>>()
+    };
+    assert_eq!(moving_to(5, 4, 8, direct), partitions(&[1, 5]));
+    assert_eq!(moving_to(1, 4, 8, direct), partitions(&[1]));
+    assert_eq!(moving_to(1, 8, 4, direct), partitions(&[1, 5]));
+    assert_eq!(moving_to(1, 6, 4, direct), partitions(&[1, 3, 5]));
+    assert_eq!(moving_to(2, 3, 4, direct), partitions(&[0, 1, 2]));
+    assert_eq!(
+        moving_to(5, 1, 8, direct),
+        BTreeSet::from([Unit::SINGLE, Unit::partition(5)])
+    );
+    assert_eq!(moving_to(1, 2, 4, inherited), partitions(&[0, 1, 2, 3]));
 }
 
 /// A placement holds a shared stream while its partition claims the key from another one. The
@@ -90,6 +131,90 @@ async fn a_claim_on_a_partition_and_a_claim_on_state_travel_as_different_request
             .expect("the node that owns the unit answers this kind of claim");
         assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
     }
+}
+
+/// A partition took the branch of `beta` over while the claimant's node was out of reach of the
+/// partition's owner, so no table on that node tells of it. Once the holder gave up what it keeps
+/// of the branch, only the claimant's unit has it. So by the time the holder is asked, nobody on
+/// the node lists the unit's branches any more, until the owner confirmed its table. The table
+/// names `acme`, whose claim has nobody wait.
+#[nervix_primitives::test]
+async fn nobody_lists_branches_once_a_holder_is_asked_for_one_that_no_table_tells_of() {
+    let nodes = OwnerAndFollower::start().await;
+    let claimant = nodes.owner.runtime.clone();
+    let transition = UnitPartitionTransition {
+        parametrizer: named("by_tenant"),
+        epoch: PartitionEpochNumber::FIRST.next(),
+        current: RelayPartitioning::of_partitions(inherited(8)),
+        previous: RelayPartitioning::of_partitions(inherited(1)),
+        holding: BTreeSet::new(),
+        unit: Unit::partition(5),
+    };
+    let own = claimant.install_test_branch_partition_of_epoch(
+        &domain("default"),
+        &transition.parametrizer,
+        transition.unit,
+        transition.epoch,
+        named("node-3"),
+    );
+    own.replace(1, [(tenant("acme"), 1)]);
+    let lists = {
+        let claimant = claimant.clone();
+        let parametrizer = transition.parametrizer.clone();
+        let unit = transition.unit;
+        move || {
+            claimant
+                .settled_branch_table(&domain("default"), &parametrizer, unit)
+                .is_ok()
+        }
+    };
+    let (asked, mut listed_as_asked) = mpsc::channel(1);
+    nodes
+        .follower
+        .transport
+        .register_handler::<StateClaimRequest, _, _>({
+            let lists = lists.clone();
+            move |_context, _request| {
+                let listed = lists();
+                let asked = asked.clone();
+                async move {
+                    asked
+                        .send(listed)
+                        .await
+                        .assured("the test reads what each question finds");
+                    PartitionTransitionResponse {
+                        result: Ok(PartitionTransitionAnswer::Claim(
+                            PartitionClaimOutcome::NotHeld,
+                        )),
+                    }
+                }
+            }
+        })
+        .assured("the fixture registers no handler for a claim");
+
+    let subject = PartitionClaimSubject {
+        domain: domain("default"),
+        entity: NodeRef::new(ModelKind::Relay, named::<ModelName>("tenant_events")),
+        epoch: transition.epoch,
+        holder: Unit::SINGLE,
+        claimant: transition.unit,
+    };
+    for (name, listed) in [("acme", true), ("beta", false)] {
+        claimant
+            .ask_for_state(
+                &subject,
+                &transition,
+                &tenant(name),
+                PartitionReleaseTime::WorkFinished,
+            )
+            .await
+            .expect("the node that runs the relay answers");
+        assert_eq!(listed_as_asked.recv().await, Some(listed));
+        assert_eq!(lists(), listed);
+    }
+    own.receive_complete_table(2, [(tenant("acme"), 1), (tenant("beta"), 1)])
+        .await;
+    assert!(lists());
 }
 
 /// A step of a claim on a processor waits for what other processors do, so it must not keep a

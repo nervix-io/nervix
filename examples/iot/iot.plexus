@@ -77,14 +77,14 @@ CREATE RELAY site_critical_alerts SCHEMA iot_telemetry PARAMETRIZED BY by_site_c
 
 CREATE MQTT CLIENT mqtt_edge
   CONFIG {
-    'addr' = 'mqtt://127.0.0.1:1883',
-    'client_id' = 'nervix-iot-demo-{{instance}}'
+    addr = 'mqtt://127.0.0.1:1883',
+    client_id = 'nervix-iot-demo-{{instance}}'
   };
 
 CREATE REDIS CLIENT redis_alerts
   POOL SIZE MIN 1 MAX 4
   CONFIG {
-    'addr' = 'redis://127.0.0.1:6379/'
+    addr = 'redis://127.0.0.1:6379/'
   };
 
 CREATE MQTT TOPIC INGESTOR mqtt_telemetry

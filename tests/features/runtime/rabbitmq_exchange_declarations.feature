@@ -13,7 +13,7 @@ Feature: RabbitMQ exchange declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, category string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'};
+      CREATE RABBITMQ CLIENT broker CONFIG {addr = 'amqp://127.0.0.1:1'};
       """
     When these Plexus statements are executed on the leader node
       """
@@ -67,7 +67,7 @@ Feature: RabbitMQ exchange declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, category string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'};
+      CREATE RABBITMQ CLIENT broker CONFIG {addr = 'amqp://127.0.0.1:1'};
       """
     When these Plexus statements are executed on the leader node
       """
@@ -108,7 +108,7 @@ Feature: RabbitMQ exchange declarations
       CREATE WIRE JSON SCHEMA published_wire MODE STRICT (seq integer, category string);
       CREATE WIRE JSON CODEC published_codec FROM WIRE SCHEMA published_wire TO SCHEMA published;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'};
+      CREATE RABBITMQ CLIENT broker CONFIG {addr = 'amqp://127.0.0.1:1'};
       """
     When these Plexus statements fail with "ROUTING KEY requires an exact, non-null, non-sensitive STRING value"
       """

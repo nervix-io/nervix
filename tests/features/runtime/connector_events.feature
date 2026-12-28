@@ -17,7 +17,7 @@ Feature: Connector-declared events
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 2
-        CONFIG { 'addr' = '{{redis_addr}}' };
+        CONFIG { addr = '{{redis_addr}}' };
       CREATE REDIS PUBSUB EMITTER events_out FROM events
         TO redis_main CHANNEL 'declared_events_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec

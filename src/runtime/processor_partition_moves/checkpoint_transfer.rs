@@ -167,7 +167,7 @@ impl Runtime {
             mut own,
             ended,
         } = claim;
-        let (released, start) = match self.request_partition_release(subject, key, time).await? {
+        let (released, start) = match self.ask_for_state(subject, transition, key, time).await? {
             PartitionClaimOutcome::NotHeld => return Ok(ClaimedKey::Absent),
             PartitionClaimOutcome::Released {
                 key: ReleasedKey::Branch(released),

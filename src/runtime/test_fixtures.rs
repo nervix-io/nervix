@@ -108,7 +108,7 @@ pub(super) fn scheduled_unit(
         commands,
         reads,
         restore,
-        change_turn: crate::runtime::state_change::ChangeTurn::default(),
+        change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         course,
         tenure,
@@ -1965,6 +1965,7 @@ impl FreezingMove {
             &unit.entity.domain,
             &[],
             &EntityGateTargets::Units(vec![member]),
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
         if !drained.is_drained() {
             return None;

@@ -1286,6 +1286,25 @@ fn admitted_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
     )
 }
 
+/// A newly proposed credential replacement is carried in the log. Its applied record is finished.
+fn password_change_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
+    let effect = CommandExecutionEffect::SetUserPassword {
+        name: arbitrary.rule_name(),
+        password_credential: arbitrary.password_credential(),
+        authenticated_at: nervix_models::CredentialRevision::at_revision(
+            arbitrary.entropy().any_u64(),
+        ),
+    };
+    CommandExecution::applying(
+        arbitrary.retry_reference(),
+        arbitrary.rule_name(),
+        None,
+        arbitrary.digest(),
+        arbitrary.timestamp(),
+        effect,
+    )
+}
+
 /// An admitted command still applying, holding the mutation leases of up to three domains, each
 /// owned by the command itself.
 fn applying_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
@@ -1447,6 +1466,7 @@ fn command_execution_result(
         | CommandExecutionEffect::EditAdministrativeLabels { .. }
         | CommandExecutionEffect::StartDomain { .. }
         | CommandExecutionEffect::CreateUser { .. }
+        | CommandExecutionEffect::SetUserPassword { .. }
         | CommandExecutionEffect::RotateLicenseClusterKey { .. }
         | CommandExecutionEffect::ReleaseLicense { .. }
         | CommandExecutionEffect::ActivateLicense { .. }
@@ -1459,7 +1479,11 @@ fn command_execution_result(
 /// An admitted command that finished through the production transition, with the result its
 /// effect finished with. Finishing released whatever mutation leases the command held.
 fn finished_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
-    let applying = admitted_execution(arbitrary);
+    let applying = if arbitrary.entropy().flag() {
+        admitted_execution(arbitrary)
+    } else {
+        password_change_execution(arbitrary)
+    };
     let effect = applying
         .effect()
         .verified("admission records a command applying its effect");
@@ -1574,8 +1598,21 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
         if user.labels.validate(&limits).is_err() {
             user.labels = nervix_models::EntityLabels::default();
         }
-        state.raise_password_work(user.password_credential.cost());
-        state.users.insert(user.name.clone(), user);
+        let name = user.name.clone();
+        let replaced = state.credential_revision().revision().checked_sub(1);
+        state.install_user(user);
+        if let Some(replaced) = replaced
+            && arbitrary.entropy().flag()
+        {
+            let installed = state
+                .users
+                .get_mut(&name)
+                .assured("the generator installed this user");
+            installed.credential_change = Some(crate::SelfCredentialChange {
+                replaced: nervix_models::CredentialRevision::at_revision(replaced),
+                reference: arbitrary.retry_reference(),
+            });
+        }
     }
     let cost = nervix_models::PasswordCost::try_from(
         state
@@ -1774,6 +1811,13 @@ fn application_outcome(
 /// The proposal admitting a command: the command as admission records it, the domains whose
 /// mutation leases it asks for, and the policy it is admitted under.
 fn admit_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
+    if arbitrary.entropy().flag() {
+        return ConsensusCommand::AdmitCommandExecution {
+            execution: Box::new(password_change_execution(arbitrary)),
+            mutation_domains: BTreeSet::new(),
+            policy: admission_policy(arbitrary),
+        };
+    }
     let execution = admitted_execution(arbitrary);
     let mutation_domains = arbitrary
         .records(Arbitrary::rule_name::<DomainName>)
@@ -2499,11 +2543,11 @@ const COMMAND_BYTES: usize = 4096;
 /// How many commands the command check builds from one seeded input.
 const COMMANDS_PER_SEED: usize = 4;
 
-/// How many bytes one seeded input of the record check holds. A complete revision reads about
-/// 42 KiB on average, but about one in five reads past 64 KiB, and a revision whose bytes run out
-/// draws the families drawn last, command executions among them, empty. This leaves room for them
-/// in all but a few revisions.
-const REVISION_BYTES: usize = 128 * 1024;
+/// How many bytes one seeded input of the record check holds. A complete revision draws every
+/// domain, user, cluster-parameter, and model family before command executions, so leaving 256 KiB
+/// ensures the families drawn last — including rare `BACKUP` command results — are not starved when
+/// earlier families grow.
+const REVISION_BYTES: usize = 256 * 1024;
 
 /// `length` bytes that differ from seed to seed: the BLAKE3 output stream of the seed, which
 /// spreads the late choices of a value between seeds as evenly as the first.
@@ -2776,6 +2820,9 @@ impl RecordWalk {
             }
             CommandExecutionEffect::CreateUser { .. } => {
                 self.see("CommandExecutionEffect::CreateUser");
+            }
+            CommandExecutionEffect::SetUserPassword { .. } => {
+                panic!("a password replacement records its finished outcome during admission");
             }
             CommandExecutionEffect::DropNode { .. } => self.see("CommandExecutionEffect::DropNode"),
             CommandExecutionEffect::RotateContinuationSecret { rotated } => {

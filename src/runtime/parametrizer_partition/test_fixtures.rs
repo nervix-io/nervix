@@ -55,6 +55,13 @@ impl TestBranchPartition {
         );
     }
 
+    /// Has another partition take over the branch that `key` has in `incarnation`. The owner tells
+    /// this node only that the branch left, as version `version` of its table.
+    pub(in crate::runtime) fn give_away(&self, version: u64, key: &BranchKey, incarnation: u64) {
+        let steps = [BranchDecisionKind::Release, BranchDecisionKind::Remove];
+        self.publish(version, steps.map(|step| (key.clone(), incarnation, step)));
+    }
+
     /// Replaces this node's view with the owner's complete table holding `branches` at
     /// `version`, the way a node takes the table that it reads for a branch it lacks.
     pub(in crate::runtime) fn replace(

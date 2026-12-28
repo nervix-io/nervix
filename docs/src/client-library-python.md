@@ -688,6 +688,8 @@ for the statements.
 
 ## Errors
 
+`AuthenticationRevokedError` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
+
 Every failure raises one subclass of `ClientError`, named after its `kind`, a `FailureKind`. Branch on
 the class or the kind, never on the message, which is the whole chain of the failure's report (N-3).
 

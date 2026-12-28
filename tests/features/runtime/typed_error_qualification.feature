@@ -184,7 +184,7 @@ Feature: Typed error qualification through public streams
       CREATE RELAY secret_events SCHEMA secret_event UNPARAMETRIZED;
       CREATE POSTGRES CLIENT database
         POOL SIZE MIN 1 MAX 4
-        CONFIG { 'addr' = 'postgres://127.0.0.1:5432/events?sslmode=disable' };
+        CONFIG { addr = 'postgres://127.0.0.1:5432/events?sslmode=disable' };
       """
     When these Plexus commands fail with "leak_sensitive"
       """

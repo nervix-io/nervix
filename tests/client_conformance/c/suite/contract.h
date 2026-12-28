@@ -820,11 +820,14 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_error_kind, NX_ERROR_INVALID_ARGUMENT, NX_ERROR_CONNECT, NX_ERROR_TRANSPORT,
         NX_ERROR_UNCERTAIN, NX_ERROR_REJECTED, NX_ERROR_DEADLINE, NX_ERROR_CANCELLED,
         NX_ERROR_OVERFLOW, NX_ERROR_PROTOCOL, NX_ERROR_TYPE, NX_ERROR_CLOSED,
-        NX_ERROR_INTERRUPTED, NX_ERROR_REOPEN_REQUIRED, NX_ERROR_FATAL);
+        NX_ERROR_INTERRUPTED, NX_ERROR_REOPEN_REQUIRED, NX_ERROR_FATAL,
+        NX_ERROR_AUTHENTICATION_REVOKED);
     DOMAIN(nx_disposition, NX_DISPOSITION_COMPLETED, NX_DISPOSITION_FAILED, NX_DISPOSITION_NOT_LEADER,
         NX_DISPOSITION_TRANSACTION_DETACHED, NX_DISPOSITION_TRANSACTION_TAKEN_OVER,
         NX_DISPOSITION_OUTCOME_UNKNOWN, NX_DISPOSITION_EXECUTION_REFERENCE_CONFLICT,
-        NX_DISPOSITION_EXECUTION_REFERENCE_EXPIRED, NX_DISPOSITION_PREVIEW_STALE);
+        NX_DISPOSITION_EXECUTION_REFERENCE_EXPIRED, NX_DISPOSITION_PREVIEW_STALE,
+        NX_DISPOSITION_USER_NOT_FOUND, NX_DISPOSITION_PASSWORD_TOO_SHORT,
+        NX_DISPOSITION_PASSWORD_TOO_LONG);
     DOMAIN(nx_upload_failure, NX_UPLOAD_INVALID_STREAM, NX_UPLOAD_RESOURCE_NOT_DECLARED,
         NX_UPLOAD_SIZE_MISMATCH, NX_UPLOAD_QUOTA_EXCEEDED, NX_UPLOAD_INSTALLATION_FAILED,
         NX_UPLOAD_IDENTITY_CONFLICT);
@@ -2803,7 +2806,7 @@ static void test_b17_a_record_too_large_for_its_destination_is_a_destination_lim
     suite_completed(session, "CREATE SCHEMA c_audit_event (facility U8, severity U8, message STRING);");
     suite_completed(session, "CREATE SYSLOG CODEC c_audit_codec TO SCHEMA c_audit_event;");
     suite_completed(session, "CREATE SYSLOG CLIENT c_audit_collector "
-        "CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };");
+        "CONFIG { protocol = 'udp', addr = '127.0.0.1:1' };");
     /* A datagram carries at most 65,507 bytes, and the message alone is longer than that. */
     suite_completed(session,
         "CREATE SYSLOG COLLECTOR EMITTER c_audit_log FROM c_audit_rows TO c_audit_collector "

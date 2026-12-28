@@ -11,8 +11,8 @@ Feature: ClickHouse admission and case-preserving delivery
       CREATE SCHEMA event (id I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix',
-        'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix',
+        timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER accepted FROM events
         TO checked TABLE 'Accepted_{{test_id}}'
@@ -60,20 +60,20 @@ Feature: ClickHouse admission and case-preserving delivery
     When these Plexus commands fail with "<diagnostic>"
       """
       CREATE CLICKHOUSE CLIENT refused CONFIG {
-        'addr' = 'http://127.0.0.1:8123', 'timeout_ms' = '5000', <entry>
+        addr = 'http://127.0.0.1:8123', timeout_ms = '5000', <entry>
       };
       """
 
     Examples:
-      | cluster_size | entry                                                                                           | diagnostic                                                |
-      | 1            | 'unknown_option' = 'value'                                                                      | unknown client config key 'unknown_option'                |
-      | 3            | 'unknown_option' = 'value'                                                                      | unknown client config key 'unknown_option'                |
-      | 1            | 'tls_cert_file' = '/tmp/client-certificate.pem'                                                 | client config key 'tls_cert_file' requires 'tls_key_file' |
-      | 3            | 'tls_cert_file' = '/tmp/client-certificate.pem'                                                 | client config key 'tls_cert_file' requires 'tls_key_file' |
-      | 1            | 'tls_key_file' = '/tmp/client-private-key.pem'                                                  | client config key 'tls_key_file' requires 'tls_cert_file' |
-      | 3            | 'tls_key_file' = '/tmp/client-private-key.pem'                                                  | client config key 'tls_key_file' requires 'tls_cert_file' |
-      | 1            | 'tls_cert_file' = '/tmp/client-certificate.pem', 'tls_key_file' = '/tmp/client-private-key.pem' | invalid client config key 'tls_cert_file'                 |
-      | 3            | 'tls_cert_file' = '/tmp/client-certificate.pem', 'tls_key_file' = '/tmp/client-private-key.pem' | invalid client config key 'tls_cert_file'                 |
+      | cluster_size | entry                                                                                       | diagnostic                                                |
+      | 1            | 'unknown_option' = 'value'                                                                  | unknown client config key 'unknown_option'                |
+      | 3            | 'unknown_option' = 'value'                                                                  | unknown client config key 'unknown_option'                |
+      | 1            | tls_cert_file = '/tmp/client-certificate.pem'                                               | client config key 'tls_cert_file' requires 'tls_key_file' |
+      | 3            | tls_cert_file = '/tmp/client-certificate.pem'                                               | client config key 'tls_cert_file' requires 'tls_key_file' |
+      | 1            | tls_key_file = '/tmp/client-private-key.pem'                                                | client config key 'tls_key_file' requires 'tls_cert_file' |
+      | 3            | tls_key_file = '/tmp/client-private-key.pem'                                                | client config key 'tls_key_file' requires 'tls_cert_file' |
+      | 1            | tls_cert_file = '/tmp/client-certificate.pem', tls_key_file = '/tmp/client-private-key.pem' | invalid client config key 'tls_cert_file'                 |
+      | 3            | tls_cert_file = '/tmp/client-certificate.pem', tls_key_file = '/tmp/client-private-key.pem' | invalid client config key 'tls_cert_file'                 |
 
   Scenario Outline: ClickHouse writes to a mixed-case <locator> over <transport> on <cluster_size> nodes
     Given ClickHouse is running
@@ -105,8 +105,8 @@ Feature: ClickHouse admission and case-preserving delivery
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT checked MOUNT dev_tls VERSION 1 CONFIG {
-        'addr' = '<address>', 'database' = 'default',
-        'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' <trust>
+        addr = '<address>', database = 'default',
+        user = 'default', password = 'nervix', timeout_ms = '5000' <trust>
       };
       CREATE CLICKHOUSE TABLE EMITTER outgoing FROM events
         TO checked TABLE '<table>' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -133,12 +133,12 @@ Feature: ClickHouse admission and case-preserving delivery
       """
 
     Examples:
-      | cluster_size | locator        | transport | database              | table                                    | table_kind | address                 | trust                                  |
-      | 1            | table          | HTTP      | default               | Events_{{test_id}}                       | table      | {{clickhouse_addr}}     |                                        |
-      | 3            | table          | HTTP      | default               | Events_{{test_id}}                       | table      | {{clickhouse_addr}}     |                                        |
-      | 1            | database.table | HTTP      | Analytics_{{test_id}} | Analytics_{{test_id}}.Events_{{test_id}} | table      | {{clickhouse_addr}}     |                                        |
-      | 3            | database.table | HTTP      | Analytics_{{test_id}} | Analytics_{{test_id}}.Events_{{test_id}} | table      | {{clickhouse_addr}}     |                                        |
-      | 1            | table          | HTTPS     | default               | Events_{{test_id}}                       | TLS table  | {{clickhouse_tls_addr}} | , 'tls_ca_file' = '{{dev_tls}}/ca.pem' |
-      | 3            | table          | HTTPS     | default               | Events_{{test_id}}                       | TLS table  | {{clickhouse_tls_addr}} | , 'tls_ca_file' = '{{dev_tls}}/ca.pem' |
-      | 1            | database.table | HTTPS     | Analytics_{{test_id}} | Analytics_{{test_id}}.Events_{{test_id}} | TLS table  | {{clickhouse_tls_addr}} | , 'tls_ca_file' = '{{dev_tls}}/ca.pem' |
-      | 3            | database.table | HTTPS     | Analytics_{{test_id}} | Analytics_{{test_id}}.Events_{{test_id}} | TLS table  | {{clickhouse_tls_addr}} | , 'tls_ca_file' = '{{dev_tls}}/ca.pem' |
+      | cluster_size | locator        | transport | database              | table                                    | table_kind | address                 | trust                                |
+      | 1            | table          | HTTP      | default               | Events_{{test_id}}                       | table      | {{clickhouse_addr}}     |                                      |
+      | 3            | table          | HTTP      | default               | Events_{{test_id}}                       | table      | {{clickhouse_addr}}     |                                      |
+      | 1            | database.table | HTTP      | Analytics_{{test_id}} | Analytics_{{test_id}}.Events_{{test_id}} | table      | {{clickhouse_addr}}     |                                      |
+      | 3            | database.table | HTTP      | Analytics_{{test_id}} | Analytics_{{test_id}}.Events_{{test_id}} | table      | {{clickhouse_addr}}     |                                      |
+      | 1            | table          | HTTPS     | default               | Events_{{test_id}}                       | TLS table  | {{clickhouse_tls_addr}} | , tls_ca_file = '{{dev_tls}}/ca.pem' |
+      | 3            | table          | HTTPS     | default               | Events_{{test_id}}                       | TLS table  | {{clickhouse_tls_addr}} | , tls_ca_file = '{{dev_tls}}/ca.pem' |
+      | 1            | database.table | HTTPS     | Analytics_{{test_id}} | Analytics_{{test_id}}.Events_{{test_id}} | TLS table  | {{clickhouse_tls_addr}} | , tls_ca_file = '{{dev_tls}}/ca.pem' |
+      | 3            | database.table | HTTPS     | Analytics_{{test_id}} | Analytics_{{test_id}}.Events_{{test_id}} | TLS table  | {{clickhouse_tls_addr}} | , tls_ca_file = '{{dev_tls}}/ca.pem' |

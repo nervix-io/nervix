@@ -14,8 +14,9 @@ use std::{
 };
 
 use ahash_compile_time::{HashSet, HashSetExt};
-use nervix_models::ErrorClassSelector;
+use nervix_models::{ClientDeclaration, ConnectorKind, ErrorClassSelector};
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
+use strum::IntoEnumIterator as _;
 
 use crate::{
     grammar::{Grammar, ParseOutcome},
@@ -89,9 +90,32 @@ impl WalkState {
             .collect()
     }
 
+    /// Whether this walk state belongs to a `CREATE/ALTER <CONNECTOR> CLIENT` statement.
+    fn is_client_statement(&self) -> bool {
+        self.path
+            .iter()
+            .take(SHAPE_LABELS + 1)
+            .any(|label| label.ends_with(" CLIENT"))
+    }
+
+    /// Whether `label` is a declared client configuration key (unquoted keyword or quoted
+    /// literal) of any connector client.
+    fn is_declared_client_key(label: &str) -> bool {
+        let name = label
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(label);
+        ConnectorKind::iter().any(|connector| {
+            ClientDeclaration::of(connector)
+                .is_some_and(|declaration| declaration.config.key(name).is_some())
+        })
+    }
+
     /// The applied label at `index`, as the identity of a position names it. The words an error arm
     /// may write after `ON` are one choice that goes on alike whichever is taken, so each stands
-    /// where the first does; every word of it is still applied.
+    /// where the first does; every word of it is still applied. Likewise, declared client config
+    /// keys written inside a client block are symmetric choices that proceed through `= value`, so
+    /// collapsing them keeps key subtraction from multiplying into factorial permutations.
     fn position_label(&self, index: usize) -> &str {
         let label = self.path[index].as_str();
         let follows_on = index
@@ -101,10 +125,15 @@ impl WalkState {
             .iter()
             .any(|selector| selector.keyword() == label);
         if follows_on && names_class {
-            ErrorClassSelector::Any.keyword()
-        } else {
-            label
+            return ErrorClassSelector::Any.keyword();
         }
+        let follows_block_slot = index
+            .checked_sub(1)
+            .is_some_and(|before| matches!(self.path[before].as_str(), "{" | ","));
+        if self.is_client_statement() && follows_block_slot && Self::is_declared_client_key(label) {
+            return "<client_config_key>";
+        }
+        label
     }
 
     /// Identity of the grammar position this state stands at. Two states offering the same
@@ -117,7 +146,26 @@ impl WalkState {
     /// unreachable.
     pub fn position_signature(&self, suggestions: &[String], window: usize) -> u64 {
         let mut hasher = DefaultHasher::new();
-        suggestions.hash(&mut hasher);
+        let in_client_key_slot = self.is_client_statement()
+            && self
+                .path
+                .last()
+                .is_some_and(|last| matches!(last.as_str(), "{" | ","));
+        if in_client_key_slot {
+            let mut saw_key = false;
+            for suggestion in suggestions {
+                if Self::is_declared_client_key(suggestion) {
+                    if !saw_key {
+                        "<client_config_key>".hash(&mut hasher);
+                        saw_key = true;
+                    }
+                } else {
+                    suggestion.hash(&mut hasher);
+                }
+            }
+        } else {
+            suggestions.hash(&mut hasher);
+        }
         for label in self.path.iter().take(SHAPE_LABELS) {
             label.hash(&mut hasher);
         }

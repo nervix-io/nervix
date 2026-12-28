@@ -120,9 +120,9 @@ Feature: Drain node
         TO stalled_output INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT drain_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM stalled_output
         TO drain_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms

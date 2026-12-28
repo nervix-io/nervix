@@ -430,9 +430,9 @@ Feature: Decimal values
       CREATE WIRE JSON CODEC identified_codec FROM WIRE SCHEMA identified_json TO SCHEMA identified;
       CREATE RELAY priced_events SCHEMA priced UNPARAMETRIZED;
       CREATE RELAY scored_events SCHEMA scored UNPARAMETRIZED;
-      CREATE OTEL CLIENT otel_main CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
+      CREATE OTEL CLIENT otel_main CONFIG { endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 5000 };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE RABBITMQ CLIENT rabbitmq_main CONFIG { 'addr' = 'amqp://test:test@127.0.0.1:5672/%2f' };
+      CREATE RABBITMQ CLIENT rabbitmq_main CONFIG { addr = 'amqp://test:test@127.0.0.1:5672/%2f' };
       """
     When each of these Plexus statements is refused with its diagnostic
       | statement                                                                                                                                                                                                                                                                    | diagnostic                                                                                                               |

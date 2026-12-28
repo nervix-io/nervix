@@ -372,7 +372,7 @@ Feature: JAQ native codec
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER readings_out FROM readings
         TO api

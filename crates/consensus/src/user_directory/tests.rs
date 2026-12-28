@@ -95,7 +95,7 @@ fn base_state(revision: u64, policy_revision: NonZeroU64, max_count: u64) -> Sta
             labels_json(serde_json::json!({ "role": "Observer" })),
         ),
     ] {
-        state.users.insert(user(name), make_record(name, labels));
+        state.install_user(make_record(name, labels));
     }
     state
 }

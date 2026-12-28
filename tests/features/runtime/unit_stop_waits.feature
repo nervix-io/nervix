@@ -474,9 +474,9 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000,
-        'idle_timeout_ms' = 5000
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+        timeout_ms = 5000,
+        idle_timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled_source
         FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -529,7 +529,7 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       CREATE WIRE JSON CODEC subject_codec FROM WIRE SCHEMA subject_wire TO SCHEMA subject_event;
       CREATE RELAY subject_events SCHEMA subject_event UNPARAMETRIZED;
       CREATE NATS CLIENT subject_client CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+        addr = '{{nats_addr}}', max_message_size = 1048576
       };
       CREATE NATS SUBJECT INGESTOR subject_source
         FROM subject_client SUBJECT 'enforced_rows_{{test_id}}'

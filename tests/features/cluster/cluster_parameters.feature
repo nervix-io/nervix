@@ -541,7 +541,7 @@ Feature: Committed cluster parameters
       CREATE SCHEMA event_schema (id STRING);
       CREATE RELAY outgoing SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
+        endpoint = 'http://127.0.0.1:9', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER two_headers FROM outgoing
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
@@ -617,7 +617,7 @@ Feature: Committed cluster parameters
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
       CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
+        endpoint = 'http://127.0.0.1:9', timeout_ms = 60000
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
@@ -686,7 +686,7 @@ Feature: Committed cluster parameters
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
       CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT api CONFIG {
-        'endpoint' = 'ws://127.0.0.1:9', 'connect_timeout_ms' = 60000
+        endpoint = 'ws://127.0.0.1:9', connect_timeout_ms = 60000
       };
       CREATE WEBSOCKETS CONNECTION INGESTOR two_headers FROM api
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
@@ -736,7 +736,7 @@ Feature: Committed cluster parameters
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
       CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
+        endpoint = 'http://127.0.0.1:9', timeout_ms = 60000
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
