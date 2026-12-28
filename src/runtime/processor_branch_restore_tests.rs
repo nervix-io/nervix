@@ -737,8 +737,7 @@ impl RunningProcessor {
     }
 }
 
-/// Every byte of `executor`'s bulk memory but one, held until the test releases it, so the next
-/// charge that needs more waits, and takes the one byte left as it starts waiting.
+/// All but one byte of the available quiesce room, held until the test releases it.
 struct HeldQuiesceMemory {
     executor: Executor,
     _held: nervix_execution::Reservation,
@@ -753,16 +752,16 @@ impl HeldQuiesceMemory {
             .try_reserve(
                 nervix_execution::DataKind::Quiesce,
                 free.checked_sub(1)
-                    .assured("an idle bulk class has more than one byte free"),
+                    .assured("there is more than one byte of quiesce room"),
             )
-            .assured("the idle bulk class admits all but one byte of its free room");
+            .assured("the test can hold all but one byte of quiesce room");
         Self {
             executor: executor.clone(),
             _held: held,
         }
     }
 
-    /// Whether a charge waits for the room the hold keeps: a waiting charge takes the byte left.
+    /// A waiting quiesce charge makes that kind report no room.
     fn has_waiter(&self) -> bool {
         self.executor
             .data_memory()
