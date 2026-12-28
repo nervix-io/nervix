@@ -233,16 +233,16 @@ fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
              cannot go back to its sender",
         ),
         (
-            "CREATE KAFKA TOPIC INGESTOR k FROM broker TOPIC 't' OFFSET BY DOMAIN MODE NO ACK \
-             RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING \
-             codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
-            "KAFKA TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
+            "CREATE PULSAR TOPIC INGESTOR p FROM broker TOPIC 't' SUBSCRIPTION 's' PROVISIONED \
+             TYPE SHARED MODE NO ACK RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 PAUSE ON \
+             QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
+            "PULSAR TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
              clause cannot use PAUSE",
         ),
         (
-            "ALTER KAFKA TOPIC INGESTOR k SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
+            "ALTER PULSAR TOPIC INGESTOR p SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
              PAUSE;",
-            "KAFKA TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
+            "PULSAR TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
              clause cannot use PAUSE",
         ),
     ] {
@@ -354,6 +354,11 @@ fn completion_walks_a_clause_keyword_by_keyword() {
     );
     assert_offers_exactly(
         &format!("{head}RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 "),
+        &["PAUSE", "SKIP"],
+    );
+    assert_offers_exactly(
+        "CREATE PULSAR TOPIC INGESTOR limited FROM broker TOPIC 'orders' SUBSCRIPTION 'readers' \
+         PROVISIONED TYPE SHARED MODE NO ACK RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 ",
         &["SKIP"],
     );
     assert_offers_exactly(
@@ -446,6 +451,7 @@ fn set_rate_limit_replaces_every_clause_and_drop_rate_limit_removes_them() {
 #[test]
 fn the_alterations_read_back_canonically() {
     for operations in [
+        "SET RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB PAUSE",
         "SET RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB SKIP",
         "SET RATE LIMIT 2 PER 1s BURST 2 PAUSE RATE LIMIT 30 PER 1m BURST 5 SKIP",
         "DROP RATE LIMIT",
@@ -457,6 +463,20 @@ fn the_alterations_read_back_canonically() {
         };
         assert_reads_back_canonically(&parsed);
     }
+}
+
+#[test]
+fn kafka_accepts_measured_pause_in_create_and_alter() {
+    let created = kafka("RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 2KiB PAUSE");
+    let parsed = parse_statement(&created).expect("Kafka accepts measured PAUSE");
+    assert_reads_back_canonically(&parsed);
+    let limits = rate_limits(&created);
+    assert_eq!(limits.clauses().len(), 1);
+    assert_eq!(
+        limits.clauses()[0].behavior,
+        nervix_models::RateLimitBehavior::Pause
+    );
+    assert!(limits.clauses()[0].measure.is_some());
 }
 
 #[test]

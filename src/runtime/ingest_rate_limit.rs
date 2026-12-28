@@ -30,7 +30,10 @@ use error_stack::ResultExt as _;
 use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
 use nervix_models::{DurationValue, IngestorPayloadField, RateLimitBehavior};
 use nervix_primitives::time::uuid_v7;
-use nervix_rate_limit::{Admission, Charge, Clause, Limiter, Quota, UnitCapacity};
+use nervix_rate_limit::{
+    Admission, Charge, Clause, Limiter, Quota, ReadMessageVerdict, SplitRead, UnitCapacity,
+    split_read,
+};
 use uuid::Uuid;
 
 use super::{
@@ -133,6 +136,9 @@ pub(super) enum AllowanceDecision {
     Rejected {
         clause: usize,
         cause: RateLimitRejectionCause,
+    },
+    Pause {
+        until: Instant,
     },
 }
 
@@ -449,12 +455,9 @@ impl UnitAllowance {
                     .clauses
                     .get(clause)
                     .verified("the refusing clause index is within the bound clauses");
-                debug_assert_eq!(
-                    refusing.behavior,
-                    RateLimitBehavior::Skip,
-                    "PAUSE clauses are pre-budgeted before reading, so post-read exhaustion is a \
-                     SKIP clause"
-                );
+                if refusing.behavior == RateLimitBehavior::Pause {
+                    return Ok(AllowanceDecision::Pause { until });
+                }
                 let retry_after = until.checked_duration_since(now).verified(
                     "an exhausted allowance returns an instant after this admission attempt",
                 );
@@ -509,12 +512,6 @@ impl UnitAllowance {
     /// starts and durations when admission suspends and reopens.
     pub(super) fn counters(&self) -> IngestorRateLimitCounters {
         self.reporting.counters.clone()
-    }
-
-    /// Counts `count` messages returned to their source (or answered not taken) by a `PAUSE`
-    /// clause.
-    pub(super) fn record_returned(&self, count: u64) {
-        self.reporting.counters.returned.inc_by(count);
     }
 
     /// Judges one row of a client producer batch against every clause in written order.
@@ -577,6 +574,46 @@ impl UnitAllowance {
             }
             Admission::KeyBudgetExhausted { .. } => Err(Report::new(AllowanceError::Admission)),
         }
+    }
+
+    /// Judges the messages of one read in order through [`split_read`], stopping at the first
+    /// `PAUSE` refusal so that message and every message after it return unconsumed.
+    pub(super) fn split_batch(
+        &mut self,
+        costs: Vec<PayloadCost>,
+        metadata: &[IngestMetadataRow<'_>],
+        occurred_at: Timestamp,
+    ) -> Result<SplitRead<RateLimitRejection, Instant>, Report<AllowanceError>> {
+        let mut costs = costs.into_iter();
+        split_read(metadata.len(), |index| {
+            let cost = costs
+                .next()
+                .verified("costs holds one entry for each payload of the read");
+            let row = metadata
+                .get(index)
+                .verified("split_read visits only indices within the read");
+            match self.admit(cost)? {
+                AllowanceDecision::Admitted => Ok(ReadMessageVerdict::Accepted),
+                AllowanceDecision::Rejected { clause, cause } => {
+                    let rejection = RateLimitRejection::new(clause, cause, row, occurred_at);
+                    if matches!(rejection.cause, RateLimitRejectionCause::Throttled { .. }) {
+                        Ok(ReadMessageVerdict::Skipped(rejection))
+                    } else {
+                        Ok(ReadMessageVerdict::NeverAdmissible(rejection))
+                    }
+                }
+                AllowanceDecision::Pause { until } => Ok(ReadMessageVerdict::Paused(until)),
+            }
+        })
+    }
+
+    /// Counts `returned` messages that a `PAUSE` clause returned unconsumed to the transport or
+    /// answered not taken.
+    pub(super) fn record_returned(&self, returned: usize) {
+        self.reporting
+            .counters
+            .returned
+            .inc_by(returned.arch_into());
     }
 
     /// Counts one pause of the unit's source for a `PAUSE` allowance as it starts, so a long

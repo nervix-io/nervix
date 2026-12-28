@@ -80,13 +80,11 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
 
     for kind in [
         IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic),
-        IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
-        IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
-        IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
         IngestorEntityKind::Client(ClientIngestorEntity::Producer),
     ] {
         let capabilities = crate::IngestorEntityCapabilities::of(kind);
         let declaration = capabilities.rate_limit;
+        assert!(declaration.supports_return_in_some_mode(), "{kind}");
         for delivery in capabilities.delivery {
             assert_eq!(
                 declaration.allowed_behaviors(delivery.kind),
@@ -94,6 +92,38 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
                 "{kind} {}",
                 delivery.kind.phrase()
             );
+            assert!(declaration.supports_return(delivery.kind), "{kind}");
+            assert_eq!(
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, false),
+                None
+            );
+            assert_eq!(
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, true),
+                None
+            );
+            assert_eq!(
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip, true),
+                None
+            );
+        }
+    }
+
+    for kind in [
+        IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
+        IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
+        IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
+    ] {
+        let capabilities = crate::IngestorEntityCapabilities::of(kind);
+        let declaration = capabilities.rate_limit;
+        assert!(!declaration.supports_return_in_some_mode(), "{kind}");
+        for delivery in capabilities.delivery {
+            assert_eq!(
+                declaration.allowed_behaviors(delivery.kind),
+                &[RateLimitBehavior::Pause, RateLimitBehavior::Skip],
+                "{kind} {}",
+                delivery.kind.phrase()
+            );
+            assert!(!declaration.supports_return(delivery.kind), "{kind}");
             assert_eq!(
                 declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, false),
                 None

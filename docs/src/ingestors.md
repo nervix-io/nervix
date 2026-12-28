@@ -320,35 +320,46 @@ producers all share it. An allowance starts full when its unit starts, after an 
 the unit or when the unit moves to another node, and nothing of it is stored. Its waits are on the
 node's physical clock, not the domain clock, so a paced or stopped domain clock changes nothing.
 
-Counting `PAUSE` clauses budget each read before reading on the five broker types that declare
-`PAUSE` (`KAFKA TOPIC`, `PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in
-`ACK SEQUENTIAL` or `ACK PARALLEL`). Only `PAUSE` clauses take part in that pre-read budget: the
-ingestor reads no more messages than its `PAUSE` clauses admit now, and pauses before reading while
-any `PAUSE` clause has no room. The transport keeps unread records under its own rules while the
-host flushes its open ingest group on cadence. A quiesce change or a stop ends this pre-read pause.
-A measured clause (`OF …`) with `PAUSE` is refused on broker types because those types cannot return
-an already-read message yet.
+Entities that declare `PAUSE` handle it in one of three ways:
 
-On a `CLIENT PRODUCER` ingestor, rows are the messages and are judged in submission order against
-the clauses in written order:
+- **Stop and return (`KAFKA TOPIC`):** The ingestor reads its delivery mode's full window without a
+  pre-read budget, judges each payload in read order against the clauses in written order, accepts
+  or skips leading payloads, and stops at the first payload a `PAUSE` clause refuses. That payload
+  and every payload read after it return to the transport unconsumed, their held bytes are released
+  immediately, and the ingestor waits for the refusing clause's allowance before reading again.
+  Both counting and measured (`OF …`) `PAUSE` clauses work in every delivery mode (`NO ACK`,
+  `ACK SEQUENTIAL`, `ACK PARALLEL`) and offset mode (`OFFSET BY DOMAIN`,
+  `OFFSET BY CONSUMER GROUP`). Under `ACK PARALLEL MAX n`, returning the suffix after a pause
+  sends back at most `n - 1` records behind an accepted prefix, costing only repeated fetches when
+  the pause ends.
+- **Per-row judgement and "not taken" return (`CLIENT PRODUCER`):** Rows are the messages and are
+  judged in submission order against the clauses in written order:
+  - Under `SKIP`, each row a clause refuses is consumed as a `THROTTLED` error (offered to the
+    ingestor's `ON THROTTLED ERROR` arms and counted in `nervix_ingestor_rate_limit_throttled_total`)
+    and reported in the batch outcome as `Throttled` with the clause's wait `DURATION`. Accepted rows
+    continue into the graph.
+  - Under `PAUSE`, judgement stops at the first row a clause refuses. Earlier accepted rows enter the
+    graph, the refusing row and every row after it are answered `NotTaken` (counted in
+    `nervix_ingestor_rate_limit_returned_total`) with their credit released immediately, and admission
+    for every producer of that ingestor suspends via `ProducerAdmissionChanged` until the limiter's
+    refill instant for the first unaccepted row. The client library keeps the `NotTaken` rows, waits
+    until admission opens, asks for fresh credit, and sends them as the continuation of the same
+    submission ahead of any later batch of that producer. `send` and `rejoin` resolve once every row
+    of the original batch has a result against its original zero-based index. If a domain `STOP` or
+    contract change ends the producer while rows are still held, `send`/`rejoin` resolves with
+    `ProducerOutcome::Rows` reporting the accepted rows as completed and the held suffix as
+    `NotTaken`.
+  - A row over a clause's `BURST` or whose measure fails keeps its `LIMIT` or `EVALUATION` error and
+    receives the `Rejected` row result.
+- **Pre-read budget (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in
+  `ACK SEQUENTIAL` or `ACK PARALLEL`):** Counting `PAUSE` clauses budget each read before reading
+  so the ingestor reads no more messages than its `PAUSE` clauses admit now, and pauses before
+  reading while any `PAUSE` clause has no room. Measured clauses (`OF …`) with `PAUSE` remain
+  refused on these types until they can return already-read messages.
 
-- Under `SKIP`, each row a clause refuses is consumed as a `THROTTLED` error (offered to the
-  ingestor's `ON THROTTLED ERROR` arms and counted in `nervix_ingestor_rate_limit_throttled_total`)
-  and reported in the batch outcome as `Throttled` with the clause's wait `DURATION`. Accepted rows
-  continue into the graph.
-- Under `PAUSE`, judgement stops at the first row a clause refuses. Earlier accepted rows enter the
-  graph, the refusing row and every row after it are answered `NotTaken` (counted in
-  `nervix_ingestor_rate_limit_returned_total`) with their credit released immediately, and admission
-  for every producer of that ingestor suspends via `ProducerAdmissionChanged` until the limiter's
-  refill instant for the first unaccepted row. The client library keeps the `NotTaken` rows, waits
-  until admission opens, asks for fresh credit, and sends them as the continuation of the same
-  submission ahead of any later batch of that producer. `send` and `rejoin` resolve once every row
-  of the original batch has a result against its original zero-based index. If a domain `STOP` or
-  contract change ends the producer while rows are still held, `send`/`rejoin` resolves with
-  `ProducerOutcome::Rows` reporting the accepted rows as completed and the held suffix as
-  `NotTaken`.
-- A row over a clause's `BURST` or whose measure fails keeps its `LIMIT` or `EVALUATION` error and
-  receives the `Rejected` row result.
+In broker paths, the transport keeps unread or returned records under its own rules while the host
+flushes its open ingest group on cadence, and a quiesce change, `STOP`, move, or `ALTER` ends the
+wait immediately.
 
 A `SKIP` clause never sizes or delays a read. Once the ingestor reads a payload, the host judges its
 charge at intake in written clause order. When a `SKIP` clause has too little room, the ingestor
@@ -368,16 +379,20 @@ producer credit and quiesce admission continue to govern its submissions.
 
 A paused transport keeps what it holds within its own bounds, as under any other pause of the loop;
 see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A Kafka ingestor
-using `OFFSET BY CONSUMER GROUP` stays in its group through a rate-limit pause. Once half of the
-client's `max.poll.interval.ms` has passed since the consumer last took a record, the cadence on
-which the Kafka driver wakes a consumer waiting for records, Nervix pauses fetching and services
-group updates while waiting for the allowance; a pause that ends sooner never pauses fetching. With
-librdkafka's default interval of five minutes, that is two and a half minutes after that record.
-An actual membership change, such as another consumer joining, can still move partitions. The
-ingestor hands them over during the pause, takes them back when the group returns them, and does
-both while the client's `debug` key makes the driver log as well. Fetching resumes at the next
-unread offset when the allowance returns. Kafka's retention governs records the ingestor has yet to
-read, including copies prefetched by the driver.
+that returns excess read records on `PAUSE` pauses fetching on the returned partitions immediately
+and seeks each assigned partition back to its earliest returned offset, discarding any prefetched
+copies past the stop; consumer-group ingestors also disable automatic offset storage
+(`enable.auto.offset.store = false`) and store offsets only for accepted or skipped records, so
+neither `MODE NO ACK` nor a rebalance ever stores or commits past the stop. Under
+`OFFSET BY CONSUMER GROUP`, the ingestor stays in its group through a rate-limit pause: once half
+of the client's `max.poll.interval.ms` has passed since the consumer last took a record, Nervix
+services group updates while waiting for the allowance. With librdkafka's default interval of five
+minutes, that is two and a half minutes after that record. An actual membership change, such as
+another consumer joining, can still move partitions. The ingestor hands them over during the pause,
+takes them back when the group returns them (with consumer-group return floors preserving the
+rewound offset across reassignments until a commit passes it), and does both while the client's
+`debug` key makes the driver log as well. Fetching resumes at the next unread offset when the
+allowance returns. Kafka's retention governs records the ingestor has yet to read.
 
 Every ingestor type that accepts `RATE LIMIT` accepts `SKIP`. Types that cannot leave an unread
 message at their source refuse `PAUSE` when the statement is created or altered, naming why:
@@ -391,10 +406,10 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 <!-- connector-matrix:rate-limit:start -->
 | Entity | `PAUSE` in | `SKIP` in | Refuses `RATE LIMIT` in | Why / refusal reason |
 | --- | --- | --- | --- | --- |
-| `CLIENT PRODUCER` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `CLIENT PRODUCER` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `HTTP REQUEST` | Refused | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
 | `HTTP ENDPOINT` | Refused | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
-| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `PULSAR TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `MQTT TOPIC` | Refused | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | A message that was read cannot go back to its sender |
 | `NATS SUBJECT` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
@@ -412,8 +427,9 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 `DESCRIBE INGESTOR` lists each clause as a `rate limit:` line in written order with its `PAUSE` or
 `SKIP` word (for example `rate limit: 100 PER 1s BURST 20 PAUSE`). `SHOW CREATE` writes the clauses
 after the mode. For a unit whose ingestor writes `RATE LIMIT`, its `source:` section counts the
-times the unit paused its source, how long it paused it, its throttled payloads, rows returned as
-not taken, rejections and program rejections, as the `nervix_ingestor_rate_limit_*` families do; see
+times the unit paused its source, how long it paused it, the messages returned or answered not taken
+on `PAUSE`, its throttled payloads, rejections and program rejections, as the
+`nervix_ingestor_rate_limit_*` families do; see
 [Ingestor Rate Limits](metrics-and-observability.md#ingestor-rate-limits).
 
 ## Altering Ingestors
@@ -1368,7 +1384,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: the server answers every unaccepted row as not taken and releases its credit immediately, leaving those rows with the client library to resend once admission opens. |
 | Metadata | metadata.user: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64<br>payload.rows: U64 |
 | Every live node | no; scheduled owner |
@@ -2038,7 +2054,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: each assigned returned partition has been paused and sought back to its earliest returned record, consumer-group return floors hold that position across reassignments until a commit passes it, and no offset at or past the stop is stored or committed. |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.partition: I32 OPTIONAL<br>metadata.offset: I64 OPTIONAL<br>metadata.key: BYTES OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL<br>metadata.timestamp_type: STRING OPTIONAL<br>metadata.tombstone: BOOL OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |

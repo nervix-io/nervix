@@ -135,8 +135,8 @@ const INGESTOR_DECODE_REJECTIONS_TOTAL: &str = "ingestor_decode_rejections_total
 const INGESTOR_OVERSIZED_PAYLOADS_TOTAL: &str = "ingestor_oversized_payloads_total";
 const INGESTOR_HEADER_VALUES_DROPPED_TOTAL: &str = "ingestor_header_values_dropped_total";
 const INGESTOR_RATE_LIMIT_PAUSED_TOTAL: &str = "ingestor_rate_limit_paused_total";
-const INGESTOR_RATE_LIMIT_THROTTLED_TOTAL: &str = "ingestor_rate_limit_throttled_total";
 const INGESTOR_RATE_LIMIT_RETURNED_TOTAL: &str = "ingestor_rate_limit_returned_total";
+const INGESTOR_RATE_LIMIT_THROTTLED_TOTAL: &str = "ingestor_rate_limit_throttled_total";
 const INGESTOR_RATE_LIMIT_PAUSE_SECONDS_TOTAL: &str = "ingestor_rate_limit_pause_seconds_total";
 const INGESTOR_RATE_LIMIT_REJECTED_TOTAL: &str = "ingestor_rate_limit_rejected_total";
 const INGESTOR_RATE_LIMIT_PROGRAM_REJECTIONS_TOTAL: &str =
@@ -2434,8 +2434,8 @@ struct PrometheusMetrics {
     ingestor_oversized_payloads_total: IntCounterVec,
     ingestor_header_values_dropped_total: IntCounterVec,
     ingestor_rate_limit_paused_total: IntCounterVec,
-    ingestor_rate_limit_throttled_total: IntCounterVec,
     ingestor_rate_limit_returned_total: IntCounterVec,
+    ingestor_rate_limit_throttled_total: IntCounterVec,
     ingestor_rate_limit_pause_seconds_total: CounterVec,
     ingestor_rate_limit_rejected_total: IntCounterVec,
     ingestor_rate_limit_program_rejections_total: IntCounterVec,
@@ -2869,11 +2869,11 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let ingestor_rate_limit_throttled_total = IntCounterVec::new(
+        let ingestor_rate_limit_returned_total = IntCounterVec::new(
             Opts::new(
-                INGESTOR_RATE_LIMIT_THROTTLED_TOTAL,
-                "Total payloads an ingestor consumed as THROTTLED errors because a RATE LIMIT \
-                 SKIP allowance had no room at arrival.",
+                INGESTOR_RATE_LIMIT_RETURNED_TOTAL,
+                "Total messages a RATE LIMIT PAUSE clause returned unconsumed to an ingestor's \
+                 transport or answered not taken.",
             )
             .namespace("nervix"),
             INGESTOR_QUIESCE_PROMETHEUS_LABELS,
@@ -2882,11 +2882,11 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let ingestor_rate_limit_returned_total = IntCounterVec::new(
+        let ingestor_rate_limit_throttled_total = IntCounterVec::new(
             Opts::new(
-                INGESTOR_RATE_LIMIT_RETURNED_TOTAL,
-                "Total messages an ingestor returned to its source or answered not taken because \
-                 a RATE LIMIT PAUSE allowance had no room at arrival.",
+                INGESTOR_RATE_LIMIT_THROTTLED_TOTAL,
+                "Total payloads an ingestor consumed as THROTTLED errors because a RATE LIMIT \
+                 SKIP allowance had no room at arrival.",
             )
             .namespace("nervix"),
             INGESTOR_QUIESCE_PROMETHEUS_LABELS,
@@ -3095,8 +3095,8 @@ impl PrometheusMetrics {
             );
         for family in [
             &ingestor_rate_limit_paused_total,
-            &ingestor_rate_limit_throttled_total,
             &ingestor_rate_limit_returned_total,
+            &ingestor_rate_limit_throttled_total,
             &ingestor_rate_limit_rejected_total,
             &ingestor_rate_limit_program_rejections_total,
         ] {
@@ -3372,8 +3372,8 @@ impl PrometheusMetrics {
             ingestor_oversized_payloads_total,
             ingestor_header_values_dropped_total,
             ingestor_rate_limit_paused_total,
-            ingestor_rate_limit_throttled_total,
             ingestor_rate_limit_returned_total,
+            ingestor_rate_limit_throttled_total,
             ingestor_rate_limit_pause_seconds_total,
             ingestor_rate_limit_rejected_total,
             ingestor_rate_limit_program_rejections_total,
@@ -4202,10 +4202,10 @@ pub(crate) struct NodeBatchMetricsSpec<'a> {
 pub(crate) struct IngestorRateLimitCounters {
     /// How many times the unit paused its source for its `PAUSE` allowances.
     pub(crate) paused: IntCounter,
+    /// Messages a `PAUSE` clause returned unconsumed to the transport or answered not taken.
+    pub(crate) returned: IntCounter,
     /// Payloads consumed when a `SKIP` allowance cannot admit them now.
     pub(crate) throttled: IntCounter,
-    /// Messages returned to their source (or answered not taken) by a `PAUSE` allowance.
-    pub(crate) returned: IntCounter,
     /// How long, in seconds of the physical clock, the unit paused its source.
     pub(crate) pause_seconds: Counter,
     /// Payloads consumed because they cost more than a clause's burst.
@@ -5087,11 +5087,11 @@ impl RuntimeMetrics {
             paused: prometheus
                 .ingestor_rate_limit_paused_total
                 .with_label_values(&labels),
-            throttled: prometheus
-                .ingestor_rate_limit_throttled_total
-                .with_label_values(&labels),
             returned: prometheus
                 .ingestor_rate_limit_returned_total
+                .with_label_values(&labels),
+            throttled: prometheus
+                .ingestor_rate_limit_throttled_total
                 .with_label_values(&labels),
             pause_seconds: prometheus
                 .ingestor_rate_limit_pause_seconds_total
@@ -5659,8 +5659,8 @@ impl RuntimeMetrics {
                 &prometheus.ingestor_oversized_payloads_total,
                 &prometheus.ingestor_header_values_dropped_total,
                 &prometheus.ingestor_rate_limit_paused_total,
-                &prometheus.ingestor_rate_limit_throttled_total,
                 &prometheus.ingestor_rate_limit_returned_total,
+                &prometheus.ingestor_rate_limit_throttled_total,
                 &prometheus.ingestor_rate_limit_rejected_total,
                 &prometheus.ingestor_rate_limit_program_rejections_total,
             ] {

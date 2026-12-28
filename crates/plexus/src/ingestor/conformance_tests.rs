@@ -834,9 +834,15 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
                 } else {
                     "payload.bytes"
                 };
+                let expected_measured: &[&str] =
+                    if declared.rate_limit.supports_return(delivery.kind) {
+                        &["PAUSE", "SKIP"]
+                    } else {
+                        &["SKIP"]
+                    };
                 assert_offers_exactly(
                     &format!("{prefix}RATE LIMIT 10 OF {measure} PER 1s BURST 10 "),
-                    &["SKIP"],
+                    expected_measured,
                 );
             }
         }
@@ -856,9 +862,15 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
             } else {
                 "payload.bytes"
             };
+            let expected_alter_measured: &[&str] =
+                if declared.rate_limit.supports_return_in_some_mode() {
+                    &["PAUSE", "SKIP"]
+                } else {
+                    &["SKIP"]
+                };
             assert_offers_exactly(
                 &format!("{alter_head}10 OF {measure} PER 1s BURST 10 "),
-                &["SKIP"],
+                expected_alter_measured,
             );
         }
     }

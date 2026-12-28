@@ -2438,7 +2438,7 @@ impl ClientIntake {
                     let not_taken = row_count
                         .checked_sub(first_not_taken)
                         .verified("first_not_taken is strictly below row_count");
-                    allowance.record_returned(u64::from(not_taken));
+                    allowance.record_returned(not_taken.arch_into());
                     for row in first_not_taken..row_count {
                         fixed.push(ClientRowOutcome {
                             row,

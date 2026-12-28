@@ -66,12 +66,12 @@ fn format_rate_limit_counter_lines(
             totals.paused_total
         ),
         format!(
-            "nervix_ingestor_rate_limit_throttled_total: {}",
-            totals.throttled_total
-        ),
-        format!(
             "nervix_ingestor_rate_limit_returned_total: {}",
             totals.returned_total
+        ),
+        format!(
+            "nervix_ingestor_rate_limit_throttled_total: {}",
+            totals.throttled_total
         ),
         format!(
             "nervix_ingestor_rate_limit_pause_seconds_total: {}",
@@ -141,8 +141,8 @@ pub(in crate::application) fn runtime_ingestor_describe_to_envelope(
         rate_limit: summary.rate_limit.map(|totals| {
             nervix_interconnect::IngestorRateLimitDescribeEnvelope {
                 paused_total: totals.paused_total,
-                throttled_total: totals.throttled_total,
                 returned_total: totals.returned_total,
+                throttled_total: totals.throttled_total,
                 pause_millis_total: totals.pause_millis_total,
                 rejected_total: totals.rejected_total,
                 program_rejections_total: totals.program_rejections_total,
@@ -201,8 +201,8 @@ pub(in crate::application) fn runtime_ingestor_describe_from_envelope(
                 .rate_limit
                 .map(|totals| crate::runtime::IngestorRateLimitTotals {
                     paused_total: totals.paused_total,
-                    throttled_total: totals.throttled_total,
                     returned_total: totals.returned_total,
+                    throttled_total: totals.throttled_total,
                     pause_millis_total: totals.pause_millis_total,
                     rejected_total: totals.rejected_total,
                     program_rejections_total: totals.program_rejections_total,

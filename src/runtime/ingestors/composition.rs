@@ -274,11 +274,20 @@ where
         connector: P::Connector,
         unit: &ComposedUnit<'_>,
     ) -> error_stack::Result<Box<dyn IngestorInstance>, IngestorStartError> {
+        let capabilities = nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND);
+        let delivery = match unit.acknowledgement {
+            IngestorAckPolicy::None => nervix_models::IngestDeliveryKind::NoAck,
+            IngestorAckPolicy::Sequential { .. } => {
+                nervix_models::IngestDeliveryKind::AckSequential
+            }
+            IngestorAckPolicy::Parallel { .. } => nervix_models::IngestDeliveryKind::AckParallel,
+        };
         let policy = BrokerIngestorPolicy::new(
             unit.acknowledgement,
-            nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND).position_class,
+            capabilities.position_class,
             unit.runtime.inner.data_plane,
-        );
+        )
+        .with_rate_limit_return(capabilities.rate_limit.supports_return(delivery));
         Ok(Box::new(BrokerIngestorInstance { connector, policy }))
     }
 }

@@ -359,6 +359,7 @@ impl IngestorDeclaration for RabbitMqQueueIngestor {
                 crate::IngestDeliveryKind::AckParallel,
             ],
             pause_refusal: crate::RateLimitPauseRefusal::BrokerDeletesNoAck,
+            returns: crate::RateLimitReturn::BudgetedRead,
         },
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",
