@@ -128,7 +128,7 @@ impl BranchExecutionRuntime {
     /// the batches queued behind it, and an acknowledging source would send them all again. Such a
     /// branch ends when its last dispatch completes (`finish_dispatch`), or a batch for its key
     /// replaces it then.
-    async fn remove_branches_absent_from_owner(
+    pub(super) async fn remove_branches_absent_from_owner(
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
@@ -141,9 +141,10 @@ impl BranchExecutionRuntime {
             let Some(branch_key) = key.as_ref() else {
                 return false;
             };
+            // A draining branch still delivers what it has in motion.
             !state.delivers()
                 && runtime
-                    .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+                    .kept_branch_incarnation(domain, parametrizer, branch_key)
                     .is_ok_and(|owner| owner != Some(incarnation))
         });
         for state in removed {
@@ -163,8 +164,9 @@ impl BranchExecutionRuntime {
         let Some(branch_key) = key.as_ref() else {
             return false;
         };
+        // A draining branch still delivers what it has in motion.
         runtime
-            .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+            .kept_branch_incarnation(domain, parametrizer, branch_key)
             .is_ok_and(|owner| owner != instances.incarnation_of(key))
     }
 

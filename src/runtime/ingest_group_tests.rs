@@ -1873,6 +1873,7 @@ async fn parametrized_root_without_children_acks_success() {
         });
     let mut root = BranchRuntime {
         key: root_key.clone(),
+        work: None,
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         executor: runtime.executor().clone(),
         unit_tenure: None,
@@ -2712,7 +2713,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
         .assured("the three rows share their schema and branch");
     // Empty sidecars surround the live root, so its retained renewal presence must include the
     // whole input, rather than only its first or last row.
-    input.acks[1] = acks;
+    input.acks = vec![AckSet::empty(), acks, AckSet::empty()].into();
     let ack_timing = SharedRemoteAckTiming::default();
     let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
         &executor,
@@ -2738,7 +2739,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     for branch in branches {
         let branch = branch.assured("the retained branch is valid");
         assert_eq!(branch.message_count(), 3);
-        for acks in branch.acks {
+        for acks in &branch.acks {
             acks.ack_success();
         }
     }

@@ -121,7 +121,7 @@ impl RoutedCase {
             keys: vec![key; row_count],
             batch: Arc::new(schema.runtime_batch(rows)),
             metadata: RecordMetadataColumns::from_nanos(low, high),
-            acks: vec![AckSet::empty(); row_count],
+            acks: vec![AckSet::empty(); row_count].into(),
             relay_hold: None,
             claimed: false,
         };
