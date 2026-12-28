@@ -573,6 +573,12 @@ C and C++ clock accessors and ownership are described in the
 
 ## Events Across Reconnects
 
+An authenticated client keeps the credential identity it signed in with. If that credential is
+replaced, `ClientError::AuthenticationRevoked` ends automatic reconnection and handle restoration.
+Open a new `Client` with the current password. When an already sent command loses its reply, the
+client keeps its execution reference in `UncertainCommand`, so the same account can learn the
+outcome from a new session. Uploads similarly retain their upload identity.
+
 `next_subscription()`, `next_domain_clock_event()`, and `next_server_event()` read streams that
 belong to the client rather than to one session, so a reader keeps calling them across reconnects:
 

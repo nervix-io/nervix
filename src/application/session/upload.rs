@@ -3,8 +3,8 @@
 //! Layer: edges.
 //!
 //! - **Owns.** Reading one upload stream, its start and the archive chunks that follow, staging
-//!   the archive within the resource store's size limit and staging budget, and the typed reply
-//!   that answers the stream.
+//!   the archive within the resource store's size limit and staging budget, admitting a staged
+//!   upload from a current session, and the typed reply that answers the stream.
 //! - **Depends on.** The resource store's staging, the control plane's installation, which keeps
 //!   an upload's identity stable across retries and completes it on every live node, and the
 //!   client wire contract.
@@ -27,14 +27,18 @@ use nervix_client_wire::{
     OutcomeOrigin, RequestId, UploadDisposition, UploadFailure, UploadFrame, UploadMessage,
     UploadReply, UploadStart, VerifiedFrame,
 };
-use nervix_consensus::ConsensusError;
-use nervix_models::{ResourceUploadIdentity, ResourceUploadKey, UserName};
+use nervix_consensus::{ConsensusError, UserAuthentication};
+use nervix_models::{ResourceUploadIdentity, ResourceUploadKey};
+use nervix_primitives::task::JoinHandle;
 
 use super::outcome::{leader_redirect, wire_diagnostics};
-use crate::application::{
-    command_result::{CommandDisposition, CommandOrigin},
-    resource::ResourceUploadError,
-    session_service::SessionServiceImpl,
+use crate::{
+    application::{
+        command_result::{CommandDisposition, CommandOrigin},
+        resource::{ResourceInstallation, ResourceUploadError},
+        session_service::SessionServiceImpl,
+    },
+    resource::StagedResourceArchive,
 };
 
 /// What an upload's reply says about the stream it answers, once its start was read.
@@ -83,12 +87,41 @@ fn wire_version(version: u64) -> NonZeroU64 {
 }
 
 impl SessionServiceImpl {
-    /// Serves one upload stream for `user`. A transport failure while the stream is read is
+    /// Takes a fully staged archive while its caller's credential is current. Once accepted, the
+    /// installation keeps its archive and original owner even if the call ends.
+    pub(in crate::application) fn start_resource_upload(
+        &self,
+        authentication: &UserAuthentication,
+        key: ResourceUploadKey,
+        archive: StagedResourceArchive,
+    ) -> Option<JoinHandle<Option<error_stack::Result<ResourceInstallation, ResourceUploadError>>>>
+    {
+        let checksum = archive.root_checksum().to_string();
+        let installer = self.clone();
+        authentication.while_current(|| {
+            self.inner.service_tasks.spawn(async move {
+                let installation = installer
+                    .install_uploaded_resource_archive(key, archive.path(), checksum)
+                    .await;
+                #[cfg(feature = "testing")]
+                installer
+                    .inner
+                    .runtime
+                    .fault_injection()
+                    .hold_refused_resource_upload_reply(installer.inner.consensus.local_node_id())
+                    .await;
+                installation
+            })
+        })
+    }
+
+    /// Serves one authenticated upload stream. A transport failure while the stream is read is
     /// returned as the transport's own error; everything else is answered with a reply.
     pub(in crate::application) async fn serve_upload<S, E>(
         &self,
-        user: UserName,
+        authentication: &UserAuthentication,
         mut frames: S,
+        revoked: fn() -> E,
     ) -> Result<UploadReply, E>
     where
         S: Stream<Item = Result<VerifiedFrame<UploadFrame>, E>> + Unpin,
@@ -221,24 +254,15 @@ impl SessionServiceImpl {
             return Ok(identity.failed(UploadFailure::SizeMismatch, message, None));
         }
 
-        let key = ResourceUploadKey::new(user, domain, resource, upload_identity);
-        let root_checksum = archive.root_checksum().to_string();
-        let installer = self.clone();
-        // Installation runs as its own task, so a caller that stops waiting never interrupts a
-        // version between its publication and its completion.
-        let installation = self.inner.service_tasks.spawn(async move {
-            let installation = installer
-                .install_uploaded_resource_archive(key, archive.path(), root_checksum)
-                .await;
-            #[cfg(feature = "testing")]
-            installer
-                .inner
-                .runtime
-                .fault_injection()
-                .hold_refused_resource_upload_reply(installer.inner.consensus.local_node_id())
-                .await;
-            installation
-        });
+        let key = ResourceUploadKey::new(
+            authentication.user().clone(),
+            domain,
+            resource,
+            upload_identity,
+        );
+        let installation = self
+            .start_resource_upload(authentication, key, archive)
+            .ok_or_else(revoked)?;
         let installation = match installation.await {
             Ok(Some(installation)) => installation,
             Ok(None) => {

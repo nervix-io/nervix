@@ -427,6 +427,28 @@ upgrade on the console: the
 credentials were not judged, so the attempt neither establishes failure pacing nor clears an
 existing quota, and the same credentials may be presented again.
 
+An authenticated opening announces the applied revision that installed its credential. gRPC
+uses `nervix-credential-revision` response metadata. WebSocket openings carry `credential_revision`
+in `SessionOpened`. Automatically opened gRPC calls send the original revision in the same
+metadata, and a console HTTP upload can send it in the corresponding header. A browser checks the
+revision on every WebSocket before sending commands, restoring observations or streaming an archive.
+A caller checking a sign-in can supply `credential_revision` to `GET /console/auth`.
+
+Changing a password or replacing one during cluster restore publishes a new credential identity.
+Each node ends calls that used the superseded identity when it applies the change. A sign-in that
+finishes verification under a superseded credential is refused, and other accounts stay connected.
+Even setting the same password requires fresh sign-in. A reading session receives
+`SessionEnding(AuthenticationRevoked)`. The answer to its own password change can precede that
+ending. The server stops other protected output, including queued frames it still owns.
+
+An active gRPC companion call ends with `UNAUTHENTICATED` and `nervix-authentication-status: revoked`.
+A console companion WebSocket can close with the application code `4401`, and a console HTTP upload
+ends with `401`. The HTTP response carries `nervix-authentication-status: revoked` when the upload
+might already have been admitted. Recover an uncertain outcome with the same execution reference
+or upload identity after signing in again. Accepted work keeps its original owner. A
+transport that lost the ending cannot reattach old observation handles just because a new sign-in
+would accept the same password.
+
 Every presented name shares one failure quota on its node across the client transports, whether
 the name identifies a user or is unknown or invalid. Valid names use their canonical lower-case
 identity; invalid spellings are compared without ASCII case distinctions as well. A judged

@@ -15,6 +15,7 @@ mod codec_encoding;
 mod codec_reading;
 mod ingestor_alteration;
 mod parametrization;
+mod user_credentials;
 
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -28,6 +29,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, EnumIter, EnumProperty, EnumString, IntoEnumIterator, IntoStaticStr};
 use thiserror::Error;
+pub use user_credentials::{CreateUser, SetUserPassword};
 
 use crate::{
     ActivateLicense, AlterClient, AlterDeduplicator, AlterEmitter, AlterJunction, AlterPlacement,
@@ -50,7 +52,7 @@ use crate::{
     RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
     Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
     SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
-    Unit, UserName, VhostName, WindowProcessorName, WireSchemaName,
+    Unit, VhostName, WindowProcessorName, WireSchemaName,
 };
 
 #[derive(
@@ -67,6 +69,7 @@ pub enum Statement {
     RotateContinuationSecret(RotateContinuationSecret),
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
+    SetUserPassword(SetUserPassword),
     ShowUsers(crate::ShowUsers),
     ShowCurrentUser(crate::ShowCurrentUser),
     DescribeUser(crate::DescribeUser),
@@ -205,6 +208,7 @@ impl Statement {
             | Self::RotateContinuationSecret(_)
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
+            | Self::SetUserPassword(_)
             | Self::ShowUsers(_)
             | Self::ShowCurrentUser(_)
             | Self::DescribeUser(_)
@@ -658,47 +662,6 @@ pub struct CreateDomain {
     pub id: DomainName,
     pub config: DomainConfig,
     pub labels: crate::EntityLabels,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
-pub struct CreateUser {
-    pub name: UserName,
-    pub password: String,
-    pub labels: crate::EntityLabels,
-}
-
-impl std::fmt::Debug for CreateUser {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CreateUser")
-            .field("name", &self.name)
-            .field("password", &"<redacted>")
-            .field("labels", &self.labels)
-            .finish()
-    }
-}
-
-impl Drop for CreateUser {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.password);
-    }
-}
-
-#[cfg(test)]
-mod create_user_secret_tests {
-    use super::*;
-
-    #[test]
-    fn create_user_debug_redacts_password() {
-        let user = CreateUser {
-            name: UserName::parse("sam").expect("valid user name"),
-            password: "never-log-this-password".to_string(),
-            labels: crate::EntityLabels::default(),
-        };
-        let rendered = format!("{user:?}");
-        assert!(!rendered.contains("never-log-this-password"));
-        assert!(rendered.contains("<redacted>"));
-    }
 }
 
 #[derive(

@@ -2455,7 +2455,10 @@ default user's `--initial-user-password` must be inside the
 [password profile](cryptography.md#the-password-profile), at least 15 characters and at most 128
 bytes, or the node refuses to start.
 The value is cluster policy, because every node must honor the same creation promise.
-Existing users and admitted CREATE USER command executions retain their exact credential.
+The next `CREATE USER` or `ALTER USER … SET PASSWORD` uses the cost that its admission captures.
+Changing the policy preserves existing credentials and the evidence kept by already admitted
+commands. `ALTER USER … SET PASSWORD` replaces only the named account's credential. The account
+keeps its labels and work, and each server ends earlier sign-ins when it applies the change.
 Verification uses a persisted common work count that never falls below any cost the cluster has
 admitted, preserving equal work for known and unknown names across changes, restart and restore.
 Each node draws the salts used for the extra verification work when it starts. The stored salt

@@ -185,6 +185,14 @@ archive; see [Restore Streams](#restore-streams).
 
 ## Transports And Authentication
 
+Retain the credential revision from the authenticated session opening. Carry it on automatic gRPC
+reconnects and companion calls, or compare it with the authenticated WebSocket opening before
+sending requests. On a mismatch, `SessionEnding(AuthenticationRevoked)` or a definite authentication
+refusal, end the saved sign-in and stop restoring its handles. A fresh sign-in starts a new session.
+Keep the original execution reference or upload identity whenever a disconnected call could have
+been admitted, including when the account's own change ended the call. See
+[Authentication](client-session-protocol.md#authentication) for each transport's fields and endings.
+
 - **T-1.** A native client MUST use HTTP/2 and the `nervix.session.Session` service. `Exchange`
   is bidirectional, `UploadResource` and `RestoreBackup` are client streams, and
   `DownloadBackup` is a server stream. Each gRPC message MUST carry exactly one uncompressed

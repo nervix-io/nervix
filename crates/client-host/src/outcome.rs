@@ -29,6 +29,9 @@ pub enum Disposition {
     ExecutionReferenceConflict = 7,
     ExecutionReferenceExpired = 8,
     PreviewStale = 9,
+    UserNotFound = 10,
+    PasswordTooShort = 11,
+    PasswordTooLong = 12,
 }
 
 impl From<&CommandDisposition> for Disposition {
@@ -36,6 +39,13 @@ impl From<&CommandDisposition> for Disposition {
         match disposition {
             CommandDisposition::Completed { .. } => Self::Completed,
             CommandDisposition::Failed => Self::Failed,
+            CommandDisposition::UserNotFound(_) => Self::UserNotFound,
+            CommandDisposition::PasswordProfileRefused(
+                nervix_client_core::wire::PasswordProfileRefusal::TooShort,
+            ) => Self::PasswordTooShort,
+            CommandDisposition::PasswordProfileRefused(
+                nervix_client_core::wire::PasswordProfileRefusal::TooLong,
+            ) => Self::PasswordTooLong,
             CommandDisposition::NotLeader(_) => Self::NotLeader,
             CommandDisposition::TransactionDetached { .. } => Self::TransactionDetached,
             CommandDisposition::TransactionTakenOver { .. } => Self::TransactionTakenOver,

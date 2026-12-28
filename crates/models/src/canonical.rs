@@ -956,6 +956,11 @@ impl Statement {
                 );
                 Ok(entity_labels::append_labels(creation, &create.labels))
             }
+            Self::SetUserPassword(change) => Ok(format!(
+                "ALTER USER {} SET PASSWORD {};",
+                change.name.as_str(),
+                string_literal(&change.password),
+            )),
             Self::CreateResource(create) => {
                 let modifier = if create.if_not_exists {
                     "IF NOT EXISTS "

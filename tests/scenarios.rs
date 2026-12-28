@@ -603,6 +603,10 @@ struct ScenarioWorld {
     worker_saturation: worker_saturation::SaturatedSemaphores,
     whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
+    /// Native sessions kept open on each node across an account change, by user and node name.
+    credential_sessions: BTreeMap<String, BTreeMap<String, TestSession>>,
+    credential_consoles: BTreeMap<String, password_credentials::HeldCredentialConsole>,
+    credential_backpressure: Option<crate::common::unread_session::UnreadSession>,
     unread_session: Option<session_protocol::UnreadSession>,
     /// A bounded next-row reader installed before the publication whose delay it measures.
     subscription_arrival: Option<ArrivalObservation<SubscriptionReceipt>>,

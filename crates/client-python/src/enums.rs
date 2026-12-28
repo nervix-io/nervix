@@ -237,6 +237,7 @@ host_enum! {
         Interrupted = 12 as "INTERRUPTED",
         ReopenRequired = 13 as "REOPEN_REQUIRED",
         Fatal = 14 as "FATAL",
+        AuthenticationRevoked = 15 as "AUTHENTICATION_REVOKED",
     }
 }
 
@@ -252,6 +253,9 @@ host_enum! {
         ExecutionReferenceConflict = 7 as "EXECUTION_REFERENCE_CONFLICT",
         ExecutionReferenceExpired = 8 as "EXECUTION_REFERENCE_EXPIRED",
         PreviewStale = 9 as "PREVIEW_STALE",
+        UserNotFound = 10 as "USER_NOT_FOUND",
+        PasswordTooShort = 11 as "PASSWORD_TOO_SHORT",
+        PasswordTooLong = 12 as "PASSWORD_TOO_LONG",
     }
 }
 

@@ -2307,6 +2307,9 @@ impl SessionServiceImpl {
         match statement {
             Statement::CreateDomain(create) => self.create_domain(create).await,
             Statement::CreateUser(create) => self.create_user(create).await,
+            Statement::SetUserPassword(_) => command_error(
+                "submit ALTER USER SET PASSWORD as a separate cluster command".to_owned(),
+            ),
             Statement::CreateResource(create) => {
                 self.create_resource(
                     domain.as_ref().verified(

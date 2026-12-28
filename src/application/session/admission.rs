@@ -53,6 +53,7 @@ pub(in crate::application) struct CancelledBeforeAdmission;
 pub(in crate::application) struct RequestAdmission {
     state: AtomicU8,
     cancelled: Notify,
+    authentication: Option<nervix_consensus::UserAuthentication>,
 }
 
 #[cfg_attr(
@@ -102,29 +103,70 @@ const ANSWERING: u8 = 3;
 const CALLED_OFF: u8 = 4;
 
 impl RequestAdmission {
+    pub(super) fn for_authentication(
+        authentication: Option<nervix_consensus::UserAuthentication>,
+    ) -> Self {
+        Self {
+            authentication,
+            ..Self::default()
+        }
+    }
+
+    fn decide(
+        &self,
+        already_admitted: impl FnOnce(u8) -> bool,
+        change: impl FnOnce() -> Result<(), CancelledBeforeAdmission>,
+    ) -> Result<(), CancelledBeforeAdmission> {
+        match &self.authentication {
+            Some(authentication) => match authentication.while_current(change) {
+                Some(decided) => decided,
+                None if already_admitted(self.state.load(Ordering::Acquire)) => Ok(()),
+                None => Err(CancelledBeforeAdmission),
+            },
+            None => change(),
+        }
+    }
+
     /// Admits the request unless a cancellation already decided otherwise.
     pub(in crate::application) fn admit(&self) -> Result<(), CancelledBeforeAdmission> {
-        match self
-            .state
-            .compare_exchange(PENDING, ADMITTED, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => Ok(()),
-            Err(ADMITTED) => Ok(()),
-            Err(_) => Err(CancelledBeforeAdmission),
-        }
+        self.decide(
+            |state| state == ADMITTED,
+            || match self.state.compare_exchange(
+                PENDING,
+                ADMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => Ok(()),
+                Err(ADMITTED) => Ok(()),
+                Err(_) => Err(CancelledBeforeAdmission),
+            },
+        )
     }
 
     /// Admits the request as [`Self::admit`] does. A cancellation that comes later calls it off
     /// and leaves the reply to the request, which waits on [`Self::called_off`].
     pub(in crate::application) fn admit_answering(&self) -> Result<(), CancelledBeforeAdmission> {
-        match self
-            .state
-            .compare_exchange(PENDING, ANSWERING, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => Ok(()),
-            Err(ANSWERING | CALLED_OFF) => Ok(()),
-            Err(_) => Err(CancelledBeforeAdmission),
-        }
+        self.decide(
+            |state| matches!(state, ANSWERING | CALLED_OFF),
+            || match self.state.compare_exchange(
+                PENDING,
+                ANSWERING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => Ok(()),
+                Err(ANSWERING | CALLED_OFF) => Ok(()),
+                Err(_) => Err(CancelledBeforeAdmission),
+            },
+        )
+    }
+
+    pub(super) fn admitted(&self) -> bool {
+        matches!(
+            self.state.load(Ordering::Acquire),
+            ADMITTED | ANSWERING | CALLED_OFF
+        )
     }
 
     /// Cancels the request, reporting where the cancellation found it.

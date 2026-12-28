@@ -220,7 +220,9 @@ typedef enum nx_error_kind {
        fail returns this error too; other sessions keep working. The library never ends the
        process, but the process should stop. A call that cannot fail, such as reading a count or a
        kind, returns a neutral value after such a panic: 0, false, NULL or a fixed kind. */
-    NX_ERROR_FATAL = 14
+    NX_ERROR_FATAL = 14,
+    /* The signed-in credential was superseded. Open a fresh session. */
+    NX_ERROR_AUTHENTICATION_REVOKED = 15
 } nx_error_kind;
 
 /* What became of a command. */
@@ -233,7 +235,10 @@ typedef enum nx_disposition {
     NX_DISPOSITION_OUTCOME_UNKNOWN = 6,
     NX_DISPOSITION_EXECUTION_REFERENCE_CONFLICT = 7,
     NX_DISPOSITION_EXECUTION_REFERENCE_EXPIRED = 8,
-    NX_DISPOSITION_PREVIEW_STALE = 9
+    NX_DISPOSITION_PREVIEW_STALE = 9,
+    NX_DISPOSITION_USER_NOT_FOUND = 10,
+    NX_DISPOSITION_PASSWORD_TOO_SHORT = 11,
+    NX_DISPOSITION_PASSWORD_TOO_LONG = 12
 } nx_disposition;
 
 /* Why a resource upload failed. */
