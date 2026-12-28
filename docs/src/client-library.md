@@ -868,6 +868,35 @@ quota twice. The call reports `UncertainCommand` instead. A `SHOW` of the table 
 its rows have, and the application decides whether to execute the statement again. [Changing
 State](state-inspection.md#changing-state) owns what both statements guarantee.
 
+## Read Memory Warnings
+
+`CommandOutcome::memory_warnings` says what the servers lack of the memory planned for a change that
+was made. It is present after a `COMMIT`, or a statement that changes a graph on its own, whose plan does
+not fit or cannot be told to fit yet, and `None` for every other command. The outcome is `Completed` all
+the same ([When Nervix Warns](memory-planning.md#when-nervix-warns)).
+
+`MemoryWarnings` has three lists:
+
+- `shortfalls` holds a `ServerShortfall` for each server that lacks the room. It carries the `MemoryRoom`
+  the server had, with the `MemoryRoomBound` that left it and the figures the server could not read, and a
+  `NodeShortfall` for each graph node the change adds there. `planned` adds those up and `short_by` takes
+  the room from the sum. `NodeShortfall::elsewhere` names another server that has the room.
+- `awaiting` holds an `AwaitingMemory` for each graph node whose input has not reported how many
+  partitions it has, with what is planned for all of them together.
+- `crowded` holds a `CrowdedParametrizer` for each parametrizer whose input has more partitions than its
+  `MAX BRANCHES`.
+
+A figure is a `PlannedMemory`: `Exactly` that many bytes, or `AtLeast` that many when something it counts
+has no size limit. Its `PlanBasis` says whether it stands on the graph node's `MEMORY REQUEST` or on the
+most its declared limits let it hold.
+
+The whole plan behind the warnings is in the inspection: `DESCRIBE TRANSACTION` returns a
+`MemoryAssessment` with every graph node the transaction adds or changes, what each one holds, and each
+server's room, as [Inspecting A Transaction](#inspecting-a-transaction) shows.
+
+A restore warns for each domain it creates. `RestoredDomain::memory_warnings` gives the warnings of one
+domain, for an applied restore and for a dry run alike.
+
 ## Transaction Handles And Attach
 
 `SHOW LABELS ON <entity> FORMAT TEXT|JSON` also returns
@@ -965,6 +994,13 @@ does not paginate or truncate a large report, so callers that inspect transactio
 operations or large affected graphs should budget for one response proportional to the expanded
 report. A successful result always includes all operations, execution steps, topology, and recorded
 outcomes.
+
+`TransactionImpactReport::memory` holds what the transaction is planned to add to the memory of the
+servers: a `NodeMemoryPlan` for each graph node, with its limits, its branches and the servers of its
+units, and the room of every server. Each figure is a method of the plan, so
+`MemoryAssessment::planned_for` a server and `MemoryAssessment::warnings` always agree with the parts
+they add up. It is `None` while no step changes a graph. [Planning Memory For A
+Graph](./memory-planning.md) explains the figures.
 
 `CommandOutcome::transaction` keeps describing this session's own binding, so inspecting another
 transaction by id changes neither `transaction_status()` nor the selected domain. An inspection

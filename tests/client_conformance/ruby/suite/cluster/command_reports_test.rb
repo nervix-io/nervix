@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
 module RubySuite
-  # The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
-  # a stop ended and what it cut, and what each partition changed. Each test creates its own graph.
+  # The typed reports of a DROP, a STOP and a change of state rows, and the memory warnings of a
+  # change: what a dropped entity discarded, how a stop ended and what it cut, what each partition
+  # changed, and what a change is planned to need that its servers lack. Each test creates its own
+  # graph.
   class CommandReportsTest < ClusterTest
     def test_a_drop_report_says_what_the_dropped_entity_discarded
       rows_held_by_a_reorderer(session, cluster.domain) do |reorderer, ordered|
@@ -62,6 +64,60 @@ module RubySuite
         enforced = execute('STOP ENFORCE AFTER 0s;', owner)
         assert_equal NX::StopEnding::ENFORCED_BY_OPERATOR, enforced.stop_report.ending
         assert_equal enforced.execution_reference, enforced.stop_report.enforcing_request
+      ensure
+        owner.close
+      end
+    end
+
+    def test_memory_warnings_say_what_a_change_needs_that_its_servers_lack
+      domain = "#{cluster.domain}_#{unique('memory')}"
+      completed("CREATE UNPACED DOMAIN #{domain};")
+      owner = cluster.connect(domain: domain)
+      begin
+        assert_nil completed('CREATE SCHEMA purchase ( customer STRING, amount I64 );', owner).memory_warnings
+        # ANCHOR: memory_warnings
+        # No server has a pebibyte of room, so the change does not fit. It is made all the same.
+        outcome = completed(
+          'CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;', owner
+        )
+        assert_instance_of NX::Outcome, outcome
+        warnings = outcome.memory_warnings
+        assert_instance_of NX::MemoryWarnings, warnings
+        assert_equal 1, warnings.shortfalls.length
+        shortfall = warnings.shortfalls.fetch(0)
+        assert_instance_of NX::ServerShortfall, shortfall
+        assert_equal 1, shortfall.nodes.length
+        node = shortfall.nodes.fetch(0)
+        assert_instance_of NX::NodeShortfall, node
+        assert_equal ['RELAY', 'purchases', 1], [node.entity_kind, node.entity, node.units]
+        # What it stands on: the request of the statement, not what the graph's limits allow.
+        assert_equal NX::PlanBasis::REQUEST, node.basis
+        planned = node.planned
+        assert_instance_of NX::PlannedMemory, planned
+        assert_equal [2**50, false], [planned.bytes, planned.at_least]
+        # No other server has the room either.
+        assert_nil node.elsewhere
+        room = shortfall.room
+        assert_instance_of NX::MemoryRoom, room
+        assert_equal (2**50) - room.bytes, shortfall.short_by.bytes, shortfall.server
+        # ANCHOR_END: memory_warnings
+        assert_equal [2**50, false], [shortfall.planned.bytes, shortfall.planned.at_least]
+        refute shortfall.short_by.at_least
+        assert_equal room.bound == NX::MemoryRoomBound::CONTROL_GROUP, !room.control_group.nil?
+        # A figure the server could not read makes its room incomplete, and changes nothing else.
+        assert_includes [true, false], room.complete
+        assert_empty warnings.awaiting
+        warnings.crowded.each do |crowded|
+          assert_instance_of NX::CrowdedParametrizer, crowded
+          flunk "#{crowded.parametrizer}: #{crowded.partitions} partitions, #{crowded.max_branches} branches"
+        end
+
+        # The relay keeps one batch in each partition, and their number is not known.
+        expected = {
+          %w[INGESTOR orders_in] => [6000 * (2**20), false, NX::PlanBasis::REQUEST],
+          %w[RELAY orders] => [2**20, true, NX::PlanBasis::MAXIMUM]
+        }
+        assert_equal expected, memory_pending_before_a_broker_answers(owner)
       ensure
         owner.close
       end
@@ -214,6 +270,38 @@ module RubySuite
     end
 
     private
+
+    # What the ingestor of a Kafka topic and its relay are planned to need while no broker has said
+    # how many partitions the topic has, which none does before the domain starts: the bytes, whether
+    # it can be more, and what the figure stands on.
+    def memory_pending_before_a_broker_answers(owner)
+      [
+        'CREATE SCHEMA customer_key ( customer STRING );',
+        'CREATE PARAMETRIZER by_customer SCHEMA customer_key ' \
+        'TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;',
+        'CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;',
+        'CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );',
+        'CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;',
+        "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };"
+      ].each { |statement| assert_nil completed(statement, owner).memory_warnings }
+      warnings = completed(
+        "CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN " \
+        'INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND ' \
+        'DECODE USING order_codec MEMORY REQUEST 2MiB ' \
+        'TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer ' \
+        'FLUSH EACH 1s MAX BATCH SIZE 1MiB;', owner
+      ).memory_warnings
+      assert_empty warnings.shortfalls
+      assert_empty warnings.crowded
+      pending = {}
+      warnings.awaiting.each do |awaiting|
+        assert_instance_of NX::AwaitingMemory, awaiting
+        planned = awaiting.planned
+        assert_instance_of NX::PlannedMemory, planned
+        pending[[awaiting.entity_kind, awaiting.entity]] = [planned.bytes, planned.at_least, awaiting.basis]
+      end
+      pending
+    end
 
     # How many of the records the relay keeps satisfy the condition.
     def records_kept(relay, condition)

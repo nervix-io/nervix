@@ -63,8 +63,7 @@ use super::{
 };
 use crate::{
     application::{
-        session_service::SessionServiceImpl,
-        transaction::{MemoryCheck, restored::RestoredDomainInputs},
+        session_service::SessionServiceImpl, transaction::restored::RestoredDomainInputs,
     },
     registry::{
         ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan, deduplicator_skip_reason,
@@ -631,10 +630,13 @@ impl SessionServiceImpl {
         conversions: Executor,
     ) -> Result<Vec<Option<TransactionImpactReport>>, Report<RestoreRefusal>> {
         // Only a dry run shows these reports. A restore that applies looks for its refusals here,
-        // and checks the memory once it knows where its graph nodes went.
-        let memory = match restore.mode {
-            RestoreMode::DryRun => MemoryCheck::Made,
-            RestoreMode::Apply => MemoryCheck::Skipped,
+        // and plans the memory of each domain as it creates it.
+        let mut rooms = match restore.mode {
+            RestoreMode::DryRun => {
+                let live = self.member_runs().await.voter_identities();
+                Some(self.server_rooms(&live).await)
+            }
+            RestoreMode::Apply => None,
         };
         let room = archive.conversion_room(conversions, plan.domains.values());
         let mut reports = Vec::with_capacity(plan.domains.len());
@@ -663,11 +665,14 @@ impl SessionServiceImpl {
                         partitions: domain.partitions.as_ref(),
                     },
                     &statements,
-                    memory,
+                    rooms.as_ref(),
                 )
                 .await
                 .change_context_lazy(refusal)?;
             let report = planned.report().change_context_lazy(refusal)?;
+            if let Some(assessment) = report.memory() {
+                rooms = Some(assessment.rooms_left());
+            }
             if restore.state != nervix_models::RestoreState::ConfigurationOnly {
                 let scheduled = planned
                     .steps()

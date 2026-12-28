@@ -58,6 +58,7 @@ mod event;
 mod failure;
 mod fields;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notice;
 mod user_inspection;
@@ -97,6 +98,10 @@ pub use event::{
 };
 pub use failure::{Failure, FailureKind};
 pub use fields::Fields;
+pub use memory_warnings::{
+    AwaitingMemory, CrowdedParametrizer, MemoryRoom, MemoryRoomBound, MemoryWarnings,
+    NodeShortfall, PlanBasis, PlannedMemory, ServerShortfall,
+};
 pub use notice::{Notice, NoticeKind, NoticeLevel};
 pub use outcome::{Disposition, Outcome, RestoreSummary, UploadFailure};
 pub use producer::{Admission, Producer};

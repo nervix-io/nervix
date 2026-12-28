@@ -16,14 +16,18 @@ use std::num::NonZeroU64;
 use flatbuffers::{FlatBufferBuilder, UnionWIPOffset};
 use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
-use nervix_models::{ControlGroupHierarchy, ModelKind, ModelName, NodeRef, UnmeasuredReason};
+use nervix_models::{
+    ControlGroupHierarchy, ModelKind, ModelName, NodeRef, TransactionInspection,
+    TransactionLifecycle, UnmeasuredReason,
+};
 
 use super::*;
 use crate::{
-    CommandDisposition, Reply, ReplyBody, SessionLimits,
+    CommandDisposition, Reply, ReplyBody, ReplyDelivery, ServerFrame, ServerMessage, SessionLimits,
+    VerifiedFrame,
     tests::{
         fixtures::{decode_error, name, non_zero, request, round_trip_reply},
-        samples::command_outcome,
+        samples::{command_outcome, impact_report, transaction},
     },
 };
 
@@ -706,6 +710,71 @@ fn a_crowded_parametrizer_without_partitions_or_branches_is_refused() {
         decode_error(decode(4, 0)),
         zero("CrowdedParametrizer.max_branches")
     );
+}
+
+/// A reply frame with the plan of a transaction and every warning, damaged at any of its bytes, and
+/// arbitrary bytes are refused with a typed error or decode. A plan and warnings that decode are
+/// ones the encoder writes: they read back as themselves.
+#[test]
+fn bolero_damaged_memory_plan_frames_are_refused_or_keep_a_canonical_plan() {
+    let mut outcome = command_outcome(CommandDisposition::Completed {
+        already_existed: false,
+    });
+    outcome.memory_warnings = Some(Box::new(warnings_example()));
+    outcome.inspection = Some(Box::new(TransactionInspection {
+        transaction: transaction(TransactionLifecycle::Committed),
+        operation: None,
+        report: impact_report(),
+    }));
+    let reply = Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(outcome)),
+    };
+    let limits = SessionLimits::DEFAULT;
+    let ReplyDelivery::Frame(frame) = reply
+        .encode(&limits)
+        .assured("the example fits the default limits")
+    else {
+        panic!("the example is delivered in one frame");
+    };
+    let valid = frame.into_bytes();
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(1024)
+        .for_each(|bytes: &[u8]| {
+            let Some((&selector, damage)) = bytes.split_first() else {
+                return;
+            };
+            let frame = if selector & 1 == 0 {
+                let mut damaged = valid.to_vec();
+                let (changes, _rest) = damage.as_chunks::<3>();
+                for [low, high, change] in changes {
+                    let position = usize::from(u16::from_le_bytes([*low, *high]));
+                    let position = position % damaged.len();
+                    damaged[position] ^= change;
+                }
+                bytes::Bytes::from(damaged)
+            } else {
+                bytes::Bytes::copy_from_slice(damage)
+            };
+            let Ok(verified) = VerifiedFrame::<ServerFrame>::verify(frame, &limits) else {
+                return;
+            };
+            let Ok(ServerMessage::Reply(reply)) = ServerMessage::decode(&verified) else {
+                return;
+            };
+            let ReplyBody::Command(outcome) = reply.body else {
+                return;
+            };
+            if let Some(warnings) = outcome.memory_warnings {
+                round_trip_warnings(*warnings);
+            }
+            if let Some(inspection) = outcome.inspection
+                && let Some(assessment) = inspection.report.memory()
+            {
+                assert_eq!(round_trip_assessment(assessment), *assessment);
+            }
+        });
 }
 
 #[test]

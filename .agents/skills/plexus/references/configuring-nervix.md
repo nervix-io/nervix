@@ -29,6 +29,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
 | How much more memory a node can take now and which limit leaves the least, in `DESCRIBE CLUSTER`, `SHOW NODES` and the `nervix_physical_memory_*` metrics | `Sizing A Node` → `How Much Room A Server Has` |
+| What each graph node can hold by its declared limits, `MEMORY REQUEST`, how a server is chosen by it, the warnings of a `COMMIT` that does not fit, and the `memory plan:` of `DESCRIBE TRANSACTION` and `DESCRIBE DOMAIN` | `Planning Memory For A Graph` |
 | Which memories a server has, how two equal GPUs are told apart, GPU partitions and GPUs that use the server's RAM | `Node Settings` → `Physical Memory` |
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |

@@ -5,7 +5,7 @@ use std::{
     num::NonZeroU64,
 };
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_models::{
     ClusterNodeIncarnation, HeldMemoryReport, HeldPer, HoldingLimit, Measured, MemoryRequest,
     ModelKind, ModelName, NodeMemoryPlanParts, NodeMemoryReading, NodePlacement, NodeRef,

@@ -119,7 +119,12 @@ could not be read, and nothing is reserved. Read
 [How Much Room A Server Has](../../../docs/src/sizing.md#how-much-room-a-server-has),
 [Reading DESCRIBE CLUSTER During A Roll](../../../docs/src/sizing.md#reading-describe-cluster-during-a-roll)
 and [Metrics And Observability](../../../docs/src/metrics-and-observability.md) before judging how
-full a node is from them. `physical memory:` lists the server's RAM and its GPUs, each by a permanent
+full a node is from them. `COMMIT` warns with `the memory planned for this change does not fit` when a
+server has less room than a change could need. The change was made: name the graph nodes the warning
+lists, what each figure comes from and the limit to lower, as
+[When Nervix Warns](../../../docs/src/memory-planning.md#when-nervix-warns) explains.
+`DESCRIBE TRANSACTION` shows the same plan before the commit and `DESCRIBE DOMAIN` that of the whole
+graph, with every sum behind it. `physical memory:` lists the server's RAM and its GPUs, each by a permanent
 identity; a listed GPU is not proof that a model can run on it.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
@@ -346,6 +351,14 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   `MODE NO ACK` or `MODE ACK PARALLEL MAX <n>` must keep each key's order, check that its client's
   `CONFIG` sets `enable.idempotence=true` or `max.in.flight.requests.per.connection=1`; read
   [Emitters → Kafka](../../../docs/src/emitters.md#kafka).
+- Memory: Nervix multiplies the sizes the graph declares by the branches each execution unit serves
+  and shows the most every graph node can hold. Choose `MAX BRANCHES` for the keys that can live at
+  once and `MAX BATCH SIZE` for the rows a flush really gathers, because both count in full. When the
+  user knows what one branch of a processor, or one instance of an emitter, normally uses, write it as
+  `MEMORY REQUEST <bytes>`, the last clause of the graph node before its own error arms and its first
+  `TO`, and on a relay the last one before `LABELS`. Ask for the figure and never invent one to silence
+  a warning. Inferencers and hash maps take none. Read
+  [Planning Memory For A Graph](../../../docs/src/memory-planning.md).
 - Processing: filtering, construction, Roto UDFs, deduplication, ordering, windows, inference,
   WASM fuel and linear-memory budgets, correlation, materialized state, lookup, generation, or
   repartitioning.

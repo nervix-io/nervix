@@ -251,6 +251,29 @@ package never sends one again by itself, and an `UPDATE` whose session was lost 
 {{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:state_change}}
 ```
 
+### Read Memory Warnings
+
+`outcome.memory_warnings` holds a `MemoryWarnings` after a change that Nervix made although the memory
+it is planned to need does not fit, or cannot be told yet, and is `None` otherwise. The disposition is
+`COMPLETED` in both cases, so a program that ignores the warnings loses nothing but the advice
+([When Nervix Warns](memory-planning.md#when-nervix-warns)).
+
+Each `ServerShortfall` names a `server`, its `room`, what the change is `planned` to add to it and what
+it is `short_by`. Its `nodes` are the graph nodes the change adds there: each `NodeShortfall` has the
+`entity_kind` as Plexus names it, the `entity`, the `units` the server gets, what they are `planned` to
+hold together, the `basis` of that figure, and `elsewhere`, another server that has the room, or
+`None`. A `PlannedMemory` counts `bytes`; with `at_least` set, something it counts has no size limit and
+the figure is a lower bound. A `MemoryRoom` says what `bound` the room, with the `control_group` when it
+was one, and is not `complete` when the server could not read a figure its room depends on.
+
+`awaiting` lists the graph nodes whose input has not reported how many partitions it has, with what is
+planned for all of them together. `crowded` lists each `CrowdedParametrizer` whose input has more
+`partitions` than its `max_branches`. The object outlives the outcome.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:memory_warnings}}
+```
+
 ### Inspect Materialized State
 
 `outcome.state_inspection` returns an independently retained `Inspection`, or `None` when the

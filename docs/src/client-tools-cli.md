@@ -691,8 +691,11 @@ nervix-cli restore domain payments --input payments.nvxb --resume --format json
 materialized rows, deduplicator keys and windows. The default leaves it stopped; a subsequent
 normal `START` advances its generation and clears materialized state, while deduplicator keys and
 windows continue. A window whose model or branch incarnation changed starts empty, and the report
-lists it among its warnings. Text and JSON reports include each domain's status and
-start generation, including the planned lifecycle of a dry run.
+lists it among its warnings. A domain that is
+[planned to hold more memory](memory-planning.md#when-nervix-warns) than its servers have room for is
+listed there too, and the JSON report carries its figures under `memory_warnings`. Text and JSON
+reports include each domain's status and start generation, including the planned lifecycle of a dry
+run.
 
 `--dry-run` verifies the archive and plans the restore without changing anything, and `--format
 json` prints the report, or the failure, as one JSON document. The Rust client sends the archive

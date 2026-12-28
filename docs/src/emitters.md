@@ -55,6 +55,8 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
   FROM <relays> [COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]]
   [INSTANCES <count> | INSTANCES PER PARTITION]
   [ATTACHED | DETACHED]
+  [USING MATERIALIZED STATE <relay> <policy> [, ...]]
+  [MEMORY REQUEST <bytes>]
   TO <reference> [<LOCATOR> '<external name>'] [<entity options>]
     MODE <entity publishing policy>
     <ENCODE USING codec | VALUES {...} | WITHOUT BODY>
@@ -77,7 +79,9 @@ Database conflict clauses follow `VALUES`.
 
 The optional `INSTANCES` clause follows the complete `FROM` list and its collection policy, and the
 optional input acknowledgement clause follows it, before materialized-state dependencies and `TO`.
-Omitting the acknowledgement clause selects `ATTACHED`.
+Omitting the acknowledgement clause selects `ATTACHED`. `MEMORY REQUEST` stands right before `TO`. It
+says how much memory one instance normally uses, which Nervix
+[plans with](memory-planning.md#write-down-what-you-expect) and never enforces.
 Canonical Plexus and `SHOW CREATE EMITTER` always write the mode explicitly in that position.
 `ALTER <CONNECTOR> <ENTITY> EMITTER ... SET ATTACHED | SET DETACHED` changes the same input contract.
 The head keeps the emitter's connector and entity while that operation changes its body property;
@@ -1571,6 +1575,8 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <emitter>
   | SET DETACHED
   | SET INSTANCES <count>
   | SET INSTANCES PER PARTITION
+  | SET MEMORY REQUEST <bytes>
+  | DROP MEMORY REQUEST
   | SET ON LOST IN FLIGHT RESEND | ASSUME DELIVERED | FAIL
   | SET BATCH MAX MESSAGES <n> MAX SIZE <bytes>
   | DROP BATCH
@@ -1645,7 +1651,8 @@ validate atomically against the complete candidate graph.
 `ALTER FROM ... SET WHERE` adds or replaces that source's predicate; `ALTER FROM ... DROP WHERE`
 fails when the source has no predicate.
 
-Changing only `FLUSH` is a `DYNAMIC` update. The live emitter keeps its pending Arrow batches,
+Changing only the `MEMORY REQUEST` touches nothing that runs. Changing only `FLUSH` is a `DYNAMIC`
+update. The live emitter keeps its pending Arrow batches,
 installs the new cadence, and receives a force-flush kick, so buffered output is neither discarded
 nor re-encoded. Source-predicate, destination, option, publishing-mode, client, codec, envelope,
 construction, collection, batching, attachment, instance and error arm changes use `ENTITY_PAUSE`:

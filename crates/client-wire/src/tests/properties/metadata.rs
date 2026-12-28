@@ -135,6 +135,11 @@ impl WireValues<'_> {
                 } else {
                     None
                 },
+                applied_memory_warnings: if self.arbitrary.entropy().flag() {
+                    Some(self.arbitrary.memory_warnings())
+                } else {
+                    None
+                },
             }],
             users: if self.arbitrary.entropy().flag() {
                 Some(RestoredUsers {

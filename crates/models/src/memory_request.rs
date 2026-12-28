@@ -20,7 +20,7 @@ use std::{fmt, num::NonZeroU64};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{ByteSize, Model};
+use crate::{ByteSize, Model, ModelKind};
 
 /// `MEMORY REQUEST <bytes>`: the memory one running copy of a graph node is expected to use. A
 /// copy is one branch of a node that runs per branch, one instance of an emitter, and otherwise the
@@ -99,6 +99,27 @@ impl fmt::Display for MemoryRequestAlteration {
             Self::Set { request } => write!(formatter, "SET {request}"),
             Self::Drop => formatter.write_str("DROP MEMORY REQUEST"),
         }
+    }
+}
+
+impl ModelKind {
+    /// Whether a statement of this kind can write a memory request. Each of these kinds is a graph
+    /// node that holds host memory alone and that an `ALTER` can change.
+    pub const fn takes_memory_request(self) -> bool {
+        matches!(
+            self,
+            Self::Relay
+                | Self::Ingestor
+                | Self::Reingestor
+                | Self::Generator
+                | Self::Junction
+                | Self::Deduplicator
+                | Self::Reorderer
+                | Self::Correlator
+                | Self::WindowProcessor
+                | Self::WasmProcessor
+                | Self::Emitter
+        )
     }
 }
 

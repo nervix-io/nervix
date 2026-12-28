@@ -324,6 +324,12 @@ like the other forms' creates. Changing the captured domain keeps the selected s
 visible but invalid until each is selected again. The preview is the canonical `CREATE RELAY`
 statement, which always states its capacity.
 
+The forms of a relay, an ingestor, a reingestor, a generator, an emitter and every processor except
+an inferencer have an optional **MEMORY REQUEST** field. It takes a byte size such as `2MiB` and
+writes the [memory request](memory-planning.md#write-down-what-you-expect): what one branch of the
+graph node, or one instance of an emitter, is expected to use. An empty field writes no request. Zero
+and anything else that is not a byte size are refused inline.
+
 A codec form selects one current wire format: a declared JSON, CBOR, or AVRO wire schema; the
 fixed SYSLOG format; a JAQ-native JSON, YAML, TOML, XML, or CBOR format; or Protobuf. The internal
 schema is an exact typed selection. Declared wire-schema choices are limited to the selected
@@ -1023,6 +1029,14 @@ operation numbers. The **Relations** list offers labeled buttons for keyboard se
 edges, including parallel data and materialized-state paths. Role marks and the resource card
 shape supplement the graph colors.
 
+The outline's **Memory plan** lists [the memory the change is planned to
+hold](memory-planning.md#read-the-plan): each server with what is planned for it beside the room it
+has, then each graph node the change adds or plans otherwise than before. A server that lacks the room
+is marked and says by how much. Open a graph node to see how its figure comes about. The list follows
+the chosen scope. A step is planned together with the steps before it, which the list's heading says,
+and an operation shows the plan of its step. A change that plans no memory has no such list. The room
+is what the servers answered when the report was read, so **Refresh** can show another one.
+
 The summary names the transaction, domain, state, accepted and applied counts, completeness,
 freshness, aggregate quiesce level, planning basis, relocations, rebuilds, and state resets. An
 incomplete report shows its diagnostics. A stale preview must be refreshed before retrying `COMMIT`.
@@ -1133,7 +1147,7 @@ measure its size and BLAKE3 digest, then streams it to the leader with the state
 form, showing how many bytes it has read and sent. The dry run reports what the restore would
 create: each domain under the name it would have, with its status, start version, models, and
 resource versions, and every step it would apply. The planned model run of each domain is drawn
-with the [transaction inspector's](#inspecting-a-transaction) view.
+with the [transaction inspector's](#inspecting-a-transaction) view, its memory plan included.
 
 **Restore** streams the archive again and runs the same statement without `DRY RUN`. It stays
 disabled until a dry run of the current options and file has planned the restore. The result lists
@@ -1143,8 +1157,9 @@ that already exists or an archive that is not a valid backup archive, and change
 
 A restore that skips archived state says so. The result lists the restore's warnings above its
 report, as `nervix-cli` prints them: the state the restored schedule cannot take, such as a window
-whose model changed, with the reason. The REPL prints the same warnings after the restore's
-message.
+whose model changed, with the reason, and [the memory a domain is planned to hold beyond the room of
+its servers](memory-planning.md#when-nervix-warns). The REPL prints the same warnings after the
+restore's message.
 
 A restore runs outside transactions, so the form refuses while the session holds one. Every attempt
 sends the same execution reference, statement, and archive: a lost connection or an unknown outcome

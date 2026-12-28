@@ -171,7 +171,7 @@ impl<'a> InspectionRendering<'a> {
         let Some(assessment) = self.inspection.report.memory() else {
             return Vec::new();
         };
-        if assessment.nodes.is_empty() && assessment.crowded.is_empty() {
+        if assessment.plans_nothing() {
             return Vec::new();
         }
         let mut lines = vec!["memory plan:".to_string()];

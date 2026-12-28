@@ -409,11 +409,11 @@ pub use ingestor_input::{IngestorInput, TransportIngestorInput};
 pub use json_path::{JsonPath, JsonPathError, JsonPathStep};
 pub use listener_bounds::ListenerBounds;
 pub use memory_plan::{
-    AddedUnits, AssessedNode, AwaitingMemory, CrowdedParametrizer, HeldPer, HoldingLimit,
-    MemoryAssessment, MemoryPlanError, MemoryWarnings, NodeMemoryPlan, NodeMemoryPlanParts,
-    NodeShortfall, PlanBasis, PlannedHolding, PlannedHoldingKind, PlannedMemory, PlannedServerRoom,
-    PlannedUnitRange, PlannedUnitRun, PlannedUnits, RunningCopies, ServerShortfall, UnitsOnServer,
-    UnlimitedHolding,
+    AddedUnits, AssessedNode, AssessedServer, AwaitingMemory, CrowdedParametrizer, HeldPer,
+    HoldingLimit, MemoryAssessment, MemoryPlanError, MemoryWarnings, NodeMemoryPlan,
+    NodeMemoryPlanParts, NodeMemoryPlanText, NodeShortfall, PlanBasis, PlannedHolding,
+    PlannedHoldingKind, PlannedMemory, PlannedServerRoom, PlannedUnitRange, PlannedUnitRun,
+    PlannedUnits, RunningCopies, ServerShortfall, UnitsOnServer, UnlimitedHolding,
 };
 pub use memory_reading::{
     ControlGroup, ControlGroupHierarchy, ControlGroupMemory, InspectedNodeMemory, Measured,

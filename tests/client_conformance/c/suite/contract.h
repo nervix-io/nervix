@@ -39,6 +39,7 @@ SUITE_RELEASE(nx_cluster_status, nx_cluster_status_free)
 SUITE_RELEASE(nx_drop_report, nx_drop_report_free)
 SUITE_RELEASE(nx_stop_report, nx_stop_report_free)
 SUITE_RELEASE(nx_state_change_report, nx_state_change_report_free)
+SUITE_RELEASE(nx_memory_warnings, nx_memory_warnings_free)
 SUITE_RELEASE(nx_event, nx_event_release)
 SUITE_RELEASE(nx_clock_event, nx_clock_event_release)
 SUITE_RELEASE(nx_domain_clock, nx_domain_clock_release)
@@ -899,6 +900,9 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_state_change_failure, NX_STATE_CHANGE_FAILURE_CONDITION_FAILED,
         NX_STATE_CHANGE_FAILURE_ROWS_TOO_LARGE, NX_STATE_CHANGE_FAILURE_INTERRUPTED,
         NX_STATE_CHANGE_FAILURE_REFUSED, NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED);
+    DOMAIN(nx_plan_basis, NX_PLAN_BASIS_REQUEST, NX_PLAN_BASIS_MAXIMUM);
+    DOMAIN(nx_memory_room_bound, NX_MEMORY_ROOM_BOUND_DATA, NX_MEMORY_ROOM_BOUND_AVAILABLE_RAM,
+        NX_MEMORY_ROOM_BOUND_CONTROL_GROUP);
     DOMAIN(nx_unit_kind, NX_UNIT_SINGLE, NX_UNIT_PARTITION, NX_UNIT_INSTANCE);
 }
 #undef DOMAIN
@@ -1880,6 +1884,107 @@ static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
     REQUIRE(nx_outcome_execution_reference(enforced, &reference, &reference_len));
     REQUIRE(nx_stop_report_enforcing_request(report, &text, &text_len));
     REQUIRE(text_len == reference_len && memcmp(text, reference, text_len) == 0);
+}
+
+/* Runs a change that raises no memory warning. */
+static void suite_completed_without_memory_warnings(nx_session *session, const char *statement) {
+    nx_outcome *outcome = suite_completed(session, statement);
+    nx_memory_warnings *none = NULL;
+    suite_kind(nx_outcome_memory_warnings(outcome, &none), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(none == NULL);
+}
+
+static void test_memory_warnings_say_what_a_change_needs_that_its_servers_lack(void) {
+    char domain[256];
+    int length = snprintf(domain, sizeof domain, "%s_c_memory", suite_env("NERVIX_PROBE_DOMAIN"));
+    REQUIRE(length > 0 && (size_t)length < sizeof domain);
+    char create[320];
+    length = snprintf(create, sizeof create, "CREATE UNPACED DOMAIN %s;", domain);
+    REQUIRE(length > 0 && (size_t)length < sizeof create);
+    nx_session *session = suite_connect(NULL, NULL);
+    suite_completed(session, create);
+    nx_session *owner = suite_connect(NULL, domain);
+    suite_completed_without_memory_warnings(owner,
+        "CREATE SCHEMA purchase ( customer STRING, amount I64 );");
+    // ANCHOR: memory_warnings
+    /* No server has a pebibyte of room, so the change does not fit. It is made all the same. */
+    const uint64_t pebibyte = (uint64_t)1 << 50;
+    nx_outcome *outcome = suite_completed(owner,
+        "CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;");
+    nx_memory_warnings *warnings = NULL;
+    suite_check(nx_outcome_memory_warnings(outcome, &warnings));
+    HOLD(nx_memory_warnings, warnings);
+    suite_drop(outcome); /* The warnings are independent of their outcome. */
+    REQUIRE(nx_memory_warnings_shortfall_count(warnings) == 1);
+    const uint8_t *server = NULL, *kind = NULL, *name = NULL;
+    size_t server_len = 0, kind_len = 0, name_len = 0, nodes = 0;
+    uint64_t planned = 0, short_by = 0, room = 0, units = 0;
+    bool at_least = true, short_by_at_least = true, complete = false;
+    REQUIRE(nx_memory_warnings_shortfall(warnings, 0, &server, &server_len, &planned, &at_least,
+                                         &short_by, &short_by_at_least, &nodes));
+    REQUIRE(server_len > 0 && nodes == 1 && planned == pebibyte);
+    nx_memory_room_bound bound = NX_MEMORY_ROOM_BOUND_DATA;
+    REQUIRE(nx_memory_warnings_shortfall_room(warnings, 0, &room, &bound, &complete));
+    REQUIRE(short_by == pebibyte - room);
+    nx_plan_basis basis = NX_PLAN_BASIS_MAXIMUM;
+    REQUIRE(nx_memory_warnings_shortfall_node(warnings, 0, 0, &kind, &kind_len, &name, &name_len,
+                                              &units, &planned, &at_least, &basis));
+    REQUIRE(suite_equal(kind, kind_len, "RELAY") && suite_equal(name, name_len, "purchases"));
+    /* What it stands on: the request of the statement, not what the graph's limits allow. */
+    REQUIRE(units == 1 && planned == pebibyte && basis == NX_PLAN_BASIS_REQUEST);
+    /* No other server has the room either. */
+    REQUIRE(!nx_memory_warnings_shortfall_node_elsewhere(warnings, 0, 0, &server, &server_len));
+    // ANCHOR_END: memory_warnings
+    REQUIRE(!at_least && !short_by_at_least);
+    REQUIRE(nx_memory_warnings_shortfall_control_group(warnings, 0, &name, &name_len)
+            == (bound == NX_MEMORY_ROOM_BOUND_CONTROL_GROUP));
+    REQUIRE(!nx_memory_warnings_shortfall(warnings, 1, &server, &server_len, NULL, NULL, NULL, NULL,
+                                          NULL));
+    REQUIRE(!nx_memory_warnings_shortfall_room(warnings, 1, &room, &bound, &complete));
+    REQUIRE(!nx_memory_warnings_shortfall_node(warnings, 0, 1, &kind, &kind_len, &name, &name_len,
+                                               NULL, NULL, NULL, NULL));
+    REQUIRE(nx_memory_warnings_awaiting_count(warnings) == 0);
+    REQUIRE(nx_memory_warnings_crowded_count(warnings) == 0);
+    uint32_t partitions = 0;
+    uint64_t branches = 0;
+    REQUIRE(!nx_memory_warnings_crowded(warnings, 0, &name, &name_len, &partitions, &branches));
+
+    suite_completed_without_memory_warnings(owner,
+        "CREATE SCHEMA customer_key ( customer STRING );");
+    suite_completed_without_memory_warnings(owner,
+        "CREATE PARAMETRIZER by_customer SCHEMA customer_key "
+        "TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;");
+    suite_completed_without_memory_warnings(owner,
+        "CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;");
+    suite_completed_without_memory_warnings(owner,
+        "CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );");
+    suite_completed_without_memory_warnings(owner,
+        "CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;");
+    suite_completed_without_memory_warnings(owner,
+        "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };");
+    /* The domain has not started, so no broker has said how many partitions the topic has. */
+    nx_outcome *pending = suite_completed(owner,
+        "CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN "
+        "INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND "
+        "DECODE USING order_codec MEMORY REQUEST 2MiB "
+        "TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer "
+        "FLUSH EACH 1s MAX BATCH SIZE 1MiB;");
+    warnings = NULL;
+    suite_check(nx_outcome_memory_warnings(pending, &warnings));
+    HOLD(nx_memory_warnings, warnings);
+    REQUIRE(nx_memory_warnings_shortfall_count(warnings) == 0);
+    REQUIRE(nx_memory_warnings_awaiting_count(warnings) == 2);
+    REQUIRE(nx_memory_warnings_awaiting(warnings, 0, &kind, &kind_len, &name, &name_len, &planned,
+                                        &at_least, &basis));
+    REQUIRE(suite_equal(kind, kind_len, "INGESTOR") && suite_equal(name, name_len, "orders_in"));
+    REQUIRE(planned == (uint64_t)6000 << 20 && !at_least && basis == NX_PLAN_BASIS_REQUEST);
+    /* The relay keeps one batch in each partition, and their number is not known. */
+    REQUIRE(nx_memory_warnings_awaiting(warnings, 1, &kind, &kind_len, &name, &name_len, &planned,
+                                        &at_least, &basis));
+    REQUIRE(suite_equal(kind, kind_len, "RELAY") && suite_equal(name, name_len, "orders"));
+    REQUIRE(planned == (uint64_t)1 << 20 && at_least && basis == NX_PLAN_BASIS_MAXIMUM);
+    REQUIRE(!nx_memory_warnings_awaiting(warnings, 2, &kind, &kind_len, &name, &name_len, NULL, NULL,
+                                         NULL));
 }
 
 /* Deduplicator c_seen has let one reading of each of four sensors through and remembers it in the
@@ -3344,6 +3449,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_drop_report_says_what_the_dropped_entity_discarded", test_drop_report_says_what_the_dropped_entity_discarded}, \
     {"cluster", "test_decimal_columns_carry_their_digits_through_a_producer", test_decimal_columns_carry_their_digits_through_a_producer}, \
     {"cluster", "test_stop_report_says_how_the_stop_ended_and_what_it_cut", test_stop_report_says_how_the_stop_ended_and_what_it_cut}, \
+    {"cluster", "test_memory_warnings_say_what_a_change_needs_that_its_servers_lack", test_memory_warnings_say_what_a_change_needs_that_its_servers_lack}, \
     {"cluster", "test_state_change_report_says_what_each_partition_changed", test_state_change_report_says_what_each_partition_changed}, \
     {"cluster", "test_inspection_retains_typed_state_after_its_outcome_is_released", test_inspection_retains_typed_state_after_its_outcome_is_released}, \
     {"cluster", "test_b7_subscription_gap_end_and_variant_accessors", test_b7_subscription_gap_end_and_variant_accessors}, \

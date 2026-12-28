@@ -230,6 +230,35 @@ reason the library never sends one again by itself, and an `UPDATE` whose sessio
 {{#include ../../tests/client_conformance/c/suite/contract.h:state_change}}
 ```
 
+### Read Memory Warnings
+
+`nx_outcome_memory_warnings` retains an `nx_memory_warnings` after a change that Nervix made although
+the memory it is planned to need does not fit, or cannot be told yet; every other outcome fails with
+`NX_ERROR_INVALID_ARGUMENT`. The disposition is `NX_DISPOSITION_COMPLETED` in both cases, so a program
+that ignores the warnings loses nothing but the advice ([When Nervix
+Warns](memory-planning.md#when-nervix-warns)).
+
+`nx_memory_warnings_shortfall` reads one server that lacks the room: its name, what the change is
+planned to add to it, how much more that is than it has room for, and how many graph nodes the change
+adds there. Every planned figure is a number of bytes with an `at_least`, which is true when something
+the figure counts has no size limit. `nx_memory_warnings_shortfall_room` reads the room itself, its
+`nx_memory_room_bound`, and whether the server read every figure its room depends on;
+`nx_memory_warnings_shortfall_control_group` gives the path when a control group bounds it.
+`nx_memory_warnings_shortfall_node` reads one of those graph nodes: its kind as Plexus names it, its
+name, the units the server gets, what they are planned to hold together and the `nx_plan_basis` of that
+figure. `nx_memory_warnings_shortfall_node_elsewhere` names another server that has the room, and
+returns false when there is none.
+
+`nx_memory_warnings_awaiting` reads the graph nodes whose input has not reported how many partitions it
+has, with what is planned for all of them together, and `nx_memory_warnings_crowded` each parametrizer
+whose input has more partitions than its `MAX BRANCHES`. Every out-parameter of the indexed accessors
+may be null, and an index outside its list returns false. Names borrow the warnings, which outlive the
+outcome and are released with `nx_memory_warnings_free`. C++ can own them with a typed deleter.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:memory_warnings}}
+```
+
 ### Read Materialized State
 
 `SHOW RELAY <relay> MATERIALIZED STATE record [WHERE <condition>]` and the five stateful processor

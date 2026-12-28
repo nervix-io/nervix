@@ -1,5 +1,6 @@
-"""The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
-a stop ended and what it cut, and what each partition changed. Each test creates its own graph."""
+"""The typed reports of a DROP, a STOP and a change of state rows, and the memory warnings of a change:
+what a dropped entity discarded, how a stop ended and what it cut, what each partition changed, and
+what a change is planned to need that its servers lack. Each test creates its own graph."""
 
 from __future__ import annotations
 
@@ -113,6 +114,86 @@ def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
         assert isinstance(report, nx.StopReport)
         assert report.ending == nx.StopEnding.ENFORCED_BY_OPERATOR
         assert report.enforcing_request == enforced.execution_reference
+
+
+def test_memory_warnings_say_what_a_change_needs_that_its_servers_lack(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    domain = f"{cluster.domain}_memory_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {domain};")
+    with cluster.connect(domain=domain) as owner:
+        schema = completed(owner, "CREATE SCHEMA purchase ( customer STRING, amount I64 );")
+        assert schema.memory_warnings is None
+        # ANCHOR: memory_warnings
+        # No server has a pebibyte of room, so the change does not fit. It is made all the same.
+        outcome = completed(
+            owner,
+            "CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;",
+        )
+        warnings = outcome.memory_warnings
+        assert isinstance(warnings, nx.MemoryWarnings)
+        (shortfall,) = warnings.shortfalls
+        assert isinstance(shortfall, nx.ServerShortfall)
+        (node,) = shortfall.nodes
+        assert isinstance(node, nx.NodeShortfall)
+        assert (node.entity_kind, node.entity, node.units) == ("RELAY", "purchases", 1)
+        # What it stands on: the request of the statement, not what the graph's limits allow.
+        assert node.basis == nx.PlanBasis.REQUEST
+        assert isinstance(node.planned, nx.PlannedMemory)
+        assert (node.planned.bytes, node.planned.at_least) == (1 << 50, False)
+        # No other server has the room either.
+        assert node.elsewhere is None
+        room = shortfall.room
+        assert isinstance(room, nx.MemoryRoom)
+        assert shortfall.short_by.bytes == (1 << 50) - room.bytes, shortfall.server
+        # ANCHOR_END: memory_warnings
+        assert (shortfall.planned.bytes, shortfall.planned.at_least) == (1 << 50, False)
+        assert not shortfall.short_by.at_least
+        assert (room.control_group is not None) == (
+            room.bound == nx.MemoryRoomBound.CONTROL_GROUP
+        )
+        # A figure the server could not read makes its room incomplete, and changes nothing else.
+        assert isinstance(room.complete, bool)
+        assert warnings.awaiting == []
+        assert [
+            (crowded.parametrizer, crowded.partitions, crowded.max_branches)
+            for crowded in warnings.crowded
+        ] == []
+
+        for statement in (
+            "CREATE SCHEMA customer_key ( customer STRING );",
+            """CREATE PARAMETRIZER by_customer SCHEMA customer_key
+                TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;""",
+            "CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;",
+            "CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );",
+            "CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;",
+            "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };",
+        ):
+            assert completed(owner, statement).memory_warnings is None
+        # The domain has not started, so no broker has said how many partitions the topic has.
+        warnings = completed(
+            owner,
+            """CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN
+                INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
+                DECODE USING order_codec MEMORY REQUEST 2MiB
+                TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer
+                FLUSH EACH 1s MAX BATCH SIZE 1MiB;""",
+        ).memory_warnings
+        assert warnings is not None
+        assert (warnings.shortfalls, warnings.crowded) == ([], [])
+        pending = {}
+        for awaiting in warnings.awaiting:
+            assert isinstance(awaiting, nx.AwaitingMemory)
+            pending[(awaiting.entity_kind, awaiting.entity)] = (
+                awaiting.planned.bytes,
+                awaiting.planned.at_least,
+                awaiting.basis,
+            )
+        # The relay keeps one batch in each partition, and their number is not known.
+        assert pending == {
+            ("INGESTOR", "orders_in"): (6000 << 20, False, nx.PlanBasis.REQUEST),
+            ("RELAY", "orders"): (1 << 20, True, nx.PlanBasis.MAXIMUM),
+        }
 
 
 def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: str) -> str:

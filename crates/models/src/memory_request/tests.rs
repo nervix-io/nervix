@@ -9,7 +9,7 @@ use crate::{
     AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterHostProcessorOperation,
     AlterJunction, AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation,
     AlterReorderer, AlterReordererOperation, AlterWasmProcessor, AlterWindowProcessor,
-    ModelChangeAspect, ModelKind, entity_labels::tests::generated_model_in,
+    ModelChangeAspect, entity_labels::tests::generated_model_in,
 };
 
 fn request(bytes: NonZeroU64) -> MemoryRequest {
@@ -47,6 +47,13 @@ fn every_graph_node_that_holds_host_memory_alone_takes_a_request() {
         .filter(|kind| kind.is_schedulable() && !without.contains(kind))
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(taking, expected);
+    for kind in ModelKind::iter() {
+        assert_eq!(
+            kind.takes_memory_request(),
+            expected.contains(&kind),
+            "{kind:?}"
+        );
+    }
 }
 
 #[test]

@@ -433,6 +433,39 @@ fn a_node_that_waits_for_its_partitions_shows_its_total_and_a_warning() {
 }
 
 #[test]
+fn a_node_that_holds_nothing_has_nothing_pending() {
+    let waiting = PlannedUnits::AwaitingPartitions {
+        units: None,
+        branches: branches(3_000),
+    };
+    let nothing = plan(None, Vec::new(), waiting.clone());
+    assert_eq!(nothing.planned(), PlannedMemory::NOTHING);
+    assert_eq!(assessed(nothing, BTreeMap::new()).warnings().awaiting, []);
+
+    let unlimited = plan(
+        None,
+        vec![PlannedHolding {
+            kind: PlannedHoldingKind::RememberedKeys,
+            per: per_branch(),
+            limit: HoldingLimit::Unlimited {
+                known_bytes: 0,
+                because: UnlimitedHolding::NoLimitToDeclare,
+            },
+        }],
+        waiting,
+    );
+    assert_eq!(
+        assessed(unlimited, BTreeMap::new()).warnings().awaiting,
+        [AwaitingMemory {
+            node: deduplicator(),
+            planned: PlannedMemory::AtLeast(0),
+            basis: PlanBasis::Maximum,
+        }],
+        "it can hold something, and nothing limits how much"
+    );
+}
+
+#[test]
 fn an_emitter_that_waits_for_its_partitions_already_knows_how_many_instances_it_has() {
     let emitter = |request, holdings| {
         NodeMemoryPlan::new(NodeMemoryPlanParts {
@@ -553,6 +586,52 @@ fn a_server_without_a_reading_is_never_called_short() {
 }
 
 #[test]
+fn a_later_change_finds_the_room_this_one_leaves() {
+    let unread = PlannedServerRoom::NotRead {
+        reason: "the node left".to_string(),
+    };
+    let run = PlannedUnitRun {
+        range: PlannedUnitRange::Partitions { first: 0, last: 3 },
+        branches: branches(100),
+        servers: on(&[
+            ("node-1", nonzero!(1u64), 1),
+            ("node-2", nonzero!(2u64), 2),
+            ("node-4", nonzero!(1u64), 1),
+        ]),
+    };
+    let known = vec![output(per_branch())];
+    let mut partly_known = known.clone();
+    partly_known.push(keys());
+    for holdings in [known, partly_known] {
+        let assessment = assessed(
+            plan(
+                None,
+                holdings,
+                PlannedUnits::Scheduled {
+                    runs: vec![run.clone()],
+                },
+            ),
+            BTreeMap::from([
+                (server("node-1"), room(100 * MIB + 1)),
+                (server("node-2"), room(200 * MIB - 1)),
+                (server("node-3"), room(1_024 * MIB)),
+                (server("node-4"), unread.clone()),
+            ]),
+        );
+        assert_eq!(
+            assessment.rooms_left(),
+            BTreeMap::from([
+                (server("node-1"), room(1)),
+                (server("node-2"), room(0)),
+                (server("node-3"), room(1_024 * MIB)),
+                (server("node-4"), unread.clone()),
+            ]),
+            "a server keeps what is not planned for, and one that is short has nothing left"
+        );
+    }
+}
+
+#[test]
 fn a_warning_names_what_the_change_adds_and_the_server_with_room_for_it() {
     let run = PlannedUnitRun {
         range: PlannedUnitRange::Partitions { first: 0, last: 3 },
@@ -606,7 +685,7 @@ fn a_sum_past_64_bits_reads_as_the_most_64_bits_hold() {
     );
     let two = partitioned(nonzero!(2u64), 1, Some(largest), Vec::new());
     assert_eq!(two.planned(), PlannedMemory::AtLeast(u64::MAX));
-    assert_eq!(two.planned().to_string(), "at least 18446744073709551615B");
+    assert_eq!(two.planned().to_string(), "at least 16777215.99TiB");
     assert_eq!(
         two.planned().beyond(MIB),
         Some(PlannedMemory::AtLeast(u64::MAX - MIB))
@@ -799,6 +878,19 @@ fn json_carries_every_figure_that_follows_from_the_plan() {
     assert_eq!(
         serde_json::from_value::<MemoryAssessment>(json).expect("the assessment reads back"),
         assessment
+    );
+
+    let warnings = assessment.warnings();
+    let json = serde_json::to_value(&warnings).expect("the warnings are plain JSON");
+    let short = &json["shortfalls"][0];
+    assert_eq!(short["server"], "node-1");
+    assert_eq!(short["room"]["bytes"], 1_024 * MIB);
+    assert_eq!(short["planned"]["bytes"], 4_000 * MIB);
+    assert_eq!(short["short_by"]["bytes"], 2_976 * MIB);
+    assert_eq!(short["nodes"][0]["units"], 2);
+    assert_eq!(
+        serde_json::from_value::<MemoryWarnings>(json).expect("the warnings read back"),
+        warnings
     );
 }
 

@@ -22,7 +22,7 @@ use std::{fmt, num::NonZeroU64};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::{ClusterNodeIncarnation, HeldMemoryReport, Timestamp};
+use crate::{ByteSize, ClusterNodeIncarnation, HeldMemoryReport, Timestamp};
 
 /// Why a reading has no value for one figure.
 #[derive(
@@ -291,6 +291,23 @@ impl MemoryRoom {
     /// Whether every bound of the node's memory was read.
     pub fn is_complete(&self) -> bool {
         self.missing.is_empty()
+    }
+}
+
+impl fmt::Display for MemoryRoom {
+    /// The room for a person who compares it with a plan, rounded down when it is long, and what
+    /// limits it. A room some figure is missing for is called incomplete.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} limited by {}",
+            ByteSize(self.bytes).rounded_down(),
+            self.bound
+        )?;
+        if !self.is_complete() {
+            formatter.write_str(" (incomplete)")?;
+        }
+        Ok(())
     }
 }
 

@@ -397,6 +397,11 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
   restoring account is replaced, sign in again and recover the restore with its original execution
   reference. `FAIL`, `SKIP` and `DRY RUN` keep sessions for the unchanged accounts.
 - `DRY RUN` receives and verifies the archive and plans the whole restore, and changes nothing.
+- A restore and its dry run [plan the memory](memory-planning.md) of every domain they create and warn
+  about a domain whose servers lack the room for it. The warning refuses nothing. The domains are
+  planned one after the other: the first one finds the room the servers have when the restore starts,
+  and each later one finds what the domains before it are planned to leave. So two domains that would
+  each fit alone warn when they do not fit together.
 - `RESUME` makes each restored domain running after its complete state set is published on every
   assigned owner and replica. Its start generation and latest start point stay exactly as archived.
   Omit it to leave the restored domain stopped. It precedes `ON EXISTING USER` and `DRY RUN`.
@@ -410,7 +415,7 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
 - A state section whose entity is absent or whose schema fingerprint differs from the published
   schedule is skipped. The restore succeeds and reports a warning naming the skipped state in its
   command diagnostics and CLI output; that entity starts without the skipped checkpoint. A dry run
-  reports no such warnings, because they are derived from the schedule an applied restore
+  reports no warnings of skipped state, because they are derived from the schedule an applied restore
   publishes.
 - Every other archived branch key must be a key of the parametrization its restored entity declares:
   each branch lifecycle entry, the branch each WASM, deduplicator, window and inferencer descriptor names, and
@@ -824,7 +829,8 @@ With `--format json` the report is one JSON document:
       "models": 9,
       "status": "STOPPED",
       "start_version": 2,
-      "planned_models": null
+      "planned_models": null,
+      "memory_warnings": null
     }
   ],
   "steps": [
@@ -839,10 +845,12 @@ With `--format json` the report is one JSON document:
 
 `mode` is `dry_run` for a dry run, whose steps are `planned` and whose domains carry their model
 run's transaction impact report in `planned_models`. A step's outcome is `applied`, `planned`,
-`failed` or `not_attempted`. `users` is `null` for a domain restore.
+`failed` or `not_attempted`. `users` is `null` for a domain restore. A domain's `memory_warnings` lists
+the servers that lack the room for it, what is planned for each of them and by how many bytes it is short,
+with the graph nodes that need the room. It is `null` when there is nothing to warn about.
 `warnings` lists state sections skipped because their record kind or version is unsupported, or
-their entity or schema no longer matches the restored schedule. Text output prints the same
-warnings after the steps.
+their entity or schema no longer matches the restored schedule, and the domains whose planned memory
+their servers lack the room for. Text output prints the same warnings after the steps.
 
 A failure prints `{"error": {"code": "...", "message": "..."}}` instead. The codes are
 `INVALID_ARGUMENTS`, `CONNECTION_FAILED`, `RESTORE_FAILED` for a failure between client and server,
@@ -880,7 +888,7 @@ describes the dialog itself.
   the `DRY RUN` form first: its report, and each domain's planned model run drawn as an impact
   report, must plan the current options and file before the restore itself can run. The restore's
   report lists each step as applied, failed, or not attempted, and the result lists the warnings
-  for the state the restore skipped.
+  for the state the restore skipped and the memory its domains are planned to need.
 - **Retries.** Every attempt of a restore sends the same execution reference, statement, and
   archive. A redirect streams it again to the leader, and a lost connection or an unknown outcome
   streams it again from its first byte, until the reference's retry validity ends: the committed

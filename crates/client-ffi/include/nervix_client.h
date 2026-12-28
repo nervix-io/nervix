@@ -93,6 +93,7 @@ typedef enum {
 typedef struct nx_drop_report nx_drop_report;
 typedef struct nx_stop_report nx_stop_report;
 typedef struct nx_state_change_report nx_state_change_report;
+typedef struct nx_memory_warnings nx_memory_warnings;
 typedef struct nx_cluster_status nx_cluster_status;
 typedef enum {
     NX_ENTITY_LABEL_VIEW_COMMITTED = 1,
@@ -694,6 +695,24 @@ typedef enum nx_state_change_failure {
     NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED = 5
 } nx_state_change_failure;
 
+/* What a planned memory figure stands on. */
+typedef enum nx_plan_basis {
+    /* The MEMORY REQUEST the graph node declares. */
+    NX_PLAN_BASIS_REQUEST = 1,
+    /* The most the graph node can hold by the limits its graph declares. */
+    NX_PLAN_BASIS_MAXIMUM = 2
+} nx_plan_basis;
+
+/* What bounds the room a server has for more memory. */
+typedef enum nx_memory_room_bound {
+    /* Data, the limit on what the server's graphs hold. */
+    NX_MEMORY_ROOM_BOUND_DATA = 1,
+    /* The RAM the operating system reports as available on the whole server. */
+    NX_MEMORY_ROOM_BOUND_AVAILABLE_RAM = 2,
+    /* The memory limit of a control group. */
+    NX_MEMORY_ROOM_BOUND_CONTROL_GROUP = 3
+} nx_memory_room_bound;
+
 /* ---- Errors ------------------------------------------------------------------------------- */
 
 nx_error_kind nx_error_kind_of(const nx_error *error);
@@ -1002,6 +1021,73 @@ bool nx_state_change_report_failed_branch_fingerprint(const nx_state_change_repo
 /* How many more branches the change went wrong on. */
 uint64_t nx_state_change_report_failed_branches_not_shown(const nx_state_change_report *report);
 void nx_state_change_report_free(nx_state_change_report *report);
+
+/* ---- Memory warnings ---------------------------------------------------------------------- */
+
+/* Retain what the servers lack of the memory planned for the change the command made, independently
+   of outcome. The change was made all the same. A command without such a warning fails with
+   NX_ERROR_INVALID_ARGUMENT. Free with nx_memory_warnings_free.
+
+   A planned figure is a number of bytes. It is only a lower bound when something it counts has no
+   size limit, and then its at_least is written as true. */
+nx_error *nx_outcome_memory_warnings(const nx_outcome *outcome, nx_memory_warnings **out);
+/* The servers that lack the room for what the change adds to them, in name order. A command that
+   makes several changes warns of each in turn, so a server can be listed more than once. */
+size_t nx_memory_warnings_shortfall_count(const nx_memory_warnings *warnings);
+/* One server's name, what the change is planned to add to it in all, how much more that is than it
+   has room for, and how many graph nodes the change adds to it. Returns false when index is outside
+   the list. The bytes borrow the warnings. */
+bool nx_memory_warnings_shortfall(const nx_memory_warnings *warnings, size_t index,
+                                  const uint8_t **server, size_t *server_len,
+                                  uint64_t *planned_bytes, bool *planned_at_least,
+                                  uint64_t *short_by_bytes, bool *short_by_at_least,
+                                  size_t *nodes);
+/* The room that server had when the change was planned, what bounds it, and whether the server read
+   every figure its room depends on. A figure it could not read may bound the room more tightly.
+   Returns false when index is outside the list. */
+bool nx_memory_warnings_shortfall_room(const nx_memory_warnings *warnings, size_t index,
+                                       uint64_t *bytes, nx_memory_room_bound *bound,
+                                       bool *complete);
+/* The path of the control group that bounds that room. Returns false for every other bound and when
+   index is outside the list. The bytes borrow the warnings. */
+bool nx_memory_warnings_shortfall_control_group(const nx_memory_warnings *warnings, size_t index,
+                                                const uint8_t **path, size_t *path_len);
+/* One graph node the change adds to one of those servers: its kind as Plexus names it, such as
+   DEDUPLICATOR, its name, how many of its partitions or instances the server gets, what these are
+   planned to hold together and what that figure stands on. A graph node that runs as one unit counts
+   as one. Returns false when either index is outside its list. The bytes borrow the warnings. */
+bool nx_memory_warnings_shortfall_node(const nx_memory_warnings *warnings, size_t shortfall,
+                                       size_t index, const uint8_t **entity_kind,
+                                       size_t *entity_kind_len, const uint8_t **entity,
+                                       size_t *entity_len, uint64_t *units,
+                                       uint64_t *planned_bytes, bool *planned_at_least,
+                                       nx_plan_basis *basis);
+/* Another server that has the room for that graph node and that its placement rules allow. Returns
+   false when there is none and when either index is outside its list. The bytes borrow the
+   warnings. */
+bool nx_memory_warnings_shortfall_node_elsewhere(const nx_memory_warnings *warnings,
+                                                 size_t shortfall, size_t index,
+                                                 const uint8_t **server, size_t *server_len);
+/* The graph nodes that are planned before their input has reported how many partitions it has,
+   ordered by kind and name. */
+size_t nx_memory_warnings_awaiting_count(const nx_memory_warnings *warnings);
+/* One of them: its kind as Plexus names it, its name, what is planned for it in all and what that
+   figure stands on. What one partition of it is planned to hold is not known yet. Returns false when
+   index is outside the list. The bytes borrow the warnings. */
+bool nx_memory_warnings_awaiting(const nx_memory_warnings *warnings, size_t index,
+                                 const uint8_t **entity_kind, size_t *entity_kind_len,
+                                 const uint8_t **entity, size_t *entity_len,
+                                 uint64_t *planned_bytes, bool *planned_at_least,
+                                 nx_plan_basis *basis);
+/* The parametrizers whose input has more partitions than MAX BRANCHES, in name order. */
+size_t nx_memory_warnings_crowded_count(const nx_memory_warnings *warnings);
+/* One of them: its name, its partitions and its MAX BRANCHES. Every partition holds at least one
+   branch, so the parametrizer can hold more than MAX BRANCHES of them. Returns false when index is
+   outside the list. The bytes borrow the warnings. */
+bool nx_memory_warnings_crowded(const nx_memory_warnings *warnings, size_t index,
+                                const uint8_t **parametrizer, size_t *parametrizer_len,
+                                uint32_t *partitions, uint64_t *max_branches);
+void nx_memory_warnings_free(nx_memory_warnings *warnings);
 
 /* ---- Cluster status ----------------------------------------------------------------------- */
 

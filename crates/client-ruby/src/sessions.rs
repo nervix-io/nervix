@@ -633,6 +633,14 @@ impl Outcome {
         })
     }
 
+    fn memory_warnings(&self) -> Result<Option<crate::memory_warnings::MemoryWarnings>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .memory_warnings()
+                .map(crate::memory_warnings::MemoryWarnings::new)
+        })
+    }
+
     fn cluster_status(&self) -> Result<Option<crate::cluster_status::ClusterStatus>, Error> {
         crate::errors::guarded_value(None, || {
             self.outcome
@@ -899,6 +907,7 @@ impl Outcome {
         outcome.define_method("drop_report", method!(Outcome::drop_report, 0))?;
         outcome.define_method("stop_report", method!(Outcome::stop_report, 0))?;
         outcome.define_method("state_change", method!(Outcome::state_change, 0))?;
+        outcome.define_method("memory_warnings", method!(Outcome::memory_warnings, 0))?;
         outcome.define_method("cluster_status", method!(Outcome::cluster_status, 0))?;
         outcome.define_method("message", method!(Outcome::message, 0))?;
         outcome.define_method(

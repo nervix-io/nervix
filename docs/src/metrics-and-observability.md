@@ -620,6 +620,10 @@ lifetimes when a broker stops answering.
   units of that graph node on the server. Each graph node retaining part of the same input
   reports that allocation independently. The server reports its physical bytes once in
   `nervix_held_memory_bytes`.
+- `nervix_graph_node_memory_request_bytes`, `nervix_graph_node_planned_branches`,
+  `nervix_graph_node_planned_memory_bytes`, `nervix_graph_node_maximum_memory_bytes` and
+  `nervix_domain_memory_planned_bytes`: what the units on this server are
+  [planned to hold](#planned-memory), before and beside what they hold.
 - `nervix_data_limit_bytes`: Data, the limit on `nervix_held_memory_bytes` for every request
   without an extra. What it leaves is one bound of the server's
   [memory room](#memory-room-of-the-server).
@@ -768,6 +772,44 @@ them in `DESCRIBE CLUSTER` and `SHOW NODES`.
 
 No label carries a control group's path or the reason a figure is missing. `DESCRIBE CLUSTER` and
 `SHOW NODES` give both.
+
+## Planned Memory
+
+Each server exposes what is [planned](memory-planning.md) for the units it runs. The figures follow
+from the committed statements and the placement, never from what a unit holds: a stopped domain keeps
+its series, and a branch that starts or ends changes none. They are worked out for each scrape, so a
+unit that left the server is absent from its next one. `physical_node_id` is the scraped node, and
+`memory_class` is `host`, because no figure of another class is planned yet.
+
+- `nervix_graph_node_memory_request_bytes{domain,kind,node,physical_node_id,memory_class}`: the
+  `MEMORY REQUEST` of one running copy. A graph node that writes none has no sample.
+- `nervix_graph_node_planned_branches{domain,kind,node,partition,instance,physical_node_id,parametrizer}`:
+  how many branches of `parametrizer` the unit is planned for, its share of `MAX BRANCHES`. A graph
+  node without branches has no sample.
+- `nervix_graph_node_planned_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,basis,coverage}`:
+  what is planned for the unit. `basis` is `request` where a `MEMORY REQUEST` gives the figure and
+  `maximum` where it is the most the unit can hold.
+- `nervix_graph_node_maximum_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,coverage}`:
+  the most the unit can hold, also where a request replaces it in the plan.
+- `nervix_domain_memory_planned_bytes{domain,physical_node_id,memory_class,coverage}`: what is planned
+  for all units of the domain on the server.
+
+`kind` and `node` name the graph node, and `partition` and `instance` the unit, with `-` where a unit
+has none. `coverage` is `complete`, or `partial` where something the figure should cover has no size
+limit. `DESCRIBE DOMAIN` names what that is. A graph node whose input has not reported its partitions
+yet has no units and so no series.
+
+To compare a server's plans with its room, add up the domains and leave the labels that can change
+aside:
+
+```text
+sum by (physical_node_id) (nervix_domain_memory_planned_bytes)
+min by (physical_node_id) (nervix_physical_memory_room_bytes)
+```
+
+The room already lacks what the graphs hold now, so the two are no before and after of one figure: the
+planned bytes say what the server's graphs may come to hold in all, and the room how much more the
+server can take today.
 
 ## Restore Staging Metrics
 
@@ -1179,6 +1221,11 @@ node's `physical_node`, so the traffic another node observed is in that node's a
 `input_output` section aggregates ingestor and emitter metrics. Its `processed`
 section aggregates metrics for all runtime nodes in the domain, including
 processing nodes.
+
+Its memory sections cover the whole cluster, whichever node answers. `memory plan:` lists what each
+graph node is planned to hold, and `memory now:` the live branches of each parametrizer and the memory
+of each server that runs a part of the domain. [Read The Plan](memory-planning.md#read-the-plan)
+explains both.
 
 `DESCRIBE EMITTER` reports a `status:` of `OK`, `WAITING`, or `ERROR`, with a `detail:` line
 explaining anything other than ordinary operation. `WAITING` means the emitter is healthy but holds

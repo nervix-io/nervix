@@ -1451,6 +1451,10 @@ table RestoredDomain {
   /// For a dry run, the transaction planner's report on the domain's model run. Absent when the
   /// restore applies, and when the domain holds no models.
   planned_models: TransactionImpactReport;
+  /// What the servers lacked of the memory planned for the models the restore applied. Absent when
+  /// they lacked nothing that is known, and for a dry run, whose planned_models holds the whole
+  /// plan.
+  applied_memory_warnings: MemoryWarnings;
 }
 
 /// What a restore applied, or for a dry run what it would apply.

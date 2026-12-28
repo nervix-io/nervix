@@ -41,6 +41,7 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> INGESTOR <name>
   [DECODE USING <codec>]
   [TIMESTAMP NOW | TIMESTAMP AT <field> | TIMESTAMP AT metadata.<field>]
   [FILTER WHERE <expression>]
+  [MEMORY REQUEST <bytes>]
   [ON <class> ERROR [WHERE <condition>] <actions> [RETHROW] ...]
   TO <relay> <route body>
   [TO <relay> <route body> ...];
@@ -79,6 +80,8 @@ Every ingestor defines:
 - the delivery mode
 - the ingestor-specific quiesce mode and every variable it requires
 - optional node-level `FILTER WHERE` and route-local `INHERIT` / `SET` / `WHERE`
+- optionally the memory one branch normally uses, `MEMORY REQUEST`, which Nervix
+  [plans with](memory-planning.md#write-down-what-you-expect) and never enforces
 
 `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IMMEDIATE` is required after every `TO
 <relay>`. The [Plexus Overview](plexus-overview.md) defines the system-owned 100 µs minimum batching
@@ -415,6 +418,8 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <ingestor>
   | DROP TIMESTAMP
   | SET FILTER WHERE <expression>
   | DROP FILTER WHERE
+  | SET MEMORY REQUEST <bytes>
+  | DROP MEMORY REQUEST
   | ADD ROUTE TO <relay> <full ingestor route body>
   | DROP ROUTE TO <relay>
   | REPLACE ROUTE TO <relay> <full ingestor route body>
@@ -503,7 +508,8 @@ Duplicate routes to the same relay remain legal, so `DROP ROUTE`, `REPLACE ROUTE
 reject an ambiguous target. An ingestor must retain at least one route. The altered ingestor is
 validated against the candidate graph exactly as the `CREATE` that writes it would be.
 
-Every ingestor alteration uses `ENTITY_PAUSE`. Nervix quiesces only the affected ingestor instances
+Every ingestor alteration uses `ENTITY_PAUSE`, except one that changes only the `MEMORY REQUEST`,
+which touches nothing that runs. Nervix quiesces only the affected ingestor instances
 on all live nodes and waits for their already accepted in-flight work to drain before commit. That
 work includes route output still held behind a `FLUSH EACH` interval: the hold force-flushes those
 branch buffers, so a slow or stopped domain clock cannot keep accepted rows out of the drain.

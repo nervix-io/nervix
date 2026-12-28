@@ -94,6 +94,8 @@ DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206
 DIAGNOSTIC span=none message=str:
 RESTORE mode=Apply total_bytes=18446744073709551615 digest=3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c captured_at=-9223372036854775808 users=created:18446744073709551615,skipped:0,replaced:7
 RESTORE_DOMAIN source=tenant domain=tenant_copy resource_versions=3 models=18446744073709551615 planned_models=none
+MEMORY_SHORT server=node-1 room=0 bound=available_ram
+MEMORY_SHORT_NODE entity=Relay/orders units=2 planned=1048576 at_least=true basis=Maximum elsewhere=none
 RESTORE_DOMAIN source=analytics domain=analytics resource_versions=0 models=0 planned_models=none
 RESTORE_STEP kind=Users domain=none outcome=Applied
 RESTORE_STEP kind=CreateDomain domain=tenant_copy outcome=Planned
@@ -262,6 +264,23 @@ DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206
 DIAGNOSTIC span=none message=str:
 STATE scope=cluster_license kind=LICENSE
 STATE_REFUSED NotReady
+FRAME server_command_memory_warnings.nxsm
+REPLY 49 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+MEMORY_SHORT server=node-1 room=1073741824 bound=data
+MEMORY_SHORT_NODE entity=Deduplicator/first_seen units=1 planned=2099249152 at_least=false basis=Request elsewhere=node-2
+MEMORY_SHORT server=node-2 room=18446744073709551614 bound=Unified:str:2f6f72646572732f736572766572
+MEMORY_ROOM_MISSING figure=available_ram reason=NotReported
+MEMORY_ROOM_MISSING figure=control_groups reason=Unreadable
+MEMORY_ROOM_MISSING figure=Limit:MemoryController:str:2f6f72646572732f736572766572 reason=NotUnderstood
+MEMORY_ROOM_MISSING figure=Usage:MemoryController:str:2f6f72646572732f736572766572 reason=NotTaken
+MEMORY_ROOM_MISSING figure=FileCache:Unified:str:2f6f72646572732f736572766572 reason=NotReported
+MEMORY_SHORT_NODE entity=WasmProcessor/guest units=1 planned=18446744073709551615 at_least=true basis=Maximum elsewhere=none
+MEMORY_AWAITING entity=Ingestor/orders planned=6291456000 at_least=false basis=Request
+MEMORY_AWAITING entity=Ingestor/payments planned=6291456000 at_least=false basis=Request
+MEMORY_CROWDED parametrizer=by_tenant partitions=65535 max_branches=3000
 FRAME server_command_nodes.nxsm
 REPLY 31 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -359,6 +378,8 @@ DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206
 DIAGNOSTIC span=none message=str:
 RESTORE mode=Apply total_bytes=18446744073709551615 digest=3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c captured_at=-9223372036854775808 users=created:18446744073709551615,skipped:0,replaced:7
 RESTORE_DOMAIN source=tenant domain=tenant_copy resource_versions=3 models=18446744073709551615 planned_models=none
+MEMORY_SHORT server=node-1 room=0 bound=available_ram
+MEMORY_SHORT_NODE entity=Relay/orders units=2 planned=1048576 at_least=true basis=Maximum elsewhere=none
 RESTORE_DOMAIN source=analytics domain=analytics resource_versions=0 models=0 planned_models=none
 RESTORE_STEP kind=Users domain=none outcome=Applied
 RESTORE_STEP kind=CreateDomain domain=tenant_copy outcome=Planned

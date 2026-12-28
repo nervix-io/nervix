@@ -33,6 +33,7 @@ mod materialized;
 #[cfg(all(test, feature = "testing"))]
 mod memory_tests;
 mod partitions;
+mod planned_memory;
 mod prepare;
 mod runner;
 #[cfg(all(test, feature = "shuttle"))]
@@ -48,14 +49,13 @@ use meticulous::OptionExt as _;
 use nervix_backup::DescribedRuntimeState;
 use nervix_consensus::{CommandExecution, RestoreExecution, UserAuthentication};
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, CommandExecutionReference, DomainName, DomainStatus,
-    DomainStopCause, LicensingStopReason, MemoryAssessment, ModelKind, NodeRef, PlacedNode,
-    PlannedServerRoom, Restore, RestoreArchive, RestoreLifecycle, RestoreMode, RestoreReport,
-    RestoreScope, RestoreState, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
-    RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
+    ClusterSchedule, CommandExecutionReference, DomainName, DomainStatus, DomainStopCause,
+    LicensingStopReason, ModelKind, NodeRef, PlacedNode, Restore, RestoreArchive, RestoreLifecycle,
+    RestoreMode, RestoreReport, RestoreScope, RestoreState, RestoreStep, RestoreStepOutcome,
+    RestoreStepReport, RestoredDomain, RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
 };
 use nervix_primitives::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 pub(in crate::application) use self::{
     archives::{RestoreArchives, RestoreStreamPart, StagingRefusal},
@@ -63,6 +63,7 @@ pub(in crate::application) use self::{
 };
 use self::{
     archives::{RetainedArchive, StagingOutcome},
+    planned_memory::RestoredMemory,
     prepare::{PlannedRestore, RestoreRefusal},
     runner::{RestoreRunEnd, applied_steps, run_restore_steps},
     steps::{ServerRestoreSteps, StepResumption},
@@ -81,7 +82,7 @@ use super::{
     subscription::SessionSubscriptions,
 };
 use crate::{
-    registry::{RegistryError, RestorePlan, WindowStateSkip, deduplicator_skip_reason},
+    registry::{RestorePlan, WindowStateSkip, deduplicator_skip_reason},
     runtime::StagedArtifact,
 };
 
@@ -167,7 +168,7 @@ impl SessionServiceImpl {
             Ok(report) => {
                 let message = dry_run_message(&request.restore, &report);
                 CommandResult {
-                    diagnostics: planned_memory_warnings(&report),
+                    diagnostics: memory_diagnostics(&report),
                     restore: Some(Box::new(report)),
                     ..command_ok(message)
                 }
@@ -203,6 +204,7 @@ impl SessionServiceImpl {
                 status: domain.activation.status.clone(),
                 start_version: domain.activation.start_version,
                 planned_models,
+                applied_memory_warnings: None,
             });
         }
         let steps = plan
@@ -568,7 +570,7 @@ impl SessionServiceImpl {
         };
         // What the servers have left before this run changes anything.
         let live = self.member_runs().await.voter_identities();
-        let rooms = self.server_rooms(&live).await;
+        let mut memory = RestoredMemory::new(self.server_rooms(&live).await);
         let mut recorded = restore.completed_steps().clone();
         let mut resumption = StepResumption::default();
         let applied = loop {
@@ -587,6 +589,7 @@ impl SessionServiceImpl {
                 archive: &archive,
                 state: restore.restore.state,
                 resumption,
+                memory: &mut memory,
             };
             let run = run_restore_steps(&plan.steps(), &recorded, &mut effects).await;
             let steps = run.steps;
@@ -619,8 +622,10 @@ impl SessionServiceImpl {
                     resumption.room = Some(reopened.conversions);
                 }
                 RestoreRunEnd::Failed { step, reason } => {
+                    self.count_restored_memory(&plan, None, &mut memory).await;
                     let restored = self.restored_users(&execution.reference).await;
-                    let mut report = restore_report(&restore, &plan, &archive, restored, steps);
+                    let mut report =
+                        restore_report(&restore, &plan, &archive, restored, steps, &memory);
                     let stopped = self.restored_domains_stopped_by_licensing(&report).await;
                     settle_licensing_stops(&mut report, &stopped);
                     return restore_failed_at(&step, &reason, report);
@@ -632,14 +637,15 @@ impl SessionServiceImpl {
             plan,
             steps,
         } = applied;
+        self.count_restored_memory(&plan, None, &mut memory).await;
         let restored = self.restored_users(&execution.reference).await;
-        let mut report = restore_report(&restore, &plan, &archive, restored, steps);
+        let mut report = restore_report(&restore, &plan, &archive, restored, steps, &memory);
         let stopped = self.restored_domains_stopped_by_licensing(&report).await;
         settle_licensing_stops(&mut report, &stopped);
         let schedule = self.inner.consensus.current_schedule().await;
         let mut warnings =
             restore_state_warnings(&plan, &archive, &schedule, restore.restore.state);
-        warnings.extend(self.restored_memory_warnings(&plan, &rooms).await);
+        warnings.extend(memory_diagnostics(&report));
         let message = restore_message(&restore.restore, &report, &stopped);
         info!(
             execution_reference = %execution.reference,
@@ -651,51 +657,6 @@ impl SessionServiceImpl {
             diagnostics: warnings,
             ..command_ok(message)
         }
-    }
-
-    /// What the servers, with the `rooms` they had before the restore, lack of the memory planned
-    /// for each domain of `plan`. The plans are those of the committed schedule, so a resumed
-    /// restore also warns of a domain that an earlier run of it restored.
-    async fn restored_memory_warnings(
-        &self,
-        plan: &RestorePlan,
-        rooms: &BTreeMap<ClusterNodeName, PlannedServerRoom>,
-    ) -> Vec<CommandDiagnostic> {
-        let mut warnings = Vec::new();
-        for domain in plan.domains.values() {
-            nervix_primitives::task::consume_budget().await;
-            match self.assess_restored_memory(&domain.target, rooms).await {
-                Ok(Some(assessment)) => {
-                    warnings.extend(memory_diagnostics(&domain.target, &assessment));
-                }
-                Ok(None) => {}
-                Err(error) => warn!(
-                    domain = domain.target.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "failed to plan the memory of a restored domain"
-                ),
-            }
-        }
-        warnings
-    }
-
-    /// What the committed schedule of `domain`, which had none before the restore, adds to servers
-    /// with these `rooms`.
-    async fn assess_restored_memory(
-        &self,
-        domain: &DomainName,
-        rooms: &BTreeMap<ClusterNodeName, PlannedServerRoom>,
-    ) -> Result<Option<MemoryAssessment>, Report<RegistryError>> {
-        let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
-        let Some(scheduled) = inputs.scheduled() else {
-            return Ok(None);
-        };
-        let graph = self.committed_graph(&scheduled.schedule)?;
-        let planning = self
-            .capture_domain_schedule_planning_snapshot(&inputs)
-            .await
-            .with_server_rooms(rooms.clone());
-        planning.assess_memory(None, Some(&graph), Some(scheduled))
     }
 
     /// The restored domains a licensing stop left stopped, with its reason, read from their
@@ -774,13 +735,15 @@ fn count(items: usize) -> u64 {
     items.arch_into()
 }
 
-/// The report of a restore that applied `outcomes`.
+/// The report of a restore that applied `outcomes`, with what the servers lack for the domains
+/// `memory` counts.
 fn restore_report(
     restore: &RestoreExecution,
     plan: &RestorePlan,
     archive: &VerifiedArchive,
     users: Option<RestoredUsers>,
     outcomes: Vec<RestoreStepReport>,
+    memory: &RestoredMemory,
 ) -> RestoreReport {
     let domains = plan
         .domains
@@ -793,6 +756,7 @@ fn restore_report(
             status: domain.activation.status.clone(),
             start_version: domain.activation.start_version,
             planned_models: None,
+            applied_memory_warnings: memory.warnings_of(&domain.target),
         })
         .collect();
     RestoreReport {
@@ -921,32 +885,22 @@ fn restore_state_warnings(
     warnings
 }
 
-/// What the servers lack of the memory planned for each domain of a dry run.
-fn planned_memory_warnings(report: &RestoreReport) -> Vec<CommandDiagnostic> {
-    let mut warnings = Vec::new();
-    for domain in &report.domains {
-        if let Some(planned) = &domain.planned_models
-            && let Some(assessment) = planned.memory()
-        {
-            warnings.extend(memory_diagnostics(&domain.domain, assessment));
+/// What the servers lack of the memory planned for each domain of a restore or of its dry run.
+fn memory_diagnostics(report: &RestoreReport) -> Vec<CommandDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for restored in &report.domains {
+        let Some(warnings) = restored.memory_warnings() else {
+            continue;
+        };
+        let text = MemoryWarningText {
+            warnings: &warnings,
+            domain: Some(&restored.domain),
+        };
+        for message in text.messages() {
+            diagnostics.push(CommandDiagnostic::unlocated(message));
         }
     }
-    warnings
-}
-
-/// The warnings `assessment` raises for the restored `domain`.
-fn memory_diagnostics(
-    domain: &DomainName,
-    assessment: &MemoryAssessment,
-) -> Vec<CommandDiagnostic> {
-    let text = MemoryWarningText {
-        warnings: &assessment.warnings(),
-        domain: Some(domain),
-    };
-    text.messages()
-        .into_iter()
-        .map(CommandDiagnostic::unlocated)
-        .collect()
+    diagnostics
 }
 
 /// The schema fingerprint under which the restored schedule installs state archived for `node` in
@@ -1209,6 +1163,7 @@ mod licensing_stop_report_tests {
             status,
             start_version: 4,
             planned_models: None,
+            applied_memory_warnings: None,
         }
     }
 

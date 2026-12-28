@@ -33,10 +33,13 @@ use rkyv::{
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
+pub use self::text::NodeMemoryPlanText;
 use crate::{
     ByteSize, ClusterNodeName, MemoryRequest, MemoryRoom, NodeRef, ParametrizerName, RelayName,
     Unit, UnitKind,
 };
+
+mod text;
 
 /// A number of bytes a plan arrives at.
 #[derive(
@@ -116,10 +119,14 @@ impl PlannedMemory {
 }
 
 impl fmt::Display for PlannedMemory {
+    /// The figure for a person who compares it with the room of a server. A long one is rounded up,
+    /// and a lower bound down, so that it stays one.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exactly(bytes) => ByteSize(*bytes).fmt(formatter),
-            Self::AtLeast(bytes) => write!(formatter, "at least {}", ByteSize(*bytes)),
+            Self::Exactly(bytes) => ByteSize(*bytes).rounded_up().fmt(formatter),
+            Self::AtLeast(bytes) => {
+                write!(formatter, "at least {}", ByteSize(*bytes).rounded_down())
+            }
         }
     }
 }
@@ -991,6 +998,37 @@ impl PlannedServerRoom {
             Self::NotRead { reason: _ } => None,
         }
     }
+
+    /// The room once the server holds what is `planned` for it, as far as that is known.
+    fn once_holding(&self, planned: PlannedMemory) -> Self {
+        let Self::Read(room) = self else {
+            return self.clone();
+        };
+        let bytes = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a server that is planned to hold more than it has room for has nothing left",
+            room.bytes.saturating_sub(planned.known_bytes())
+        );
+        Self::Read(MemoryRoom {
+            bytes,
+            ..room.clone()
+        })
+    }
+}
+
+/// What a change comes to on one server, beside the room the server had when it was planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssessedServer<'assessment> {
+    pub server: &'assessment ClusterNodeName,
+    pub room: &'assessment PlannedServerRoom,
+    pub planned: PlannedMemory,
+}
+
+impl AssessedServer<'_> {
+    /// How much more is planned for the server than it has room for.
+    pub fn short_by(&self) -> Option<PlannedMemory> {
+        self.room.lacks(self.planned)
+    }
 }
 
 /// The plan of one node a change adds, plans otherwise than before or brings to another server.
@@ -1080,14 +1118,13 @@ impl Serialize for MemoryAssessment {
             crowded: &'assessment [CrowdedParametrizer],
         }
         let mut servers = BTreeMap::new();
-        for (server, room) in &self.servers {
-            let planned = self.planned_for(server);
+        for assessed in self.on_servers() {
             servers.insert(
-                server,
+                assessed.server,
                 Server {
-                    room,
-                    planned,
-                    short_by: room.lacks(planned),
+                    room: assessed.room,
+                    planned: assessed.planned,
+                    short_by: assessed.short_by(),
                 },
             );
         }
@@ -1101,6 +1138,24 @@ impl Serialize for MemoryAssessment {
 }
 
 impl MemoryAssessment {
+    /// Whether the change plans memory for no graph node and crowds no parametrizer, so there is
+    /// nothing to show of it but the servers' room.
+    pub fn plans_nothing(&self) -> bool {
+        self.nodes.is_empty() && self.crowded.is_empty()
+    }
+
+    /// What the change comes to on each server it was planned for, in order.
+    pub fn on_servers(&self) -> Vec<AssessedServer<'_>> {
+        self.servers
+            .iter()
+            .map(|(server, room)| AssessedServer {
+                server,
+                room,
+                planned: self.planned_for(server),
+            })
+            .collect()
+    }
+
     /// What the change is planned to add to `server` in all.
     pub fn planned_for(&self, server: &ClusterNodeName) -> PlannedMemory {
         let mut planned = PlannedMemory::NOTHING;
@@ -1108,6 +1163,16 @@ impl MemoryAssessment {
             planned = planned.plus(node.plan.added_to(server).planned);
         }
         planned
+    }
+
+    /// The room each server has left for a change planned after this one, once it holds what this
+    /// one is planned to add.
+    pub fn rooms_left(&self) -> BTreeMap<ClusterNodeName, PlannedServerRoom> {
+        let mut left = BTreeMap::new();
+        for (server, room) in &self.servers {
+            left.insert(server.clone(), room.once_holding(self.planned_for(server)));
+        }
+        left
     }
 
     /// What the change adds to `server`: every node with a unit it brings there or plans more
@@ -1148,13 +1213,19 @@ impl MemoryAssessment {
         }
         let mut awaiting = Vec::new();
         for AssessedNode { plan, elsewhere: _ } in &self.nodes {
-            if let PlannedUnits::AwaitingPartitions { .. } = plan.parts.units {
-                awaiting.push(AwaitingMemory {
-                    node: plan.parts.node.clone(),
-                    planned: plan.planned(),
-                    basis: plan.basis(),
-                });
+            let PlannedUnits::AwaitingPartitions { .. } = plan.parts.units else {
+                continue;
+            };
+            let planned = plan.planned();
+            // A relay nothing writes to holds nothing, however many partitions it gets.
+            if planned == PlannedMemory::NOTHING {
+                continue;
             }
+            awaiting.push(AwaitingMemory {
+                node: plan.parts.node.clone(),
+                planned,
+                basis: plan.basis(),
+            });
         }
         MemoryWarnings {
             shortfalls,
@@ -1179,14 +1250,37 @@ pub struct NodeShortfall {
 }
 
 /// A server that lacks the room for what a change adds to it.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct ServerShortfall {
     pub server: ClusterNodeName,
     pub room: MemoryRoom,
     /// Everything the change adds to the server.
     pub nodes: Vec<NodeShortfall>,
+}
+
+impl Serialize for ServerShortfall {
+    /// The shortfall, with what the change adds in all and how much more that is than the room.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        struct Projection<'shortfall> {
+            server: &'shortfall ClusterNodeName,
+            room: &'shortfall MemoryRoom,
+            planned: PlannedMemory,
+            short_by: Option<PlannedMemory>,
+            nodes: &'shortfall [NodeShortfall],
+        }
+        Projection {
+            server: &self.server,
+            room: &self.room,
+            planned: self.planned(),
+            short_by: self.short_by(),
+            nodes: &self.nodes,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl ServerShortfall {

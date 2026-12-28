@@ -2081,7 +2081,6 @@ impl SessionServiceImpl {
                         outcome: &outcome,
                     }),
                     None,
-                    None,
                 ))
                 .await;
                 let recorded = outcome.lock().take();

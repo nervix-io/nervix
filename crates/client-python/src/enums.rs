@@ -132,6 +132,17 @@ host_enum! { StateChangeFailure from StateChangeFailure {
     AssignmentFailed = 5 as "ASSIGNMENT_FAILED",
 } }
 
+host_enum! { PlanBasis from PlanBasis {
+    Request = 1 as "REQUEST",
+    Maximum = 2 as "MAXIMUM",
+} }
+
+host_enum! { MemoryRoomBound from MemoryRoomBound {
+    Data = 1 as "DATA",
+    AvailableRam = 2 as "AVAILABLE_RAM",
+    ControlGroup = 3 as "CONTROL_GROUP",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -539,6 +550,8 @@ fn register_report_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PartitionChangeOutcome>()?;
     module.add_class::<StateChangeCancellation>()?;
     module.add_class::<StateChangeFailure>()?;
+    module.add_class::<PlanBasis>()?;
+    module.add_class::<MemoryRoomBound>()?;
     Ok(())
 }
 

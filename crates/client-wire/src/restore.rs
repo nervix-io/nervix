@@ -18,6 +18,7 @@ use crate::{
     frame::{EncodedFrame, RestoreFrame, RestoreReplyFrame, VerifiedFrame},
     impact::{decode_report, encode_report},
     limits::SessionLimits,
+    memory_plan::{decode_warnings, encode_warnings},
     wire,
 };
 
@@ -380,6 +381,10 @@ fn encode_restored_domain<'fbb>(
         Some(report) => Some(encode_report(encoder, report)?),
         None => None,
     };
+    let applied_memory_warnings = match &domain.applied_memory_warnings {
+        Some(warnings) => Some(encode_warnings(encoder, warnings)?),
+        None => None,
+    };
     Ok(wire::RestoredDomain::create(
         encoder.fbb(),
         &wire::RestoredDomainArgs {
@@ -390,6 +395,7 @@ fn encode_restored_domain<'fbb>(
             status: Some(domain.status.clone().into()),
             start_version: Some(domain.start_version),
             planned_models,
+            applied_memory_warnings,
         },
     ))
 }
@@ -457,6 +463,10 @@ fn decode_restored_domain(
         Some(report) => Some(decode_report(decoder, report)?),
         None => None,
     };
+    let applied_memory_warnings = match domain.applied_memory_warnings() {
+        Some(warnings) => Some(decode_warnings(decoder, warnings)?),
+        None => None,
+    };
     Ok(RestoredDomain {
         source: decoder.name("RestoredDomain.source", domain.source())?,
         domain: decoder.name("RestoredDomain.domain", domain.domain())?,
@@ -465,6 +475,7 @@ fn decode_restored_domain(
         status: decoder.required_enumeration("RestoredDomain.status", domain.status())?,
         start_version: decoder.required("RestoredDomain.start_version", domain.start_version())?,
         planned_models,
+        applied_memory_warnings,
     })
 }
 

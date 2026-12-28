@@ -23,6 +23,8 @@
     )
 )]
 
+use std::collections::BTreeMap;
+
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::DescribedRuntimeState;
@@ -31,8 +33,8 @@ use nervix_execution::Executor;
 use nervix_interconnect::{RuntimeState, StatePlacementEnvelope, backup::RestoreStateInventory};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CoordinationIdentity, DomainName,
-    ModelKind, NodeRef, ResourceId, ResourceUploadIdentity, ResourceUploadKey, RestoreState,
-    RestoreStateAuthority, RestoreStep, SchemaFingerprint, UserName,
+    ModelKind, NodeRef, PlannedServerRoom, ResourceId, ResourceUploadIdentity, ResourceUploadKey,
+    RestoreState, RestoreStateAuthority, RestoreStep, SchemaFingerprint, UserName,
 };
 use nervix_primitives::sync::Arc;
 
@@ -40,6 +42,7 @@ use super::{
     branch_state::BranchStateRestoreError,
     materialized::ArchivedMaterializedUnit,
     partitions::{RegroupedLifecycle, RestoredPartitions},
+    planned_memory::RestoredMemory,
     prepare::{RestoredParametrizations, VerifiedArchive, create_statements},
     runner::{RestoreSteps, StepFailure},
 };
@@ -49,6 +52,7 @@ use crate::{
             interconnect::{InstallRestoredStateAction, InstallRestoredStateRequest},
             restore_storage::RestoredStateSource,
         },
+        model_mutation::RestoredModelBatch,
         resource::ImportedResourceVersion,
         session_service::SessionServiceImpl,
     },
@@ -109,6 +113,8 @@ pub(super) struct ServerRestoreSteps<'a> {
     pub(super) archive: &'a VerifiedArchive,
     pub(super) state: RestoreState,
     pub(super) resumption: StepResumption,
+    /// What the domains whose models are applied are planned to leave of the servers' room.
+    pub(super) memory: &'a mut RestoredMemory,
 }
 
 impl RestoreSteps for ServerRestoreSteps<'_> {
@@ -119,16 +125,78 @@ impl RestoreSteps for ServerRestoreSteps<'_> {
             .runtime
             .pause_restore_step_if_armed(self.service.inner.consensus.local_node_id(), step)
             .await;
-        self.service
-            .apply_restore_step(
-                self.execution,
-                self.plan,
-                step,
-                self.archive,
-                self.state,
-                &mut self.resumption,
-            )
-            .await
+        self.apply_and_record(step).await
+    }
+}
+
+impl ServerRestoreSteps<'_> {
+    /// Applies `step` of the restore the execution records, and records it. A step that installs
+    /// state goes on with what the resumption holds, and leaves its installation there when a
+    /// keyspace it converts finds no room.
+    async fn apply_and_record(&mut self, step: &RestoreStep) -> Result<(), StepFailure> {
+        let Self {
+            service,
+            execution,
+            plan,
+            archive,
+            state,
+            resumption,
+            memory,
+        } = self;
+        match step {
+            RestoreStep::Users => {
+                let Some(users) = &plan.users else {
+                    return Err(StepFailure::Failed(
+                        "the restore's plan imports no users".to_string(),
+                    ));
+                };
+                let effect = RestoreStepEffect::Users {
+                    users: users.users.clone(),
+                    policy: users.policy,
+                };
+                service.record_restore_step(execution, step, effect).await
+            }
+            RestoreStep::CreateDomain(target) => {
+                let domain = planned_domain(plan, target)?;
+                let effect = RestoreStepEffect::Domain {
+                    state: Box::new(domain.state.clone()),
+                    resources: domain.resources.clone(),
+                };
+                service.record_restore_step(execution, step, effect).await?;
+                service.make_restored_domain_usable(target).await
+            }
+            RestoreStep::ImportResources(target) => {
+                let domain = planned_domain(plan, target)?;
+                service
+                    .import_restored_versions(execution, domain, archive)
+                    .await?;
+                service
+                    .record_restore_step(execution, step, RestoreStepEffect::Completion)
+                    .await
+            }
+            RestoreStep::ApplyModels(target) => {
+                let domain = planned_domain(plan, target)?;
+                service
+                    .count_restored_memory(plan, Some(target), memory)
+                    .await;
+                service
+                    .apply_restored_models(execution, domain, archive, memory.rooms())
+                    .await?;
+                let authority = service
+                    .install_restored_state(execution, domain, archive, *state, resumption)
+                    .await?;
+                service
+                    .record_restore_step(
+                        execution,
+                        step,
+                        RestoreStepEffect::InstalledState {
+                            authority,
+                            clock: domain.activation.clock.clone(),
+                        },
+                    )
+                    .await
+            }
+        }
     }
 }
 
@@ -186,67 +254,6 @@ fn planned_domain<'plan>(
 }
 
 impl SessionServiceImpl {
-    /// Applies `step` of the restore `execution` records, and records it. A step that installs state
-    /// goes on with what `resumption` holds, and leaves its installation there when a keyspace it
-    /// converts finds no room.
-    async fn apply_restore_step(
-        &self,
-        execution: &CommandExecution,
-        plan: &RestorePlan,
-        step: &RestoreStep,
-        archive: &VerifiedArchive,
-        state: RestoreState,
-        resumption: &mut StepResumption,
-    ) -> Result<(), StepFailure> {
-        match step {
-            RestoreStep::Users => {
-                let Some(users) = &plan.users else {
-                    return Err(StepFailure::Failed(
-                        "the restore's plan imports no users".to_string(),
-                    ));
-                };
-                let effect = RestoreStepEffect::Users {
-                    users: users.users.clone(),
-                    policy: users.policy,
-                };
-                self.record_restore_step(execution, step, effect).await
-            }
-            RestoreStep::CreateDomain(target) => {
-                let domain = planned_domain(plan, target)?;
-                let effect = RestoreStepEffect::Domain {
-                    state: Box::new(domain.state.clone()),
-                    resources: domain.resources.clone(),
-                };
-                self.record_restore_step(execution, step, effect).await?;
-                self.make_restored_domain_usable(target).await
-            }
-            RestoreStep::ImportResources(target) => {
-                let domain = planned_domain(plan, target)?;
-                self.import_restored_versions(execution, domain, archive)
-                    .await?;
-                self.record_restore_step(execution, step, RestoreStepEffect::Completion)
-                    .await
-            }
-            RestoreStep::ApplyModels(target) => {
-                let domain = planned_domain(plan, target)?;
-                self.apply_restored_models(execution, domain, archive)
-                    .await?;
-                let authority = self
-                    .install_restored_state(execution, domain, archive, state, resumption)
-                    .await?;
-                self.record_restore_step(
-                    execution,
-                    step,
-                    RestoreStepEffect::InstalledState {
-                        authority,
-                        clock: domain.activation.clock.clone(),
-                    },
-                )
-                .await
-            }
-        }
-    }
-
     /// Begins installing `domain`'s state under a new fenced generation, for the schedule its models
     /// published.
     async fn begin_state_installation(
@@ -1176,14 +1183,16 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Applies `domain`'s models as one batch, unless an earlier attempt of the restore already
-    /// applied exactly them, as the committed Models show. The restore holds the domain's mutation
-    /// lease from its admission, so no other command changed the domain's models since.
+    /// Applies `domain`'s models as one batch, on servers with these `rooms`, unless an earlier
+    /// attempt of the restore already applied exactly them, as the committed Models show. The
+    /// restore holds the domain's mutation lease from its admission, so no other command changed
+    /// the domain's models since.
     async fn apply_restored_models(
         &self,
         execution: &CommandExecution,
         domain: &PlannedDomain,
         archive: &VerifiedArchive,
+        rooms: &BTreeMap<ClusterNodeName, PlannedServerRoom>,
     ) -> Result<(), StepFailure> {
         let current = Box::pin(self.inner.consensus.domain_planning_inputs(&domain.target))
             .await
@@ -1217,8 +1226,11 @@ impl SessionServiceImpl {
                 create_statements(domain),
                 archive.models_text(&domain.source),
                 &domain.target,
-                lease,
-                domain.partitions.as_ref(),
+                RestoredModelBatch {
+                    lease,
+                    partitions: domain.partitions.as_ref(),
+                    rooms,
+                },
             )
             .await;
         if result.is_not_leader() {

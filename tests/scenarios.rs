@@ -278,6 +278,7 @@ mod loaded_graphs;
 mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
+mod memory_planning;
 mod memory_room;
 mod mongodb_lookup_log;
 mod mongodb_pool;

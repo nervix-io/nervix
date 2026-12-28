@@ -733,6 +733,7 @@ fn restore_report(mode: RestoreMode, outcomes: [RestoreStepOutcome; 3]) -> Resto
             status: DomainStatus::Stopped,
             start_version: 3,
             planned_models,
+            applied_memory_warnings: None,
         }],
         steps: vec![
             RestoreStepReport {

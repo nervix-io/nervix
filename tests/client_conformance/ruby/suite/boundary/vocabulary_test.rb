@@ -89,6 +89,15 @@ module RubySuite
           NX::StateChangeFailure::REFUSED => 4,
           NX::StateChangeFailure::ASSIGNMENT_FAILED => 5,
         },
+        NX::PlanBasis => {
+          NX::PlanBasis::REQUEST => 1,
+          NX::PlanBasis::MAXIMUM => 2,
+        },
+        NX::MemoryRoomBound => {
+          NX::MemoryRoomBound::DATA => 1,
+          NX::MemoryRoomBound::AVAILABLE_RAM => 2,
+          NX::MemoryRoomBound::CONTROL_GROUP => 3,
+        },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,
           NX::FailureKind::CONNECT => 2,

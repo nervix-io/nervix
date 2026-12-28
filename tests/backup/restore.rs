@@ -1637,6 +1637,20 @@ fn then_cli_dry_run_planned(world: &mut ScenarioWorld, domain: String, versions:
     );
 }
 
+/// Reads what the report of a successful restore the CLI ran says about one domain, by `pointer =
+/// literal` lines.
+#[then(expr = "the CLI restore reports domain {string} where")]
+fn then_cli_restore_reports_domain_where(
+    world: &mut ScenarioWorld,
+    domain: String,
+    #[step] step: &Step,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let expected = expand_placeholders(world, docstring(step));
+    let report = succeeded_restore(world);
+    crate::assert_json_values(&expected, &reported_domain(&report, &domain));
+}
+
 #[then(
     expr = "the CLI restore failed with JSON error code {string} and a message containing {string}"
 )]

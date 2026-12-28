@@ -52,6 +52,7 @@ mod domain_clock;
 mod endpoints;
 mod field_descriptors;
 mod inspections;
+mod memory_warnings;
 mod notices;
 mod properties;
 mod state_change;
@@ -1333,6 +1334,7 @@ fn a_restore_outcome_reports_its_steps() {
         resource_versions: versions,
         models,
         planned_models: None,
+        applied_memory_warnings: None,
     };
     let report = |mode: RestoreMode, outcome: RestoreStepOutcome| RestoreReport {
         mode,

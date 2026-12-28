@@ -176,6 +176,16 @@ impl Outcome {
             .map(crate::StateChangeReport::new)
     }
 
+    /// What the servers lack of the memory planned for the change the command made, retained
+    /// independently of this outcome. The change was made all the same. `None` for a command
+    /// without such a warning.
+    pub fn memory_warnings(&self) -> Option<crate::MemoryWarnings> {
+        self.outcome
+            .memory_warnings
+            .as_deref()
+            .map(crate::MemoryWarnings::new)
+    }
+
     /// What a cluster status says of the node that answered it, retained independently of this
     /// outcome. `None` for every other command.
     pub fn cluster_status(&self) -> Option<crate::ClusterStatus> {

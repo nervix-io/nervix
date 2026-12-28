@@ -56,6 +56,16 @@ impl NodeRef {
     pub fn in_domain(&self, domain: &DomainName) -> DomainNodeRef {
         DomainNodeRef::new(domain.clone(), self.clone())
     }
+
+    /// The node as the text of a report names it: its kind in words and then its name, such as
+    /// `window processor totals`.
+    pub fn in_words(&self) -> String {
+        format!(
+            "{} {}",
+            self.kind.keyword_phrase().to_ascii_lowercase(),
+            self.identifier
+        )
+    }
 }
 
 impl Ord for NodeRef {
@@ -129,6 +139,12 @@ mod tests {
         let emitter = NodeRef::new(ModelKind::Emitter, named::<ModelName>("orders"));
 
         assert_ne!(relay, emitter);
+    }
+
+    #[test]
+    fn a_report_names_the_kind_in_words() {
+        let totals = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("totals"));
+        assert_eq!(totals.in_words(), "window processor totals");
     }
 
     #[test]

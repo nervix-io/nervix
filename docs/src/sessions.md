@@ -592,6 +592,15 @@ caller, because running one twice could correct a row twice. See
 [Changing State](./state-inspection.md#changing-state) and [State Change
 Report](./client-session-protocol.md#state-change-report).
 
+## Memory Warnings
+
+A `COMMIT`, or a statement that changes a graph on its own, returns the typed
+`CommandOutcome.memory_warnings` when the memory planned for the change does not fit a server or is not
+known yet. The change is made all the same, and the warnings are part of the recorded outcome, so a client
+that asks again under the same execution reference gets the same ones. See [When Nervix
+Warns](./memory-planning.md#when-nervix-warns) and [Memory
+Warnings](./client-session-protocol.md#memory-warnings).
+
 ## Listener Lifetimes
 
 Sessions are carried by connections subject to the serving node's

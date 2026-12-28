@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** The `RESTORE` Model, the policy for users that already exist, the steps a restore
 //!   applies in their fixed order, and the report a restore answers and its outcome records.
-//! - **Depends on.** Vocabulary names, timestamps, archive digests, and the transaction impact
-//!   report a dry run carries.
+//! - **Depends on.** Vocabulary names, timestamps, archive digests, the transaction impact report a
+//!   dry run carries and the memory warnings of a restore that applied.
 //! - **Must not know.** The archive's encoding, how an archive travels to the leader or is staged
 //!   there, or how a step reaches consensus.
 
@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, EnumString};
 
 use crate::{
-    ArchiveDigest, ClusterNodeName, CommandExecutionReference, DomainName, Timestamp,
-    TransactionImpactReport,
+    ArchiveDigest, ClusterNodeName, CommandExecutionReference, DomainName, MemoryWarnings,
+    Timestamp, TransactionImpactReport,
 };
 
 /// Authority for one stopped-domain state installation. The generation is the committed log
@@ -320,6 +320,26 @@ pub struct RestoredDomain {
     /// For a dry run, the transaction planner's report on the domain's model run. Absent when the
     /// restore applies, and when the domain holds no models.
     pub planned_models: Option<TransactionImpactReport>,
+    /// What the servers lacked of the memory planned for the models the restore applied. Absent when
+    /// they lacked nothing that is known, and for a dry run, whose `planned_models` holds the whole
+    /// plan.
+    pub applied_memory_warnings: Option<MemoryWarnings>,
+}
+
+impl RestoredDomain {
+    /// What the servers lack of the memory planned for the domain's models, whether the restore
+    /// applied them or a dry run planned them. Absent when they lack nothing that is known.
+    pub fn memory_warnings(&self) -> Option<MemoryWarnings> {
+        if let Some(applied) = &self.applied_memory_warnings {
+            return Some(applied.clone());
+        }
+        let planned = self.planned_models.as_ref()?;
+        let warnings = planned.memory()?.warnings();
+        if warnings.is_empty() {
+            return None;
+        }
+        Some(warnings)
+    }
 }
 
 /// What a restore did, or for a dry run what it would do.
@@ -355,9 +375,18 @@ impl RestoreReport {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeMap, num::NonZeroU16};
+
     use meticulous::ResultExt as _;
 
     use super::*;
+    use crate::{
+        ActualExecutionStepImpact, CrowdedParametrizer, DomainStatus, ExecutionStepImpactReport,
+        ImpactEffects, ImpactPlanningBasis, ImpactReportCompleteness, MemoryAssessment, ModelKind,
+        ModelName, NodeRef, OperationImpactReport, ParametrizerName, PauseRequirement,
+        PlannedExecutionStepImpact, TransactionOperation, TransactionOperationRange,
+        TransactionPosition,
+    };
 
     fn domain(name: &str) -> DomainName {
         DomainName::parse(name).assured("the test domain is an identifier-shaped literal")
@@ -408,6 +437,87 @@ mod tests {
         ] {
             assert_eq!(policy.as_ref().parse::<ExistingUserPolicy>(), Ok(policy));
         }
+    }
+
+    #[test]
+    fn a_restored_domain_warns_of_what_was_planned_or_applied() {
+        let crowded = MemoryWarnings {
+            crowded: vec![CrowdedParametrizer {
+                parametrizer: ParametrizerName::parse("by_tenant")
+                    .assured("the test parametrizer is a valid literal name"),
+                partitions: NonZeroU16::MAX,
+                max_branches: NonZeroU64::MIN,
+            }],
+            ..MemoryWarnings::default()
+        };
+        let assessed = |crowded: Vec<CrowdedParametrizer>| {
+            let step = TransactionOperationRange::from_index_and_count(0, 1)
+                .assured("one test operation forms an addressable range");
+            let planned = PlannedExecutionStepImpact {
+                completeness: ImpactReportCompleteness::Complete,
+                pause: PauseRequirement::NoPause,
+                effects: ImpactEffects::default(),
+            };
+            let memory = MemoryAssessment {
+                nodes: Vec::new(),
+                servers: BTreeMap::new(),
+                crowded,
+            };
+            let created = NodeRef::new(
+                ModelKind::Parametrizer,
+                ModelName::parse("by_tenant").assured("the test model is a valid literal name"),
+            );
+            TransactionImpactReport::new(
+                domain("prod"),
+                TransactionPosition::new(1),
+                ImpactPlanningBasis::new([7; 32]),
+                ImpactReportCompleteness::Complete,
+                vec![OperationImpactReport {
+                    number: step.first(),
+                    operation: TransactionOperation::CreateConfiguration {
+                        domain: domain("prod"),
+                        node: created,
+                    },
+                    execution_step: step,
+                    completeness: ImpactReportCompleteness::Complete,
+                    reasons: Vec::new(),
+                    contribution: ImpactEffects::default(),
+                }],
+                vec![
+                    ExecutionStepImpactReport::new(
+                        step,
+                        planned,
+                        ActualExecutionStepImpact::unattempted(),
+                    )
+                    .with_memory(Some(memory)),
+                ],
+            )
+            .assured("the test report has one operation in one step")
+        };
+        let restored = |planned_models, applied_memory_warnings| RestoredDomain {
+            source: domain("prod"),
+            domain: domain("prod"),
+            resource_versions: 0,
+            models: 1,
+            status: DomainStatus::Stopped,
+            start_version: 1,
+            planned_models,
+            applied_memory_warnings,
+        };
+        assert_eq!(restored(None, None).memory_warnings(), None);
+        assert_eq!(
+            restored(Some(assessed(Vec::new())), None).memory_warnings(),
+            None,
+            "a plan its servers have room for warns of nothing"
+        );
+        assert_eq!(
+            restored(Some(assessed(crowded.crowded.clone())), None).memory_warnings(),
+            Some(crowded.clone())
+        );
+        assert_eq!(
+            restored(None, Some(crowded.clone())).memory_warnings(),
+            Some(crowded)
+        );
     }
 
     #[test]

@@ -26,10 +26,11 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    CanonicalPlexusError, ChangeDependencies, ClusterStatus, DomainName, DomainSchedule,
-    DomainStatus, DropReport, EntityGateTargets, ExecutionStepImpactReport, ImpactDiagnosticKind,
-    ModelKind, ModelName, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
-    QuiesceLevel, RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
+    CanonicalPlexusError, ChangeDependencies, ClusterNodeName, ClusterStatus, DomainName,
+    DomainSchedule, DomainStatus, DropReport, EntityGateTargets, ExecutionStepImpactReport,
+    ImpactDiagnosticKind, ModelKind, ModelName, NodeRef, OperationImpactReason,
+    OperationImpactReport, PauseRequirement, PlannedServerRoom, QuiesceLevel,
+    RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
     TransactionOperation, TransactionOperationNumber, TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
@@ -74,6 +75,17 @@ struct TransactionModelDecision {
     depends_on: ChangeDependencies,
     model_gate: EntityGatePlan,
     ownership_gate: EntityGatePlan,
+}
+
+/// What a restore gives the batch of models it applies to one of its domains.
+#[derive(Clone, Copy)]
+pub(in crate::application) struct RestoredModelBatch<'a> {
+    /// The mutation lease the restore holds on the domain.
+    pub(in crate::application) lease: &'a DomainMutationLease,
+    /// The partitions the archive captured the domain's state under.
+    pub(in crate::application) partitions: Option<&'a nervix_models::PartitionTopologySnapshot>,
+    /// The room the servers have for the domain.
+    pub(in crate::application) rooms: &'a BTreeMap<ClusterNodeName, PlannedServerRoom>,
 }
 
 struct DirectModelPlan {
@@ -794,28 +806,25 @@ impl SessionServiceImpl {
             request_domain,
             None,
             None,
-            None,
         ))
         .await
     }
 
-    /// Applies a restore's models to `domain` as one batch, publishing under `lease`, the mutation
-    /// lease the restore holds on the domain.
+    /// Applies a restore's models to `domain` as one batch, published under the lease the restore
+    /// holds on the domain.
     pub(in crate::application) async fn process_restored_model_batch(
         &self,
         statements: Vec<Statement>,
         query: &str,
         domain: &DomainName,
-        lease: &DomainMutationLease,
-        partitions: Option<&nervix_models::PartitionTopologySnapshot>,
+        restored: RestoredModelBatch<'_>,
     ) -> CommandResult {
         Box::pin(self.process_model_mutation_batch_with_transaction(
             statements,
             query,
             Some(domain),
             None,
-            Some(lease),
-            partitions,
+            Some(restored),
         ))
         .await
     }
@@ -844,23 +853,22 @@ impl SessionServiceImpl {
     }
 
     /// Applies one batch of model mutations. A transaction step publishes under its transaction's
-    /// lease, and a batch a command owns under `command_lease`, the lease that command holds on the
-    /// domain; a batch with neither presents none.
+    /// lease, and a `restored` batch under the lease its restore holds on the domain; a batch that
+    /// is neither presents none.
     pub(in crate::application) async fn process_model_mutation_batch_with_transaction(
         &self,
         statements: Vec<Statement>,
         query: &str,
         request_domain: Option<&DomainName>,
         transaction_step: Option<TransactionModelStepContext<'_>>,
-        command_lease: Option<&DomainMutationLease>,
-        restored_partitions: Option<&nervix_models::PartitionTopologySnapshot>,
+        restored: Option<RestoredModelBatch<'_>>,
     ) -> CommandResult {
         let Some(domain) = request_domain.cloned() else {
             return command_error("no active domain selected".to_string());
         };
-        let domain_mutation = match (&transaction_step, command_lease) {
+        let domain_mutation = match (&transaction_step, restored) {
             (Some(step), _) => step.transaction.domain_mutation().cloned(),
-            (None, Some(lease)) => Some(lease.clone()),
+            (None, Some(restored)) => Some(restored.lease.clone()),
             (None, None) => None,
         };
 
@@ -1253,13 +1261,20 @@ impl SessionServiceImpl {
                     let mut snapshot = self
                         .capture_domain_schedule_planning_snapshot(&inputs)
                         .await;
-                    Box::pin(self.read_server_rooms(&mut snapshot)).await;
+                    let mut partitions = None;
+                    match restored {
+                        Some(restored) => {
+                            snapshot = snapshot.with_server_rooms(restored.rooms.clone());
+                            partitions = restored.partitions;
+                        }
+                        None => Box::pin(self.read_server_rooms(&mut snapshot)).await,
+                    }
                     snapshot.prepare_restored(
                         &inputs,
                         &domain,
                         planned.candidate_graph().cloned(),
                         inputs.scheduled(),
-                        restored_partitions,
+                        partitions,
                     )
                 };
                 let mut prepared = match prepared {

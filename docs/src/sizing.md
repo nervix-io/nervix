@@ -303,7 +303,9 @@ container's 1 GiB:
   bound the room there.
 - **The four extras are no room.** They let only work the node has already accepted go past Data.
 - **It is an observation.** It reserves, moves and refuses nothing, and another program on the server
-  can take the memory at any moment.
+  can take the memory at any moment. Nervix reads it when a change adds work, to
+  [choose a server](memory-planning.md#how-a-server-is-chosen) for it and to
+  [warn](memory-planning.md#when-nervix-warns) when the server may not have enough.
 
 | After `not read:` | What it means |
 | --- | --- |

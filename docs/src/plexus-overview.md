@@ -166,7 +166,8 @@ CREATE [IF NOT EXISTS] PARAMETRIZER <name> SCHEMA <schema> TTL <duration>
 CREATE [IF NOT EXISTS] RELAY <name> SCHEMA <schema>
   (PARAMETRIZED BY <parametrizer> | UNPARAMETRIZED)
   [CAPACITY <n>]
-  [WITH MATERIALIZED STATE LAST BY TIMESTAMP];
+  [WITH MATERIALIZED STATE LAST BY TIMESTAMP]
+  [MEMORY REQUEST <bytes>];
 
 CREATE [IF NOT EXISTS] PLACEMENT <name>
   FROM <runtime_node> [, <runtime_node> ...]
@@ -198,7 +199,8 @@ ALTER RELAY <name>
   SET PARAMETRIZED BY <parametrizer> |
   SET UNPARAMETRIZED |
   SET MATERIALIZED STATE LAST BY TIMESTAMP |
-  DROP MATERIALIZED STATE
+  DROP MATERIALIZED STATE |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST
   [, ...];
 
 ALTER JUNCTION <name>
@@ -212,6 +214,7 @@ ALTER JUNCTION <name>
   DROP FILTER WHERE |
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -226,6 +229,7 @@ ALTER DEDUPLICATOR <name>
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  SET|DROP MEMORY REQUEST ... |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -240,6 +244,7 @@ ALTER REORDERER <name>
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  SET|DROP MEMORY REQUEST ... |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -247,11 +252,13 @@ ALTER REORDERER <name>
   [, ...];
 
 ALTER WINDOW PROCESSOR <name>
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ALTER ROUTE TO <relay> <error arm change> |
   <error arm change>
   [, ...];
 
 ALTER CORRELATOR <name>
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ALTER ROUTE TO <relay> <error arm change> |
   <error arm change>
   [, ...];
@@ -262,6 +269,7 @@ ALTER INFERENCER <name>
   [, ...];
 
 ALTER WASM PROCESSOR <name>
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ALTER ROUTE TO <relay> <error arm change> |
   <error arm change>
   [, ...];
@@ -285,6 +293,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <name>
   SET COLLECT FOR <duration> [MAX BATCH SIZE <bytes>] | DROP COLLECT |
   SET ATTACHED | SET DETACHED |
   SET INSTANCES <count> | SET INSTANCES PER PARTITION |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   SET BATCH MAX MESSAGES <n> MAX SIZE <bytes> | DROP BATCH |
   SET FLUSH EACH <duration> MAX BATCH SIZE <bytes> | SET FLUSH IMMEDIATE |
   <error arm change>
@@ -301,6 +310,7 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <name>
   SET DECODE USING <codec> |
   SET TIMESTAMP NOW | SET TIMESTAMP AT <field> | DROP TIMESTAMP |
   SET FILTER WHERE <expr> | DROP FILTER WHERE |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <construction change> |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -312,6 +322,7 @@ ALTER REINGESTOR <name>
   SET|DROP COLLECT ... |
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
+  SET|DROP MEMORY REQUEST ... |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE TO <relay> <construction> PARAMETRIZED BY <parametrizer>|UNPARAMETRIZED ... |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -322,6 +333,7 @@ ALTER GENERATOR <name>
   SET MATERIALIZED STATE <relay> |
   SET EACH <duration> |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <error arm change>
   [, ...];
@@ -359,7 +371,8 @@ Operations in one `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER 
 `ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
 `ALTER GENERATOR`, or `ALTER PLACEMENT` execute in written order. `ALTER WINDOW PROCESSOR`,
 `ALTER CORRELATOR`, `ALTER INFERENCER` and `ALTER WASM PROCESSOR` change only error arms: the
-processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. An ingestor or emitter
+processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. All of them but
+`ALTER INFERENCER` also change the [memory request](processors.md#memory-request). An ingestor or emitter
 `ALTER` repeats its stored connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL
 METRICS EMITTER`, and preserves that pair. Its replacement body uses the same entity's grammar. See
 [Relays And State](relay.md#altering-relays) for relay operations and [Relay
