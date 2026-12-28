@@ -115,7 +115,6 @@ impl CheckpointStreamWriter {
                       cancellation between bounded chunks"
         )
     )]
-    /// Non-security BLAKE3: checks checkpoint consistency; installation authority is separate.
     #[cfg(test)]
     pub(in crate::runtime) fn publish_checkpoint_stream(
         &self,
@@ -127,6 +126,7 @@ impl CheckpointStreamWriter {
         self.write_checkpoint_stream(placement, metadata, reader, PersistMode::SyncAll, check)
     }
 
+    /// Non-security BLAKE3: detects changed or incomplete bytes in the selected local checkpoint.
     fn write_checkpoint_stream(
         &self,
         placement: &RuntimeStatePlacement,
@@ -218,6 +218,7 @@ impl CheckpointStreamWriter {
 }
 
 /// Verify the artifact's digest and that the advertised bytes were its whole contents.
+/// Non-security BLAKE3: matches the bytes read against the local checkpoint's recorded checksum.
 fn check_checkpoint_end(
     reader: &mut impl Read,
     digest: blake3::Hash,
