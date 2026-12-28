@@ -245,7 +245,7 @@ impl MaterializedPartitionMoves {
             RowClaimProgress::Claimed {
                 key, result: Ok(_), ..
             } => (key, false),
-            _ => return Ok(self.progress(runtime, state.read(), progress)),
+            _ => return Ok(self.progress(runtime, state, progress)),
         };
         if self.offer_lost_branch(runtime, key) {
             self.abandon_offer(runtime, key);
@@ -274,6 +274,6 @@ impl MaterializedPartitionMoves {
             offer.keep();
             return Ok(settled);
         }
-        Ok(self.progress(runtime, state.read(), progress))
+        Ok(self.progress(runtime, state, progress))
     }
 }
