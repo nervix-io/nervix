@@ -434,7 +434,7 @@ No CPU work has priority over other CPU work: control work shares the CPUs with 
 | Behind the data-path semaphore (`CpuForm::Behind(CpuSemaphore::DataPath)`) | On a protected blocking thread, once granted a data-path permit | Data-plane and interconnect work that cannot yield, listed below |
 | Behind the control semaphore (`CpuForm::Behind(CpuSemaphore::Control)`) | On a protected blocking thread, once granted a control permit | Heavy control-plane work that cannot yield, listed below |
 | Behind the password semaphore | On a protected blocking thread, once granted a password permit | Password hashing and verification |
-| Plain blocking (`Executor::run_blocking` over `task::spawn_blocking`, no permit) | On the runtime's shared blocking threads | Probes that use little CPU and may never return: node detection's CPU-model and GPU probes and its ONNX Runtime probe, which loads the library every node needs; and operator file reads |
+| Plain blocking (`Executor::run_blocking` over `task::spawn_blocking`, no permit) | On the runtime's shared blocking threads | Probes that use little CPU and may never return: node detection's CPU-model and GPU probes and its ONNX Runtime probe, which loads the library every node needs; operator file reads; and, only while a shared thread is free (`Executor::run_blocking_if_free`), the operating system's memory figures of a node's memory reading |
 
 Connector-related blocking calls take the node's connector semaphore, and the consensus store keeps
 its writes ordered on one lane of its own, as
@@ -540,6 +540,14 @@ CPU semaphores and ordered consensus I/O have protected blocking threads within 
 total. Node detection's probes and operator file reads run on the same shared threads with plain
 `task::spawn_blocking` and no permit: they use little CPU, and a probe that never returns holds only
 its own thread.
+
+`Executor::run_blocking_if_free` runs such a job only while a shared thread is free, and answers at
+once that it did not run while none is. Work that only observes the node uses it, so an inspection or
+a scrape never waits behind calls that may be stuck: a [memory reading](sizing.md#how-much-room-a-server-has)
+reads the operating system's figures this way and gives a reason in their place when every thread is
+taken. The executor counts the jobs it has handed to the shared threads and compares that count with
+their number. The count orders nothing and holds no place: another job can take the last free thread
+between the comparison and the hand-over, and the job then waits for a thread as any other does.
 
 NATS authentication reads its immutable mounted credentials file through ordinary blocking I/O.
 Ingestor composition and the emitter host supply the actual node executor. The file's length is
