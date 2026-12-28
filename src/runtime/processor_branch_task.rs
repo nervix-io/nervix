@@ -897,10 +897,10 @@ pub(super) fn wake_all_resting_branches(instances: &ProcessorBranches) {
 }
 
 /// The input, command, and misplaced-key rest channels owned by one running processor branch task.
-struct BranchTaskChannels {
-    input: mpsc::Receiver<Box<ProcessorBranchInput>>,
-    commands: BranchCommands,
-    claim_rest: Option<BranchRestWait>,
+pub(super) struct BranchTaskChannels {
+    pub(super) input: mpsc::Receiver<Box<ProcessorBranchInput>>,
+    pub(super) commands: BranchCommands,
+    pub(super) claim_rest: Option<BranchRestWait>,
 }
 
 /// Dispatch one batch to its branch, building the branch when its key has none and waiting for

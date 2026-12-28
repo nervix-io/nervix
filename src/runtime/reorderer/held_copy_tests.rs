@@ -29,8 +29,9 @@ use crate::{
         install_unpaced_test_domain, junction_branch_template, named,
         processor_branch_events::BranchCommands,
         processor_branch_task::{
-            PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchLifetime,
-            ProcessorBranchRunIdentity, ProcessorSnapshotTask, run_processor_branch_task,
+            BranchTaskChannels, PreparedProcessorBranch, ProcessorBranchCommand,
+            ProcessorBranchLifetime, ProcessorBranchRunIdentity, ProcessorSnapshotTask,
+            run_processor_branch_task,
         },
         processors::ReordererOutputBuffer,
         publish_state_identity,
@@ -498,8 +499,11 @@ async fn a_branch_asked_right_after_its_move_was_given_up_publishes_its_rows() {
         context,
         identity,
         branch,
-        input_rx,
-        taken,
+        BranchTaskChannels {
+            input: input_rx,
+            commands: taken,
+            claim_rest: None,
+        },
         counters,
         ProcessorSnapshotTask {
             shutdown_tx,
