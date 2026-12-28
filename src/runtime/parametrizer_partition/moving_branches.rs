@@ -163,7 +163,7 @@ impl BranchTableView {
                 departures.take_back(key, left.incarnation);
             }
         }
-        for (key, held) in replaced.branches.iter() {
+        for (key, held) in replaced.decided() {
             if self.names(key, held.incarnation)
                 || !departures.transition.misplaces(&Some(key.clone()))
             {
@@ -221,21 +221,23 @@ impl ParametrizerPartitionService {
     /// the service this node had of the partition before, if any. This one takes over what that
     /// one's view noted, and what this node has yet to look for.
     fn enter_transition(&self, transition: UnitPartitionTransition, former: Option<&Self>) {
-        let order = self.view.load().branches.order().clone();
+        let Some(_updating) = self.view_updates.begin() else {
+            return;
+        };
+        let view = self.view.load_full();
+        let order = view.branches.order().clone();
         // A parametrizer that was declared anew with other fields had none of its keys here.
         let former = former.filter(|former| former.view.load().branches.order() == &order);
         self.confirmation
             .enter_change(former.map(|former| &former.confirmation));
-        let known = former.map(|former| former.view.load_full());
         let departures = Departures::begin(Arc::new(transition), order);
-        self.view.rcu(|view| {
-            let mut next = BranchTableView::clone(view);
-            next.departures = Some(departures.clone());
-            StdArc::new(match &known {
-                Some(known) => next.in_place_of(known),
-                None => next,
-            })
-        });
+        let mut next = BranchTableView::clone(&view);
+        next.departures = Some(departures);
+        let next = match former {
+            Some(former) => next.in_place_of(&former.view.load()),
+            None => next,
+        };
+        self.view.store(StdArc::new(next));
     }
 
     /// The partition count changes no more for this partition. A unit that is still in the change
@@ -243,14 +245,16 @@ impl ParametrizerPartitionService {
     /// partition's table [needs an answer](Self::need_answer) before the first one leaves.
     pub(super) fn leave_transition(&self) {
         self.settling.end();
-        self.view.rcu(|view| {
-            if view.departures.is_none() {
-                return view.clone();
-            }
-            let mut next = BranchTableView::clone(view);
-            next.departures = None;
-            StdArc::new(next)
-        });
+        let Some(_updating) = self.view_updates.begin() else {
+            return;
+        };
+        let view = self.view.load_full();
+        if view.departures.is_none() {
+            return;
+        }
+        let mut next = BranchTableView::clone(&view);
+        next.departures = None;
+        self.view.store(StdArc::new(next));
     }
 
     /// Forgets what the view knew of the branches in `found`. This node knows where they went.
@@ -258,14 +262,16 @@ impl ParametrizerPartitionService {
         if found.is_empty() {
             return;
         }
-        self.view.rcu(|view| {
-            let Some(departures) = &view.departures else {
-                return view.clone();
-            };
-            let mut next = BranchTableView::clone(view);
-            next.departures = Some(departures.without(found));
-            StdArc::new(next)
-        });
+        let Some(_updating) = self.view_updates.begin() else {
+            return;
+        };
+        let view = self.view.load_full();
+        let Some(departures) = &view.departures else {
+            return;
+        };
+        let mut next = BranchTableView::clone(&view);
+        next.departures = Some(departures.without(found));
+        self.view.store(StdArc::new(next));
     }
 }
 

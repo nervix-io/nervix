@@ -1121,10 +1121,11 @@ impl PartitionClaimError {
 /// keep from others while it waits for its answer.
 ///
 /// A parametrizer's partition can ask for a placement, which holds a shared stream until the
-/// partition answers it. A processor's unit can need a shared stream to report activity before it
-/// answers, and room in the next relay, which the next processor makes only once a claim of its own
-/// was answered. Were two of these to take streams from each other, one could wait for a stream
-/// that only its own answer frees. So each travels as a request of its own.
+/// partition answers it. A processor's unit can need room in the next relay before it answers. A
+/// reingestor that reads the relay can need a shared stream before it makes that room, and the next
+/// processor makes it only once a claim of its own was answered. Were two of these to take streams
+/// from each other, one could wait for a stream that only its own answer frees. So each travels as
+/// a request of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimRequestKind {
     /// To another partition of the parametrizer.

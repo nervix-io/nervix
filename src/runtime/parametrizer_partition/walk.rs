@@ -89,7 +89,7 @@ impl BranchWalk {
     ) -> Self {
         let mut tables = Vec::new();
         for view in views {
-            let next = view.following(keys.start(), &keys, passed);
+            let next = view.branch_following(keys.start(), &keys, passed);
             tables.push(WalkedTable { view, next });
         }
         Self {
@@ -116,10 +116,11 @@ impl Iterator for BranchWalk {
                 .as_ref()
                 .is_some_and(|next| next.sort_key == first.sort_key);
             if stands_there {
-                table.next =
-                    table
-                        .view
-                        .following(&AfterKey(&first.sort_key), &self.keys, self.passed);
+                table.next = table.view.branch_following(
+                    &AfterKey(&first.sort_key),
+                    &self.keys,
+                    self.passed,
+                );
             }
         }
         Some(first)
@@ -129,7 +130,7 @@ impl Iterator for BranchWalk {
 impl BranchTableView {
     /// The first branch after `place` of those this table tells of and a walk passes, when it still
     /// lies in `keys`.
-    fn following(
+    fn branch_following(
         &self,
         place: &impl Comparable<BranchSortKey>,
         keys: &KeyRange,
@@ -164,7 +165,7 @@ impl BranchTableView {
 mod tests {
     use std::ops::Bound;
 
-    use nervix_interconnect::{BranchDecisionKind, BranchTableEntryWire};
+    use nervix_interconnect::{BranchDecisionKind, BranchTableEntryWire, BranchTableStanding};
     use nervix_models::{
         ClusterNodeName, FieldName, ParseAsType, PartitionEpochNumber, SchemaField, Unit,
     };
@@ -212,12 +213,15 @@ mod tests {
             .map(|fields| BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(key(fields))),
                 incarnation: 1,
-                draining: false,
+                standing: BranchTableStanding::Living,
             })
             .collect();
         let owner = ClusterNodeName::parse("node-1").expect("a valid test node");
-        let view = BranchTableView::replace_from_wire(order(), owner, 1, entries);
-        StdArc::new(view.expect("the test table holds keys of its schema"))
+        StdArc::new(BranchTableView::of_ordered_test_table(
+            order(),
+            owner,
+            entries,
+        ))
     }
 
     fn whole() -> KeyRange {

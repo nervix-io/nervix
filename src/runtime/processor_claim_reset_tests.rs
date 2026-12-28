@@ -443,16 +443,9 @@ impl CountingUnit {
     /// Has the partition end each of its branches, as its owner does once a branch had no input for
     /// longer than it lives.
     async fn end_idle_branches(&self) {
-        let mut owner = self.partition.service.owner.lock().await;
-        let ended = owner
-            .as_mut()
-            .expect("the unit's node owns the partition")
-            .expire(Timestamp::from_unix_nanos(i64::MAX))
-            .expect("the partition has branches to end");
-        assert!(
-            self.partition.service.publish(&ended),
-            "the owner's decision applies to the table it published"
-        );
+        self.partition
+            .expire_at(Timestamp::from_unix_nanos(i64::MAX))
+            .await;
     }
 
     /// Waits until the unit took every row and every claim report that was queued before.

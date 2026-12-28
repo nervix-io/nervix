@@ -556,8 +556,8 @@ impl RunningJunctions {
     }
 
     /// Starts the junctions once for each tenant. The owner of the partition has left the cluster.
-    /// This node still follows the table that owner published last, and has the list the cluster
-    /// recovered for the next owner. Both name the tenant of every row the tests send.
+    /// This node has no table naming the tenant yet, and has the list the cluster recovered for the
+    /// next owner, which names the tenant of every row the tests send.
     async fn start_with_a_lost_partition_owner() -> Self {
         let junctions = Self::start_as(Layout {
             partition_on: Some("node-2"),
@@ -566,9 +566,6 @@ impl RunningJunctions {
         .await;
         junctions.lose_every_other_node();
         let branch = junctions.layout.branch().assured("each row has a tenant");
-        junctions
-            .partition()
-            .replace(1, [(branch.clone(), INCARNATION)]);
         junctions.keep_recovered_list(branch);
         junctions
     }
@@ -588,9 +585,7 @@ impl RunningJunctions {
             .inner
             .parametrizer_partitions
             .get(&partition)
-            .assured("the fixture's schedule installs the partition of its parametrizer")
-            .value()
-            .clone();
+            .assured("the fixture's schedule installs the partition of its parametrizer");
         TestBranchPartition { service }
     }
 
@@ -822,14 +817,14 @@ impl RunningJunctions {
     /// An owner gives a row its acknowledgements only on its way to an attached reader.
     fn route(&self, relay: &str, seq: i64) -> JoinHandle<bool> {
         let row = self.row_for(relay, seq);
-        let batch = match self.layout.mode {
+        let mut batch = match self.layout.mode {
             AckMode::Attached => row.batch,
             AckMode::Detached => row.batch.detached_for_consumers(),
         };
         let relay = relay_services(&self.runtime, &self.domain, relay);
         nervix_primitives::task::spawn(async move {
             let handed_on = relay
-                .inject_remote_message(Unit::SINGLE, &batch)
+                .inject_remote_message(Unit::SINGLE, &mut batch)
                 .await
                 .is_ok();
             if !handed_on {
@@ -1605,10 +1600,10 @@ async fn a_swap_that_takes_a_partition_from_a_lost_owner_lets_out_the_rows_its_p
     acknowledged(completions).await;
 }
 
-/// A planned move has copied the list of the partition, whose owner runs here, and hasn't ended. So
-/// the owner answers nobody, and each junction waits with a row until it does. The partition gets
-/// its next owner here only once the swap that replaces both junctions is over. The swap tells them
-/// that they end, and they hand their rows on without the owner's word.
+/// A planned move has copied the list of the partition, whose owner runs here, and hasn't ended.
+/// Processors read the node's own table and send no activity reports to the owner, so their rows
+/// go straight on while the move lasts, and a swap replacing both junctions ends without waiting
+/// for the move.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_swap_lets_out_the_rows_that_wait_for_a_move_of_their_partition() {
     let mut junctions = RunningJunctions::start_as(Layout {
@@ -1621,13 +1616,11 @@ async fn a_swap_lets_out_the_rows_that_wait_for_a_move_of_their_partition() {
         junctions.send("between", 1).await,
         junctions.send("incoming", 2).await,
     ];
-    junctions.until_the_junctions_hold_every_row().await;
-    junctions.runtime.force_flush_domain(&junctions.domain);
-    sleep(PATIENCE).await;
-    junctions.take_what_came_out();
-    assert!(
-        junctions.passed.is_empty(),
-        "a row that waits for the move is in no buffer a flush could empty"
+    junctions.flush_until_empty().await;
+    assert_eq!(
+        junctions.passed,
+        [1, 2],
+        "processors keep moving rows while their partition rests for a move"
     );
 
     let swap_began = Instant::now();
@@ -1637,10 +1630,8 @@ async fn a_swap_lets_out_the_rows_that_wait_for_a_move_of_their_partition() {
         .expect("nothing fails the swap");
     assert!(
         swap_began.elapsed() < junctions.runtime.entity_gate_deadline(),
-        "the junctions hear that they end before the swap gives them any time"
+        "the swap finishes without waiting for the move"
     );
-    junctions.flush_until_empty().await;
-    assert_eq!(junctions.passed, [1, 2]);
 
     partition_move.give_up();
     completions.push(junctions.send("incoming", 3).await);

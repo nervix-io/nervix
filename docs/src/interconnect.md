@@ -817,6 +817,12 @@ the revision, the branch incarnation, the waiting rows of both sides as sealed A
 their keys, arrival times and observed materialized values as Arrow sections. A frame without a
 branch says that no record waits. The correlator codec validates the whole frame before any record
 of it waits again.
+The fingerprint also covers how the nodes tell the owner of a parametrizer partition what a branch
+[has in motion](#parametrizer-partition-decisions): the `ReadWork` request with the units whose held
+rows have to be back and with what the owner says of the branches, the `Finished` request, the
+answers to both, the `Ending` request to a node with sessions, the drain decision and the draining
+standing of a branch in the owner's table, and the branch incarnation and origin that a relay
+payload carries.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
 acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
@@ -1037,7 +1043,7 @@ Commands connection therefore isolates each dependency tier in its own joint-str
 
 | Lane | Subquota | Reserved slots | What its answer may wait for |
 | --- | --- | ---: | --- |
-| Claims on a processor's or a relay's state | `state_claim` | 2 | For a processor's release, the branch's last work: its activity reports, and room in the next relay for its output |
+| Claims on a processor's or a relay's state | `state_claim` | 2 | For a processor's release, the branch's last work: room in the next relay for its output, which a reingestor there makes only after its own placement or activity report |
 | Forgets after a claim | `state_forget` | 2 | A save on the node that answers |
 | Shared commands, among them branch placements, activity reports and a follower's question about its branch table | `shared` | 2 | A claim of the partition's owner on another partition, and what the owner tells its followers |
 | Claims of one partition's owner on another partition, and its question whether that one has got a key | `branch_claim` | 2 | What the other partition's owner tells its followers |
@@ -2833,8 +2839,13 @@ Each scheduled parametrizer partition has one owner; [Execution
 Units](partitioned-branches.md#execution-units) describes the unit. A route that computes a new branch key sends
 one typed place request to that owner while retaining its one source record and acknowledgement.
 The owner serializes these requests, chooses any capacity removal, persists its registry revision,
-and publishes the removal and creation in one immutable branch-table revision. Nodes running
-entry points, processor units or generator units keep one view of that partition's table.
+and publishes the removal and creation in one immutable branch-table revision. Every node that runs
+a unit of the domain keeps one view of that partition's table, and so does the node of an entry
+point that has asked the owner for a place. The owner takes the first from the domain's schedule.
+Other nodes that can hold something of a branch do not follow the owner, and no request waits for
+them: [What a branch has in motion](data-plane-concurrency.md#what-a-branch-has-in-motion) says how
+the owner asks a node that only listens for input, and who tells a node with sessions that a branch
+ends.
 
 The owner tells these followers of a revision before it answers the request that caused it. A
 `branch_publication` request carries the news on [command slots of its
@@ -2843,7 +2854,9 @@ reports wait for the owner. A single change names the revision it follows, and a
 only into that revision. Whatever the follower did with the news, it answers with the revision of
 the owner's table it holds then, or that it holds none.
 
-The owner keeps the last revision each follower confirmed in this way, and nothing else moves it. A
+The owner keeps the last revision each follower confirmed in this way, and nothing but the
+follower's own word moves it. A follower whose node started again holds no table, so it refuses the
+owner's question about its idle branches, and the owner then counts it as having confirmed none. A
 follower that confirmed the revision before a change gets the change alone. Any other follower that
 is behind has missed something. The request the owner was serving ended before the news was out, an
 answer was lost, the follower's node restarted or it was out of reach. The change alone would leave
@@ -2901,16 +2914,41 @@ node to finish. A follower also reads them without any news. A page of a [state
 read](./state-inspection.md#when-the-schedule-changes-during-a-reply) asks for the table it waits
 for, because the owner of a quiet partition would send it only with its next scan or snapshot.
 
-Activity reports distinguish entry-point input, processor input, generator input and a
-generator's own output; the last does not refresh TTL. A processor unit sends the report of a batch
-for a branch it already runs as it hands the batch to that branch, without waiting for the answer,
-so the reports of several branches travel at once, and the branch runs the batch once the owner
-recorded it ([Activity reports of processor
-input](data-plane-concurrency.md#activity-reports-of-processor-input)). The protocol also carries drain decisions,
-the count of work a follower still owns for a draining branch, requests that take only an already
-drained place, and withdrawal of a request whose entry point stopped. These shapes allow the
-draining and waiting rules to use the same request path when those rules are enabled. The
-ownership-handoff poll interval supplies the retry cadence after an owner becomes unavailable.
+An entry point reports each accepted batch with its key, the incarnation of the branch it counted the
+batch in and the domain time of its acceptance. That is the only report that refreshes a branch. An
+incarnation the owner no longer serves, or one that is draining, refuses the report, and the entry
+point places the key again.
+
+The owner decides that a branch is [drained](data-plane-concurrency.md#what-a-branch-has-in-motion)
+from what the nodes tell it:
+
+- `ReadWork` asks a node about a page of branches, each named by its key and incarnation. The node
+  answers for each whether it has heard that the branch drains, whether something the branch accepted
+  or made by itself is in motion there, how many holds it has taken, and when the last accepted one
+  ended. The request says that the node follows the owner, whose table then tells it how the
+  branches stand. A follower without that table refuses as not ready, and the refusal names the
+  parametrizer. To any other node the request says that the branches live, or that they drain, and
+  such a node gives back whatever table it had. The request also lists the partition's reorderer and
+  window-processor units on that node. One that starts again gets back [the rows it
+  held](processors.md#held-rows-when-a-node-is-lost) or any due window result, so the node refuses
+  as not ready, and names the processor, until all of them have restored their branches.
+- a `Drain` decision in a table publication tells every follower that a branch starts nothing new.
+  It is distinct from `Release`, with which a partition gives a key up to the partition that claims
+  it.
+- `Finished` tells the owner of draining branches whose last work on the sending node has ended. The
+  node sends it again until the owner answers, and an owner that was installed since asks about every
+  draining branch by itself.
+- `Ending` comes from the node that hands a relay's rows on. It tells a node whose sessions got such
+  rows that their branch takes nothing new any more, so a blocked session there lets them go. The
+  partition's owner tells the same nodes with a `ReadWork` whose answer nobody uses.
+
+Each list of names uses at most half of the configured command payload limit, like a table page. A
+relay delivery names its branch's incarnation and whether its rows came from input or from the branch
+itself, so the receiving node counts it in the same branch before it admits the delivery.
+
+The protocol also carries requests that take only an already drained place, and withdrawal of a
+request whose entry point stopped. The ownership-handoff poll interval supplies the retry cadence
+after an owner becomes unavailable.
 
 An owner whose partition a planned move is taking to another node decides nothing from the copy of
 its registry to the end of the move ([Moving a parametrizer
@@ -2918,7 +2956,7 @@ partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). It refus
 reports and claim steps as not ready, with the moving unit and its node as the subject. The refusal
 ends the request at once, so a move keeps none of the Commands slots that other partitions' requests
 need. A partition whose claim is refused this way refuses the place that needed the key with the
-same subject and adds its own node. The requester holds its record or batch and asks again when its
+same subject and adds its own node. The requester holds its record and asks again when its
 own node or that claiming node installs other partition services, or when the moving unit's node
 releases the hold of a move ([Following Handoff Releases](#following-handoff-releases)).
 Withdrawals, table pages and a follower's progress on a draining branch are taken as before, since
@@ -3750,8 +3788,10 @@ work. Cancellation is checked between file blocks and native entries. Only compl
 reaches the replica's assignment-token installation barrier; a promoted or replaced assignment
 rejects a delayed transfer. The replica acknowledges its installed revision afterward. A Kafka
 commit or reset waits for that acknowledgement without a deadline of its own, so a replica that
-needs long for a large checkpoint costs the commit latency, never failure. Transfer and admission
-failures preserve their typed causes in the replica diagnostic and retry on a later round.
+needs long for a large checkpoint costs the commit latency, never failure. A replica acknowledges to
+no node the schedule took the unit from, so that node gives up the commit it still waits for [when
+it stops the unit](shutdown.md#when-the-former-owner-is-gone). Transfer and admission failures
+preserve their typed causes in the replica diagnostic and retry on a later round.
 A round that finds the checkpoint unchanged acknowledges the held revision again without another
 transfer, and so does an acknowledgement that sets out again once the owner is back.
 The replica checks its installation assignment before reporting that revision; promotion or

@@ -585,7 +585,7 @@ impl Runtime {
             parametrized,
             tasks,
             endpoint_intake,
-            domain_offsets: _,
+            domain_offsets,
         } = runtime;
         if route_stop == RouteStop::Now
             && let Some(intake) = &endpoint_intake
@@ -598,6 +598,15 @@ impl Runtime {
                 ingestor = ingestor.as_str(),
                 "ingestor shutdown signal had no receiver"
             );
+        }
+        // Once the schedule took the unit from this node, the replicas of its domain offsets confirm
+        // nothing more to it, and a source that waits for them would never end. The stop comes first
+        // here too: the source gives up the position it waits for, finds the stop and reads nothing
+        // again.
+        if let Some(offsets) = &domain_offsets
+            && self.run_lost_unit(&key)
+        {
+            offsets.end_waits_for_replicas();
         }
         // The cut follows the stop, so a source whose work it ends finds the stop behind it.
         let enforced = self

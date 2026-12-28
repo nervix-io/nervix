@@ -187,7 +187,7 @@ impl Followed {
             .assured("the model's owners decide a handful of times");
         table.branch = match decision {
             BranchDecisionKind::Create | BranchDecisionKind::Keep => OwnedBranch::Living,
-            BranchDecisionKind::Drain => OwnedBranch::Leaving,
+            BranchDecisionKind::Release | BranchDecisionKind::Drain => OwnedBranch::Leaving,
             BranchDecisionKind::Remove => OwnedBranch::Absent,
         };
         match news {
@@ -314,7 +314,7 @@ impl BranchMove {
             return;
         };
         let (partition, decision) = match step {
-            MoveStep::Release => (&self.former, BranchDecisionKind::Drain),
+            MoveStep::Release => (&self.former, BranchDecisionKind::Release),
             MoveStep::TakeOver => (&self.next, BranchDecisionKind::Create),
             MoveStep::Forget => (&self.former, BranchDecisionKind::Remove),
         };

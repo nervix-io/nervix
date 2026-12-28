@@ -165,7 +165,6 @@ pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
-use unit_lineages::UnitHistory;
 pub(in crate::runtime) use unit_lineages::UnitLineages;
 
 impl Runtime {
@@ -898,10 +897,7 @@ impl Runtime {
         }
         let unit_key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
         // The record is what this node's own entry point formed, whoever owns the unit by now.
-        let lineage = match self.inner.checkpoint_lineages.get(&unit_key) {
-            Some(histories) => histories.of(UnitHistory::LocalRun).current(),
-            None => CheckpointLineage::new(0),
-        };
+        let lineage = self.run_lineage_of_unit(&unit_key);
         if snapshots.len() == 1 {
             let Some(mut snapshot) = snapshots.pop() else {
                 return Ok(None);
@@ -2342,6 +2338,9 @@ impl Runtime {
     /// The commit only moves the partition's offset in memory. The offset state's snapshot task
     /// persists it on the snapshot interval and when the domain's execution stops, so a crash
     /// resumes from the last persisted or replicated offsets.
+    ///
+    /// The commit fails for a unit that stops because the schedule took it from this node, unless
+    /// the replicas already hold the offset: they confirm nothing more to this node.
     pub(in crate::runtime) async fn commit_domain_kafka_offset(
         &self,
         unit: &UnitOffsetOriginator,
@@ -2349,7 +2348,7 @@ impl Runtime {
     ) -> error_stack::Result<(), StateReplicationError> {
         let placement = unit.placement();
         let publication = self.backup_publication(&placement.domain);
-        let CommittedUnitOffset { originator, lsm } = unit
+        let committed = unit
             .apply_committed_offset(&position)
             .change_context_lazy(|| StateReplicationError::CommitKafkaOffset {
                 placement: placement.clone(),
@@ -2358,13 +2357,12 @@ impl Runtime {
                 next_offset: position.offset,
             })?;
         drop(publication);
-        let offsets = originator.read();
+        let offsets = committed.originator.read();
         if offsets.required_replica_acks() == 0 {
             return Ok(());
         }
-        self.announce_checkpoint(offsets.placement(), offsets.replication(), lsm);
-        offsets.wait_for_replica_quorum(lsm).await;
-        Ok(())
+        self.announce_checkpoint(offsets.placement(), offsets.replication(), committed.lsm);
+        unit.wait_for_replicas(&committed).await
     }
 
     pub(in crate::runtime) async fn reset_domain_kafka_offsets(

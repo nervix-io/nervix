@@ -60,10 +60,24 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         executor: &Executor,
     ) -> RelayDispatchResult {
+        self.dispatch_remote_runtime_consumers_part(domain, unit, batch, executor, None)
+            .await
+    }
+
+    /// Takes `batch`'s delivery channels and delivers it to its remote consumers, recording sent
+    /// part handles when the batch goes in parts.
+    pub(super) async fn dispatch_remote_runtime_consumers_part(
+        &self,
+        domain: &DomainName,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+        executor: &Executor,
+        part: Option<&mut SentPart>,
+    ) -> RelayDispatchResult {
         let Some(channels) = self.take_remote_delivery_channels(unit, batch).await else {
             return Ok(());
         };
-        self.deliver_through_channels(domain, unit, batch, channels, executor, None)
+        self.deliver_through_channels(domain, unit, batch, channels, executor, part)
             .await
     }
 
@@ -634,4 +648,49 @@ impl RefusedConsumerDelivery<'_> {
 struct TakenChannels {
     taken: Vec<TakenDeliveryChannel>,
     ended: bool,
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    /// The task of every relay owner holds such a delivery for what it hands on, so keeping the
+    /// batch's records alive while the delivery waits takes no room for a second copy of it.
+    #[nervix_primitives::test]
+    async fn a_delivery_to_consumers_on_other_nodes_is_stored_once() {
+        let services = test_relay_boundary_services();
+        let batch = quiesce_test_batch();
+        let domain = domain("default");
+        let executor = Executor::default();
+
+        let delivery = size_of_val(&services.deliver_to_remote_runtime_consumers(
+            &domain,
+            Unit::SINGLE,
+            &batch,
+            RemoteDeliveryChannels {
+                consumers: StdArc::new(Vec::new()),
+                _direct_hold: None,
+                first_message: RelayMessagePosition::new([1; 16], 0),
+                taken: Vec::new(),
+                ended: false,
+            },
+            &executor,
+            None,
+        ));
+        let kept_alive = size_of_val(&services.dispatch_remote_runtime_consumers(
+            &domain,
+            Unit::SINGLE,
+            &batch,
+            &executor,
+        ));
+        assert!(
+            kept_alive < 2 * delivery,
+            "a delivery of {delivery} bytes takes {kept_alive} bytes while its records are kept \
+             alive"
+        );
+    }
 }
