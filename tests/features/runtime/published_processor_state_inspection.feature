@@ -283,9 +283,7 @@ Feature: Typed inspection of published deduplicator keys and window state
 
   @published_processor_state_inspection
   Scenario Outline: A window read larger than the reply limit returns every retained row across pages
-    Given every node starts with session-frame-bytes = 3MiB
-    And every node starts with session-transfer-bytes = 3MiB
-    And every node starts with session-string-bytes = 3MiB
+    Given every node starts with state-inspection-max-rows = 2
     And runtime replication is configured with replica count 0 and snapshot interval "1h"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -320,7 +318,7 @@ Feature: Typed inspection of published deduplicator keys and window state
     And http payload for tenant "east" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
     And http payload for tenant "west" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
     Then within "30s" DESCRIBE window "retained" reports 6 state rows
-    Then a client of every node reads window "retained" state at the default limit with every row once from more than one page of its owner
+    Then a client of every node reads window "retained" state at the default limit of 2 rows with every row once from more than one page of its owner
     And within "30s" every node reserves only the commands memory the scenario holds
 
     Examples:

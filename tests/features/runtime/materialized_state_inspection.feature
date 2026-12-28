@@ -724,9 +724,7 @@ Feature: Bounded typed materialized relay inspection
 
   @materialized_state_inspection
   Scenario: A materialized relay read larger than the reply limit returns every row across pages
-    Given every node starts with session-frame-bytes = 4MiB
-    And every node starts with session-transfer-bytes = 5MiB
-    And every node starts with session-string-bytes = 5MiB
+    Given every node starts with state-inspection-max-rows = 2
     And runtime replication is configured with replica count 0 and snapshot interval "1h"
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -756,5 +754,5 @@ Feature: Bounded typed materialized relay inspection
     And http payload for tenant "centre" with value 5 and a 1048576 byte message is posted to host "paged-relay-{{test_id}}.example.com" path "/events"
     And http payload for tenant "edge" with value 6 and a 1048576 byte message is posted to host "paged-relay-{{test_id}}.example.com" path "/events"
     Then within "30s" DESCRIBE relay "events" reports 6 state rows
-    Then a client of every other node reads relay "events" materialized state at the default limit with every row once from more than one page of its owner
+    Then a client of every other node reads relay "events" materialized state at the default limit of 2 rows with every row once from more than one page of its owner
     And within "30s" every node reserves only the commands memory the scenario holds

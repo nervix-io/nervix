@@ -1877,10 +1877,7 @@ mod tests {
         work: impl FnOnce(&Cancellation) -> T + Send + 'static,
     ) -> T {
         let executor = runtime.executor().clone();
-        let reservation = executor
-            .reserve_admission(nervix_execution::DataKind::Quiesce)
-            .await
-            .assured("the storage job is admitted");
+        let reservation = executor.charge_nothing(nervix_execution::DataKind::Source);
         executor
             .run_blocking(reservation, move |_charge, cancellation| work(cancellation))
             .await

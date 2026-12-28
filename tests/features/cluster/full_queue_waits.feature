@@ -749,7 +749,7 @@ Feature: Work no caller waits on waits for the capacity it needs
   # The periodic snapshot is ten minutes away: node-2 would answer the fetch from a generation its
   # checkpoint writer had already sealed, with no seal left to wait.
   @full_queue_remote_materialized_fetch
-  Scenario: A junction's remote materialized fetch waits for quiesce memory on the state's owner for as long as the owner lives and delivers its event once
+  Scenario: A junction's remote materialized fetch waits for transfer memory on the state's owner for as long as the owner lives and delivers its event once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -797,14 +797,14 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"bronze"}}
       """
-    When quiesce memory on node "node-2" keeps only "1" bytes free
+    When transfer memory on node "node-2" keeps only "1" bytes free
     And http payload is posted to node "node-1" with host "remote-fetch-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
       """
-    Then within "20s" a charge waits for quiesce memory on node "node-2"
+    Then within "20s" a charge waits for transfer memory on node "node-2"
     When physical time passes for "40s"
-    And quiesce memory on node "node-2" is released
+    And transfer memory on node "node-2" is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "seq":1 | "tier":"bronze"

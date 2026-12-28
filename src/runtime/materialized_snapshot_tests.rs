@@ -306,9 +306,8 @@ async fn a_container_in_memory_declares_what_its_opening_keeps() {
 }
 
 #[nervix_primitives::test]
-async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input() {
+async fn snapshot_decoder_refuses_quiesce_wait_while_retaining_its_metadata_input() {
     let config = ExecutionConfig::default();
-    let bulk_bytes = config.data.quiesce_extra.as_u64();
     let limit = config.limits.snapshot_header_bytes.as_u64();
     let executor = Executor::new(config).assured("the default executor is valid");
     let expected = SealedSnapshotHeader {
@@ -324,10 +323,9 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
     let input = encode_header_within(&executor, expected.clone(), charge)
         .await
         .assured("the current snapshot header encodes");
-    let input_bytes: u64 = input.len().arch_into();
-    let occupied_bytes = bulk_bytes
-        .checked_sub(input_bytes)
-        .assured("the header is smaller than the bulk budget");
+    let occupied_bytes = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Quiesce);
     let occupied = executor
         .try_reserve(nervix_execution::DataKind::Quiesce, occupied_bytes)
         .assured("the test occupies the memory outside the decoder's input");
@@ -335,15 +333,15 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
     let result = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit).now_or_never();
     assert!(
         result.is_some(),
-        "a snapshot decoder must refuse rather than wait while its input holds bulk memory"
+        "the decoder returns immediately while its input holds quiesce memory"
     );
     let error = result
         .verified("the decoder returned without waiting for its own input to be released")
-        .expect_err("the full bulk budget cannot admit metadata decoding");
+        .expect_err("the full quiesce budget cannot admit metadata decoding");
     assert_eq!(
         error.downcast_ref::<AdmissionError>(),
         Some(&AdmissionError::BudgetExhausted {
-            class: "bulk",
+            class: "data (quiesce)",
             requested: limit,
         })
     );
@@ -363,7 +361,7 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
         .assured("the current snapshot header encodes after contention ends");
     let (decoded, scratch) = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit)
         .await
-        .assured("the complete header remains readable once bulk room is available");
+        .assured("the complete header remains readable once quiesce room is available");
     drop(scratch);
     assert_eq!(decoded, expected);
     assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);

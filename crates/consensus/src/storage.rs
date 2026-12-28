@@ -1968,7 +1968,7 @@ impl FjallStore {
         let Some(generation) = installing else {
             return self
                 .inner
-                .run(StorageCharge::Snapshot, |inner, _| {
+                .run(StorageCharge::Commands, |inner, _| {
                     let metadata = StateMetadata::read(&inner.sm, &inner.failures)?
                         .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
                     StateMachineData::load(

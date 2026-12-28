@@ -549,9 +549,7 @@ Feature: Bounded typed reorderer and correlator state inspection
 
   @processor_state_inspection
   Scenario Outline: A reorderer read larger than the reply limit returns every held row across pages
-    Given every node starts with session-frame-bytes = 4MiB
-    And every node starts with session-transfer-bytes = 5MiB
-    And every node starts with session-string-bytes = 5MiB
+    Given every node starts with state-inspection-max-rows = 2
     And runtime replication is configured with replica count 0 and snapshot interval "1h"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -589,7 +587,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     And http payload for tenant "east" with value 5 and a 1048576 byte message is posted to host "paged-reorderer-{{test_id}}.example.com" path "/events"
     And http payload for tenant "west" with value 6 and a 1048576 byte message is posted to host "paged-reorderer-{{test_id}}.example.com" path "/events"
     Then within "30s" DESCRIBE reorderer "held" reports 6 state rows
-    Then a client of every node reads reorderer "held" state at the default limit with every row once from more than one page of its owner
+    Then a client of every node reads reorderer "held" state at the default limit of 2 rows with every row once from more than one page of its owner
     And within "30s" every node reserves only the commands memory the scenario holds
 
     Examples:

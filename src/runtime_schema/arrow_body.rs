@@ -1519,22 +1519,15 @@ mod framing_tests {
     }
 
     #[nervix_primitives::test]
-    async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_arrow_input() {
-        let config = nervix_execution::ExecutionConfig::default();
-        let bulk_bytes = config
-            .data
-            .ceiling(DataKind::Quiesce)
-            .assured("the fixture limits fit u64");
-        let executor = Executor::new(config).assured("the default executor is valid");
+    async fn snapshot_decoder_refuses_quiesce_wait_while_retaining_its_arrow_input() {
+        let executor = Executor::default();
         let section = SealedSection::sealed(&executor).await;
         let input = executor
             .charge_owned(DataKind::Quiesce, section.bytes.clone())
             .await
-            .assured("the valid section fits the bulk budget");
+            .assured("the valid section fits in quiesce memory");
         let input_bytes: u64 = input.len().arch_into();
-        let occupied_bytes = bulk_bytes
-            .checked_sub(input_bytes)
-            .assured("the section is smaller than the bulk budget");
+        let occupied_bytes = executor.data_memory().available_bytes(DataKind::Quiesce);
         let occupied = executor
             .try_reserve(DataKind::Quiesce, occupied_bytes)
             .assured("the test occupies the memory outside the decoder's input");
@@ -1547,15 +1540,15 @@ mod framing_tests {
         .now_or_never();
         assert!(
             result.is_some(),
-            "a snapshot decoder must refuse rather than wait while its input holds bulk memory"
+            "the decoder returns immediately while its input holds quiesce memory"
         );
         let error = result
             .verified("the decoder returned without waiting for its own input to be released")
-            .expect_err("the full bulk budget cannot admit decoding scratch");
+            .expect_err("the full quiesce budget cannot admit decoding scratch");
         assert_eq!(
             error.downcast_ref::<nervix_execution::AdmissionError>(),
             Some(&nervix_execution::AdmissionError::BudgetExhausted {
-                class: "bulk",
+                class: "data (quiesce)",
                 requested: RuntimeRecordBatch::snapshot_section_decoding(
                     &section.schema,
                     input_bytes,
@@ -1575,7 +1568,7 @@ mod framing_tests {
         let decoded = section
             .open(&executor, section.bytes.clone())
             .await
-            .assured("the complete section remains readable once bulk room is available");
+            .assured("the complete section remains readable once quiesce room is available");
         assert_eq!(decoded.batch, section.batch.batch);
         assert_eq!(executor.reserved(DataKind::Quiesce), 0);
     }

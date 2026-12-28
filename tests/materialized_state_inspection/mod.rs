@@ -1027,9 +1027,13 @@ async fn relay_owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: Stri
 /// left.
 #[then(
     expr = "a client of every other node reads relay {string} materialized state at the default \
-            limit with every row once from more than one page of its owner"
+            limit of {int} rows with every row once from more than one page of its owner"
 )]
-async fn other_nodes_read_relay_in_owner_pages(world: &mut ScenarioWorld, relay: String) {
+async fn other_nodes_read_relay_in_owner_pages(
+    world: &mut ScenarioWorld,
+    relay: String,
+    limit: usize,
+) {
     let relay = expand_placeholders(world, &relay);
     let entity = named_state_entity(world, "relay", &relay);
     let read_entity = entity
@@ -1039,10 +1043,6 @@ async fn other_nodes_read_relay_in_owner_pages(world: &mut ScenarioWorld, relay:
     let described = describe_entity(world, &entity).await;
     let owner = described.single_or_first_owner();
     let total = described.rows;
-    let limit = nervix_models::StateInspectionSettings::default()
-        .max_rows
-        .value()
-        .get();
     let mut readers = 0_usize;
     for node in world.cluster().node_ids() {
         if node.as_str() == owner.as_str() {

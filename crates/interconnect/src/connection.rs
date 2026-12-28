@@ -1235,17 +1235,6 @@ impl TransportState {
                 reason: "peer receive bounds exceed the supplied executor".to_string(),
             })
         })?;
-        peer_receive
-            .validate_bulk_transfer_allowance(
-                executor.data_limits().transfer_extra,
-                executor.limits().bulk_chunk_bytes,
-                0,
-            )
-            .map_err(|error| {
-                error.change_context(TransportError::InvalidOptions {
-                    reason: "the transfer extra cannot back a bulk receive".to_string(),
-                })
-            })?;
         tls.validate_local_as(&cluster_id, &node_id, &advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
 

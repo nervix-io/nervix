@@ -148,9 +148,7 @@ Feature: Bounded typed inferencer state inspection
 
   @inferencer_state_inspection @deloxide_stress
   Scenario Outline: An inferencer read larger than the reply limit returns every tensor across pages
-    Given every node starts with session-frame-bytes = 1MiB
-    And every node starts with session-transfer-bytes = 4MiB
-    And every node starts with session-string-bytes = 4MiB
+    Given every node starts with state-inspection-max-rows = 2
     And runtime replication is configured with replica count 0 and snapshot interval "1h"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -213,7 +211,7 @@ Feature: Bounded typed inferencer state inspection
       {"tenant":"tenant-6","vector":[6.0]}
       """
     Then within "30s" DESCRIBE inferencer "wide" reports 6 state rows
-    Then a client of every node reads inferencer "wide" state at the default limit with every row once from more than one page of its owner
+    Then a client of every node reads inferencer "wide" state at the default limit of 2 rows with every row once from more than one page of its owner
     And within "30s" every node reserves only the commands memory the scenario holds
 
     Examples:

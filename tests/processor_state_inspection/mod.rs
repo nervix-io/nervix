@@ -1061,8 +1061,8 @@ async fn read_at_default_limit(
     client: &str,
     kind: &str,
     name: &str,
+    limit: usize,
 ) -> DefaultLimitRead {
-    let limit = default_row_bound();
     let stmt_kind = statement_kind(kind);
     let table_name = primary_table(kind);
     let mut rows = Vec::new();
@@ -1157,10 +1157,15 @@ async fn every_node_holds(
 /// A page carries the rows that fit its bounds. The read goes on with the next page, whether the
 /// owner presents the rows locally or sends them to another node.
 #[then(
-    expr = "a client of every node reads {word} {string} state at the default limit with every \
-            row once from more than one page of its owner"
+    expr = "a client of every node reads {word} {string} state at the default limit of {int} rows \
+            with every row once from more than one page of its owner"
 )]
-async fn every_node_reads_in_owner_pages(world: &mut ScenarioWorld, kind: String, name: String) {
+async fn every_node_reads_in_owner_pages(
+    world: &mut ScenarioWorld,
+    kind: String,
+    name: String,
+    limit: usize,
+) {
     let name = expand_placeholders(world, &name);
     let entity = named_state_entity(world, &kind, &name);
     let entity = entity
@@ -1170,7 +1175,7 @@ async fn every_node_reads_in_owner_pages(world: &mut ScenarioWorld, kind: String
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
         world.fault_injection.count_examined_state(entity.clone());
-        let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let read = read_at_default_limit(world, &client, &kind, &name, limit).await;
         let examined = world.fault_injection.examined_state(&entity);
         assert!(
             examined.pages > 1,
@@ -1190,7 +1195,7 @@ async fn every_node_reads_every_row(world: &mut ScenarioWorld, kind: String, nam
     let name = expand_placeholders(world, &name);
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
-        let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let read = read_at_default_limit(world, &client, &kind, &name, default_row_bound()).await;
         read.assert_every_row_once(&client);
     }
 }
@@ -1213,7 +1218,7 @@ async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: 
     world
         .fault_injection
         .count_examined_state(read_entity.clone());
-    let read = read_at_default_limit(world, &client, &kind, &name).await;
+    let read = read_at_default_limit(world, &client, &kind, &name, default_row_bound()).await;
     let examined = world.fault_injection.examined_state(&read_entity);
     assert_eq!(examined.pages, 1, "the complete page fits on its owner");
     read.assert_every_row_once(&client);
