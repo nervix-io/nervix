@@ -397,7 +397,7 @@ impl MovingWindowUnits {
             commands: commands.clone(),
             reads,
             restore: restore.clone(),
-            change_turn: crate::runtime::state_change::ChangeTurn::default(),
+            change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
             claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
             course: course.clone(),
             tenure,
