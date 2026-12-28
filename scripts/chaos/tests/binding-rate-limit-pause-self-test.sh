@@ -23,5 +23,5 @@ if "${chaos_dir}/run-baseline.sh" --scenario binding-rate-limit-pause --image fi
 fi
 grep -Fq -- '--fault applies only to' "${temp}/out.txt"
 
-PYTHONPATH="${repo_root}" python3 -m unittest "${chaos_dir}/tests/test_binding_rate_limit_pause.py"
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${repo_root}" python3 -B -m unittest "${chaos_dir}/tests/test_binding_rate_limit_pause.py"
 printf 'binding-rate-limit-pause self-test passed\n'

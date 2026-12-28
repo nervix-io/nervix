@@ -499,23 +499,36 @@ pub struct ClientBatchSplit<E, P> {
 
 /// Scans `row_count` rows in order, stopping immediately at the first [`ClientBatchRowVerdict::Paused`]
 /// so no row at or after it is judged, charged, admitted or consumed.
-pub fn split_client_batch<E, P>(
+pub fn scan_client_batch<E, P>(
     row_count: u32,
     mut judge: impl FnMut(u32) -> ClientBatchRowVerdict<E, P>,
+    mut on_admitted: impl FnMut(u32),
+    mut on_consumed: impl FnMut(u32, E),
+) -> Option<(u32, P)> {
+    for row in 0..row_count {
+        match judge(row) {
+            ClientBatchRowVerdict::Admitted => on_admitted(row),
+            ClientBatchRowVerdict::Consumed(error) => on_consumed(row, error),
+            ClientBatchRowVerdict::Paused(pause) => return Some((row, pause)),
+        }
+    }
+    None
+}
+
+/// Scans `row_count` rows in order, stopping immediately at the first [`ClientBatchRowVerdict::Paused`]
+/// so no row at or after it is judged, charged, admitted or consumed.
+pub fn split_client_batch<E, P>(
+    row_count: u32,
+    judge: impl FnMut(u32) -> ClientBatchRowVerdict<E, P>,
 ) -> ClientBatchSplit<E, P> {
     let mut admitted = Vec::new();
     let mut consumed = Vec::new();
-    let mut paused = None;
-    for row in 0..row_count {
-        match judge(row) {
-            ClientBatchRowVerdict::Admitted => admitted.push(row),
-            ClientBatchRowVerdict::Consumed(error) => consumed.push((row, error)),
-            ClientBatchRowVerdict::Paused(pause) => {
-                paused = Some((row, pause));
-                break;
-            }
-        }
-    }
+    let paused = scan_client_batch(
+        row_count,
+        judge,
+        |row| admitted.push(row),
+        |row, error| consumed.push((row, error)),
+    );
     ClientBatchSplit {
         admitted,
         consumed,
@@ -572,43 +585,65 @@ mod kani_proofs {
         kani::assume(row_count <= 4);
         let verdicts = kani::any::<[u8; 4]>().map(|code| code & 3);
         let mut judged: u32 = 0;
-        let split = split_client_batch(row_count, |row| {
-            assert_eq!(row, judged, "rows are judged strictly in order");
-            judged += 1;
-            match verdicts[usize::try_from(row).assured("row fits the 4-row bound")] {
-                0 => ClientBatchRowVerdict::Admitted,
-                1 => ClientBatchRowVerdict::Consumed(1u8),
-                2 => ClientBatchRowVerdict::Consumed(2u8),
-                _ => ClientBatchRowVerdict::Paused(row),
-            }
-        });
-        let first_pause = (0..row_count)
-            .find(|&row| verdicts[usize::try_from(row).assured("row fits the 4-row bound")] == 3);
-        kani::cover!(row_count == 0);
-        kani::cover!(
-            first_pause.is_none() && !split.admitted.is_empty() && !split.consumed.is_empty()
+        let mut admitted = [0u32; 4];
+        let mut admitted_len: usize = 0;
+        let mut consumed = [(0u32, 0u8); 4];
+        let mut consumed_len: usize = 0;
+        let paused = scan_client_batch(
+            row_count,
+            |row| {
+                assert_eq!(row, judged, "rows are judged strictly in order");
+                judged += 1;
+                match verdicts[usize::try_from(row).assured("row fits the 4-row bound")] {
+                    0 => ClientBatchRowVerdict::Admitted,
+                    1 => ClientBatchRowVerdict::Consumed(1u8),
+                    2 => ClientBatchRowVerdict::Consumed(2u8),
+                    _ => ClientBatchRowVerdict::Paused(row),
+                }
+            },
+            |row| {
+                admitted[admitted_len] = row;
+                admitted_len += 1;
+            },
+            |row, error| {
+                consumed[consumed_len] = (row, error);
+                consumed_len += 1;
+            },
         );
+        let mut first_pause = None;
+        for row in 0..row_count {
+            if verdicts[usize::try_from(row).assured("row fits the 4-row bound")] == 3 {
+                first_pause = Some(row);
+                break;
+            }
+        }
+        kani::cover!(row_count == 0);
+        kani::cover!(first_pause.is_none() && admitted_len > 0 && consumed_len > 0);
         kani::cover!(first_pause == Some(0));
         kani::cover!(first_pause.is_some_and(|row| row > 0 && row < row_count));
         match first_pause {
             None => {
-                assert!(split.paused.is_none());
+                assert!(paused.is_none());
                 assert_eq!(judged, row_count);
                 assert_eq!(
-                    split.admitted.len() + split.consumed.len(),
+                    admitted_len + consumed_len,
                     usize::try_from(row_count).assured("row_count fits usize")
                 );
             }
             Some(stop_at) => {
-                assert_eq!(split.paused, Some((stop_at, stop_at)));
+                assert_eq!(paused, Some((stop_at, stop_at)));
                 // No row after the first PAUSE is judged, charged, admitted or consumed.
                 assert_eq!(judged, stop_at + 1);
-                assert!(split.admitted.iter().all(|&row| row < stop_at));
-                assert!(split.consumed.iter().all(|&(row, _)| row < stop_at));
+                for index in 0..admitted_len {
+                    assert!(admitted[index] < stop_at);
+                }
+                for index in 0..consumed_len {
+                    assert!(consumed[index].0 < stop_at);
+                }
                 let not_taken = row_count - stop_at;
                 assert_eq!(
-                    split.admitted.len()
-                        + split.consumed.len()
+                    admitted_len
+                        + consumed_len
                         + usize::try_from(not_taken).assured("not_taken fits usize"),
                     usize::try_from(row_count).assured("row_count fits usize")
                 );
@@ -617,18 +652,22 @@ mod kani_proofs {
         // Every row before any pause appears in strictly increasing order in admitted or consumed,
         // never both, and never omitted.
         let prefix = first_pause.unwrap_or(row_count);
-        let mut admitted_iter = split.admitted.iter().copied().peekable();
-        let mut consumed_iter = split.consumed.iter().copied().peekable();
+        let mut a_idx = 0usize;
+        let mut c_idx = 0usize;
         for row in 0..prefix {
             let expected = verdicts[usize::try_from(row).assured("row fits the 4-row bound")];
             if expected == 0 {
-                assert_eq!(admitted_iter.next(), Some(row));
+                assert!(a_idx < admitted_len);
+                assert_eq!(admitted[a_idx], row);
+                a_idx += 1;
             } else {
-                assert_eq!(consumed_iter.next(), Some((row, expected)));
+                assert!(c_idx < consumed_len);
+                assert_eq!(consumed[c_idx], (row, expected));
+                c_idx += 1;
             }
         }
-        assert!(admitted_iter.next().is_none());
-        assert!(consumed_iter.next().is_none());
+        assert_eq!(a_idx, admitted_len);
+        assert_eq!(c_idx, consumed_len);
     }
 }
 

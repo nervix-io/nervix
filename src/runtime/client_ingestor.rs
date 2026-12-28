@@ -2150,6 +2150,71 @@ impl ClientSubmissions {
 }
 
 impl ClientIntake {
+    /// Offers every rate-limit-consumed row to the ingestor's error arms under `cut` and records
+    /// its per-row result in `fixed`.
+    async fn handle_rate_limit_consumed_rows(
+        #[cfg(feature = "testing")] runtime: &Runtime,
+        request: &RequestIntake,
+        cut: &CancellationToken,
+        allowance: &UnitAllowance,
+        consumed: &[(u32, RateLimitRejection)],
+        metadata: &IngestMetadataRow<'_>,
+        row_count_usize: usize,
+    ) -> Vec<ClientRowOutcome> {
+        let mut fixed = Vec::with_capacity(consumed.len());
+        if consumed.is_empty() {
+            return fixed;
+        }
+        let dispatch = async {
+            #[cfg(feature = "testing")]
+            runtime
+                .inner
+                .fault_injection
+                .pause_ingestor_dispatch_if_armed(
+                    &request.context.domain,
+                    &request.context.ingestor,
+                )
+                .await;
+            for (_row, rejection) in consumed {
+                allowance
+                    .reject_with_batch_rows(
+                        rejection,
+                        RefusedPayload {
+                            bytes: None,
+                            metadata: Some(metadata),
+                            acks: AckSet::empty(),
+                        },
+                        Some(row_count_usize),
+                    )
+                    .await;
+            }
+        };
+        if cut
+            .run_until_cancelled(std::pin::pin!(dispatch))
+            .await
+            .is_none()
+        {
+            debug!(
+                domain = request.context.domain.as_str(),
+                ingestor = request.context.ingestor.as_str(),
+                "an enforced stop ended what the ingestor's arms sent of a rejected client row"
+            );
+        }
+        for (row, rejection) in consumed {
+            let result = match rejection.cause {
+                RateLimitRejectionCause::Throttled { retry_after } => {
+                    ClientRowResult::Throttled { retry_after }
+                }
+                RateLimitRejectionCause::AboveBurst { .. }
+                | RateLimitRejectionCause::MeasureFailed { .. } => {
+                    ClientRowResult::failed(ClientProcessingFailure::Rejected)
+                }
+            };
+            fixed.push(ClientRowOutcome { row: *row, result });
+        }
+        fixed
+    }
+
     /// Validates one batch, judges each row against any `RATE LIMIT` allowance in order, and
     /// dispatches the admitted rows into the graph under a new ACK root.
     ///
@@ -2357,40 +2422,17 @@ impl ClientIntake {
             }
 
             if !split.consumed.is_empty() || split.paused.is_some() {
-                for (row, rejection) in &split.consumed {
-                    let handling = allowance.reject_with_batch_rows(
-                        rejection,
-                        RefusedPayload {
-                            bytes: None,
-                            metadata: Some(&metadata),
-                            acks: AckSet::empty(),
-                        },
-                        Some(row_count_usize),
-                    );
-                    if self
-                        .cut
-                        .run_until_cancelled(std::pin::pin!(handling))
-                        .await
-                        .is_none()
-                    {
-                        debug!(
-                            domain = self.request.context.domain.as_str(),
-                            ingestor = self.request.context.ingestor.as_str(),
-                            "an enforced stop ended what the ingestor's arms sent of a rejected \
-                             client row"
-                        );
-                    }
-                    let result = match rejection.cause {
-                        RateLimitRejectionCause::Throttled { retry_after } => {
-                            ClientRowResult::Throttled { retry_after }
-                        }
-                        RateLimitRejectionCause::AboveBurst { .. }
-                        | RateLimitRejectionCause::MeasureFailed { .. } => {
-                            ClientRowResult::failed(ClientProcessingFailure::Rejected)
-                        }
-                    };
-                    fixed.push(ClientRowOutcome { row: *row, result });
-                }
+                fixed = Self::handle_rate_limit_consumed_rows(
+                    #[cfg(feature = "testing")]
+                    &self.runtime,
+                    &self.request,
+                    &self.cut,
+                    allowance,
+                    &split.consumed,
+                    &metadata,
+                    row_count_usize,
+                )
+                .await;
 
                 if let Some((first_not_taken, until)) = split.paused {
                     let not_taken = row_count

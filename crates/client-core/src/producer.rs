@@ -1220,6 +1220,70 @@ impl ProducerInner {
         }
     }
 
+    async fn deliver_on_attachment(
+        &self,
+        id: SubmissionId,
+        attachment: &ProducerAttachment,
+        current_ipc: &Bytes,
+        has_continuation: bool,
+        retry_after_refusal: &mut bool,
+    ) -> Delivery {
+        let policy = attachment.description.policy;
+        let mut backoff = policy.retry_backoff;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if *attachment.signals.admission.borrow() == ClientProducerAdmission::Suspended {
+                *retry_after_refusal = true;
+            }
+            self.order
+                .wait_for_turn(id, *retry_after_refusal && !has_continuation)
+                .await;
+            if attachment.admitting().await.is_err() {
+                return Delivery::Unsent;
+            }
+            // Re-check after waiting for admission so a continuation of an earlier submission
+            // that arrived during the suspension always goes ahead of this batch.
+            self.order
+                .wait_for_turn(id, *retry_after_refusal && !has_continuation)
+                .await;
+            if *attachment.signals.admission.borrow() != ClientProducerAdmission::Open {
+                continue;
+            }
+            match attachment
+                .attempt(current_ipc, || self.order.mark_sent_initial(id))
+                .await
+            {
+                Attempt::Answered(outcome) => return Delivery::Resolved(outcome),
+                Attempt::Refused => *retry_after_refusal = true,
+                Attempt::Ending => {
+                    attachment.ended().await;
+                    return Delivery::Unsent;
+                }
+                Attempt::Lost => {
+                    return Delivery::Resolved(ProducerOutcome::OutcomeUnknown {
+                        cause: SubmissionUncertainty::SessionLost,
+                        message: "the session ended before the batch's outcome arrived".to_string(),
+                    });
+                }
+            }
+            // If admission already transitioned to Suspended, return to the top of the loop
+            // and wait directly for ProducerAdmissionChanged(Open) instead of sleeping an
+            // extra backoff after a rate-limit pause.
+            if *attachment.signals.admission.borrow() == ClientProducerAdmission::Suspended {
+                continue;
+            }
+            let mut admission = attachment.signals.admission.subscribe();
+            nervix_primitives::select! {
+                () = nervix_primitives::declare_timer!(pacing, "Re-sends a batch the server did not admit for now", nervix_primitives::time::sleep(backoff)) => {}
+                changed = admission.changed() => {
+                    changed.discarded("the attachment holds the sender of its admission");
+                }
+                () = attachment.ended() => return Delivery::Unsent,
+            }
+            backoff = next_backoff(backoff, policy.retry_max_backoff);
+        }
+    }
+
     /// Sends a batch until every row has an outcome: on `attachment`, and on each one after it for
     /// as long as the server holds nothing of the remaining rows.
     ///
@@ -1234,178 +1298,40 @@ impl ProducerInner {
     ) -> ProducerOutcome {
         let _guard = self.order.guard(id);
         let mut attachment = attachment;
-        let mut current_ipc = batch;
-        let mut original_row_count: Option<NonZeroU32> = None;
-        let mut row_map: Option<Vec<u32>> = None;
-        let mut settled_incomplete: BTreeMap<u32, ClientRowResult> = BTreeMap::new();
-        let mut has_continuation = false;
+        let mut state = DeliveryState::new(batch);
         let mut retry_after_refusal = false;
 
         loop {
             nervix_primitives::task::consume_budget().await;
-            let policy = attachment.description.policy;
-            let mut backoff = policy.retry_backoff;
-            let delivery = loop {
-                nervix_primitives::task::consume_budget().await;
-                let suspended_now =
-                    *attachment.signals.admission.borrow() == ClientProducerAdmission::Suspended;
-                if suspended_now {
-                    retry_after_refusal = true;
-                }
-                self.order
-                    .wait_for_turn(id, retry_after_refusal && !has_continuation)
-                    .await;
-                if attachment.admitting().await.is_err() {
-                    break Delivery::Unsent;
-                }
-                // Re-check after waiting for admission so a continuation of an earlier submission
-                // that arrived during the suspension always goes ahead of this batch.
-                self.order
-                    .wait_for_turn(id, retry_after_refusal && !has_continuation)
-                    .await;
-                if *attachment.signals.admission.borrow() != ClientProducerAdmission::Open {
-                    continue;
-                }
-                match attachment
-                    .attempt(&current_ipc, || self.order.mark_sent_initial(id))
-                    .await
-                {
-                    Attempt::Answered(outcome) => break Delivery::Resolved(outcome),
-                    Attempt::Refused => {
-                        retry_after_refusal = true;
-                    }
-                    Attempt::Ending => {
-                        attachment.ended().await;
-                        break Delivery::Unsent;
-                    }
-                    Attempt::Lost => {
-                        break Delivery::Resolved(ProducerOutcome::OutcomeUnknown {
-                            cause: SubmissionUncertainty::SessionLost,
-                            message: "the session ended before the batch's outcome arrived"
-                                .to_string(),
-                        });
-                    }
-                }
-                // If admission already transitioned to Suspended, return to the top of the loop
-                // and wait directly for ProducerAdmissionChanged(Open) instead of sleeping an
-                // extra backoff after a rate-limit pause.
-                if *attachment.signals.admission.borrow() == ClientProducerAdmission::Suspended {
-                    continue;
-                }
-                let mut admission = attachment.signals.admission.subscribe();
-                nervix_primitives::select! {
-                    () = nervix_primitives::declare_timer!(pacing, "Re-sends a batch the server did not admit for now", nervix_primitives::time::sleep(backoff)) => {}
-                    changed = admission.changed() => {
-                        changed.discarded("the attachment holds the sender of its admission");
-                    }
-                    () = attachment.ended() => break Delivery::Unsent,
-                }
-                backoff = next_backoff(backoff, policy.retry_max_backoff);
-            };
+            let delivery = self
+                .deliver_on_attachment(
+                    id,
+                    &attachment,
+                    &state.current_ipc,
+                    state.has_continuation,
+                    &mut retry_after_refusal,
+                )
+                .await;
 
             match delivery {
                 Delivery::Unsent => match self.next_attachment().await {
                     Ok(next) => {
                         attachment = next;
                         retry_after_refusal = true;
-                        continue;
                     }
-                    Err(not_sent) => {
-                        if has_continuation {
-                            return finalize_with_not_taken(
-                                original_row_count
-                                    .verified("a continuation recorded the original row count"),
-                                settled_incomplete,
-                                row_map.as_deref().verified(
-                                    "a continuation records the remaining original row indices",
-                                ),
-                            );
-                        }
-                        return not_sent;
-                    }
+                    Err(not_sent) => return state.finish_unsent(not_sent),
                 },
-                Delivery::Resolved(ProducerOutcome::Completed) => {
-                    if settled_incomplete.is_empty() {
-                        return ProducerOutcome::Completed;
-                    }
-                    return finalize_settled(
-                        original_row_count
-                            .verified("settled incomplete rows recorded the original row count"),
-                        settled_incomplete,
-                    );
-                }
+                Delivery::Resolved(ProducerOutcome::Completed) => return state.finish_completed(),
                 Delivery::Resolved(ProducerOutcome::Rows(rows)) => {
-                    let original_rows = *original_row_count.get_or_insert(rows.row_count);
-                    let mut not_taken_positions = Vec::new();
-                    for entry in rows.incomplete {
-                        if matches!(entry.result, ClientRowResult::NotTaken) {
-                            not_taken_positions.push(entry.row);
-                        } else {
-                            let original = match &row_map {
-                                Some(map) => {
-                                    let position: usize = entry.row.arch_into();
-                                    map[position]
-                                }
-                                None => entry.row,
-                            };
-                            settled_incomplete.insert(original, entry.result);
-                        }
+                    if let Some(outcome) = state.apply_rows(rows) {
+                        return outcome;
                     }
-                    if not_taken_positions.is_empty() {
-                        if settled_incomplete.is_empty() {
-                            return ProducerOutcome::Completed;
-                        }
-                        return finalize_settled(original_rows, settled_incomplete);
-                    }
-                    let current_rows = rows.row_count.get();
-                    let next_ipc = if u32::try_from(not_taken_positions.len()) == Ok(current_rows) {
-                        Some(current_ipc.clone())
-                    } else {
-                        slice_not_taken_ipc(&current_ipc, &not_taken_positions, current_rows)
-                    };
-                    let Some(next_ipc) = next_ipc else {
-                        // Without Arrow slicing (or on non-contiguous synthetic wire input),
-                        // return the exact row outcomes rather than dropping rows.
-                        for position in not_taken_positions {
-                            let original = match &row_map {
-                                Some(map) => {
-                                    let index: usize = position.arch_into();
-                                    map[index]
-                                }
-                                None => position,
-                            };
-                            settled_incomplete.insert(original, ClientRowResult::NotTaken);
-                        }
-                        return finalize_settled(original_rows, settled_incomplete);
-                    };
-                    let next_map: Vec<u32> = not_taken_positions
-                        .into_iter()
-                        .map(|position| match &row_map {
-                            Some(map) => {
-                                let index: usize = position.arch_into();
-                                map[index]
-                            }
-                            None => position,
-                        })
-                        .collect();
-                    current_ipc = next_ipc;
-                    row_map = Some(next_map);
-                    has_continuation = true;
                     self.order.mark_continuing(id);
                 }
                 Delivery::Resolved(ProducerOutcome::NotAdmitted {
                     refusal: ClientSubmissionRefusal::ProducerEnded,
                     ..
-                }) if has_continuation => {
-                    return finalize_with_not_taken(
-                        original_row_count
-                            .verified("a continuation recorded the original row count"),
-                        settled_incomplete,
-                        row_map
-                            .as_deref()
-                            .verified("a continuation records the remaining original row indices"),
-                    );
-                }
+                }) if state.has_continuation => return state.finish_producer_ended(),
                 Delivery::Resolved(other) => return other,
             }
         }
@@ -1667,6 +1593,112 @@ impl ProducerAttachment {
             )),
             None => Attempt::Lost,
         }
+    }
+}
+
+/// Mutable progress across one logical submission and any `NotTaken` continuations of it.
+struct DeliveryState {
+    current_ipc: Bytes,
+    original_row_count: Option<NonZeroU32>,
+    row_map: Option<Vec<u32>>,
+    settled_incomplete: BTreeMap<u32, ClientRowResult>,
+    has_continuation: bool,
+}
+
+impl DeliveryState {
+    fn new(batch: Bytes) -> Self {
+        Self {
+            current_ipc: batch,
+            original_row_count: None,
+            row_map: None,
+            settled_incomplete: BTreeMap::new(),
+            has_continuation: false,
+        }
+    }
+
+    fn original_index(&self, position: u32) -> u32 {
+        match &self.row_map {
+            Some(map) => {
+                let index: usize = position.arch_into();
+                map[index]
+            }
+            None => position,
+        }
+    }
+
+    fn finish_unsent(self, not_sent: ProducerOutcome) -> ProducerOutcome {
+        if self.has_continuation {
+            return self.finish_producer_ended();
+        }
+        not_sent
+    }
+
+    fn finish_producer_ended(self) -> ProducerOutcome {
+        finalize_with_not_taken(
+            self.original_row_count
+                .verified("a continuation recorded the original row count"),
+            self.settled_incomplete,
+            self.row_map
+                .as_deref()
+                .verified("a continuation records the remaining original row indices"),
+        )
+    }
+
+    fn finish_completed(self) -> ProducerOutcome {
+        if self.settled_incomplete.is_empty() {
+            return ProducerOutcome::Completed;
+        }
+        finalize_settled(
+            self.original_row_count
+                .verified("settled incomplete rows recorded the original row count"),
+            self.settled_incomplete,
+        )
+    }
+
+    fn apply_rows(&mut self, rows: Box<ClientSubmissionRows>) -> Option<ProducerOutcome> {
+        let original_rows = *self.original_row_count.get_or_insert(rows.row_count);
+        let mut not_taken_positions = Vec::new();
+        for entry in rows.incomplete {
+            if matches!(entry.result, ClientRowResult::NotTaken) {
+                not_taken_positions.push(entry.row);
+            } else {
+                let original = self.original_index(entry.row);
+                self.settled_incomplete.insert(original, entry.result);
+            }
+        }
+        if not_taken_positions.is_empty() {
+            let settled = std::mem::take(&mut self.settled_incomplete);
+            return Some(if settled.is_empty() {
+                ProducerOutcome::Completed
+            } else {
+                finalize_settled(original_rows, settled)
+            });
+        }
+        let current_rows = rows.row_count.get();
+        let next_ipc = if u32::try_from(not_taken_positions.len()) == Ok(current_rows) {
+            Some(self.current_ipc.clone())
+        } else {
+            slice_not_taken_ipc(&self.current_ipc, &not_taken_positions, current_rows)
+        };
+        let Some(next_ipc) = next_ipc else {
+            // Without Arrow slicing (or on non-contiguous synthetic wire input), return the exact
+            // row outcomes rather than dropping rows.
+            for position in not_taken_positions {
+                let original = self.original_index(position);
+                self.settled_incomplete
+                    .insert(original, ClientRowResult::NotTaken);
+            }
+            let settled = std::mem::take(&mut self.settled_incomplete);
+            return Some(finalize_settled(original_rows, settled));
+        };
+        let next_map: Vec<u32> = not_taken_positions
+            .into_iter()
+            .map(|position| self.original_index(position))
+            .collect();
+        self.current_ipc = next_ipc;
+        self.row_map = Some(next_map);
+        self.has_continuation = true;
+        None
     }
 }
 

@@ -126,10 +126,9 @@ fn submission_order_keeps_continuations_and_retries_ahead_of_later_batches() {
 #[cfg(feature = "arrow")]
 #[test]
 fn slice_not_taken_ipc_slices_single_and_multi_batch_streams_and_rejects_non_suffix() {
-    use std::sync::Arc as StdArc;
-
     use arrow_array::{RecordBatch, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
+    use nervix_primitives::sync::StdArc;
 
     use super::{ProducerBatch, slice_not_taken_ipc};
 
