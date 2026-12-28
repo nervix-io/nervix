@@ -38,7 +38,7 @@ use rkyv::{
 
 use super::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RelayPayloadRoute, TransportError,
+    RelayPayloadBranch, RelayPayloadRoute, TransportError,
 };
 
 #[cfg_attr(
@@ -61,8 +61,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x78, 0xd3, 0x42, 0x35, 0xff, 0xf3, 0x5a, 0xd1, 0xd0, 0xbc, 0x96, 0xc3, 0x58, 0x7e, 0xc5, 0x70,
-    0x22, 0xd9, 0x43, 0x6e, 0x80, 0x22, 0x77, 0x3f, 0xd1, 0x48, 0x75, 0x2f, 0xe5, 0x91, 0x16, 0x10,
+    0x50, 0x9a, 0xcf, 0x23, 0x01, 0x1b, 0x90, 0x7d, 0xaa, 0xa1, 0x2f, 0x81, 0x3a, 0x88, 0x5b, 0x37,
+    0x15, 0x48, 0x23, 0xfb, 0xc4, 0x70, 0xe4, 0x81, 0xf8, 0xc0, 0x03, 0x4f, 0x7a, 0x51, 0x12, 0x12,
 ]);
 
 /// A request's place among the requests of its joint stream, by which its answer names it.
@@ -262,6 +262,7 @@ pub(crate) struct RelayMetadata {
     pub(crate) domain: nervix_models::DomainName,
     pub(crate) relay: nervix_models::RelayName,
     pub(crate) unit: nervix_models::Unit,
+    pub(crate) branch: Option<RelayPayloadBranch>,
     pub(crate) key: nervix_models::RemoteBranchKey,
     pub(crate) metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
     pub(crate) acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
@@ -277,6 +278,7 @@ impl RelayMetadata {
             domain: payload.domain.clone(),
             relay: payload.relay.clone(),
             unit: payload.unit,
+            branch: payload.branch,
             key: payload.key.clone(),
             metadata: payload.metadata.clone(),
             acks: payload.acks.clone(),
@@ -297,6 +299,7 @@ impl RelayMetadata {
             domain: self.domain,
             relay: self.relay,
             unit: self.unit,
+            branch: self.branch,
             key: self.key,
             batch_ipc,
             metadata: self.metadata,

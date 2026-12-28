@@ -70,6 +70,10 @@ pub enum Statement {
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
     SetUserPassword(SetUserPassword),
+    ShowUsers(crate::ShowUsers),
+    ShowCurrentUser(crate::ShowCurrentUser),
+    DescribeUser(crate::DescribeUser),
+    ShowCreateUser(crate::ShowCreateUser),
     CreateResource(CreateStatement<CreateResource>),
     RebindResource(RebindResource),
     ResetWasmState(ResetWasmState),
@@ -204,6 +208,10 @@ impl Statement {
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
             | Self::SetUserPassword(_)
+            | Self::ShowUsers(_)
+            | Self::ShowCurrentUser(_)
+            | Self::DescribeUser(_)
+            | Self::ShowCreateUser(_)
             | Self::CreateResource(_)
             | Self::UploadResource(_)
             | Self::Backup(_)

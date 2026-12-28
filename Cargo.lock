@@ -9127,12 +9127,15 @@ dependencies = [
  "arch-into",
  "base64 0.23.1",
  "blake3",
+ "bolero",
  "combine",
  "error-stack",
+ "flate2",
  "futures-util",
  "googleapis-tonic-google-cloud-bigquery-storage-v1",
  "googleapis-tonic-google-cloud-kms-v1",
  "hickory-proto 0.26.4",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -9159,6 +9162,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tonic-prost",
+ "url",
  "uuid",
 ]
 

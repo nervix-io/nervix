@@ -17,6 +17,9 @@ use nervix_models::{DecimalType, DecimalValue, HeaderValues};
 
 use super::*;
 
+const SELECTED_ROW_IS_IN_ITS_BATCH: &str =
+    "the program selects rows of this batch, which has one acknowledgement set for every row";
+
 /// The provider and domain time of a program over data this owner has accepted.
 /// Its VM operation binds the executor's waiting capability before leaving this task.
 #[derive(Clone, Copy)]
@@ -483,7 +486,7 @@ pub(super) fn settle_filter_map_plan(
     let mut acks = std::mem::take(&mut batch.acks);
     let state_snapshot = relay_state_snapshot_from_side_inputs(side_inputs);
 
-    acknowledge_dropped_rows(&result.selected_rows, &mut acks);
+    acknowledge_dropped_rows(&result.selected_rows, &acks);
 
     let invalid_outputs = InvalidOutputRows::new(&result.batch);
     let mut success_output_rows = Vec::new();
@@ -530,7 +533,9 @@ pub(super) fn settle_filter_map_plan(
                 RelayMessage {
                     key: keys[input_row].clone(),
                     record,
-                    acks: std::mem::take(&mut acks[input_row]),
+                    acks: acks
+                        .take_row(input_row)
+                        .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                 },
                 program.structured_side_error(now, reason, side_error.span, operation),
                 partial_output.and_then(Result::ok),
@@ -555,7 +560,9 @@ pub(super) fn settle_filter_map_plan(
                 RelayMessage {
                     key: keys[input_row].clone(),
                     record,
-                    acks: std::mem::take(&mut acks[input_row]),
+                    acks: acks
+                        .take_row(input_row)
+                        .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                 },
                 raised_message_error(
                     now,
@@ -598,10 +605,7 @@ pub(super) fn settle_filter_map_plan(
         let output_metadata = metadata.take(&success_input_rows).verified(
             "the program selects rows of this batch, whose metadata has one entry for every row",
         );
-        let output_acks = success_input_rows
-            .iter()
-            .map(|input_row| std::mem::take(&mut acks[*input_row]))
-            .collect::<Vec<_>>();
+        let output_acks = acks.take_rows(&success_input_rows);
         let error_acks = output_acks.clone();
         match RelayRecordBatch::from_filtered_parts(key, output_batch, output_metadata, output_acks)
         {
@@ -623,7 +627,7 @@ pub(super) fn settle_filter_map_plan(
 /// Acknowledges every row of `acks` that the program's `WHERE` dropped. The kept rows are set in
 /// a bitmap directly from the selection, so the dropped rows are its clear bits, and a selection
 /// of every row drops none.
-fn acknowledge_dropped_rows(selection: &nervix_vm::RowSelection, acks: &mut [AckSet]) {
+fn acknowledge_dropped_rows(selection: &nervix_vm::RowSelection, acks: &[AckSet]) {
     let nervix_vm::RowSelection::Selected(rows) = selection else {
         return;
     };
@@ -695,7 +699,7 @@ pub(super) fn settle_emitter_filter_map(
     let mut acks = std::mem::take(&mut input.acks);
     let state_snapshot = relay_state_snapshot_from_side_inputs(side_inputs);
 
-    acknowledge_dropped_rows(&body_result.selected_rows, &mut acks);
+    acknowledge_dropped_rows(&body_result.selected_rows, &acks);
 
     let invalid_outputs = InvalidOutputRows::new(&body_result.batch);
     let mut successful_output_rows = Vec::new();
@@ -731,7 +735,9 @@ pub(super) fn settle_emitter_filter_map(
                 RelayMessage {
                     key: input.keys[input_row].clone(),
                     record: source_record,
-                    acks: std::mem::take(&mut acks[input_row]),
+                    acks: acks
+                        .take_row(input_row)
+                        .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                 },
                 program.body.structured_side_error(
                     execution_now,
@@ -765,7 +771,9 @@ pub(super) fn settle_emitter_filter_map(
                     RelayMessage {
                         key: input.keys[input_row].clone(),
                         record: source_record,
-                        acks: std::mem::take(&mut acks[input_row]),
+                        acks: acks
+                            .take_row(input_row)
+                            .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                     },
                     raised_message_error(
                         execution_now,
@@ -796,7 +804,9 @@ pub(super) fn settle_emitter_filter_map(
                 RelayMessage {
                     key: input.keys[input_row].clone(),
                     record: source_record,
-                    acks: std::mem::take(&mut acks[input_row]),
+                    acks: acks
+                        .take_row(input_row)
+                        .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                 },
                 raised_message_error(
                     execution_now,
@@ -843,10 +853,7 @@ pub(super) fn settle_emitter_filter_map(
         let metadata = input.metadata.take(&successful_input_rows).verified(
             "the program selects rows of this batch, whose metadata has one entry for every row",
         );
-        let output_acks = successful_input_rows
-            .iter()
-            .map(|input_row| std::mem::take(&mut acks[*input_row]))
-            .collect::<Vec<_>>();
+        let output_acks = acks.take_rows(&successful_input_rows);
         let error_acks = output_acks.clone();
         match RelayRecordBatch::from_filtered_parts(
             input.key.clone(),

@@ -121,6 +121,18 @@ impl<K: Ord + Clone, V: Clone> Records<K, V> {
             .map(|(key, value)| (key, value.as_ref()))
     }
 
+    pub(crate) fn range_after<Q: Ord + ?Sized>(&self, after: &Q) -> impl Iterator<Item = (&K, &V)>
+    where
+        K: Borrow<Q>,
+    {
+        self.entries
+            .range::<(std::ops::Bound<&Q>, std::ops::Bound<&Q>), Q>((
+                std::ops::Bound::Excluded(after),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(key, value)| (key, value.as_ref()))
+    }
+
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
         self.entries.keys()
     }

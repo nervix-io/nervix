@@ -138,6 +138,16 @@ impl Outcome {
             .map(crate::NodeInspection::new)
     }
 
+    /// Typed cluster user directory, current authenticated login, single-user description,
+    /// redacted creation declaration or refusal, retained independently of this outcome.
+    pub fn user_inspection(&self) -> Option<crate::UserInspection> {
+        self.outcome
+            .user_inspection
+            .as_deref()
+            .cloned()
+            .map(crate::UserInspection::new)
+    }
+
     /// What the nodes discarded for the entities the command dropped, retained independently of
     /// this outcome. `None` for a command that dropped no entity that runs on nodes.
     pub fn drop_report(&self) -> Option<crate::DropReport> {

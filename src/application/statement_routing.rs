@@ -34,6 +34,10 @@ pub(in crate::application) fn requires_request_domain(statement: &Statement) -> 
             | Statement::CreateDomain(_)
             | Statement::CreateUser(_)
             | Statement::SetUserPassword(_)
+            | Statement::ShowUsers(_)
+            | Statement::ShowCurrentUser(_)
+            | Statement::DescribeUser(_)
+            | Statement::ShowCreateUser(_)
             | Statement::Backup(_)
             | Statement::Restore(_)
             | Statement::StopDomain(_)
@@ -73,6 +77,10 @@ pub(in crate::application) fn requires_existing_domain(statement: &Statement) ->
             | Statement::CreateDomain(_)
             | Statement::CreateUser(_)
             | Statement::SetUserPassword(_)
+            | Statement::ShowUsers(_)
+            | Statement::ShowCurrentUser(_)
+            | Statement::DescribeUser(_)
+            | Statement::ShowCreateUser(_)
             | Statement::Backup(_)
             | Statement::Restore(_)
             | Statement::StopDomain(_)
@@ -121,6 +129,10 @@ pub(in crate::application) fn requires_leader(statement: &Statement) -> bool {
             | Statement::DescribeRelocation(_)
             | Statement::LookupQuery(_)
             | Statement::ShowLabels(_)
+            | Statement::ShowUsers(_)
+            | Statement::ShowCurrentUser(_)
+            | Statement::DescribeUser(_)
+            | Statement::ShowCreateUser(_)
             | Statement::ShowCreate(_)
             | Statement::ShowUdfs(_)
             | Statement::ShowIngestors(_)
@@ -146,6 +158,7 @@ pub(in crate::application) fn waits_for_admitted_view(statement: &Statement) -> 
                 | Statement::DescribeCluster(_)
                 | Statement::DescribeLicense(_)
                 | Statement::ShowTransactions(_)
+                | Statement::ShowCurrentUser(_)
                 | Statement::ChangeState(_)
         )
 }
@@ -251,6 +264,33 @@ mod tests {
         assert!(!requires_existing_domain(&statement));
         assert!(!requires_leader(&statement));
         assert!(!is_persistent_statement(&statement));
+    }
+
+    #[test]
+    fn user_inspection_statements_are_cluster_reads() {
+        let sam = nervix_models::UserName::parse("sam").assured("valid user name");
+        for statement in [
+            Statement::ShowUsers(nervix_models::ShowUsers {
+                page: None,
+                format: InspectionFormat::Text,
+            }),
+            Statement::ShowCurrentUser(nervix_models::ShowCurrentUser {
+                format: InspectionFormat::Json,
+            }),
+            Statement::DescribeUser(nervix_models::DescribeUser {
+                name: sam.clone(),
+                format: InspectionFormat::Text,
+            }),
+            Statement::ShowCreateUser(nervix_models::ShowCreateUser {
+                name: sam,
+                format: InspectionFormat::Json,
+            }),
+        ] {
+            assert!(!requires_request_domain(&statement), "{statement:?}");
+            assert!(!requires_existing_domain(&statement), "{statement:?}");
+            assert!(!requires_leader(&statement), "{statement:?}");
+            assert!(!is_persistent_statement(&statement), "{statement:?}");
+        }
     }
 
     #[test]

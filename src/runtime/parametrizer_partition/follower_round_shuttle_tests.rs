@@ -125,7 +125,7 @@ impl Nodes {
     async fn pages_of(
         &self,
         version: u64,
-    ) -> error_stack::Result<BranchTableView, BranchOwnershipError> {
+    ) -> error_stack::Result<OwnersTable, BranchOwnershipError> {
         let table = complete_table(&self.home, version);
         self.left();
         self.pages_arrive
@@ -153,7 +153,9 @@ impl Nodes {
             return Err(BranchExchangeRefusal::RunsNoGraph);
         }
         self.follower
-            .take_news(&owning(), &news, |version| self.pages_of(version))
+            .take_news(&owning(), &news, FormerViews::default, |version| {
+                self.pages_of(version)
+            })
             .await
             .map_err(BranchExchangeRefusal::Operation)
     }
@@ -172,7 +174,7 @@ impl Nodes {
         let question = self.follower.confirmation.begin_question();
         let table = served_table(&self.home);
         nervix_primitives::task::yield_now().await;
-        self.follower.take_read_table(&table, question);
+        self.follower.take_read_table(table, question);
     }
 
     /// The follower's node is out of the owner's reach for a moment.
@@ -230,9 +232,10 @@ impl Way {
             .place(ordered(&tenant(name)), at(accepted_at))
             .publication;
         let left = self.nodes.first_to_leave();
+        let former = FormerViews::default();
         nervix_primitives::select! {
             biased;
-            told = self.nodes.home.publish_table(owner, change.as_ref(), self) => {
+            told = self.nodes.home.publish_table(owner, change.as_ref(), &former, self) => {
                 told.assured("the follower answers whatever it hears");
             }
             left = left => left.assured("every round has news to tell"),
@@ -250,7 +253,9 @@ impl Way {
             left.await.assured("every round has news to tell");
             self.nodes.pages_arrive.send_replace(true);
         };
-        let round = self.nodes.home.publish_table(owner, change.as_ref(), self);
+        let former = FormerViews::default();
+        let home = &self.nodes.home;
+        let round = home.publish_table(owner, change.as_ref(), &former, self);
         let (told, ()) = futures_util::join!(round, arrive);
         told.assured("the follower answers whatever it hears");
         assert_eq!(
@@ -269,7 +274,7 @@ impl Way {
             .publication;
         self.nodes
             .home
-            .publish_table(owner, change.as_ref(), self)
+            .publish_table(owner, change.as_ref(), &FormerViews::default(), self)
             .await
             .assured("a follower within reach answers whatever it hears");
     }
@@ -291,7 +296,7 @@ impl Way {
         let owner = guard.as_mut().assured(OWNER_STAYS);
         self.nodes
             .home
-            .confirm_table(owner, &node("node-2"), held, self)
+            .confirm_table(owner, &node("node-2"), held, &FormerViews::default(), self)
             .await
             .assured("a follower within reach answers whatever it hears");
         TableAnswer::Confirmed
@@ -366,13 +371,14 @@ fn rounds_around_the_first_graphs_of_a_follower() {
             let nodes = nodes.clone();
             async move { nodes.run_first_graphs().await }
         });
+        let former = FormerViews::default();
         for (name, accepted_at) in [("acme", 1), ("beta", 2)] {
             let change = owner
                 .place(ordered(&tenant(name)), at(accepted_at))
                 .publication;
             nodes
                 .home
-                .publish_table(&mut owner, change.as_ref(), &way)
+                .publish_table(&mut owner, change.as_ref(), &former, &way)
                 .await
                 .assured("a follower that runs no graph fails no round");
         }
@@ -386,7 +392,7 @@ fn rounds_around_the_first_graphs_of_a_follower() {
         if nodes.home.owes_news(&owner, &way) {
             nodes
                 .home
-                .publish_table(&mut owner, None, &way)
+                .publish_table(&mut owner, None, &former, &way)
                 .await
                 .assured("the follower answers whatever it hears");
         }
@@ -479,7 +485,7 @@ fn a_takeover_while_a_node_with_state_is_out_of_reach() {
         let claimed = owner.admit_claimed(ordered(&moving.key), at(1), 1, vec![moving.holder]);
         nodes
             .home
-            .publish_table(&mut owner, Some(&claimed), &way)
+            .publish_table(&mut owner, Some(&claimed), &FormerViews::default(), &way)
             .await
             .assured("the follower answers whatever it hears");
         moving.is_not_lost(&owner, &way);
@@ -491,7 +497,7 @@ fn a_takeover_while_a_node_with_state_is_out_of_reach() {
         if nodes.home.owes_news(&owner, &way) {
             nodes
                 .home
-                .publish_table(&mut owner, None, &way)
+                .publish_table(&mut owner, None, &FormerViews::default(), &way)
                 .await
                 .assured("the follower answers whatever it hears");
         }
@@ -530,7 +536,7 @@ fn a_return_during_a_round() {
                 };
                 nodes
                     .home
-                    .tell_followers_behind(owner, &way)
+                    .tell_followers_behind(owner, FormerViews::default, &way)
                     .await
                     .assured("a follower within reach answers whatever it hears");
             }

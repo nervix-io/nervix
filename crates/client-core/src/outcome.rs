@@ -78,6 +78,9 @@ pub struct CommandOutcome {
     /// What `SHOW CLUSTER STATUS` says of the node that answered it: the committed graphs it
     /// loaded, and why it could not load newer ones.
     pub cluster_status: Option<Box<ClusterStatus>>,
+    /// Typed cluster user directory, current login, single-user description, redacted creation
+    /// declaration or refusal.
+    pub user_inspection: Option<Box<nervix_models::UserInspection>>,
 }
 
 /// What became of a resource upload.
@@ -137,6 +140,7 @@ impl CommandOutcome {
             stop_report: None,
             state_change: None,
             cluster_status: None,
+            user_inspection: None,
         }
     }
 
@@ -285,6 +289,7 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             stop_report: outcome.stop_report,
             state_change: outcome.state_change,
             cluster_status: outcome.cluster_status,
+            user_inspection: outcome.user_inspection,
         }
     }
 }

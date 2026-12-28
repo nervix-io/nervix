@@ -161,6 +161,8 @@ mod raft_record;
 mod records;
 mod replication;
 mod restore;
+mod user_directory;
+pub use user_directory::UserDirectoryReadError;
 mod retention;
 mod runtime_admission_read;
 pub use runtime_admission_read::RuntimeAdmissionReadError;

@@ -289,6 +289,14 @@ impl<'output, 'command> DescribeRecordWriter<'output, 'command> {
     }
 }
 
+/// A typed cluster user inspection together with the presentation format requested for its
+/// command message, so session encoding can replace an oversized reply in the same format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::application) struct RenderedUserInspection {
+    pub(in crate::application) inspection: nervix_models::UserInspection,
+    pub(in crate::application) format: nervix_models::InspectionFormat,
+}
+
 /// The outcome of one session command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) struct CommandResult {
@@ -325,6 +333,9 @@ pub(in crate::application) struct CommandResult {
     pub(in crate::application) state_change: Option<Box<StateChangeReport>>,
     /// What a cluster status says of this node.
     pub(in crate::application) cluster_status: Option<Box<nervix_models::ClusterStatus>>,
+    /// Typed cluster user directory, current login, single-user description, redacted creation
+    /// declaration or refusal.
+    pub(in crate::application) user_inspection: Option<Box<RenderedUserInspection>>,
 }
 
 impl CommandResult {
@@ -348,6 +359,7 @@ impl CommandResult {
             stop_report: None,
             state_change: None,
             cluster_status: None,
+            user_inspection: None,
         }
     }
 

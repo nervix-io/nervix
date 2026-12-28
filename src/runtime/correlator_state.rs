@@ -49,7 +49,7 @@ use super::{
     BranchKey, CorrelatorBranchState, CorrelatorPendingMessage, DomainClock, HeldCorrelatorRecord,
     HeldRowsSnapshot, NewRowRoots, PersistedRuntimeStateEntry, RelayMessage,
     RuntimePersistenceError, RuntimeStateOperationError, RuntimeStatePlacement, RuntimeStateResult,
-    RuntimeStateStore,
+    RuntimeStateStore, WorkOrigin,
     branch_listing::{BranchListing, HeldRelease},
     materialized_snapshot::{ContainerOpening, RestoredMaterializedSnapshot, RestoredRows},
     published_generation::{Generation, PublishedGenerations},
@@ -988,7 +988,7 @@ impl WaitingAgain<'_> {
             let message = RelayMessage {
                 key: self.branch.clone(),
                 record: record.row,
-                acks: self.roots.start(),
+                acks: self.roots.start(WorkOrigin::Accepted),
             };
             let pending = CorrelatorPendingMessage::arriving(
                 record.received_at.min(self.now),
