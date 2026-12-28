@@ -86,10 +86,10 @@ enum MeasurementState {
     Unknown,
 }
 
-/// Whether the room takes every bound into account.
+/// Whether a figure takes everything into account that it is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr)]
 #[strum(serialize_all = "snake_case")]
-enum Coverage {
+pub(super) enum Coverage {
     Complete,
     Partial,
 }
@@ -301,7 +301,12 @@ impl MemoryLabels<'_> {
 }
 
 /// A family of `scrape`.
-fn gauges(scrape: &Registry, name: &'static str, help: &'static str, labels: &[&str]) -> GaugeVec {
+pub(super) fn gauges(
+    scrape: &Registry,
+    name: &'static str,
+    help: &'static str,
+    labels: &[&str],
+) -> GaugeVec {
     let gauges = GaugeVec::new(Opts::new(name, help), labels)
         .assured("fixed metric and label names are valid");
     scrape
@@ -320,7 +325,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::metrics::RuntimeMetrics;
+    use crate::metrics::{PlannedMemorySeries, RuntimeMetrics};
 
     const GIB: u64 = 1 << 30;
 
@@ -356,6 +361,14 @@ mod tests {
         }
     }
 
+    /// A server that runs no part of a graph.
+    fn unplanned(node: &ClusterNodeName) -> PlannedMemorySeries<'_> {
+        PlannedMemorySeries {
+            node,
+            domains: Vec::new(),
+        }
+    }
+
     /// Every series of a physical memory in one scrape's text, comments left out.
     fn scrape(
         metrics: &RuntimeMetrics,
@@ -363,11 +376,12 @@ mod tests {
         reading: &NodeMemoryReading,
     ) -> Vec<String> {
         let node = ClusterNodeName::parse("node-1").expect("a valid node name");
-        let text = metrics.prometheus_text_with_memory(&PhysicalMemorySeries {
+        let physical = PhysicalMemorySeries {
             node: &node,
             physical_memory,
             reading,
-        });
+        };
+        let text = metrics.prometheus_text_with_memory(&physical, &unplanned(&node));
         text.lines()
             .filter(|line| line.starts_with("nervix_physical_memory_"))
             .map(str::to_string)
@@ -510,11 +524,13 @@ mod tests {
     #[test]
     fn a_scrape_names_each_family_once_and_in_order() {
         let node = ClusterNodeName::parse("node-1").expect("a valid node name");
-        let text = RuntimeMetrics::default().prometheus_text_with_memory(&PhysicalMemorySeries {
+        let physical = PhysicalMemorySeries {
             node: &node,
             physical_memory: &[host(Some(bytes(64)))],
             reading: &reading(Measured::Value(Vec::new())),
-        });
+        };
+        let text =
+            RuntimeMetrics::default().prometheus_text_with_memory(&physical, &unplanned(&node));
         let mut families = Vec::new();
         for line in text.lines() {
             if let Some(family) = line.strip_prefix("# TYPE ") {

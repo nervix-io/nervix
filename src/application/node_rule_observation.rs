@@ -392,7 +392,8 @@ fn unit_satisfaction(
     }
 }
 
-/// `DESCRIBE DOMAIN` lines for the node rules: one per rule, then the units breaking one.
+/// `DESCRIBE DOMAIN` lines for the node rules: one per rule, then the units breaking one. A graph
+/// node whose partitions are not known yet waits under its name alone.
 fn describe_domain_node_rule_lines(judgement: &NodeRuleJudgement) -> Vec<String> {
     let mut lines = Vec::new();
     for rule in judgement.plans() {
@@ -423,6 +424,14 @@ fn describe_domain_node_rule_lines(judgement: &NodeRuleJudgement) -> Vec<String>
             )),
             UnitRuleState::Satisfied | UnitRuleState::Unplaced => {}
         }
+    }
+    for awaiting in &judgement.awaiting {
+        waiting.push(format!(
+            "{} {} ({})",
+            awaiting.node.kind.as_str(),
+            awaiting.node.identifier.as_str(),
+            rule_list(&awaiting.rules)
+        ));
     }
     let list = |entries: Vec<String>| {
         if entries.is_empty() {

@@ -511,6 +511,7 @@ fn copied_schedule(
     let relay = |name: &str, schema: &str| {
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named(schema),
             buffer: nonzero!(2usize),
@@ -553,6 +554,7 @@ fn copied_schedule(
             copied(
                 nervix_models::Model::Deduplicator(nervix_models::CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_orders"),
                     from: nervix_models::ProcessorInputs::single(named("orders")),
                     output_routes: routes("unique_orders"),
@@ -569,6 +571,7 @@ fn copied_schedule(
             copied(
                 nervix_models::Model::Reorderer(nervix_models::CreateReorderer {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("sorted_orders"),
                     from: nervix_models::ProcessorInputs::single(named("orders")),
                     output_routes: routes("ordered_orders"),

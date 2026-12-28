@@ -378,6 +378,7 @@ async fn restored_shape(
                 partitions: domain.partitions.as_ref(),
             },
             &create_statements(domain),
+            None,
         )
         .await
         .assured("the archived models form a valid configuration");

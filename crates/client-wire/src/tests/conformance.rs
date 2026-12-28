@@ -23,13 +23,15 @@ use nervix_models::{
     ClientBatchDefect, ClientConsumerLimits, ClientOutcomeUncertainty, ClientProcessingFailure,
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
     ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
-    ClientSubmissionRefusal, ClusterStatus, CommandExecutionReference, DomainClockObservation,
-    DomainClockObservedState, DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind,
-    ModelName, NodeRef, NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy,
-    ReportedError, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode,
-    RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
-    RestoredUsers, SchemaField, StateChangeReport, StopEnding, StopReport, StopRequestId,
-    SyncCancellation, SyncEnding, SyncLevel, SyncReplicas, SyncTarget, Timestamp,
+    ClientSubmissionRefusal, ClusterStatus, CommandExecutionReference, ControlGroup,
+    DomainClockObservation, DomainClockObservedState, DomainClockTickObservation, DropReport,
+    MemoryFigure, MemoryRoom, MemoryRoomBound, MemoryWarnings, MessageErrorClass, ModelKind,
+    ModelName, NodeRef, NodeShortfall, NodeStopReport, ParseAsType, PartitionChangeOutcome,
+    PlacementPolicy, PlanBasis, PlannedMemory, ReportedError, RequestedResourceVersion,
+    ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport, RestoreStep,
+    RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField,
+    ServerShortfall, StateChangeReport, StopEnding, StopReport, StopRequestId, SyncCancellation,
+    SyncEnding, SyncLevel, SyncReplicas, SyncTarget, Timestamp,
 };
 
 use super::{
@@ -723,6 +725,20 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                             crate::StateInspectionRejection::NotReady.into(),
                         ),
                     }));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_memory_warnings.nxsm",
+            reply(
+                49,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.memory_warnings =
+                        Some(Box::new(crate::memory_plan::tests::warnings_example()));
                     outcome
                 })),
             ),
@@ -2046,8 +2062,8 @@ fn backup_archive() -> BackupArchiveSummary {
     }
 }
 
-/// A restore report of every step kind and outcome, user counts at the edges of their range, and
-/// a domain restored under another name.
+/// A restore report of every step kind and outcome, user counts at the edges of their range, a
+/// domain restored under another name, and what a server lacked for it.
 fn restore_report() -> RestoreReport {
     RestoreReport {
         mode: RestoreMode::Apply,
@@ -2070,6 +2086,24 @@ fn restore_report() -> RestoreReport {
                 status: nervix_models::DomainStatus::Stopped,
                 start_version: 4,
                 planned_models: None,
+                applied_memory_warnings: Some(MemoryWarnings {
+                    shortfalls: vec![ServerShortfall {
+                        server: name("node-1"),
+                        room: MemoryRoom {
+                            bytes: 0,
+                            bound: MemoryRoomBound::AvailableRam,
+                            missing: Vec::new(),
+                        },
+                        nodes: vec![NodeShortfall {
+                            node: NodeRef::new(ModelKind::Relay, name::<ModelName>("orders")),
+                            units: non_zero(2),
+                            planned: PlannedMemory::AtLeast(1 << 20),
+                            basis: PlanBasis::Maximum,
+                            elsewhere: None,
+                        }],
+                    }],
+                    ..MemoryWarnings::default()
+                }),
             },
             RestoredDomain {
                 source: name("analytics"),
@@ -2079,6 +2113,7 @@ fn restore_report() -> RestoreReport {
                 status: nervix_models::DomainStatus::Stopped,
                 start_version: 4,
                 planned_models: None,
+                applied_memory_warnings: None,
             },
         ],
         steps: vec![
@@ -2998,6 +3033,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(report) = &outcome.state_change {
         render_state_change(report, lines);
     }
+    if let Some(warnings) = &outcome.memory_warnings {
+        render_memory_warnings(warnings, lines);
+    }
     if let Some(status) = &outcome.cluster_status {
         render_cluster_status(status, lines);
     }
@@ -3187,6 +3225,9 @@ fn render_restore_report(report: &RestoreReport, lines: &mut Vec<String>) {
             domain.resource_versions,
             domain.models
         ));
+        if let Some(warnings) = &domain.applied_memory_warnings {
+            render_memory_warnings(warnings, lines);
+        }
     }
     for step in &report.steps {
         let (kind, domain) = match &step.step {
@@ -3327,6 +3368,81 @@ fn render_state_change(report: &StateChangeReport, lines: &mut Vec<String>) {
         "STATE_CHANGE_NOT_SHOWN branches={}",
         report.failed_branches.not_shown()
     ));
+}
+
+/// What a change is planned to need that its servers lack, and what is not known yet.
+fn render_memory_warnings(warnings: &MemoryWarnings, lines: &mut Vec<String>) {
+    for shortfall in &warnings.shortfalls {
+        let bound = match &shortfall.room.bound {
+            MemoryRoomBound::Data => "data".to_string(),
+            MemoryRoomBound::AvailableRam => "available_ram".to_string(),
+            MemoryRoomBound::ControlGroup(group) => control_group(group),
+        };
+        lines.push(format!(
+            "MEMORY_SHORT server={} room={} bound={bound}",
+            shortfall.server, shortfall.room.bytes
+        ));
+        for missing in &shortfall.room.missing {
+            let figure = match &missing.figure {
+                MemoryFigure::AvailableRam => "available_ram".to_string(),
+                MemoryFigure::ControlGroups => "control_groups".to_string(),
+                MemoryFigure::ControlGroupLimit(group) => format!("Limit:{}", control_group(group)),
+                MemoryFigure::ControlGroupUsage(group) => format!("Usage:{}", control_group(group)),
+                MemoryFigure::ControlGroupFileCache(group) => {
+                    format!("FileCache:{}", control_group(group))
+                }
+            };
+            lines.push(format!(
+                "MEMORY_ROOM_MISSING figure={figure} reason={}",
+                schema_name(wire::NodeUnmeasuredReason::from(missing.reason).variant_name())
+            ));
+        }
+        for node in &shortfall.nodes {
+            let elsewhere = match &node.elsewhere {
+                Some(server) => server.as_str(),
+                None => "none",
+            };
+            lines.push(format!(
+                "MEMORY_SHORT_NODE entity={:?}/{} units={} {} basis={:?} elsewhere={elsewhere}",
+                node.node.kind,
+                node.node.identifier,
+                node.units,
+                planned_memory(node.planned),
+                node.basis
+            ));
+        }
+    }
+    for awaiting in &warnings.awaiting {
+        lines.push(format!(
+            "MEMORY_AWAITING entity={:?}/{} {} basis={:?}",
+            awaiting.node.kind,
+            awaiting.node.identifier,
+            planned_memory(awaiting.planned),
+            awaiting.basis
+        ));
+    }
+    for crowded in &warnings.crowded {
+        lines.push(format!(
+            "MEMORY_CROWDED parametrizer={} partitions={} max_branches={}",
+            crowded.parametrizer, crowded.partitions, crowded.max_branches
+        ));
+    }
+}
+
+fn planned_memory(planned: PlannedMemory) -> String {
+    format!(
+        "planned={} at_least={}",
+        planned.known_bytes(),
+        planned.is_partial()
+    )
+}
+
+fn control_group(group: &ControlGroup) -> String {
+    format!(
+        "{}:{}",
+        schema_name(wire::NodeControlGroupHierarchy::from(group.hierarchy).variant_name()),
+        text(&group.path)
+    )
 }
 
 fn render_upload(message: &UploadMessage, lines: &mut Vec<String>) {

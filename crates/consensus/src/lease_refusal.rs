@@ -289,6 +289,7 @@ mod tests {
                 restore: None,
                 drop_report: None,
                 stop_report: None,
+                memory_warnings: None,
             }),
         }
     }

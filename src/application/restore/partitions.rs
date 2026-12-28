@@ -393,6 +393,7 @@ mod tests {
     fn relay_node(count: u16) -> NodeSchedule {
         let relay = CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::parse("events").assured("the test relay name is valid"),
             schema: SchemaName::parse("event").assured("the test schema name is valid"),
             buffer: NonZeroUsize::MIN,

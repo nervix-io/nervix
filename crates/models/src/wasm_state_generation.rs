@@ -752,6 +752,7 @@ mod tests {
         NodeSchedule::new(
             Model::WasmProcessor(CreateWasmProcessor {
                 labels: Default::default(),
+                memory_request: None,
                 name: "guest".try_into().expect("valid processor name"),
                 from: ProcessorInputs::single("input".try_into().expect("valid relay name")),
                 output_routes: ProcessorOutputs::single(
@@ -1617,6 +1618,7 @@ mod tests {
         let relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: "plain".try_into().assured("plain is a valid relay name"),
                 schema: "event".try_into().assured("event is a valid schema name"),
                 buffer: nonzero!(1usize),
@@ -1825,6 +1827,7 @@ mod tests {
         let relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: "events".try_into().expect("valid relay name"),
                 schema: "event".try_into().expect("valid schema name"),
                 buffer: nonzero!(1usize),

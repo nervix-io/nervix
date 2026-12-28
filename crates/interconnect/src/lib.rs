@@ -37,6 +37,8 @@ use thiserror::Error;
 
 mod application_progress;
 mod authentication;
+mod branch_counts;
+pub use branch_counts::{CountBranchesRequest, CountBranchesResponse, PartitionBranchCount};
 mod branch_ownership;
 pub use branch_ownership::{
     AskedStanding, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,

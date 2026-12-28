@@ -35,6 +35,7 @@ fn connector_diagnostics_name_the_client_consumer_entity() {
 fn emitter_alter_applies_operations_in_order_and_is_atomic() {
     let mut emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: crate::EmitterInstances::ONE,
         name: named("event_emitter"),
         from: ProcessorInputs::single(named("events")),
@@ -135,6 +136,7 @@ fn http_emitter_alter_replaces_body_explicitly_and_rejects_drop_encode() {
     };
     let mut emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: crate::EmitterInstances::ONE,
         name: named("request_emitter"),
         from: ProcessorInputs::single(named("events")),
@@ -269,6 +271,7 @@ fn batching_emitter(
 ) -> CreateEmitter {
     CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: crate::EmitterInstances::ONE,
         name: named("event_emitter"),
         from: ProcessorInputs::single(named("events")),
@@ -551,6 +554,7 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
 fn emitter_alter_reports_name_and_commit_policy_errors() {
     let emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: crate::EmitterInstances::ONE,
         name: named("event_emitter"),
         from: ProcessorInputs::single(named("events")),

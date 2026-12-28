@@ -7,7 +7,7 @@
 //!   execution contracts, transaction mutation planning, placement and relocation, and the
 //!   assignment of nodes to cluster members.
 //! - **Depends on.** The vocabulary, the dataflow-graph description, the VM and the UDF host to
-//!   type-check what it validates.
+//!   type-check what it validates, and the WASM host's charge for a table slot to plan memory.
 //! - **Must not know.** How a validated node runs. No Tokio task, no Arrow batch, no connector and
 //!   no branch-local state belongs here, and a decision must be computable without a cluster.
 //!
@@ -42,6 +42,11 @@ mod ingestor_plan;
 pub(crate) use inferencer_archive_plan::InferencerArchivePlan;
 pub(crate) use ingestor_delivery::BrokerAcknowledgement;
 mod ingestor_units;
+mod memory_assessment;
+mod memory_fit;
+#[cfg(test)]
+mod memory_fixtures;
+mod memory_planning;
 mod message_error_plan;
 mod model_run;
 mod mutation;
@@ -64,12 +69,15 @@ mod resource_plan;
 mod restore_plan;
 mod schedule_delta;
 mod scheduler;
+mod standing_units;
 mod state_left_behind;
 mod swap_stop_order;
 #[cfg(test)]
 pub(crate) use scheduler::uniform_records;
 mod unit_placement;
-pub(crate) use scheduler::{DomainSchedulingInputs, assign_server_listener_nodes};
+pub(crate) use memory_assessment::{PlacedMemory, PlannedChange, placed_memory};
+pub(crate) use memory_fit::ServerMemory;
+pub(crate) use scheduler::{DomainSchedulingInputs, MemoryPlacement, assign_server_listener_nodes};
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 mod transaction;

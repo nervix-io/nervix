@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** The observability HTTP listener, the three probe paths it answers, and when a node is
 //!   ready.
-//! - **Depends on.** The handles it reads a node's start, its Raft leader, its metrics and its
-//!   memory from.
+//! - **Depends on.** The handles it reads a node's start, its Raft leader, its metrics, its memory
+//!   and the memory planned for it from.
 //! - **Must not know.** Session commands, transactions or cluster coordination.
 
 #![cfg_attr(
@@ -29,7 +29,7 @@ use nervix_primitives::{
 use tracing::warn;
 
 use super::{
-    http_endpoint::text_response, listener_io::http_service_fn,
+    domain_memory::ServerMemoryPlans, http_endpoint::text_response, listener_io::http_service_fn,
     node_initialization::NodeInitialization, node_memory::NodeMemoryReader,
     public_listener::PublicListener, runtime_admission::RuntimeAdmission,
 };
@@ -52,16 +52,20 @@ pub(in crate::application) struct ObservedNode {
 }
 
 impl ObservedNode {
-    /// What a scrape shows: the series this node keeps, and its memory as it is read for the
-    /// scrape.
+    /// What a scrape shows: the series this node keeps, its memory as it is read for the scrape,
+    /// and the memory planned for the units it runs.
     async fn exposition(&self) -> String {
+        let node = self.node_memory.node();
+        let plans = ServerMemoryPlans::read(&self.consensus, node).await;
         let reading = self.node_memory.read().await;
-        let memory = PhysicalMemorySeries {
-            node: self.node_memory.node(),
+        let physical = PhysicalMemorySeries {
+            node,
             physical_memory: self.node_memory.physical_memory(),
             reading: &reading,
         };
-        self.runtime.metrics().prometheus_text_with_memory(&memory)
+        self.runtime
+            .metrics()
+            .prometheus_text_with_memory(&physical, &plans.series())
     }
 
     async fn readiness(&self) -> Readiness {

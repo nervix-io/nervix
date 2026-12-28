@@ -20,8 +20,8 @@ use crate::{
         LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_op_separator,
         alter_reingestor_operation, completion_context, completion_tokens, error_arms,
         filter_where_clause, flushed_ingestor_outputs, from_relay_clauses, if_not_exists_clause,
-        into_parse_error, kw, lex_input, materialized_state_dependencies, reingestor_name,
-        reingestor_ref, suggest_from, suggestions_from_errors, tok,
+        into_parse_error, kw, lex_input, materialized_state_dependencies, memory_request,
+        reingestor_name, reingestor_ref, suggest_from, suggestions_from_errors, tok,
     },
 };
 
@@ -38,18 +38,23 @@ pub fn create_reingestor_parser<'src>()
             .then(ack_mode().or_not())
             .then(filter_where_clause().or_not())
             .then(materialized_state_dependencies())
+            .then(memory_request())
             .then(error_arms().then(flushed_ingestor_outputs()))
             .map(
                 |(
                     (
-                        ((((if_not_exists, name), from_input), mode), filter_where),
-                        materialized_state,
+                        (
+                            ((((if_not_exists, name), from_input), mode), filter_where),
+                            materialized_state,
+                        ),
+                        memory_request,
                     ),
                     (error_arms, outputs),
                 )| {
                     CreateStatement::new(
                         CreateReingestor {
                             labels: Default::default(),
+                            memory_request,
                             name,
                             from: from_input,
                             output_routes: outputs,
@@ -167,7 +172,13 @@ mod tests {
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE REINGESTOR tested FROM incoming DETACHED ",
-            &["FILTER WHERE", "USING MATERIALIZED STATE", "ON", "TO"],
+            &[
+                "FILTER WHERE",
+                "USING MATERIALIZED STATE",
+                "MEMORY REQUEST",
+                "ON",
+                "TO",
+            ],
         );
     }
 

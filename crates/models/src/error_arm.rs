@@ -381,9 +381,10 @@ impl ErrorArms {
             .map(|(index, arm)| (ErrorArmPosition::of_index(index), arm))
     }
 
-    /// Every relay an arm of this list sends to, once each.
-    pub fn send_relays(&self) -> BTreeSet<&RelayName> {
-        let mut relays = BTreeSet::new();
+    /// The relay of every `SEND TO` this list writes, in written order: a relay that several of
+    /// them name comes once for each.
+    pub fn sends(&self) -> Vec<&RelayName> {
+        let mut relays = Vec::new();
         for arm in &self.0 {
             let ErrorArm {
                 class: _,
@@ -395,14 +396,17 @@ impl ErrorArms {
                     ErrorArmAction::SendTo {
                         relay,
                         assignments: _,
-                    } => {
-                        relays.insert(relay);
-                    }
+                    } => relays.push(relay),
                     ErrorArmAction::Log | ErrorArmAction::Drop => {}
                 }
             }
         }
         relays
+    }
+
+    /// Every relay an arm of this list sends to, once each.
+    pub fn send_relays(&self) -> BTreeSet<&RelayName> {
+        self.sends().into_iter().collect()
     }
 
     /// Whether handling an error with these arms can read the row it names, so whoever lets go of
