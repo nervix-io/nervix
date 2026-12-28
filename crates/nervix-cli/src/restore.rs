@@ -435,6 +435,11 @@ fn report_json(restore: &Restore, outcome: &CommandOutcome, report: &RestoreRepo
                 .assured("a transaction impact report serializes to JSON with string keys"),
             None => Value::Null,
         };
+        let memory_warnings = match domain.memory_warnings() {
+            Some(warnings) => serde_json::to_value(warnings)
+                .assured("memory warnings serialize to JSON with string keys"),
+            None => Value::Null,
+        };
         domains.push(json!({
             "source": domain.source.as_str(),
             "domain": domain.domain.as_str(),
@@ -443,6 +448,7 @@ fn report_json(restore: &Restore, outcome: &CommandOutcome, report: &RestoreRepo
             "status": domain.status.as_ref(),
             "start_version": domain.start_version,
             "planned_models": planned_models,
+            "memory_warnings": memory_warnings,
         }));
     }
     let mut steps = Vec::with_capacity(report.steps.len());

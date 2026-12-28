@@ -43,8 +43,8 @@ use nervix_execution::{
 use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
-    RestoreState, RestoreStep, ScheduledDomain, Statement, Timestamp, TransactionImpactReport,
-    UserName,
+    RestoreMode, RestoreState, RestoreStep, ScheduledDomain, Statement, Timestamp,
+    TransactionImpactReport, UserName,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement_sources};
 use nervix_primitives::sync::Arc;
@@ -571,7 +571,7 @@ impl SessionServiceImpl {
                 .plan_restore(restore, &archive, &BTreeSet::new())
                 .await?;
             let planned = self
-                .plan_model_runs(&plan, owner, &archive, restore.state, conversions)
+                .plan_model_runs(&plan, owner, &archive, restore, conversions)
                 .await;
             let refusal = match planned {
                 Ok(model_runs) => {
@@ -602,9 +602,18 @@ impl SessionServiceImpl {
         plan: &RestorePlan,
         owner: &UserName,
         archive: &VerifiedArchive,
-        state: RestoreState,
+        restore: &Restore,
         conversions: Executor,
     ) -> Result<Vec<Option<TransactionImpactReport>>, Report<RestoreRefusal>> {
+        // Only a dry run shows these reports. A restore that applies looks for its refusals here,
+        // and plans the memory of each domain as it creates it.
+        let mut rooms = match restore.mode {
+            RestoreMode::DryRun => {
+                let live = self.member_runs().await.voter_identities();
+                Some(self.server_rooms(&live).await)
+            }
+            RestoreMode::Apply => None,
+        };
         let room = archive.conversion_room(conversions, plan.domains.values());
         let mut reports = Vec::with_capacity(plan.domains.len());
         for domain in plan.domains.values() {
@@ -632,11 +641,15 @@ impl SessionServiceImpl {
                         partitions: domain.partitions.as_ref(),
                     },
                     &statements,
+                    rooms.as_ref(),
                 )
                 .await
                 .change_context_lazy(refusal)?;
             let report = planned.report().change_context_lazy(refusal)?;
-            if state != RestoreState::ConfigurationOnly {
+            if let Some(assessment) = report.memory() {
+                rooms = Some(assessment.rooms_left());
+            }
+            if restore.state != RestoreState::ConfigurationOnly {
                 let scheduled = planned
                     .steps()
                     .iter()

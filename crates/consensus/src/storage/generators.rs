@@ -1416,9 +1416,9 @@ fn command_execution_disposition(
 
 /// The result a command whose effect was `effect` finished with: a disposition its kind reports,
 /// any message and diagnostics, and the parts only its kind reports: the statement results,
-/// transaction status, admission and drop report of a transaction, the archive summary of a
-/// backup, the report of a restore, and the report of a stop, each absent when the command ended
-/// before producing it.
+/// transaction status, admission, drop report and memory warnings of a transaction, the archive
+/// summary of a backup, the report and memory warnings of a restore, and the report of a stop, each
+/// absent when the command ended before producing it.
 fn command_execution_result(
     arbitrary: &mut Arbitrary<'_>,
     effect: &CommandExecutionEffect,
@@ -1437,6 +1437,7 @@ fn command_execution_result(
         restore: None,
         drop_report: None,
         stop_report: None,
+        memory_warnings: None,
     };
     match effect {
         CommandExecutionEffect::Transaction { .. }
@@ -1446,6 +1447,7 @@ fn command_execution_result(
             result.transaction_admission =
                 optional(arbitrary, Arbitrary::transaction_operation_admission);
             result.drop_report = optional(arbitrary, Arbitrary::drop_report);
+            result.memory_warnings = optional(arbitrary, Arbitrary::memory_warnings);
         }
         CommandExecutionEffect::StopDomain { .. }
         | CommandExecutionEffect::ResolveOperation { .. } => {
@@ -1460,6 +1462,7 @@ fn command_execution_result(
             result.restore = optional(arbitrary, |arbitrary| {
                 arbitrary.restore_report_of(&restore.restore, restore.archive)
             });
+            result.memory_warnings = optional(arbitrary, Arbitrary::memory_warnings);
         }
         CommandExecutionEffect::CreateDomain { .. }
         | CommandExecutionEffect::AlterCluster { .. }
@@ -2562,7 +2565,7 @@ fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
 
 /// Every variant and shape of the transaction, commit plan, report and command execution records
 /// [`state_machine`] promises to reach, as [`RecordWalk`] names them.
-const EXPECTED_RECORDS: [&str; 61] = [
+const EXPECTED_RECORDS: [&str; 62] = [
     "ReplicatedTransaction::session",
     "ReplicatedTransaction::command",
     "ReplicatedTransaction::latest_preview",
@@ -2624,6 +2627,7 @@ const EXPECTED_RECORDS: [&str; 61] = [
     "CommandExecutionResult::restore",
     "CommandExecutionResult::drop_report",
     "CommandExecutionResult::stop_report",
+    "CommandExecutionResult::memory_warnings",
 ];
 
 /// Walks generated revisions, asserting the rules the generators promise and recording every
@@ -2885,6 +2889,9 @@ impl RecordWalk {
         }
         if result.stop_report.is_some() {
             self.see("CommandExecutionResult::stop_report");
+        }
+        if result.memory_warnings.is_some() {
+            self.see("CommandExecutionResult::memory_warnings");
         }
     }
 }

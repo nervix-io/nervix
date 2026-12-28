@@ -544,6 +544,7 @@ impl SessionServiceImpl {
             }
         }
         lines.extend(self.describe_domain_node_rules(domain).await);
+        lines.extend(self.describe_domain_memory(domain).await);
         append_entity_label_lines(&mut lines, labels.labels());
         CommandResult {
             entity_labels: Some(Box::new(labels)),

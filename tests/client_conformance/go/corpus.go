@@ -288,6 +288,13 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		}
 		lines = append(lines, changed...)
 	}
+	if warnings := outcome.MemoryWarnings(nil); warnings != nil {
+		warned, err := memoryWarningLines(warnings)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, warned...)
+	}
 	if status := outcome.ClusterStatus(nil); status != nil {
 		answered, err := clusterStatusLines(status)
 		if err != nil {
@@ -408,6 +415,13 @@ func restoreReportLines(report *session.RestoreReport) ([]string, error) {
 		lines = append(lines, fmt.Sprintf(
 			"RESTORE_DOMAIN source=%s domain=%s resource_versions=%d models=%d planned_models=%s",
 			domain.Source(), domain.Domain(), domain.ResourceVersions(), domain.Models(), planned))
+		if warnings := domain.AppliedMemoryWarnings(nil); warnings != nil {
+			warned, err := memoryWarningLines(warnings)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, warned...)
+		}
 	}
 	for index := 0; index < report.StepsLength(); index++ {
 		step := new(session.RestoreStepReport)
@@ -869,6 +883,149 @@ func syncReportLines(report *session.SyncReport) ([]string, error) {
 			return nil, err
 		}
 		lines = append(lines, fmt.Sprintf("UNSAVED entity=%s states=%s", entity, states))
+	}
+	return lines, nil
+}
+
+// controlGroupText renders one control group as its hierarchy and its path.
+func controlGroupText(group *session.ControlGroup) (string, error) {
+	if group == nil || group.Hierarchy() == nil {
+		return "", errors.New("a control group lacks its hierarchy")
+	}
+	return session.EnumNamesNodeControlGroupHierarchy[*group.Hierarchy()] + ":" + text(group.Path()), nil
+}
+
+// memoryRoomBoundText renders what bounds the room of a server.
+func memoryRoomBoundText(room *session.MemoryRoom) (string, error) {
+	switch room.BoundType() {
+	case session.MemoryRoomBoundDataRoom:
+		return "data", nil
+	case session.MemoryRoomBoundAvailableRamRoom:
+		return "available_ram", nil
+	case session.MemoryRoomBoundControlGroupRoom:
+		bound := new(session.ControlGroupRoom)
+		if err := union(room.Bound, bound); err != nil {
+			return "", err
+		}
+		return controlGroupText(bound.Group(nil))
+	default:
+		return "", fmt.Errorf("undeclared bound of a memory room %d", room.BoundType())
+	}
+}
+
+// memoryFigureText renders a figure that a server could not read.
+func memoryFigureText(missing *session.MissingMemoryFigure) (string, error) {
+	switch missing.FigureType() {
+	case session.MemoryFigureAvailableRamFigure:
+		return "available_ram", nil
+	case session.MemoryFigureControlGroupsFigure:
+		return "control_groups", nil
+	case session.MemoryFigureControlGroupFigure:
+		figure := new(session.ControlGroupFigure)
+		if err := union(missing.Figure, figure); err != nil {
+			return "", err
+		}
+		if figure.Kind() == nil {
+			return "", errors.New("a control group figure lacks its kind")
+		}
+		group, err := controlGroupText(figure.Group(nil))
+		if err != nil {
+			return "", err
+		}
+		return session.EnumNamesControlGroupFigureKind[*figure.Kind()] + ":" + group, nil
+	default:
+		return "", fmt.Errorf("undeclared memory figure %d", missing.FigureType())
+	}
+}
+
+// plannedMemoryText renders a figure of a plan: its bytes, and whether more can be needed.
+func plannedMemoryText(planned *session.PlannedMemory) (string, error) {
+	if planned == nil {
+		return "", errors.New("a planned figure is missing")
+	}
+	return fmt.Sprintf("planned=%d at_least=%t", planned.KnownBytes(), planned.AtLeast()), nil
+}
+
+// memoryShortfallLines renders a server that lacks room, and what a change adds to it.
+func memoryShortfallLines(shortfall *session.ServerShortfall) ([]string, error) {
+	room := shortfall.Room(nil)
+	if room == nil {
+		return nil, errors.New("a shortfall lacks the room of its server")
+	}
+	bound, err := memoryRoomBoundText(room)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("MEMORY_SHORT server=%s room=%d bound=%s", shortfall.Server(), room.Bytes(), bound)}
+	for index := 0; index < room.MissingLength(); index++ {
+		missing := new(session.MissingMemoryFigure)
+		if !room.Missing(missing, index) || missing.Reason() == nil {
+			return nil, errors.New("a missing memory figure lacks its reason")
+		}
+		figure, err := memoryFigureText(missing)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_ROOM_MISSING figure=%s reason=%s",
+			figure, session.EnumNamesNodeUnmeasuredReason[*missing.Reason()]))
+	}
+	for index := 0; index < shortfall.NodesLength(); index++ {
+		node := new(session.NodeShortfall)
+		if !shortfall.Nodes(node, index) || node.Basis() == nil {
+			return nil, errors.New("a graph node of a shortfall lacks its basis")
+		}
+		entity, err := entityText(node.Node(nil))
+		if err != nil {
+			return nil, err
+		}
+		planned, err := plannedMemoryText(node.Planned(nil))
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_SHORT_NODE entity=%s units=%d %s basis=%s elsewhere=%s",
+			entity, node.Units(), planned, session.EnumNamesPlanBasis[*node.Basis()], orNone(node.Elsewhere())))
+	}
+	return lines, nil
+}
+
+// memoryWarningLines renders what a change is planned to need that its servers lack, and what is not
+// known yet.
+func memoryWarningLines(warnings *session.MemoryWarnings) ([]string, error) {
+	var lines []string
+	for index := 0; index < warnings.ShortfallsLength(); index++ {
+		shortfall := new(session.ServerShortfall)
+		if !warnings.Shortfalls(shortfall, index) {
+			return nil, errors.New("a shortfall is missing")
+		}
+		short, err := memoryShortfallLines(shortfall)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, short...)
+	}
+	for index := 0; index < warnings.AwaitingLength(); index++ {
+		awaiting := new(session.AwaitingMemory)
+		if !warnings.Awaiting(awaiting, index) || awaiting.Basis() == nil {
+			return nil, errors.New("a graph node that awaits its partitions lacks its basis")
+		}
+		entity, err := entityText(awaiting.Node(nil))
+		if err != nil {
+			return nil, err
+		}
+		planned, err := plannedMemoryText(awaiting.Planned(nil))
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_AWAITING entity=%s %s basis=%s",
+			entity, planned, session.EnumNamesPlanBasis[*awaiting.Basis()]))
+	}
+	for index := 0; index < warnings.CrowdedLength(); index++ {
+		crowded := new(session.CrowdedParametrizer)
+		if !warnings.Crowded(crowded, index) {
+			return nil, errors.New("a crowded parametrizer is missing")
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_CROWDED parametrizer=%s partitions=%d max_branches=%d",
+			crowded.Parametrizer(), crowded.Partitions(), crowded.MaxBranches()))
 	}
 	return lines, nil
 }

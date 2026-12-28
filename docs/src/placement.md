@@ -48,7 +48,8 @@ valuable but the scheduler should retain freedom to distribute work. Use `SUGGES
 reduce the chance that expensive stages share one machine, not to create an isolation boundary.
 
 For new assignments, an explicit soft policy takes precedence over the scheduler's built-in
-upstream-locality preference. It remains advisory: cluster availability and the scheduler's other
+preferences: the room for the [memory a unit requests](#memory-for-new-units) and the node its
+upstream runs on. It remains advisory: cluster availability and the scheduler's other
 placement inputs can still produce a different result. `NEUTRAL` means "no placement opinion";
 it does not randomize placement or disable the scheduler's normal heuristics.
 
@@ -259,11 +260,12 @@ listeners execute on every cluster node.
 
 A runtime node that has fewer replicas than `RUNTIME_STATE_REPLICA_COUNT` asks for gets the missing
 ones as soon as cluster nodes can take them. It can lack them because too few eligible cluster
-nodes were live when it was created or when it lost a replica, or because the parameter was raised
-since. Once a cluster node joins, returns or is uncordoned, the next schedule recomputation assigns
-the missing replicas beside the primary and the replicas the runtime node has. The change is
-`DYNAMIC`: the runtime node does not move, stop or restart. Lowering the parameter takes no replica
-away from a runtime node that stays where it is.
+nodes were live when it was created or when it lost a replica, because a [node rule](#node-rules)
+admitted too few, or because the parameter was raised since. Once a cluster node joins, returns or is
+uncordoned, or the graph changes, the next schedule recomputation assigns the missing replicas beside
+the primary and the replicas the runtime node has. The change is `DYNAMIC`: the runtime node does not
+move, stop or restart. Lowering the parameter takes no replica away from a runtime node that stays
+where it is.
 
 When a new `REQUIRE COLOCATION` relationship becomes effective, Nervix consolidates the complete
 colocation group onto one eligible cluster node. Existing assignments are preserved only when
@@ -285,6 +287,11 @@ ordinary replica assignment. During a successful planned move, however, a live f
 kept as the first replica when the configured replica count provides a slot. See
 [Control Plane](control-plane.md#planned-ownership-handoffs-and-failover) for the gate, drain,
 failure, and activation behavior.
+
+A change can add a member to a group whose cluster node was just lost, before failover has moved the
+group. The new member starts on a live cluster node, and failover brings the others to it there. The
+whole group goes to another one only if that node takes no new units, or if a
+[node rule](#node-rules) keeps one of the others off it.
 
 Explicit relocation with `RELOCATE` is the third planned ownership change: it moves a selected
 subgraph onto a cluster node you name, through the same handoff, and leaves every runtime node
@@ -309,8 +316,9 @@ placement; a node rule's requirement restricts every assignment slot, replicas i
 ordinary relay has no replicas; a materialized relay's replicas contain only materialized state.
 Branch keys do not have separate placement: their declared partition is the unit of
 ownership. The scheduler balances primary counts across eligible cluster nodes before comparing
-ordinary assignment load, then uses round-robin ordering to break ties. Replicas do not count as
-additional active consumers. Existing live assignments remain sticky.
+ordinary assignment load, then [the memory planned for the unit](#memory-for-new-units), and uses
+round-robin ordering to break ties. Replicas do not count as additional active consumers. Existing
+live assignments remain sticky.
 
 Each parametrizer also has one scheduled ownership unit per partition. The scheduler places it
 after the existing relay and processor units and prefers the relay owners of the same partition;
@@ -667,10 +675,12 @@ CREATE PLACEMENT prefer_enrichment_local
 
 ## Operational Boundaries
 
-Placement is not a capacity planner or a general load-balancing control. A hard colocation group
-must fit on one cluster node, and Nervix does not use placement rules to calculate CPU or memory
-capacity. Keep hard groups as narrow as the latency or state-locality requirement allows, then
-observe host resource use and inter-node delivery latency.
+Placement rules are not a capacity planner or a general load-balancing control. A hard colocation
+group must fit on one cluster node, and no rule changes how much CPU or memory its members need.
+Nervix [plans the memory](memory-planning.md) of a group's members together and `COMMIT` warns when
+their node lacks the room, but it neither splits the group nor refuses the change. Keep hard groups
+as narrow as the latency or state-locality requirement allows, then observe host resource use and
+inter-node delivery latency.
 
 Placement policies do not provide:
 
@@ -699,22 +709,59 @@ could not build the committed ones, receives none while another voter runs graph
 are part of the replicated schedule fence and transaction planning basis. A capacity change
 invalidates a plan captured before it.
 
-The sticky scheduler keeps placement policy and upstream-locality scores ahead of capacity. At its
-load tier it divides primary-unit counts and ordinary assignment load by relative capacity, then
+The sticky scheduler keeps placement policy, [requested memory](#memory-for-new-units) and
+upstream-locality scores ahead of capacity. At its load tier it divides primary-unit counts and
+ordinary assignment load by relative capacity, then compares the memory planned for the unit and
 keeps round-robin and node-name ties. Relative capacity is the smaller of CPU/minimum-CPU and
 memory/minimum-memory among eligible nodes. A dimension participates only when every eligible node
 has a measurement; with neither dimension available, weighting is uniform. Ratios compare exactly
 as integers, including full-width claims. Doubling both CPU and memory therefore receives twice the
 independent units: 32 independent partitions on capacities 1:2:1 distribute 8:16:8.
 
-Unchanged inputs produce the same assignment, and existing live assignments remain sticky. A
-restarting node retains its stored assignments while publication catches up; its current run waits
-for the matching claim before activation. Eligibility restricts every new automatic or explicit
-relocation destination.
+Unchanged inputs produce the same assignment, and existing live assignments remain sticky. The room
+the nodes report for new units is one of those inputs. A restarting node retains its stored
+assignments while publication catches up; its current run waits for the matching claim before
+activation. Eligibility restricts every new automatic or explicit relocation destination.
 Weighting does not override colocation, locality, explicit relocation or the independent publication
 of server listeners on every live node. Inspect the claims and negotiated receive bounds with
 `DESCRIBE CLUSTER`; [Node Settings](node-settings.md#committed-node-capabilities) owns their detection
 and restart procedure.
+
+## Memory For New Units
+
+[Planning Memory For A Graph](memory-planning.md) calculates what each unit of a graph can hold, or
+takes the `MEMORY REQUEST` its graph node writes. When a change adds units, the sticky scheduler asks
+the live nodes for their [room](sizing.md#how-much-room-a-server-has) and compares it with that
+figure. It ranks the nodes that may take a unit, or a whole hard colocation group, by
+
+1. the score of their [node rules](#requirements-and-preferences);
+2. the score of the colocation policies;
+3. whether the memory its members request fits, when one of them writes a `MEMORY REQUEST`;
+4. upstream locality;
+5. primary-unit count and ordinary load, both [weighted by capacity](#capacity-at-the-load-tier);
+6. whether all the memory planned for it fits, and by how little it is short where it fits nowhere;
+7. round robin and node name.
+
+A requested figure stands ahead of upstream locality because its author expects it. The calculated
+maximum is a worst case, so it only decides between nodes that suit the unit alike and never parts a
+unit from the one it reads. Where every node has the room, or no figure is known, both tiers leave the
+order as it is.
+
+The room of a node is what it reports, less what the same change already puts there: units that were
+placed first, units that keep their node with a larger figure, and the server listeners and hash maps
+every node runs. A node that gives no reading ranks below one with the room and above one without.
+
+Memory decides only where a new unit goes. A unit that runs stays where it is, also when its figure
+grows beyond the node's room. A hard colocation group that runs on one live node stays there too. A
+member it gains joins it, and has its replicas where the group has them. The whole group moves instead
+when that node is cordoned or stopping, or when its rules do not admit the node for the new member.
+When a change moves a running unit, such as one that joins a colocation group, the plan first decides
+that move without looking at any memory and then places the new units around it. The [preview of the
+transaction](transaction-quiescence.md#coherent-preview-and-guarded-commit) can therefore name the
+move, and `COMMIT` makes the same one although the nodes' memory has changed in between. Drain,
+failover, `START` and `RELOCATE` do not read the nodes' memory.
+
+`COMMIT` still succeeds when no node has the room, and [warns](memory-planning.md#when-nervix-warns).
 
 ## Selecting Nodes
 
@@ -729,7 +776,7 @@ its record appears without a record in the unfiltered list.
 A live node's row also shows what its graphs hold and how much more memory it can take now, as the
 node reads it when the command asks. [How Much Room A Server
 Has](sizing.md#how-much-room-a-server-has) explains those lines. They are observations: no selector
-reads them, and placement does not use them.
+reads them. The scheduler reads the same room when it places [new units](#memory-for-new-units).
 
 Add `WHERE` to preview a selector against the committed records. For example, this lists the
 nodes tagged `zone=eu` whose GPU and ONNX Runtime can use CUDA.
@@ -793,9 +840,9 @@ explicit ranks in ascending order, then the unranked tier.
 
 A hard colocation group may run only on the nodes that every member's requirements admit, and its
 preference score is the sum of its members' scores. The scheduler restricts each unit's candidate
-nodes to the admitted ones, then ranks them by preference score, the colocation score, upstream
-locality, capacity-weighted load, round robin and node name, in that order. The test-only random
-scheduler draws from the same admitted nodes.
+nodes to the admitted ones, then ranks them by preference score and the colocation score, and after
+those by the rest of [its order](#memory-for-new-units). The test-only random scheduler draws from
+the same admitted nodes.
 
 For example, a domain-wide requirement with a stronger carve-out and a preference:
 
@@ -880,7 +927,10 @@ rank, resolved members, the nodes its selector matches now and its coverage. It 
 unit of each member with its owner and satisfaction: `satisfied`, `unplaced`, `violates` or
 `waiting` for a requirement, `preferred` or `not preferred` for a preference, and `overridden`
 where a stronger rule wins. `DESCRIBE DOMAIN` lists the node rules, then the units violating them
-and the units waiting for them.
+and the units waiting for them. A graph node that follows [the partitions of a
+topic](partitioned-branches.md#inherited-partitions) has no units until those partitions are known.
+While no live node satisfies its rules, `DESCRIBE DOMAIN` lists it among the waiting units by its kind
+and name alone, as in `ingestor orders (eu_only)`.
 
 `SHOW CLUSTER STATUS` adds `violates=<rule>` or `waiting_for=<rule>` to the `[schedule]` row of a
 breaking unit, listing the rules comma-separated. The gauges `nervix_placement_violating_units` and

@@ -260,6 +260,7 @@ mod tests {
     fn emitter(headers: Vec<HttpRequestHeader>) -> Model {
         Model::Emitter(CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: nervix_models::EmitterInstances::ONE,
             name: EmitterName::parse("headers").assured("the fixture emitter name is valid"),
             from: ProcessorInputs::single(
@@ -316,6 +317,7 @@ mod tests {
 
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: IngestorName::parse("polling").assured("the fixture name is valid"),
             output_routes: crate::registry::test_fixtures::unparametrized_transforming_outputs(
                 "events",

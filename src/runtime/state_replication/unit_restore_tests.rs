@@ -160,6 +160,7 @@ impl PartitionedRelay {
         let mut relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: self.relay.clone(),
                 schema: order.name.clone(),
                 buffer: nonzero!(4usize),

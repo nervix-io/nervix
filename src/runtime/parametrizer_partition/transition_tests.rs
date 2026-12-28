@@ -187,6 +187,7 @@ pub(super) fn tenant_relay(
     NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named("event"),
             buffer: nonzero!(2usize),
@@ -2735,6 +2736,7 @@ fn scheduled_with_kept(epoch: &ParametrizerPartitionEpoch, kept: &[Unit]) -> Sch
     let events = NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("tenant_events"),
             schema: named("event"),
             buffer: nonzero!(2usize),

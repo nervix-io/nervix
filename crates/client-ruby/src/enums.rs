@@ -164,6 +164,17 @@ host_enum! { OwnershipStateComponent from OwnershipStateComponent {
     RateLimitAllowances = 14 as "RATE_LIMIT_ALLOWANCES",
 } }
 
+host_enum! { PlanBasis from PlanBasis {
+    Request = 1 as "REQUEST",
+    Maximum = 2 as "MAXIMUM",
+} }
+
+host_enum! { MemoryRoomBound from MemoryRoomBound {
+    Data = 1 as "DATA",
+    AvailableRam = 2 as "AVAILABLE_RAM",
+    ControlGroup = 3 as "CONTROL_GROUP",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -506,6 +517,8 @@ fn register_reports(module: RModule) -> Result<(), Error> {
     SyncWaitKind::register(module)?;
     SyncFailure::register(module)?;
     OwnershipStateComponent::register(module)?;
+    PlanBasis::register(module)?;
+    MemoryRoomBound::register(module)?;
     Ok(())
 }
 

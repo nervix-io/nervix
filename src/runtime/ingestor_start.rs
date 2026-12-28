@@ -905,6 +905,7 @@ mod tests {
                     })),
                     scheduled_model(nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: relay.clone(),
                         schema: schema.clone(),
                         buffer: nonzero!(2usize),
@@ -929,6 +930,7 @@ mod tests {
                     })),
                     scheduled_model(nervix_models::Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: self.ingestor.clone(),
                         output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
                             .with_flush_policy(FlushPolicy::Each {

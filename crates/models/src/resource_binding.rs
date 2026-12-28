@@ -324,6 +324,7 @@ impl<Version> CreateWasmProcessor<Version> {
         let resource_version = map(&self.resource, self.resource_version)?;
         Ok(CreateWasmProcessor {
             labels: self.labels,
+            memory_request: self.memory_request,
             name: self.name,
             from: self.from,
             output_routes: self.output_routes,

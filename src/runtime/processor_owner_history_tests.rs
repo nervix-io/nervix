@@ -110,6 +110,7 @@ impl OwnedUnit {
         let window = scheduled_model(nervix_models::Model::WindowProcessor(
             nervix_models::CreateWindowProcessor {
                 labels: Default::default(),
+                memory_request: None,
                 name: named(self.fixture.processor.as_str()),
                 from: nervix_models::ProcessorInputs::single(self.fixture.input_relay.clone()),
                 output_routes: window_outputs(

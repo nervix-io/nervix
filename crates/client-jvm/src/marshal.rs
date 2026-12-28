@@ -169,6 +169,8 @@ codes!(ownership_state_component(host::OwnershipStateComponent) {
     WasmProcessor=6,WindowProcessor=7,Inferencer=8,ReordererRows=9,CorrelatorRecords=10,
     RequiredWaitMessages=11,EmitterUncommittedRecords=12,IcebergStagedRows=13,RateLimitAllowances=14,
 });
+codes!(plan_basis(host::PlanBasis) {Request=1,Maximum=2});
+codes!(memory_room_bound(host::MemoryRoomBound) {Data=1,AvailableRam=2,ControlGroup=3});
 codes!(event_kind(host::EventKind) {
     Rows=1,DeliveryLost=2,RowsSkipped=3,Ended=4,Interrupted=5,ConsumerOverflow=6,RestorationFailed=7,
 });

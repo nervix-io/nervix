@@ -40,6 +40,7 @@ mod event;
 mod failure;
 mod fields;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notice;
 mod outcome;
@@ -164,13 +165,14 @@ pub use inspection::{
     nx_inspection_table_column, nx_inspection_table_row_frame, nx_inspection_table_schema,
     nx_outcome_inspection,
 };
+pub use memory_warnings::*;
 pub use nervix_client_host::{
     ClusterStatus, DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection,
-    Inspection, InspectionUnitKind, OwnershipStateComponent, PartitionChangeOutcome,
-    PartitionSyncOutcome, StateChangeCancellation, StateChangeFailure, StateChangeOperation,
-    StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport, SyncEnding, SyncFailure,
-    SyncLevel, SyncReport, SyncWaitKind, UserAccessStatus, UserInspection, UserInspectionKind,
-    UserInspectionRefusal,
+    Inspection, InspectionUnitKind, MemoryRoomBound, MemoryWarnings, OwnershipStateComponent,
+    PartitionChangeOutcome, PartitionSyncOutcome, PlanBasis, StateChangeCancellation,
+    StateChangeFailure, StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason,
+    StopEnding, StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWaitKind,
+    UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
 };
 pub use node_inspection::*;
 pub use state_change::*;

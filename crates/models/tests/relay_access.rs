@@ -16,9 +16,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
 use nervix_models::{
     AckMode, CorrelationTimeoutAction, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms,
-    ErrorClassSelector, MaterializedStateDependency, MaterializedStatePolicy, Model, ModelKind,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayAccess, RelayName, RelayStateRead,
-    RelayStateReadWay, RelayWrite, RelayWriteWay, RequestedResourceVersion, RowAcknowledgement,
+    ErrorClassSelector, FlushPolicy, MaterializedStateDependency, MaterializedStatePolicy, Model,
+    ModelKind, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayAccess, RelayName,
+    RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay, RequestedResourceVersion,
+    RowAcknowledgement,
 };
 use strum::IntoEnumIterator as _;
 
@@ -40,6 +41,7 @@ struct StateRead {
 struct Write {
     relay: &'static str,
     way: RelayWriteWay,
+    flush: Option<FlushPolicy>,
     carries: &'static [&'static str],
 }
 
@@ -85,9 +87,18 @@ fn send_to_and_rethrow(name: &str) -> ErrorArm {
     }
 }
 
-/// Two routes. The first one's arms send to two relays, one of them twice; the second has no arm.
+fn flush_each_second() -> FlushPolicy {
+    FlushPolicy::Each {
+        interval: "1s".to_string(),
+        max_batch_size: "1MiB".to_string(),
+    }
+}
+
+/// Two routes. The first one flushes, and its arms send to two relays, one of them twice; the
+/// second has neither a flush nor an arm.
 fn routes() -> ProcessorOutputs {
     let mut first = ProcessorOutput::new(relay("first_out"));
+    first.flush_policy = Some(flush_each_second());
     first.error_arms = ErrorArms::new(vec![
         send_to("route_failed"),
         send_to_and_rethrow("route_rethrown"),
@@ -123,23 +134,26 @@ const DEPENDENCY_READS: &[StateRead] = &[
 
 /// The writes of [`routes`] by a node that carries the rows of `carries` into each.
 fn route_writes(carries: &'static [&'static str]) -> Vec<Write> {
-    let written = [
+    let first_arms = RelayWriteWay::RouteErrorArm { position: 0 };
+    let mut writes = Vec::new();
+    for (relay, way) in [
         ("first_out", RelayWriteWay::Route { position: 0 }),
-        ("route_failed", RelayWriteWay::RouteErrorArm { position: 0 }),
-        (
-            "route_rethrown",
-            RelayWriteWay::RouteErrorArm { position: 0 },
-        ),
-        ("second_out", RelayWriteWay::Route { position: 1 }),
-    ];
-    let mut writes = Vec::with_capacity(written.len());
-    for (relay, way) in written {
+        ("route_failed", first_arms),
+        ("route_rethrown", first_arms),
+    ] {
         writes.push(Write {
             relay,
             way,
+            flush: Some(flush_each_second()),
             carries,
         });
     }
+    writes.push(Write {
+        relay: "second_out",
+        way: RelayWriteWay::Route { position: 1 },
+        flush: None,
+        carries,
+    });
     writes
 }
 
@@ -149,6 +163,7 @@ fn node_writes(carries: &'static [&'static str]) -> Vec<Write> {
     writes.push(Write {
         relay: "own_failed",
         way: RelayWriteWay::NodeErrorArm,
+        flush: None,
         carries,
     });
     writes
@@ -256,16 +271,19 @@ fn example_of(kind: ModelKind, mode: AckMode) -> Option<Example> {
             writes.push(Write {
                 relay: "left_late",
                 way: RelayWriteWay::CorrelationTimeout,
+                flush: None,
                 carries: &["left_in"],
             });
             writes.push(Write {
                 relay: "right_late",
                 way: RelayWriteWay::CorrelationTimeout,
+                flush: None,
                 carries: &["right_in"],
             });
             writes.push(Write {
                 relay: "own_failed",
                 way: RelayWriteWay::NodeErrorArm,
+                flush: None,
                 carries: &["left_in", "right_in"],
             });
             Some(Example {
@@ -308,6 +326,7 @@ fn example_of(kind: ModelKind, mode: AckMode) -> Option<Example> {
             model.mode = mode;
             model.from = inputs(INPUTS);
             model.materialized_state = dependencies();
+            model.flush_policy = flush_each_second();
             model.error_arms = own_arms();
             Some(Example {
                 model: Model::Emitter(model),
@@ -317,6 +336,7 @@ fn example_of(kind: ModelKind, mode: AckMode) -> Option<Example> {
                 writes: vec![Write {
                     relay: "own_failed",
                     way: RelayWriteWay::EmitterErrorArm,
+                    flush: Some(flush_each_second()),
                     carries: INPUTS,
                 }],
             })
@@ -389,6 +409,7 @@ fn every_kind_of_node_names_every_relay_it_reads_and_writes() {
             expected.writes.push(RelayWrite {
                 relay,
                 way: write.way,
+                flush_policy: write.flush.as_ref(),
                 carries: carries.iter().collect(),
             });
         }

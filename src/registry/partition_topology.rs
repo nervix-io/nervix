@@ -770,6 +770,7 @@ mod tests {
                     replica_count: 0,
                     existing: None,
                     records: &capabilities,
+                    memory: None,
                 },
                 #[cfg(feature = "testing")]
                 SchedulerMode::Sticky,
@@ -854,6 +855,7 @@ mod tests {
                     replica_count: 0,
                     existing: None,
                     records: &capabilities,
+                    memory: None,
                 },
                 #[cfg(feature = "testing")]
                 SchedulerMode::Sticky,
@@ -896,6 +898,7 @@ mod tests {
                     replica_count: 0,
                     existing: Some(&schedule),
                     records: &capabilities,
+                    memory: None,
                 },
                 #[cfg(feature = "testing")]
                 SchedulerMode::Sticky,
@@ -964,6 +967,7 @@ mod tests {
                                 replica_count: 0,
                                 existing,
                                 records: &capabilities,
+                                memory: None,
                             },
                             #[cfg(feature = "testing")]
                             SchedulerMode::Sticky,

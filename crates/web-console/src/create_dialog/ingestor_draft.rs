@@ -285,6 +285,7 @@ impl IngestorDraft {
         };
         Ok(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name,
             output_routes: ProcessorOutputs::new(routes),
             input: IngestorInput::Transport(TransportIngestorInput {

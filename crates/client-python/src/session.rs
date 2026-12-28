@@ -785,6 +785,15 @@ impl Outcome {
     }
 
     #[getter]
+    fn memory_warnings(&self) -> PyResult<Option<crate::memory_warnings::MemoryWarnings>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .memory_warnings()
+                .map(crate::memory_warnings::MemoryWarnings::new)
+        })
+    }
+
+    #[getter]
     fn cluster_status(&self) -> PyResult<Option<crate::cluster_status::ClusterStatus>> {
         crate::errors::guarded_value(None, || {
             self.outcome

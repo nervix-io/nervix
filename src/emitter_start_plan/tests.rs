@@ -119,6 +119,7 @@ fn declared_client(name: &str) -> EmitterClientSpec<DeclaredClientConfig> {
 fn emitter(connector: EmitterEntity) -> CreateEmitter {
     CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: nervix_models::EmitterInstances::ONE,
         name: named("orders_out"),
         from: ProcessorInputs::single(named("orders")),

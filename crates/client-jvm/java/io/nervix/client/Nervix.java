@@ -265,6 +265,22 @@ public final class Nervix {
         public int code() { return code; }
         static OwnershipStateComponent of(int code) { return decode(values(), code); }
     }
+    /** What a planned memory figure stands on: the graph node's MEMORY REQUEST, or the most it can hold by the limits its graph declares. */
+    public enum PlanBasis implements Coded {
+        REQUEST(1), MAXIMUM(2);
+        private final int code;
+        PlanBasis(int code) { this.code = code; }
+        public int code() { return code; }
+        static PlanBasis of(int code) { return decode(values(), code); }
+    }
+    /** What bounds the room a server has for more memory: Data, the RAM available on the whole server, or the limit of a control group. */
+    public enum MemoryRoomBound implements Coded {
+        DATA(1), AVAILABLE_RAM(2), CONTROL_GROUP(3);
+        private final int code;
+        MemoryRoomBound(int code) { this.code = code; }
+        public int code() { return code; }
+        static MemoryRoomBound of(int code) { return decode(values(), code); }
+    }
     /** A typed refusal to read graph state; an empty page has no refusal. */
     public enum InspectionRejection implements Coded {
         UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9), UNKNOWN_TABLE(10), UNKNOWN_COLUMN(11), INVALID_CONDITION(12);
@@ -882,6 +898,124 @@ public final class Nervix {
         }
     }
     /**
+     * What a change is warned about. No warning refuses the change.
+     *
+     * @param shortfalls the servers that lack the room for what the change adds to them, in name
+     *     order; a command that makes several changes warns of each in turn, so a server can be
+     *     listed more than once
+     * @param awaiting the graph nodes that are planned before their input has reported how many
+     *     partitions it has, ordered by kind and name
+     * @param crowded the parametrizers whose input has more partitions than MAX BRANCHES, in name
+     *     order
+     */
+    public record MemoryWarnings(List<ServerShortfall> shortfalls, List<AwaitingMemory> awaiting, List<CrowdedParametrizer> crowded) {
+        MemoryWarnings(Object[] fields) {
+            this(
+                Arrays.stream((Object[]) fields[0]).map(shortfall -> new ServerShortfall((Object[]) shortfall)).toList(),
+                Arrays.stream((Object[]) fields[1]).map(awaiting -> new AwaitingMemory((Object[]) awaiting)).toList(),
+                Arrays.stream((Object[]) fields[2]).map(crowded -> new CrowdedParametrizer((Object[]) crowded)).toList()
+            );
+        }
+    }
+    /**
+     * An amount of memory a change is planned to need. The bytes retain unsigned bits.
+     *
+     * @param bytes the bytes that are planned
+     * @param atLeast whether something the figure counts has no size limit, so that it can be more
+     */
+    public record PlannedMemory(long bytes, boolean atLeast) {
+        private static PlannedMemory of(long[] numbers, int index) {
+            return new PlannedMemory(numbers[index], numbers[index + 1] != 0);
+        }
+    }
+    /**
+     * A server that lacks the room for what the change adds to it.
+     *
+     * @param server the server's name
+     * @param room the room it had when the change was planned
+     * @param planned what the change adds to it in all
+     * @param shortBy how much more that is than the server has room for
+     * @param nodes everything the change adds to it, ordered by kind and name
+     */
+    public record ServerShortfall(String server, MemoryRoom room, PlannedMemory planned, PlannedMemory shortBy, List<NodeShortfall> nodes) {
+        ServerShortfall(Object[] fields) {
+            this(
+                (String) fields[0], new MemoryRoom((Object[]) fields[2]),
+                PlannedMemory.of((long[]) fields[1], 0), PlannedMemory.of((long[]) fields[1], 2),
+                Arrays.stream((Object[]) fields[3]).map(node -> new NodeShortfall((Object[]) node)).toList()
+            );
+        }
+    }
+    /**
+     * The room a server had for more memory when the change was planned. The bytes retain unsigned
+     * bits.
+     *
+     * @param bytes the room
+     * @param bound what bounds it
+     * @param controlGroup the path of the control group that bounds it, or null for every other bound
+     * @param complete whether the server read every figure its room depends on; a figure it could not
+     *     read may bound the room more tightly
+     */
+    public record MemoryRoom(long bytes, MemoryRoomBound bound, String controlGroup, boolean complete) {
+        MemoryRoom(Object[] fields) {
+            this((long[]) fields[0], (String) fields[1]);
+        }
+        private MemoryRoom(long[] numbers, String controlGroup) {
+            this(numbers[0], MemoryRoomBound.of(Math.toIntExact(numbers[1])), controlGroup, numbers[2] != 0);
+        }
+    }
+    /**
+     * A graph node the change adds to a server that lacks the room. The units retain unsigned bits.
+     *
+     * @param entityKind the graph node's kind as Plexus names it, such as DEDUPLICATOR
+     * @param entity the graph node's name
+     * @param units how many of its partitions or instances the server gets; a graph node that runs as
+     *     one unit counts as one
+     * @param planned what these units are planned to hold together
+     * @param basis what that figure stands on
+     * @param elsewhere another server that has the room and that the graph node's placement rules
+     *     allow, or null when there is none
+     */
+    public record NodeShortfall(String entityKind, String entity, long units, PlannedMemory planned, PlanBasis basis, String elsewhere) {
+        NodeShortfall(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (long[]) fields[2], (String) fields[3]);
+        }
+        private NodeShortfall(String entityKind, String entity, long[] numbers, String elsewhere) {
+            this(entityKind, entity, numbers[0], PlannedMemory.of(numbers, 1), PlanBasis.of(Math.toIntExact(numbers[3])), elsewhere);
+        }
+    }
+    /**
+     * A graph node that is planned before its input has reported how many partitions it has. What one
+     * partition of it is planned to hold is not known yet.
+     *
+     * @param entityKind the graph node's kind as Plexus names it, such as INGESTOR
+     * @param entity the graph node's name
+     * @param planned what is planned for it in all
+     * @param basis what that figure stands on
+     */
+    public record AwaitingMemory(String entityKind, String entity, PlannedMemory planned, PlanBasis basis) {
+        AwaitingMemory(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (long[]) fields[2]);
+        }
+        private AwaitingMemory(String entityKind, String entity, long[] numbers) {
+            this(entityKind, entity, PlannedMemory.of(numbers, 0), PlanBasis.of(Math.toIntExact(numbers[2])));
+        }
+    }
+    /**
+     * A parametrizer whose input has more partitions than MAX BRANCHES. Every partition holds at
+     * least one branch, so the parametrizer can hold more than MAX BRANCHES of them. The branches
+     * retain unsigned bits.
+     *
+     * @param parametrizer the parametrizer's name
+     * @param partitions how many partitions its input has
+     * @param maxBranches its MAX BRANCHES
+     */
+    public record CrowdedParametrizer(String parametrizer, int partitions, long maxBranches) {
+        CrowdedParametrizer(Object[] fields) {
+            this((String) fields[0], Math.toIntExact(((long[]) fields[1])[0]), ((long[]) fields[1])[1]);
+        }
+    }
+    /**
      * What a cluster status says of the node that answered it and the cluster schedule. A revision
      * retains unsigned bits.
      *
@@ -1350,6 +1484,13 @@ public final class Nervix {
          */
         public StateChangeReport stateChange() {
             return read(p -> { Object[] fields = Native.outcomeStateChange(p); return fields == null ? null : new StateChangeReport(fields); });
+        }
+        /**
+         * What the servers lack of the memory planned for the change this command made, or null
+         * without such a warning. The change was made all the same.
+         */
+        public MemoryWarnings memoryWarnings() {
+            return read(p -> { Object[] fields = Native.outcomeMemoryWarnings(p); return fields == null ? null : new MemoryWarnings(fields); });
         }
         /** What a cluster status says of the node that answered it, or null for another command. */
         public ClusterStatus clusterStatus() {
