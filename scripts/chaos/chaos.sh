@@ -77,6 +77,7 @@ Usage:
   just chaos run moved-relay-order --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run claimed-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run unplaced-reader --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run prometheus-exposition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -419,6 +420,9 @@ relocated-chain  Planned moves while readings are on their way to a window: a co
                  flood, judged by the exact result ledger of each window (three-node)
 moved-timers  Planned moves of a window while its results fall due, one after another, judged by an
               exact result ledger: each result once, whichever server sends it (three-node)
+claimed-timers  Keys changing partition while their old window partitions move to another server
+                over shaped links, judged by an exact result ledger: each combined window once,
+                zero stale partial results, and every silent branch still emitting (three-node)
 unplaced-reader  Records arrive from acknowledged and unacknowledged Kafka sources while no node may
                  run the relay's emitter (survivors cordoned and emitter node stopped), then a node
                  is uncordoned and every record must arrive exactly once (three-node)
@@ -627,7 +631,7 @@ case "${command_name}" in
                 | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move | missed-rows)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            moved-timers | stopped-timers | unplaced-reader | prometheus-exposition)
+            moved-timers | claimed-timers | stopped-timers | unplaced-reader | prometheus-exposition)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

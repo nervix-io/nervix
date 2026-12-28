@@ -2344,23 +2344,39 @@ impl Runtime {
         let place_started =
             matches!(&request, BranchOwnershipRequest::Place { .. }).then(Instant::now);
         let owner = self.branch_partition_owner(subject)?;
-        let dispatcher = self
-            .inner
-            .remote_dispatcher
-            .load_full()
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
-        let owner_local = dispatcher.local_node_id() == &owner;
-        let result = if owner_local {
-            self.answer_branch_ownership(dispatcher.local_node_id(), request)
-                .await
-                .map_err(BranchOwnershipError::Refused)
-        } else {
-            dispatcher
-                .request(&owner, request)
-                .await
-                .change_context(BranchOwnershipError::Request)?
-                .result
-                .map_err(BranchOwnershipError::from)
+        let (owner_local, result) = match self.inner.remote_dispatcher.load_full() {
+            Some(dispatcher) if dispatcher.local_node_id() != &owner => (
+                false,
+                dispatcher
+                    .request(&owner, request)
+                    .await
+                    .change_context(BranchOwnershipError::Request)?
+                    .result
+                    .map_err(BranchOwnershipError::from),
+            ),
+            Some(dispatcher) => (
+                true,
+                self.answer_branch_ownership(dispatcher.local_node_id(), request)
+                    .await
+                    .map_err(BranchOwnershipError::Refused),
+            ),
+            None => {
+                let service = self.branch_partition_service(subject)?;
+                let has_local_owner = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one short check sees whether a standalone runtime owns this partition locally",
+                    service.owner.lock().await.is_some()
+                );
+                if !has_local_owner {
+                    return Err(Report::new(BranchOwnershipError::Unavailable));
+                }
+                (
+                    true,
+                    self.answer_branch_ownership(&owner, request)
+                        .await
+                        .map_err(BranchOwnershipError::Refused),
+                )
+            }
         };
         let answer = result.map_err(Report::new);
         if let (Some(started), Ok(_)) = (place_started, &answer) {
