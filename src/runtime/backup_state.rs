@@ -1211,10 +1211,10 @@ impl Runtime {
         Ok(materialized)
     }
 
-    /// The restore-metadata share a backup starts from. Native checkpoints convert one at a time,
-    /// so only the largest known conversion is needed initially. The actual cut checks its own
-    /// descriptors and retries with the measured shortfall if a publication changed or another
-    /// reader needs more.
+    /// The initial reservation for a backup's conversion metadata. Native checkpoints convert one
+    /// at a time, so only the largest known conversion is needed initially. The actual cut checks
+    /// its own descriptors and retries with the measured shortfall if a publication changed or
+    /// another reader needs more.
     pub(crate) async fn backup_capture_metadata_bytes(
         &self,
         domain: &DomainName,
@@ -1312,9 +1312,9 @@ impl Runtime {
         })
     }
 
-    /// The bulk share a backup capture of `domain` starts from: the live materialized generations
-    /// the cut of `primaries` would hold, and the staging working set beside them, up to the whole
-    /// class. A capture that needs more is cut again within a larger share.
+    /// The initial reservation for the live materialized generations the cut of `primaries` holds
+    /// and its staging working set, up to the node's memory ceiling for the capture. A capture
+    /// that needs more is cut again within a larger reservation.
     pub(crate) fn backup_capture_bulk_bytes(
         &self,
         domain: &DomainName,

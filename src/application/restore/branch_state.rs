@@ -3,8 +3,7 @@
 //! Layer: control plane.
 //! - **Owns.** Decoding each archived key or row group under the exact shape the restored models
 //!   give it, one bounded group at a time, and converting them into the native keyspace or window
-//!   checkpoint, each conversion within its own bulk share and the restore metadata room its restore
-//!   has for it.
+//!   checkpoint. The conversion and the archive description share the restore's Data reservation.
 //! - **Depends on.** Archive-owned records, the decision layer's restored shapes, the runtime's
 //!   keyspace and window checkpoint codecs, and the bounded executor.
 //! - **Must not know.** Database keys, placement ownership or consensus activation, or what a

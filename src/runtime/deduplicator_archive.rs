@@ -490,9 +490,8 @@ impl ArchivedDeduplicatorKeys {
         drop(spare);
     }
 
-    /// Charge `bytes` more to the restore metadata budget before they are allocated. Growth the
-    /// budget has no room for now fails rather than waits: the keys already held cannot free it, so
-    /// the restore gives back everything it holds, keys included, before it waits for room.
+    /// Grow the keyspace's Data reservation by `bytes` before allocating. If it cannot grow now,
+    /// the restore releases the keys and its other reservations before waiting for room.
     fn charge_more(&mut self, bytes: u64) -> error_stack::Result<(), DeduplicatorArchiveError> {
         let target = self
             .charged_bytes

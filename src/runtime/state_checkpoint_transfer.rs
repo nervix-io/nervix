@@ -1,4 +1,4 @@
-//! Transfer one selected runtime checkpoint through the interconnect bulk pool.
+//! Transfer one selected runtime checkpoint over an interconnect bulk stream.
 //!
 //! Layer: data plane.
 //! - **Owns.** Describing an exact checkpoint from what already holds it, sending it one bounded

@@ -2109,7 +2109,7 @@ async fn encode_header_within(
 }
 
 /// Decode an archived value of `bytes`, behind the data-path semaphore above the inline size,
-/// drawing `scratch` bytes of room for it from the bulk share its caller's operation holds, which
+/// drawing `scratch` bytes of room for it from the caller's working reservation, which
 /// come back with the value. A share without room reports the shortfall its operation gives
 /// everything back for and waits on, never a wait behind the input it holds.
 pub(in crate::runtime) async fn decode_rkyv<T>(
@@ -2132,8 +2132,8 @@ where
 }
 
 /// Decode an archived value of `bytes`, behind the data-path semaphore above the inline size,
-/// under `scratch`, a bulk charge of the decoder's limit that its caller took together with the
-/// input, while it held nothing else of the class, and hand the charge back with the value.
+/// under `scratch`, a reservation for the decoder's limit that its caller took with the input.
+/// Hand the reservation back with the value.
 async fn decode_rkyv_within<T>(
     executor: &Executor,
     bytes: ChargedBytes,

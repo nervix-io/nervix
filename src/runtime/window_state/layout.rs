@@ -141,10 +141,9 @@ impl WindowCheckpointLayout {
             .ok_or_else(|| Report::new(WindowSnapshotError::Admission))
     }
 
-    /// Draw the parse's working metadata from the restore-metadata share its caller's operation
-    /// holds: a backup's conversion of a stored window, or an inspection's capture of a published
-    /// one. A share without room reports the shortfall that operation gives everything back for
-    /// and waits on while it holds nothing.
+    /// Admit working metadata for a backup's conversion of a stored window or an inspection's
+    /// capture of a published one. When the caller's Completion reservation has too little room,
+    /// it releases what it holds before waiting for the larger reservation.
     async fn admit_metadata(
         executor: &Executor,
         native_bytes: u64,

@@ -203,8 +203,8 @@ pub struct StatePlacementEnvelope {
     pub branch_key: nervix_models::RemoteBranchKey,
 }
 
-/// The exact checkpoint of the state a placement names. Its bytes travel through the bulk pool;
-/// the receiving node verifies their length and digest before installing them.
+/// The exact checkpoint of the state a placement names. Its bytes travel over a bulk stream.
+/// The receiving node verifies their length and digest before installing them.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateSnapshotEnvelope {
     pub lineage: nervix_models::CheckpointLineage,

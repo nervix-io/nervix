@@ -639,9 +639,9 @@ treating an unfinished build or abandoned transfer as active state.
 ### Transfer And Installation
 
 One complete snapshot transfer has a 30-second deadline. The sender reads one section at a time and
-sends it in 64 KiB chunks through the Bulk pool. The receiver holds at most one section in memory,
-validates its declared size and offsets, and synchronizes each completed section into a newly claimed
-generation. A restarted transfer abandons the earlier staged generation.
+sends it in 64 KiB chunks on the bulk connection's `snapshot` lane. The receiver holds at most one
+section in memory, validates its declared size and offsets, and synchronizes each completed section
+into a newly claimed generation. A restarted transfer abandons the earlier staged generation.
 
 The receiver stages at most one transfer from each sending node, and a new transfer from that node
 supersedes it. Every transfer carries an identity its sender allocates, and the receiver refuses a
@@ -1042,7 +1042,7 @@ ordinary stream-stop decision. That diagnostic changes neither retry admission n
 | `nervix_execution_memory_reserved_bytes{class="commands"}` | Includes decoded follower batches held until durable answers and replication payload admission. It stays bounded by the Commands capacity. |
 | `nervix_interconnect_pending_operations{operation="append"}` | Live append-stream operations on the exporting node. |
 | `nervix_interconnect_stream_resets_total{class="replication"}` | Abnormal replication stream endings, separated by deadline, capacity, peer, shutdown, or malformed reason. |
-| `nervix_interconnect_requests_total{operation="snapshot"}` and `nervix_interconnect_request_seconds_total{operation="snapshot"}` | On the sending node, the snapshot transfer requests a lagging follower answered or failed: the transfer's start, its 64 KiB chunks, and its finish. A transfer moves as these bounded requests in the Bulk pool rather than as a streamed body, so `nervix_interconnect_bulk_bytes_total` does not count it. |
+| `nervix_interconnect_requests_total{operation="snapshot"}` and `nervix_interconnect_request_seconds_total{operation="snapshot"}` | On the sending node, the start, 64 KiB chunks, and finish requests a lagging follower answered or failed. These bounded requests move on the `snapshot` lane and are counted in the request metrics. `nervix_interconnect_bulk_bytes_total` counts streamed bodies. |
 | `nervix_consensus_snapshot_pinned_generations`, `nervix_consensus_snapshot_pinned_readers`, `nervix_consensus_snapshot_unreferenced_generations` | Generations retained for outgoing transfers and generations awaiting durable deletion. |
 
 Normal membership changes appear at `info`. The first batch of a data stream logs its previous-log

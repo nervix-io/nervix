@@ -101,8 +101,8 @@ pub enum PartitionReleaseTime {
     AtRest,
 }
 
-/// One checkpoint of a released key's state, as its holder persisted it. Its bytes travel through
-/// the bulk pool as a `FetchStateCheckpoint` of the holder's placement.
+/// One checkpoint of a released key's state, as its holder persisted it. Its bytes travel over
+/// a `FetchStateCheckpoint` stream for the holder's placement.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct ReleasedCheckpoint {
     pub placement: StatePlacementEnvelope,

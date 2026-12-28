@@ -6,7 +6,7 @@
 //!   HTTP/2 window bounds: the largest window, which the bulk window and the connection window
 //!   derived from it must fit, and the initial window of every connection, below which a
 //!   connection window bounds nothing.
-//! - **Depends on.** The vocabulary's setting classes and byte quantities, and the bulk pool's
+//! - **Depends on.** The vocabulary's setting classes and byte quantities, and the bulk connection's
 //!   stream partition.
 //! - **Must not know.** Command-line parsing, or the memory budget that backs each window.
 
