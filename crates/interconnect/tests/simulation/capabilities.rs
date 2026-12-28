@@ -91,6 +91,7 @@ fn claim(incarnation: u64, bytes: u64) -> NodeCapabilityRecord {
                 quiesce_extra: std::num::NonZeroU64::MIN,
             },
             memory_bytes: None,
+            host_memory_bytes: None,
             database_volume_bytes: 1 << 40,
             receive: receive(bytes).bounds(),
         },

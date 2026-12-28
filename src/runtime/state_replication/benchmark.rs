@@ -152,6 +152,7 @@ impl StateReplicationBenchmark {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
+                claimed_in: None,
             });
         }
         let lifecycle = PersistedRuntimeStateEntry {
@@ -393,6 +394,7 @@ impl ReplicaCatchUpBenchmark {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
+                claimed_in: None,
             });
         }
         let lifecycle_snapshot = PersistedRuntimeStateEntry {

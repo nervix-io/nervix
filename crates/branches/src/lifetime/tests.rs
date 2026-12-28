@@ -10,9 +10,12 @@
 use std::num::NonZeroU64;
 
 use meticulous::OptionExt as _;
-use nervix_models::PartitionEpochNumber;
+use nervix_models::{InheritedCopyStanding, PartitionEpochNumber};
 
-use super::{BranchLifetime, EpochLifetimes, PublishedLifetime, StateOpening, StateRemoval};
+use super::{
+    BranchLifetime, EpochLifetimes, PublishedLifetime, StateOpening, StateRemoval,
+    inherited_copy_standing,
+};
 
 /// The lifetime a partition numbered `incarnation`.
 fn lifetime(incarnation: u64) -> BranchLifetime {
@@ -116,4 +119,44 @@ fn an_epoch_beyond_the_numbered_ones_begins_with_the_numbers_of_the_last_one() {
     assert_eq!(last.first(), u64::MAX - ((1 << 48) - 1));
     assert_eq!(lifetimes_of(65_537), last);
     assert_eq!(lifetimes_of(u64::MAX), last);
+}
+
+#[test]
+fn inherited_copy_standing_distinguishes_claimed_begun_and_retained_copies() {
+    let first = PartitionEpochNumber::FIRST;
+    let second = first.next();
+    let third = second.next();
+    let epoch2_fresh = EpochLifetimes::of(second).first();
+
+    // Without an inherited origin, standing defaults to Retained.
+    assert_eq!(
+        inherited_copy_standing(None, epoch2_fresh, Some(second)),
+        InheritedCopyStanding::Retained
+    );
+
+    // Case A after growth #1 (epoch 2): the new partition claimed the epoch-1 branch, while the
+    // former partition began a fresh branch numbered in epoch 2.
+    let claimed = inherited_copy_standing(Some(second), 1, Some(second));
+    let begun = inherited_copy_standing(Some(second), epoch2_fresh, None);
+    assert_eq!(claimed, InheritedCopyStanding::Claimed);
+    assert_eq!(begun, InheritedCopyStanding::Begun);
+    assert!(claimed > begun);
+
+    // Case B after growth #1 (epoch 2): the former partition retained its epoch-1 branch in place,
+    // while the new partition began a fresh branch numbered in epoch 2.
+    let retained = inherited_copy_standing(Some(second), 1, None);
+    assert_eq!(retained, InheritedCopyStanding::Retained);
+    assert!(begun > retained);
+
+    // A branch claimed in epoch 2 that stays in place when epoch 3 confirms it drops to Retained.
+    assert_eq!(
+        inherited_copy_standing(Some(third), 1, Some(second)),
+        InheritedCopyStanding::Retained
+    );
+
+    // In epoch 1 every branch began in epoch 1.
+    assert_eq!(
+        inherited_copy_standing(Some(first), 1, None),
+        InheritedCopyStanding::Begun
+    );
 }
