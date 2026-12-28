@@ -63,9 +63,10 @@ fn a_server_fits_up_to_the_last_byte_of_its_room() {
     let plans = plans(&shop_graph(&forwarding("MEMORY REQUEST 2MiB")));
     let added = AddedMemory::new(&plans, None).expect("there is no schedule to read");
     let mut ledger = MemoryLedger::new(added, &servers.rooms);
-    let forward = [single(ModelKind::Junction, "forward")];
+    let forward = single(ModelKind::Junction, "forward");
+    let units = std::slice::from_ref(&forward);
 
-    let suitability = ledger.suitability(&forward);
+    let suitability = ledger.suitability(units);
     assert_eq!(suitability.of(&server("node-1")), fits());
     assert_eq!(suitability.of(&server("node-2")), short(1));
     assert_eq!(
@@ -84,7 +85,7 @@ fn a_server_fits_up_to_the_last_byte_of_its_room() {
 
     ledger.place(&forward, &server("node-1"));
     assert_eq!(
-        ledger.suitability(&forward).of(&server("node-1")),
+        ledger.suitability(units).of(&server("node-1")),
         short(2 * MIB),
         "what the change put there already counts against the room"
     );

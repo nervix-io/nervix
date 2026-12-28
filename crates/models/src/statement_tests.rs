@@ -789,20 +789,58 @@ fn only_a_statement_that_can_give_a_server_more_to_hold_can_add_memory() {
             kind: ModelKind::Relay,
             name: crate::ModelName::from(&relay),
         }),
-        crate::Statement::MutateEntityLabels(crate::MutateEntityLabels {
-            entity: crate::EntityLabelTarget::Model(crate::NodeRef::new(
-                ModelKind::Relay,
-                crate::ModelName::from(&relay),
-            )),
-            mutation: crate::EntityLabelMutation::try_from(vec![crate::LabelEdit {
-                key: crate::LabelKey::try_from("owner".to_string())
-                    .assured("the test label is an accepted literal"),
-                change: crate::LabelChange::Drop,
-            }])
-            .assured("the test edit changes one label"),
-        }),
+        label_edit(ModelKind::Relay, &relay),
     ] {
         assert!(!adds_nothing.can_add_memory(), "{adds_nothing:?}");
+    }
+}
+
+/// The statement that drops the label `owner` of a Model.
+fn label_edit(kind: ModelKind, name: &crate::RelayName) -> crate::Statement {
+    crate::Statement::MutateEntityLabels(crate::MutateEntityLabels {
+        entity: crate::EntityLabelTarget::Model(crate::NodeRef::new(
+            kind,
+            crate::ModelName::from(name),
+        )),
+        mutation: crate::EntityLabelMutation::try_from(vec![crate::LabelEdit {
+            key: crate::LabelKey::try_from("owner".to_string())
+                .assured("the test label is an accepted literal"),
+            change: crate::LabelChange::Drop,
+        }])
+        .assured("the test edit changes one label"),
+    })
+}
+
+#[test]
+fn every_change_of_a_model_but_one_of_its_labels_asks_placement() {
+    let relay: crate::RelayName = named("orders");
+    for asks in [
+        crate::Statement::Drop(crate::DropModel {
+            kind: ModelKind::Placement,
+            name: named("corridor"),
+        }),
+        crate::Statement::Drop(crate::DropModel {
+            kind: ModelKind::Relay,
+            name: crate::ModelName::from(&relay),
+        }),
+        crate::Statement::AlterSchema(crate::AlterSchema {
+            schema: named("order"),
+            operations: Vec::new(),
+        }),
+    ] {
+        assert!(asks.asks_placement(), "{asks:?}");
+    }
+    for leaves_every_unit in [
+        label_edit(ModelKind::Relay, &relay),
+        crate::Statement::CreateResource(crate::CreateStatement::new(
+            crate::CreateResource {
+                labels: crate::EntityLabels::default(),
+                identifier: named("notes"),
+            },
+            false,
+        )),
+    ] {
+        assert!(!leaves_every_unit.asks_placement(), "{leaves_every_unit:?}");
     }
 }
 

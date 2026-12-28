@@ -1180,14 +1180,6 @@ impl SessionServiceImpl {
             } else {
                 QuiesceLevel::Dynamic
             };
-            let affected_entities = planned.quiesce().affected_entities().to_vec();
-            let entity_pause_roots = planned
-                .quiesce()
-                .changed()
-                .iter()
-                .filter(|change| change.level.requires_entity_pause())
-                .map(|change| change.node.clone())
-                .collect::<Vec<_>>();
             // The processors whose state the change ends send what is left in them during its domain
             // pause's drain, while the rest of the domain still carries it on.
             let ending_processors = planned.ending_processors();
@@ -1365,48 +1357,36 @@ impl SessionServiceImpl {
                 }
             };
             let requires_domain_pause = classified_level.requires_domain_pause();
-            let model_gate = match &transaction_decision {
-                Some(decision) => decision.model_gate.clone(),
-                None if matches!(domain_state.status, DomainStatus::Running)
-                    && classified_level.requires_entity_pause() =>
-                {
-                    let mut affected_entities = if base_classified_level.requires_entity_pause() {
-                        affected_entities.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    let mut changed_entities = if base_classified_level.requires_entity_pause() {
-                        entity_pause_roots.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    let schedule_gate_entities = schedule_delta.entity_gate_entities();
-                    affected_entities.extend(schedule_gate_entities.iter().cloned());
-                    changed_entities.extend(schedule_gate_entities);
-                    EntityGatePlan::for_model_change(
-                        expected_schedule
-                            .as_ref()
-                            .map(|expected| &expected.schedule),
-                        affected_entities,
-                        changed_entities,
-                    )
-                }
-                None => EntityGatePlan::default(),
-            };
-            let ownership_gate = match &transaction_decision {
-                Some(decision) => decision.ownership_gate.clone(),
+            let (model_gate, ownership_gate) = match &transaction_decision {
+                Some(decision) => (decision.model_gate.clone(), decision.ownership_gate.clone()),
                 None => {
-                    let moved_entities = planned_ownership_moves(
+                    let mut moved_units = BTreeSet::new();
+                    for moved in planned_ownership_moves(
                         expected_schedule.as_ref(),
                         prepared_schedule.as_ref(),
-                    )
-                    .into_iter()
-                    .map(|moved| nervix_models::NodeUnitRef::new(moved.entity, moved.unit));
-                    EntityGatePlan::for_ownership_handoff(
+                    ) {
+                        moved_units
+                            .insert(nervix_models::NodeUnitRef::new(moved.entity, moved.unit));
+                    }
+                    let model_gate = if matches!(domain_state.status, DomainStatus::Running)
+                        && classified_level.requires_entity_pause()
+                    {
+                        EntityGatePlan::beside_planned_moves(
+                            expected_schedule.as_ref(),
+                            prepared_schedule.as_ref(),
+                            Some(planned.quiesce()),
+                            &schedule_delta,
+                            &moved_units,
+                        )
+                    } else {
+                        EntityGatePlan::default()
+                    };
+                    let ownership_gate = EntityGatePlan::for_ownership_handoff(
                         expected_schedule.as_ref(),
                         prepared_schedule.as_ref(),
-                        moved_entities,
-                    )
+                        moved_units,
+                    );
+                    (model_gate, ownership_gate)
                 }
             };
             if is_noop {

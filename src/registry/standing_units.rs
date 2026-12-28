@@ -2,10 +2,10 @@
 //!
 //! Layer: decisions.
 //! - **Owns.** Which units a change leaves where they run, the server a hard colocation group keeps
-//!   when it gains a member, which units take over work from one that runs, and which servers a unit
-//!   that has one is assigned to.
+//!   when it gains a member, which units take over work from one that runs, which of them the change
+//!   leaves to failover, and which servers a unit that has one is assigned to.
 //! - **Depends on.** The schedule in force, the live servers and those of them that take new units,
-//!   the graph's hard colocation groups and its node rules.
+//!   the units the change schedules, the graph's hard colocation groups and its node rules.
 //! - **Must not know.** In which order servers are ranked, what a unit holds, or how a unit moves.
 //!
 //! A change is placed around what already runs. What it adds is ranked by where its neighbours are,
@@ -14,6 +14,10 @@
 //! A unit takes over work when it runs on a server it cannot stay on, or when it is another instance
 //! of an ingestor that runs and shares its input from then on. A preview names the server such a
 //! unit goes to, so a previewed change decides it before anything a preview's identity leaves out.
+//!
+//! A server that is lost can neither drain nor hand over what it runs. The change is still placed
+//! around the server each of its units would go to, but the units themselves stay as they are until
+//! the change has ended and failover moves them.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ahash::HashMap;
 use nervix_models::{
-    ClusterNodeName, CommittedNodeRecord, DomainPlacement, ModelKind, NodeUnitRef, ScheduledUnit,
+    ClusterNodeName, CommittedNodeRecord, DomainPlacement, ModelKind, NodeRef, NodeUnitRef,
+    ScheduledUnit, Unit,
 };
 
 use super::{
@@ -40,16 +45,20 @@ pub(in crate::registry) struct StandingUnits<'a> {
     unit_groups: &'a UnitPlacementGroups,
     /// The server of each hard group that has one, by the group's position.
     group_owners: BTreeMap<usize, ClusterNodeName>,
+    /// The servers that have a unit of each hard group and take new ones of it.
+    group_servers: BTreeMap<usize, Vec<ClusterNodeName>>,
     /// The server of each unit outside those groups whose move is settled.
     moves: BTreeMap<NodeUnitRef, ClusterNodeName>,
+    left_to_failover: BTreeSet<NodeUnitRef>,
 }
 
 impl<'a> StandingUnits<'a> {
-    /// `candidates` are the servers that take new units. A live server that is cordoned or about to
-    /// stop is none of them.
+    /// `units` are all that the change schedules. `candidates` are the servers that take new units. A
+    /// live server that is cordoned or about to stop is none of them.
     pub fn decide(
         in_force: Option<&'a DomainPlacement>,
         live_nodes: &'a [ClusterNodeName],
+        units: &[NodeUnitRef],
         candidates: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
         unit_groups: &'a UnitPlacementGroups,
         node_rules: &NodeRules,
@@ -60,35 +69,46 @@ impl<'a> StandingUnits<'a> {
             live_nodes: live_nodes.iter().collect(),
             unit_groups,
             group_owners: BTreeMap::new(),
+            group_servers: BTreeMap::new(),
             moves: BTreeMap::new(),
+            left_to_failover: BTreeSet::new(),
         };
+        standing.leave_to_failover(units);
         for (group, members) in unit_groups.groups.iter().enumerate() {
-            let owner = standing.owner_of_group(members, candidates, node_rules, node_matches);
-            if let Some(owner) = owner {
+            // The servers that take a new member of the group as it is now.
+            let mut open = candidates.keys().collect::<BTreeSet<_>>();
+            let nodes = members.iter().map(|member| &member.node);
+            if let Some(admitted) = node_rules.admitted_by_all(node_matches, nodes) {
+                open.retain(|server| admitted.contains(*server));
+            }
+            if let Some(owner) = standing.owner_of_group(members, &open) {
                 standing.group_owners.insert(group, owner.clone());
             }
+            let servers = standing.servers_of_group(members, &open);
+            standing.group_servers.insert(group, servers);
         }
         standing
     }
 
-    /// The server a hard group stays on: the one live server that runs every member there is
-    /// already. A member the group gains joins them, unless that server takes no new unit or the
-    /// node rules of the group as it is now do not admit it.
+    /// The server a hard group stays on: the one live server that runs its members. A member the
+    /// group gains joins them, and failover sends one whose own server is lost there too, unless that
+    /// server is none of `open`, the servers that take a new member.
     fn owner_of_group(
         &self,
         members: &[NodeUnitRef],
-        candidates: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
-        node_rules: &NodeRules,
-        node_matches: &NodeRuleMatches,
+        open: &BTreeSet<&ClusterNodeName>,
     ) -> Option<&'a ClusterNodeName> {
         let mut shared = None;
         let mut gains_member = false;
         for member in members {
-            let Some(unit) = self.scheduled(member) else {
+            let runs = match self.scheduled(member) {
+                Some(unit) => self.live_owner(unit),
+                None => None,
+            };
+            let Some(owner) = runs else {
                 gains_member = true;
                 continue;
             };
-            let owner = self.live_owner(unit)?;
             match shared {
                 Some(shared) if shared != owner => return None,
                 Some(_) => {}
@@ -96,17 +116,63 @@ impl<'a> StandingUnits<'a> {
             }
         }
         let owner = shared?;
-        if !gains_member {
-            return Some(owner);
-        }
-        if !candidates.contains_key(owner) {
+        if gains_member && !open.contains(owner) {
             return None;
         }
-        let nodes = members.iter().map(|member| &member.node);
-        match node_rules.admitted_by_all(node_matches, nodes) {
-            Some(admitted) if !admitted.contains(owner) => None,
-            Some(_) | None => Some(owner),
+        Some(owner)
+    }
+
+    /// Those of `open`, the servers that take a new member of a hard group, that have one already, as
+    /// its owner or as a replica.
+    fn servers_of_group(
+        &self,
+        members: &[NodeUnitRef],
+        open: &BTreeSet<&ClusterNodeName>,
+    ) -> Vec<ClusterNodeName> {
+        let mut known = BTreeSet::new();
+        let mut servers = Vec::new();
+        for member in members {
+            let Some(unit) = self.scheduled(member) else {
+                continue;
+            };
+            for server in &unit.assigned_nodes {
+                if open.contains(server) && known.insert(server) {
+                    servers.push(server.clone());
+                }
+            }
         }
+        servers
+    }
+
+    /// Notes each of `units` whose owner is lost. A node whose units themselves change, as those of
+    /// an ingestor whose input is divided anew, goes where the change places it.
+    fn leave_to_failover(&mut self, units: &[NodeUnitRef]) {
+        let Some(in_force) = self.in_force else {
+            return;
+        };
+        let mut scheduled = BTreeMap::<&NodeRef, BTreeSet<Unit>>::new();
+        for unit in units {
+            scheduled.entry(&unit.node).or_default().insert(unit.unit);
+        }
+        for (node, scheduled) in scheduled {
+            let runs = &in_force.of(node).units;
+            if !runs.keys().eq(&scheduled) {
+                continue;
+            }
+            for (unit, runs) in runs {
+                if let Some(owner) = &runs.primary_node
+                    && !self.live_nodes.contains(owner)
+                {
+                    let unit = NodeUnitRef::new(node.clone(), *unit);
+                    self.left_to_failover.insert(unit);
+                }
+            }
+        }
+    }
+
+    /// Whether `unit` stays with the server that was lost with it, for failover to move.
+    pub fn waits_for_failover(&self, unit: &NodeUnitRef) -> bool {
+        self.left_to_failover.contains(unit)
     }
 
     fn scheduled(&self, unit: &NodeUnitRef) -> Option<&'a ScheduledUnit> {
@@ -152,7 +218,8 @@ impl<'a> StandingUnits<'a> {
     }
 
     /// Sends each of `moves` where `placed` runs it. A unit that found no server there is left
-    /// unsettled, and so is a group that is not together on one.
+    /// unsettled, and so is a group that is not together on one. A unit that no server may take
+    /// comes back with the servers it had, and a lost one is no server to go to.
     pub fn settle_moves(
         &mut self,
         moves: &[NodeUnitRef],
@@ -162,11 +229,11 @@ impl<'a> StandingUnits<'a> {
             let Some(server) = placed.get(unit) else {
                 continue;
             };
+            if !self.live_nodes.contains(server) {
+                continue;
+            }
             let Some(group) = self.unit_groups.by_member.get(unit) else {
-                let ran = self.scheduled(unit).and_then(ScheduledUnit::execution_node);
-                if ran != Some(server) {
-                    self.moves.insert(unit.clone(), server.clone());
-                }
+                self.moves.insert(unit.clone(), server.clone());
                 continue;
             };
             let members = &self.unit_groups.groups[*group];
@@ -180,8 +247,12 @@ impl<'a> StandingUnits<'a> {
     }
 
     /// The servers `unit` is assigned to when `owner` is the one it has: that one, then the live
-    /// ones that keep its replicas, then the best of `ranked` for the replicas it lacks. It has at
-    /// least `slots` of them where the cluster has the servers.
+    /// ones that keep its replicas. The replicas it lacks go to servers that have the rest of its
+    /// hard group, and then to the best of `ranked`. It has at least `slots` of them where the
+    /// cluster has the servers.
+    ///
+    /// A failover moves a hard group to one server. With the replicas together, that server has the
+    /// state of every member and fetches nothing from another one.
     pub fn assignment(
         &self,
         unit: &NodeUnitRef,
@@ -193,9 +264,15 @@ impl<'a> StandingUnits<'a> {
             Some(unit) => unit.assigned_nodes.as_slice(),
             None => &[],
         };
+        let mut beside: &[ClusterNodeName] = &[];
+        if let Some(group) = self.unit_groups.by_member.get(unit)
+            && let Some(servers) = self.group_servers.get(group)
+        {
+            beside = servers;
+        }
         let live = kept.iter().filter(|node| self.live_nodes.contains(node));
         let mut assigned = vec![owner.clone()];
-        for node in live.chain(ranked) {
+        for node in live.chain(beside).chain(ranked) {
             // The assignment never holds more names than the cluster has servers.
             if !assigned.contains(node) {
                 assigned.push(node.clone());

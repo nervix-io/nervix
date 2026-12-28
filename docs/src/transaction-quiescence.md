@@ -131,7 +131,8 @@ The pause requirement is a typed `NO_PAUSE`, `SUBGRAPH`, or `DOMAIN` value. The 
 derived from that value, so a domain level cannot carry an entity-only scope. A model change's
 entity gate is installed on every live node for the affected relay and branch coverage. An
 ownership-handoff gate is installed on the live nodes that run part of the moved unit's boundary,
-as [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines them. The
+as [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines them. A model
+change that moves units, and neither replaces nor drops an entity, installs that gate alone. The
 planner includes downstream consumers and every member of an affected hard placement group.
 Engaging any entity gate also requests a force flush of the full current execution graph;
 **force-flushed work is not the set of paused entities**. A domain pause covers all execution nodes

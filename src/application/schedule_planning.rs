@@ -3,10 +3,11 @@
 //! Layer: control plane.
 //!
 //! - **Owns.** Capturing one membership, liveness, eligibility and scheduler-policy snapshot, the
-//!   room each server has for a change that is planned by it, and the graph of the committed Models
-//!   such a plan reads.
+//!   room each server has for a change that is planned by it, the graph of the committed Models such
+//!   a plan reads, and the plan of a transaction whose every step is scheduled from one snapshot.
 //! - **Depends on.** Cluster observation, consensus topology, the servers' readings of their memory,
-//!   the registry view of the runtime admission and the registry scheduler decision.
+//!   the registry view of the runtime admission, and the registry's scheduler and transaction
+//!   planner.
 //! - **Must not know.** Transaction syntax, persistence, runtime activation or commit progress.
 
 #![cfg_attr(
@@ -26,8 +27,10 @@ use nervix_consensus::{
     ScheduleTopologyInputs, TransactionScheduleEligibility,
 };
 use nervix_models::{
-    ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName, DomainSchedule,
-    InspectedNodeMemory, MemoryAssessment, ModelKind, PlannedServerRoom, ScheduledDomain,
+    CanonicalImpactSet, ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName,
+    DomainSchedule, EntityLabels, ImpactAttribution, ImpactNodeCoverage, InspectedNodeMemory,
+    MemoryAssessment, ModelIndex, ModelKind, OwnershipMoveImpact, PlannedServerRoom, ResourceName,
+    ScheduledDomain, Statement,
 };
 use sorted_vec::SortedSet;
 use thiserror::Error;
@@ -35,14 +38,17 @@ use thiserror::Error;
 use super::{
     member_runs::MemberRuns,
     ownership_handoff::{
-        planned_handoff_dependencies, planned_relocation_count, prefer_former_owners_as_replicas,
+        planned_handoff_dependencies, planned_ownership_moves, planned_relocation_count,
+        prefer_former_owners_as_replicas,
     },
     session_service::SessionServiceImpl,
 };
 use crate::{
     cluster::RunEvidence,
     registry::{
-        ActiveGraph, MemoryPlacement, PlannedChange, RegistryError, ServerMemory, StandingNodeRules,
+        ActiveGraph, MemoryPlacement, PlannedChange, PlannedTransaction, Registry, RegistryError,
+        ServerMemory, StandingNodeRules, TransactionPlanningError, TransactionPlanningSnapshot,
+        TransactionScheduleDecision,
     },
 };
 
@@ -62,6 +68,29 @@ impl PreparedDomainSchedule {
     pub(in crate::application) fn model_change(&self) -> DomainChange {
         let change = self.inputs.model_change(self.schedule.as_ref());
         self.inputs.depending_on(change, &self.depends_on)
+    }
+
+    /// This schedule as what a step of a transaction decides that starts from `current`, with every
+    /// move from there attributed to `attribution`.
+    pub(in crate::application) fn into_step_decision(
+        self,
+        current: Option<&ScheduledDomain>,
+        attribution: &ImpactAttribution,
+    ) -> TransactionScheduleDecision {
+        let ownership_moves = planned_ownership_moves(current, self.schedule.as_ref())
+            .into_iter()
+            .map(|moved| OwnershipMoveImpact {
+                node: ImpactNodeCoverage::all_executions(moved.entity),
+                unit: moved.unit,
+                source: moved.former_owner,
+                destination: moved.destination,
+                attribution: attribution.clone(),
+            });
+        TransactionScheduleDecision {
+            schedule: self.schedule,
+            ownership_moves: CanonicalImpactSet::new(ownership_moves),
+            depends_on: self.depends_on,
+        }
     }
 }
 
@@ -282,6 +311,29 @@ impl DomainSchedulePlanningSnapshot {
             inputs: inputs.clone(),
             planning: self.clone(),
         })
+    }
+
+    /// The plan of `statements` from `captured`, with every step scheduled from this snapshot, and
+    /// what `inspect` makes of the Models and resources they leave.
+    pub(in crate::application) fn plan_transaction<T>(
+        &self,
+        inputs: &DomainPlanningInputs,
+        captured: TransactionPlanningSnapshot,
+        statements: &[Statement],
+        allow_incomplete_final_model_run: bool,
+        inspect: impl FnOnce(&ModelIndex, &BTreeMap<ResourceName, EntityLabels>) -> T,
+    ) -> Result<(PlannedTransaction, T), Report<TransactionPlanningError>> {
+        Registry::plan_transaction_captured(
+            captured,
+            statements,
+            0,
+            allow_incomplete_final_model_run,
+            |graph, current, attribution| {
+                let prepared = self.prepare(inputs, inputs.domain(), graph, current)?;
+                Ok(prepared.into_step_decision(current, attribution))
+            },
+            inspect,
+        )
     }
 
     /// This snapshot with the `rooms` its servers had for graph data when they were asked.
@@ -619,8 +671,8 @@ impl SessionServiceImpl {
 /// layout, such as regrouping an inherited ingestor, keeps its planned assignments.
 ///
 /// In a running domain, an unrelated model change also leaves a lost replica's replacement to
-/// failover. Replacing the replica in the model run would otherwise pause its live owner and wait
-/// for work still in motion to the lost node. Every-node listeners keep their live-node assignments.
+/// failover, so it publishes nothing about units that it has no part in. Every-node listeners keep
+/// their live-node assignments.
 fn leave_lost_assignments_to_failover(
     current: Option<&ScheduledDomain>,
     planned: &mut ScheduledDomain,

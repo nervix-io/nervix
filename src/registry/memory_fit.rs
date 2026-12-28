@@ -229,32 +229,32 @@ impl<'a> MemoryLedger<'a> {
         self.added.changed.runs_everywhere(node)
     }
 
-    /// The figures of `units` that go to one server together. A node that runs on every server adds
-    /// the same to each of them, so it decides nothing here.
-    fn weigh(&self, units: &[NodeUnitRef]) -> Vec<AddedUnit<'a>> {
-        let mut added = Vec::with_capacity(units.len());
-        for unit in units {
-            if self.runs_everywhere(&unit.node) {
-                continue;
-            }
-            if let Some(unit) = self.added.of_unit(unit) {
-                added.push(unit);
-            }
+    /// The figure of `unit`, which goes to one server. A node that runs on every server adds the same
+    /// to each of them, so it decides nothing here.
+    fn weigh(&self, unit: &NodeUnitRef) -> Option<AddedUnit<'a>> {
+        if self.runs_everywhere(&unit.node) {
+            return None;
         }
-        added
+        self.added.of_unit(unit)
     }
 
     /// How well each server suits `units`, which go to one of them together.
     pub fn suitability(&self, units: &[NodeUnitRef]) -> Suitability<'_, 'a> {
+        let mut weighed = Vec::with_capacity(units.len());
+        for unit in units {
+            if let Some(unit) = self.weigh(unit) {
+                weighed.push(unit);
+            }
+        }
         Suitability {
             ledger: self,
-            units: self.weigh(units),
+            units: weighed,
         }
     }
 
-    /// Counts `units` on `server`, the one they were placed on together.
-    pub fn place(&mut self, units: &[NodeUnitRef], server: &ClusterNodeName) {
-        for unit in self.weigh(units) {
+    /// Counts `unit` on `server`, the one it was placed on.
+    pub fn place(&mut self, unit: &NodeUnitRef, server: &ClusterNodeName) {
+        if let Some(unit) = self.weigh(unit) {
             self.count(unit, server);
         }
     }

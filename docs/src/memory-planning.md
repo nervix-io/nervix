@@ -212,7 +212,9 @@ ALTER DEDUPLICATOR first_seen DROP MEMORY REQUEST;
 When a change adds units, Nervix asks every live server for its
 [room](sizing.md#how-much-room-a-server-has) and keeps account of what the change puts on each one as
 it places the units. The room is what a server has now, so graphs that already run count by what they
-hold and not by what they were planned to hold.
+hold and not by what they were planned to hold. A unit whose server was lost takes none of that room:
+[failover](control-plane.md#planned-ownership-handoffs-and-failover) finds it the next one, and not
+the change.
 
 For each new unit, or each group of units that a rule keeps together, Nervix ranks the servers by the
 first of these that tells them apart:
@@ -237,16 +239,36 @@ a change makes a unit take over the work of another one, the servers' room has n
 because the [preview](transaction-quiescence.md#coherent-preview-and-guarded-commit) promises that move
 and readings change from one moment to the next.
 
+A transaction accepts each statement without asking the servers. `DESCRIBE TRANSACTION` and `COMMIT`
+ask them, and place the new units by the answers. A statement about a resource or a state reset splits a
+transaction into steps, and a later step can meet what an earlier one placed. Here the rule comes after
+the graph node it is about:
+
+```plexus
+BEGIN;
+CREATE JUNCTION forward FROM incoming UNPARAMETRIZED MEMORY REQUEST 2GiB
+  TO sent INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1KiB;
+CREATE RESOURCE notes;
+CREATE PLACEMENT together FROM incoming TO forward REQUIRE COLOCATION;
+COMMIT;
+```
+
+By the room of the servers, `forward` could first go to another server than `incoming` and then have to
+move back. Where the room would change what a later step does, or make it fail, Nervix places the whole
+transaction as its statements were accepted. `COMMIT` then warns about the server that lacks the room.
+
 ## When Nervix Warns
 
 `COMMIT`, and every statement that changes a graph on its own, warns when the servers lack the room for
 what the change adds. The change succeeds either way.
 
 A change adds a unit to a server when the unit is new, comes from another server, or is planned to hold
-more than before. A unit that an unrelated change leaves as it is never warns again. The figures of all
-units a server gains are added up and compared with its room, so ten small graph nodes that fit one by
-one can be short together. An HTTP endpoint, WebSocket endpoint or Syslog ingestor and a hash map run on
-every live server, and each server is checked for them.
+more than before. A unit that [waited for a server](placement.md#node-rules) is new to the one it gets,
+as when the change drops the node rule that no server satisfied. A unit that an unrelated change leaves
+as it is never warns again. The figures of all units a server gains are added up and compared with its
+room, so ten small graph nodes that fit one by one can be short together. An HTTP endpoint, WebSocket
+endpoint or Syslog ingestor and a hash map run on every live server, and each server is checked for
+them.
 
 Each line under a server names a graph node, its figure and where the figure comes from:
 
@@ -376,9 +398,10 @@ One calculation serves everyone who shows or uses a figure:
 | `crates/models/src/memory_request.rs` | The clause and its alteration |
 | `src/registry/memory_planning.rs` | Which clause of which Model limits what, and how many branches a unit serves |
 | `src/registry/memory_fit.rs` | What a change adds to each server so far, and how well a server suits the next units |
-| `src/registry/standing_units.rs` | Which units stay where they run |
+| `src/registry/standing_units.rs` | Which units stay where they run, and which ones failover will place |
 | `src/registry/memory_assessment.rs` | What a planned change adds to each server, and which other server has the room |
 | `src/application/schedule_planning.rs` | Asking the servers for their room when a change is planned |
+| `src/application/transaction.rs` | When a transaction asks for that room, and when it is placed without it |
 | `src/application/domain_memory.rs` | The plan, the live branches and the memory `DESCRIBE DOMAIN` and a scrape read |
 | `crates/models/src/memory_plan/text.rs` | The words of a plan, which the commands and the web console print alike |
 | `src/application/memory_report.rs` | The text of the warnings and of `DESCRIBE DOMAIN` |
@@ -399,6 +422,8 @@ These rules hold:
 - **Readings stay outside the preview.** The planning basis of a transaction covers what is committed.
   The servers' memory is not part of it, or a preview would be stale the moment memory moves. Whatever
   the preview promises, such as where a running unit moves, is therefore decided without a reading.
+  When several steps of a transaction work on the schedule, the transaction is planned with the readings
+  and without them. The plan with the readings is taken only if both report the same.
 - **The admitted plan is final.** The assessment `COMMIT` made is stored with the transaction. A leader
   that takes over, or a client that asks again, gives the same warnings and asks no server again.
 - **Nothing waits for a slow server on a timer.** A reading ends with the server's answer, or when the

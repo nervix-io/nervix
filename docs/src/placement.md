@@ -260,11 +260,12 @@ listeners execute on every cluster node.
 
 A runtime node that has fewer replicas than `RUNTIME_STATE_REPLICA_COUNT` asks for gets the missing
 ones as soon as cluster nodes can take them. It can lack them because too few eligible cluster
-nodes were live when it was created or when it lost a replica, or because the parameter was raised
-since. Once a cluster node joins, returns or is uncordoned, the next schedule recomputation assigns
-the missing replicas beside the primary and the replicas the runtime node has. The change is
-`DYNAMIC`: the runtime node does not move, stop or restart. Lowering the parameter takes no replica
-away from a runtime node that stays where it is.
+nodes were live when it was created or when it lost a replica, because a [node rule](#node-rules)
+admitted too few, or because the parameter was raised since. Once a cluster node joins, returns or is
+uncordoned, or the graph changes, the next schedule recomputation assigns the missing replicas beside
+the primary and the replicas the runtime node has. The change is `DYNAMIC`: the runtime node does not
+move, stop or restart. Lowering the parameter takes no replica away from a runtime node that stays
+where it is.
 
 When a new `REQUIRE COLOCATION` relationship becomes effective, Nervix consolidates the complete
 colocation group onto one eligible cluster node. Existing assignments are preserved only when
@@ -286,6 +287,11 @@ ordinary replica assignment. During a successful planned move, however, a live f
 kept as the first replica when the configured replica count provides a slot. See
 [Control Plane](control-plane.md#planned-ownership-handoffs-and-failover) for the gate, drain,
 failure, and activation behavior.
+
+A change can add a member to a group whose cluster node was just lost, before failover has moved the
+group. The new member starts on a live cluster node, and failover brings the others to it there. The
+whole group goes to another one only if that node takes no new units, or if a
+[node rule](#node-rules) keeps one of the others off it.
 
 Explicit relocation with `RELOCATE` is the third planned ownership change: it moves a selected
 subgraph onto a cluster node you name, through the same handoff, and leaves every runtime node
@@ -746,11 +752,11 @@ placed first, units that keep their node with a larger figure, and the server li
 every node runs. A node that gives no reading ranks below one with the room and above one without.
 
 Memory decides only where a new unit goes. A unit that runs stays where it is, also when its figure
-grows beyond the node's room. A hard colocation group that runs on one live node stays there too, and
-a member it gains joins it. The whole group moves instead when that node is cordoned or stopping, or
-when its rules do not admit the node for the new member. When a change moves a running unit, such as
-one that joins a colocation group, the plan first decides that move without looking at any memory and
-then places the new units around it. The [preview of the
+grows beyond the node's room. A hard colocation group that runs on one live node stays there too. A
+member it gains joins it, and has its replicas where the group has them. The whole group moves instead
+when that node is cordoned or stopping, or when its rules do not admit the node for the new member.
+When a change moves a running unit, such as one that joins a colocation group, the plan first decides
+that move without looking at any memory and then places the new units around it. The [preview of the
 transaction](transaction-quiescence.md#coherent-preview-and-guarded-commit) can therefore name the
 move, and `COMMIT` makes the same one although the nodes' memory has changed in between. Drain,
 failover, `START` and `RELOCATE` do not read the nodes' memory.

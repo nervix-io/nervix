@@ -192,6 +192,15 @@ impl Statement {
         }
     }
 
+    /// Whether the units of the domain are placed again for the statement, so that one which waits
+    /// for a server can get it. An edit of labels leaves each of them as it is.
+    pub fn asks_placement(&self) -> bool {
+        match self {
+            Self::MutateEntityLabels(_) => false,
+            _ => self.is_model_mutation(),
+        }
+    }
+
     pub fn is_model_mutation(&self) -> bool {
         match self {
             Self::MutateEntityLabels(edit) => {

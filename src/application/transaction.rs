@@ -28,10 +28,9 @@ use nervix_consensus::{
     TransactionStatementRequest, TransactionStepEffect, TransactionStepResult,
 };
 use nervix_models::{
-    CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState,
-    DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis,
-    MemoryWarnings, Model, ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName,
-    ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
+    CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState, DomainStatus,
+    ExecutionStepImpactReport, ImpactPlanningBasis, MemoryWarnings, Model, ModelIndex, ResourceId,
+    ResourceName, ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
     TransactionPreviewIdentity, TransactionStatus, UserName,
 };
@@ -55,7 +54,6 @@ use super::{
         LatestResolutionReport, append_command_output, command_error, command_ok,
         command_ok_already_existed, quiesce_level_message, rebind_resource_message,
     },
-    ownership_handoff::planned_ownership_moves,
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
     subscription::{PendingSessionCommand, SessionBinding, SessionSubscriptions},
@@ -63,7 +61,6 @@ use super::{
 use crate::registry::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind, Registry,
     RegistryError, TransactionPlanningError, TransactionPlanningSnapshot,
-    TransactionScheduleDecision,
 };
 
 mod application;
@@ -1255,41 +1252,56 @@ impl SessionServiceImpl {
             operation_references: operation_references.to_vec(),
             hostname_owners: control.hostname_owners.clone(),
         };
-        // The room of the servers is no part of the basis above: it changes with every batch, and
-        // decides nothing that the plan's report names.
-        if memory == MemoryCheck::Made && statements.iter().any(Statement::can_add_memory) {
+        // A unit that waits for a server holds nothing yet, and any change of the graph can give it
+        // one.
+        let can_add_memory = match control.planning_inputs.scheduled() {
+            Some(scheduled) if scheduled.placement.has_unassigned_unit() => {
+                statements.iter().any(Statement::asks_placement)
+            }
+            Some(_) | None => statements.iter().any(Statement::can_add_memory),
+        };
+        // The room of the servers is no part of the basis above: it changes with every batch.
+        let mut promised = None;
+        if memory == MemoryCheck::Made && can_add_memory {
+            // The plan of the last queued statement read nothing, and its report is retained. The
+            // room decides nothing such a report names of one step, but a later step names, or
+            // refuses, the servers an earlier one chose.
+            if Registry::schedules_in_several_steps(statements) {
+                promised = Some((schedule_inputs.clone(), snapshot.clone()));
+            }
             self.read_server_rooms(&mut schedule_inputs).await;
         }
-        let planning_domain = domain.clone();
-        let (plan, inspected) = Registry::plan_transaction_captured(
-            snapshot,
-            statements,
-            0,
-            allow_incomplete_final_model_run,
-            |graph, current, attribution| {
-                let prepared = schedule_inputs.prepare(
-                    &control.planning_inputs,
-                    &planning_domain,
-                    graph,
-                    current,
+        let inputs = &control.planning_inputs;
+        let (plan, inspected) = match promised {
+            None => schedule_inputs.plan_transaction(
+                inputs,
+                snapshot,
+                statements,
+                allow_incomplete_final_model_run,
+                inspect,
+            )?,
+            Some((unread, captured)) => {
+                let (promised, inspected) = unread.plan_transaction(
+                    inputs,
+                    captured,
+                    statements,
+                    allow_incomplete_final_model_run,
+                    inspect,
                 )?;
-                let ownership_moves = planned_ownership_moves(current, prepared.schedule.as_ref())
-                    .into_iter()
-                    .map(|moved| OwnershipMoveImpact {
-                        node: ImpactNodeCoverage::all_executions(moved.entity),
-                        unit: moved.unit,
-                        source: moved.former_owner,
-                        destination: moved.destination,
-                        attribution: attribution.clone(),
-                    });
-                Ok(TransactionScheduleDecision {
-                    schedule: prepared.schedule,
-                    ownership_moves: CanonicalImpactSet::new(ownership_moves),
-                    depends_on: prepared.depends_on,
-                })
-            },
-            inspect,
-        )?;
+                let by_room = schedule_inputs.plan_transaction(
+                    inputs,
+                    snapshot,
+                    statements,
+                    allow_incomplete_final_model_run,
+                    |_, _| (),
+                );
+                let plan = match by_room {
+                    Ok((by_room, ())) if by_room.reports_the_same_as(&promised) => by_room,
+                    Ok(_) | Err(_) => promised,
+                };
+                (plan, inspected)
+            }
+        };
         let plan = plan.with_assessed_memory(|graph, schedule| {
             schedule_inputs.assess_memory(control.planning_inputs.scheduled(), graph, schedule)
         })?;

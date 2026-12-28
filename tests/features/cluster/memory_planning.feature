@@ -628,6 +628,122 @@ Feature: Nervix plans memory for every graph node before it runs
       """
     And within "30s" node "node-1" eventually reports scheduled "junction" "possible" owner "node-1"
 
+  # A statement is accepted before anyone asks the servers for their memory, and COMMIT asks. Only
+  # node-3 has room for the junction, but the rule that a later step adds puts it on node-1, as it was
+  # accepted. The room still decides where no later step meets what it chose.
+  Scenario Outline: What a transaction was accepted with decides before the room of the servers (<rule>)
+    Given every node starts with execution-data-memory-bytes = 1GiB
+    And node-3 starts with execution-data-memory-bytes = 8GiB
+    And the server of node "node-1" has 64GiB of RAM with 40GiB available
+    And the server of node "node-2" has 64GiB of RAM with 40GiB available
+    And the server of node "node-3" has 64GiB of RAM with 40GiB available
+    And the production sticky scheduler is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA orders ( tenant STRING, id I64 );
+      CREATE RELAY incoming SCHEMA orders UNPARAMETRIZED;
+      CREATE PLACEMENT source_server FOR incoming REQUIRE NODES WHERE node.name = 'node-1';
+      START;
+      """
+    And the active domain is "{{domain}}"
+    Then within "30s" node "node-1" eventually reports scheduled "relay" "incoming" owner "node-1"
+    Given client "operator" is connected to the leader node
+    When client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      CREATE RELAY sent SCHEMA orders UNPARAMETRIZED;
+      CREATE JUNCTION forward FROM incoming UNPARAMETRIZED MEMORY REQUEST 2GiB
+        TO sent INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1KiB;
+      CREATE RESOURCE notes;
+      <later_statement>
+      DESCRIBE TRANSACTION;
+      """
+    Then the last command output contains
+      """
+      junction forward: planned 2GiB, by MEMORY REQUEST 2GiB
+      """
+    When client "operator" executes these Plexus commands
+      """
+      COMMIT;
+      """
+    Then client "operator" transaction state is "COMMITTED"
+    And the last command output contains
+      """
+          junction forward: 2GiB, by its MEMORY REQUEST
+      """
+    And within "30s" node "node-1" eventually reports scheduled "junction" "forward" owner "node-1"
+    When client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      CREATE RELAY sent_apart SCHEMA orders UNPARAMETRIZED;
+      CREATE JUNCTION apart FROM incoming UNPARAMETRIZED MEMORY REQUEST 2GiB
+        TO sent_apart INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1KiB;
+      CREATE RESOURCE terms;
+      CREATE RELAY later SCHEMA orders UNPARAMETRIZED;
+      COMMIT;
+      """
+    Then the last command carries no memory warnings
+    And within "30s" node "node-1" eventually reports scheduled "junction" "apart" owner "node-3"
+
+    Examples:
+      | rule               | later_statement                                                              |
+      | REQUIRE COLOCATION | CREATE PLACEMENT together FROM incoming TO forward REQUIRE COLOCATION;       |
+      | REQUIRE NODES      | CREATE PLACEMENT vault FOR forward REQUIRE NODES WHERE node.name = 'node-1'; |
+
+  # The rule admits no server, so the relay waits and holds nothing. Dropping the rule gives it one,
+  # and it is planned there like a relay that the change adds.
+  Scenario Outline: Dropping the rule that a graph node waited for warns about the memory it then needs on <cluster_size> nodes
+    Given every node starts with execution-data-memory-bytes = 1GiB
+    And the server of node "node-1" has 64GiB of RAM with 40GiB available
+    And the server of node "node-2" has 64GiB of RAM with 40GiB available
+    And the server of node "node-3" has 64GiB of RAM with 40GiB available
+    And the production sticky scheduler is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA orders ( tenant STRING, id I64 );
+      CREATE PLACEMENT eu_only DOMAIN WIDE REQUIRE NODES WHERE tag('zone') = 'eu';
+      CREATE RELAY incoming SCHEMA orders UNPARAMETRIZED MEMORY REQUEST 2GiB;
+      """
+    And the active domain is "{{domain}}"
+    Then within "30s" node "node-1" eventually reports scheduled "relay" "incoming" with "waiting_for=eu_only"
+    Given client "operator" is connected to the leader node
+    When client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      DROP PLACEMENT eu_only;
+      DESCRIBE TRANSACTION;
+      """
+    Then the last command output contains
+      """
+      relay incoming: planned 2GiB, by MEMORY REQUEST 2GiB
+      """
+    When client "operator" executes these Plexus commands
+      """
+      COMMIT;
+      """
+    Then client "operator" transaction state is "COMMITTED"
+    And the last command output contains
+      """
+          relay incoming: 2GiB, by its MEMORY REQUEST
+      """
+    When client "operator" executes these Plexus commands
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "relay" "incoming" is saved as placeholder "owner"
+    And within "30s" node "node-1" eventually reports scheduled "relay" "incoming" owner equals placeholder "owner"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Each server has room for one of the relays. The first three each take a server of their own, and
   # the fourth fits nowhere.
   Scenario: The graph nodes of one change are planned beside each other

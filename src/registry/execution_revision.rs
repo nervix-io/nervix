@@ -24,6 +24,7 @@ use nervix_models::{
     WasmStateGenerations, WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
+use sorted_vec::SortedSet;
 use thiserror::Error;
 
 #[cfg(test)]
@@ -1012,6 +1013,7 @@ pub(crate) enum ExecutionDelta {
 
 pub(crate) struct EntitySwapExecution {
     pub(crate) entities: Vec<NodeRef>,
+    /// Every unit whose cluster nodes the change replaces, as its owner or as its replicas.
     pub(crate) reassignments: Vec<NodeUnitRef>,
     pub(crate) dynamic_updates: Vec<DynamicExecutionUpdate>,
     pub(crate) state_purges: BTreeMap<NodeRef, Vec<StatePurge>>,
@@ -1082,9 +1084,14 @@ impl ExecutionDelta {
             }
             ScheduleDelta::EntitySwap {
                 entities,
-                reassignments,
+                mut reassignments,
+                replica_changes,
                 dynamic_updates,
             } => {
+                // A cluster node takes up both in the same way: it compares what it ran and kept of
+                // each unit with what it runs and keeps of it from then on.
+                reassignments.extend(replica_changes);
+                let reassignments = SortedSet::from_unsorted(reassignments).into_vec();
                 let mut state_purges = BTreeMap::new();
                 if let (Some(existing), Some(desired)) = (existing, desired) {
                     for entity in &entities {

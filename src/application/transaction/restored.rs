@@ -24,18 +24,15 @@ use std::collections::BTreeMap;
 
 use error_stack::Report;
 use nervix_models::{
-    CanonicalImpactSet, ClusterNodeName, DomainState, EntityLabels, ImpactNodeCoverage, ModelIndex,
-    OwnershipMoveImpact, PlannedServerRoom, ResourceName, ResourceUploads, Statement,
+    ClusterNodeName, DomainState, EntityLabels, ModelIndex, PlannedServerRoom, ResourceName,
+    ResourceUploads, Statement,
 };
 
 use super::{TransactionPlanningBasisSource, transaction_planning_basis};
 use crate::{
-    application::{
-        ownership_handoff::planned_ownership_moves, session_service::SessionServiceImpl,
-    },
+    application::session_service::SessionServiceImpl,
     registry::{
         PlannedTransaction, Registry, TransactionPlanningError, TransactionPlanningSnapshot,
-        TransactionScheduleDecision,
     },
 };
 
@@ -112,20 +109,7 @@ impl SessionServiceImpl {
                     current,
                     inputs.partitions,
                 )?;
-                let ownership_moves = planned_ownership_moves(current, prepared.schedule.as_ref())
-                    .into_iter()
-                    .map(|moved| OwnershipMoveImpact {
-                        node: ImpactNodeCoverage::all_executions(moved.entity),
-                        unit: moved.unit,
-                        source: moved.former_owner,
-                        destination: moved.destination,
-                        attribution: attribution.clone(),
-                    });
-                Ok(TransactionScheduleDecision {
-                    schedule: prepared.schedule,
-                    ownership_moves: CanonicalImpactSet::new(ownership_moves),
-                    depends_on: prepared.depends_on,
-                })
+                Ok(prepared.into_step_decision(current, attribution))
             },
         )?;
         plan.with_assessed_memory(|graph, schedule| {

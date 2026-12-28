@@ -646,13 +646,10 @@ pub struct NodeMemoryPlan {
 }
 
 impl TryFrom<NodeMemoryPlanParts> for NodeMemoryPlan {
-    type Error = MemoryPlanError;
+    type Error = Report<MemoryPlanError>;
 
     fn try_from(parts: NodeMemoryPlanParts) -> Result<Self, Self::Error> {
-        match parts.refusal() {
-            Some(refusal) => Err(refusal),
-            None => Ok(Self { parts }),
-        }
+        Self::new(parts)
     }
 }
 
@@ -663,7 +660,7 @@ where
 {
     fn deserialize(&self, deserializer: &mut D) -> Result<NodeMemoryPlan, D::Error> {
         let parts: NodeMemoryPlanParts = self.parts.deserialize(deserializer)?;
-        NodeMemoryPlan::try_from(parts).map_err(D::Error::new)
+        NodeMemoryPlan::new(parts).map_err(|report| D::Error::new(report.into_error()))
     }
 }
 
@@ -715,7 +712,10 @@ impl NodeMemoryPlanParts {
 impl NodeMemoryPlan {
     /// The plan `parts` describe.
     pub fn new(parts: NodeMemoryPlanParts) -> error_stack::Result<Self, MemoryPlanError> {
-        Self::try_from(parts).map_err(Report::new)
+        match parts.refusal() {
+            Some(refusal) => Err(Report::new(refusal)),
+            None => Ok(Self { parts }),
+        }
     }
 
     /// The parts to build a plan that differs from this one.

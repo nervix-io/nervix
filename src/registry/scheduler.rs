@@ -133,7 +133,8 @@ impl<'a> Surroundings<'a> {
     }
 
     /// Counts what is added to a node wherever the rest is placed: by those of `units` that have a
-    /// node already, and by those every one of `live_nodes` runs.
+    /// node already, and by those every one of `live_nodes` runs. A unit that is left to failover
+    /// adds nothing to any of them.
     fn with_memory(
         standing: &'a StandingUnits<'a>,
         mut memory: MemoryLedger<'a>,
@@ -145,13 +146,27 @@ impl<'a> Surroundings<'a> {
                 for node in live_nodes {
                     memory.settle(unit, node);
                 }
-            } else if let Some(owner) = standing.owner(unit) {
+            } else if let Some(owner) = standing.owner(unit)
+                && !standing.waits_for_failover(unit)
+            {
                 memory.settle(unit, owner);
             }
         }
         Self {
             standing,
             memory: Some(memory),
+        }
+    }
+
+    /// Counts `units`, which go to `node` together.
+    fn place(&mut self, units: &[NodeUnitRef], node: &ClusterNodeName) {
+        let Some(memory) = &mut self.memory else {
+            return;
+        };
+        for unit in units {
+            if !self.standing.waits_for_failover(unit) {
+                memory.place(unit, node);
+            }
         }
     }
 }
@@ -928,6 +943,7 @@ impl ActiveGraph {
                 let mut standing = StandingUnits::decide(
                     existing.map(|existing| &existing.placement),
                     servers.live_nodes,
+                    &units,
                     &candidates,
                     &resolved.groups,
                     graph.placement.node_rules(),
@@ -1172,10 +1188,9 @@ impl ActiveGraph {
                     };
                     if stays_on.is_none()
                         && let Some(surroundings) = &mut surroundings
-                        && let Some(memory) = &mut surroundings.memory
                         && let Some(owner) = nodes.first()
                     {
-                        memory.place(together, owner);
+                        surroundings.place(together, owner);
                     }
                     if let Some(group) = group_index {
                         group_assignments.insert(group, nodes.clone());

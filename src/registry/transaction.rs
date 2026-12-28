@@ -142,6 +142,13 @@ impl PlannedTransaction {
         self.steps.first()
     }
 
+    /// Whether the report of this plan says of every operation and every step what `other`'s says.
+    pub(crate) fn reports_the_same_as(&self, other: &Self) -> bool {
+        let impacts = self.steps.iter().map(|step| &step.impact);
+        self.operations == other.operations
+            && impacts.eq(other.steps.iter().map(|step| &step.impact))
+    }
+
     /// The plan with what the transaction adds to the memory of the servers up to and including
     /// each step that changes its graph, as `assess` finds it for the graph and the schedule the
     /// step leaves. A step whose Models are incomplete leaves neither.
@@ -533,6 +540,27 @@ impl Registry {
             |_, _| (),
         )
         .map(|(plan, ())| plan)
+    }
+
+    /// Whether more than one step of `statements` works on the schedule, so that a later one starts
+    /// from where an earlier one placed the units it added.
+    pub(crate) fn schedules_in_several_steps(statements: &[Statement]) -> bool {
+        let mut scheduled = 0usize;
+        let mut in_model_run = false;
+        for statement in statements {
+            let model_mutation = statement.is_model_mutation();
+            let begins_step = match statement {
+                Statement::ResetWasmState(_) => true,
+                _ => model_mutation && !in_model_run,
+            };
+            if begins_step {
+                scheduled = scheduled
+                    .checked_add(1)
+                    .assured("a transaction statement count is below usize::MAX");
+            }
+            in_model_run = model_mutation;
+        }
+        scheduled > 1
     }
 
     /// Project the final candidate before its temporary model index and resource catalog are released.
@@ -1441,32 +1469,17 @@ fn complete_model_impact(input: ModelImpactInput<'_>) -> CompletedModelImpact {
         );
     }
 
-    let mut model_gate_entities = BTreeSet::new();
-    let mut model_gate_roots = BTreeSet::new();
-    if let Some(planned) = planned
-        && planned.quiesce().level().requires_entity_pause()
-    {
-        model_gate_entities.extend(planned.quiesce().affected_entities().iter().cloned());
-        model_gate_roots.extend(
-            planned
-                .quiesce()
-                .changed()
-                .iter()
-                .filter(|change| change.level.requires_entity_pause())
-                .map(|change| change.node.clone()),
-        );
+    let mut moved_units = BTreeSet::new();
+    for moved in ownership_moves.as_slice() {
+        moved_units.insert(NodeUnitRef::new(moved.node.node.clone(), moved.unit));
     }
-    let schedule_gate_entities = schedule_delta.entity_gate_entities();
-    model_gate_entities.extend(schedule_gate_entities.iter().cloned());
-    model_gate_roots.extend(schedule_gate_entities);
-    let model_gate = if running
-        && schedule_delta.quiesce_level() != QuiesceLevel::DomainPause
-        && !model_gate_entities.is_empty()
-    {
-        EntityGatePlan::for_model_change(
-            current_schedule.map(|current| &current.schedule),
-            model_gate_entities,
-            model_gate_roots,
+    let model_gate = if running && schedule_delta.quiesce_level() != QuiesceLevel::DomainPause {
+        EntityGatePlan::beside_planned_moves(
+            current_schedule,
+            next_schedule,
+            planned.map(PlannedMutations::quiesce),
+            schedule_delta,
+            &moved_units,
         )
     } else {
         EntityGatePlan::default()
@@ -1478,13 +1491,8 @@ fn complete_model_impact(input: ModelImpactInput<'_>) -> CompletedModelImpact {
         &mut pause_nodes,
         &mut pause_entity_operations,
     );
-    let moved_entities = ownership_moves
-        .as_slice()
-        .iter()
-        .map(|moved| nervix_models::NodeUnitRef::new(moved.node.node.clone(), moved.unit))
-        .collect::<Vec<_>>();
     let ownership_gate =
-        EntityGatePlan::for_ownership_handoff(current_schedule, next_schedule, moved_entities);
+        EntityGatePlan::for_ownership_handoff(current_schedule, next_schedule, moved_units);
     if running {
         add_ownership_pause_nodes(
             &ownership_gate,
@@ -1523,10 +1531,7 @@ fn complete_model_impact(input: ModelImpactInput<'_>) -> CompletedModelImpact {
     let should_force_flush = running
         && (planned.is_some_and(|planned| planned.quiesce().level() != QuiesceLevel::Dynamic)
             || !ownership_moves.is_empty()
-            || matches!(
-                schedule_delta,
-                ScheduleDelta::EntitySwap { .. } | ScheduleDelta::Rebuild
-            ));
+            || schedule_delta.quiesce_level() != QuiesceLevel::Dynamic);
     if should_force_flush && let Some(planned) = planned {
         let force_flushes = planned
             .base_graph()
@@ -1639,9 +1644,12 @@ fn add_schedule_impact(
                 );
             }
         }
+        // A unit that only gains or loses replicas is not listed: it goes on running through the
+        // change, so nothing of it is activated, rebuilt or moved.
         ScheduleDelta::EntitySwap {
             entities,
             reassignments,
+            replica_changes: _,
             dynamic_updates,
         } => {
             let reassigned_nodes = reassignments
