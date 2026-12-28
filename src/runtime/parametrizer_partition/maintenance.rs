@@ -751,9 +751,6 @@ impl Runtime {
                 None => false,
             }
         };
-        if resume_forget {
-            forget_finished.mark_changed();
-        }
         #[cfg_attr(
             nervix_lint,
             nervix::context(
@@ -765,6 +762,7 @@ impl Runtime {
         let task = nervix_primitives::task::spawn(async move {
             let _offers = offers;
             let _notices = notices;
+            let mut resume_forget = resume_forget;
             let mut node_save = runtime.inner.node_save.subscribe();
             let mut next_expiration_scan = Instant::now() + scan_interval;
             let mut next_snapshot = Instant::now() + snapshot_interval;
@@ -778,7 +776,11 @@ impl Runtime {
                 // A tick is due one interval after the last one ended. Any other wake leaves it due
                 // when it was.
                 let due = *next_tick.get_or_insert_with(|| Instant::now() + maintenance_interval);
-                let wake = nervix_primitives::select! {
+                let wake = if resume_forget {
+                    resume_forget = false;
+                    MaintenanceWake::Event(MaintenanceEvent::ForgetFinished)
+                } else {
+                    nervix_primitives::select! {
                     () = nervix_primitives::declare_timer!(
                         cadence,
                         "Wake for the partition's branch expiry scan or state snapshot",
@@ -804,6 +806,7 @@ impl Runtime {
                     () = members_returned(&mut member_returns) => {
                         MaintenanceWake::Event(MaintenanceEvent::MembersReturned)
                     },
+                    }
                 };
                 if node_save.borrow().is_saving() {
                     break;
