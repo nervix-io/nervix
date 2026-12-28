@@ -1,0 +1,94 @@
+BEGIN;
+
+CREATE SCHEMA claimed_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  value I64,
+  note STRING
+);
+CREATE SCHEMA claimed_key (
+  branch_name STRING
+);
+CREATE SCHEMA claimed_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  samples I64,
+  total I64,
+  readings VEC<STRING>
+);
+
+CREATE WIRE JSON SCHEMA claimed_reading_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  value INTEGER,
+  note STRING
+);
+CREATE WIRE JSON SCHEMA claimed_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  samples INTEGER,
+  total INTEGER,
+  readings ARRAY
+);
+CREATE WIRE JSON CODEC claimed_reading_json
+  FROM WIRE SCHEMA claimed_reading_wire
+  TO SCHEMA claimed_reading;
+CREATE WIRE JSON CODEC claimed_total_json
+  FROM WIRE SCHEMA claimed_total_wire
+  TO SCHEMA claimed_total;
+
+CREATE PARAMETRIZER by_claimed_key SCHEMA claimed_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY claimed_input SCHEMA claimed_reading PARAMETRIZED BY by_claimed_key CAPACITY 16;
+CREATE RELAY claimed_totals SCHEMA claimed_total PARAMETRIZED BY by_claimed_key CAPACITY 16;
+
+CREATE KAFKA CLIENT claimed_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT claimed_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR claimed_readings
+  FROM claimed_source TOPIC 'chaos_claimed_timers_input' OFFSET BY CONSUMER GROUP 'chaos_claimed_timers' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING claimed_reading_json
+  TIMESTAMP NOW
+  TO claimed_input
+    INHERIT ALL
+    PARAMETRIZED BY by_claimed_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR claimed_window
+  FROM claimed_input
+  ATTACHED
+  WIDTH 28s DURATION
+  STEP 28s DURATION
+  MAX STATE SIZE 33554432B
+  PARAMETRIZED BY by_claimed_key
+  TO claimed_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.note),
+        samples = count(input.value),
+        total = sum(input.value),
+        readings = collect_vec(input.event_id);
+
+CREATE KAFKA TOPIC EMITTER claimed_totals_out
+  FROM claimed_totals
+  ATTACHED
+  TO claimed_destination TOPIC 'chaos_claimed_timers_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING claimed_total_json
+  INHERIT ALL
+  FLUSH EACH 50ms MAX BATCH SIZE 1MiB;
+
+COMMIT;

@@ -203,11 +203,25 @@ pub enum PartitionForgetConfirmation {
     Replicated,
 }
 
+/// Whether a claimant unit has taken over a key that a moved holding unit still restored.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PartitionKeyTakeover {
+    /// The claimant holds the key's branch, so the holding unit's restored copy stays quiet until
+    /// the claimant's forget drops it.
+    Taken,
+    /// The claimant is still claiming the key, so the holding unit keeps resting the branch and
+    /// asks again once the claimant's holdings change.
+    Claiming,
+    /// The claimant neither holds nor claims the key, so the holding unit's restored branch may
+    /// wake and run its timers.
+    Absent,
+}
+
 /// What the owner of one of two units is asked about the keys that move between them during a
 /// parametrizer's partition transition. The claimant asks the holder, except for
-/// [`Self::Takeover`], which the claimant is asked. What the units hold, and what waits for the
-/// answer, decide the request it travels as: a [`BranchClaimRequest`], a [`StateClaimRequest`], a
-/// [`ProcessorClaimRequest`] or a [`ProcessorForgetRequest`].
+/// [`Self::Takeover`] and [`Self::ClaimStatus`], which the claimant is asked. What the units hold,
+/// and what waits for the answer, decide the request it travels as: a [`BranchClaimRequest`], a
+/// [`StateClaimRequest`], a [`ProcessorClaimRequest`] or a [`ProcessorForgetRequest`].
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionTransitionRequest {
     /// Locate one demanded key when the external publisher's partitioner is unknown. This never
@@ -238,6 +252,13 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         after: Option<BranchKeyFingerprint>,
     },
+    /// Ask the claimant unit named by `subject.claimant` whether it has taken over the key with
+    /// `fingerprint`, so a moved holding unit knows whether a restored misplaced branch may wake
+    /// its timers or must stay resting until forgotten.
+    ClaimStatus {
+        subject: PartitionClaimSubject,
+        fingerprint: BranchKeyFingerprint,
+    },
     /// Whether the claimant has a key that the holder released to it.
     ///
     /// Another partition of the parametrizer asks this while a record of such a key waits there: the
@@ -261,6 +282,7 @@ impl PartitionTransitionRequest {
             | Self::Release { subject, .. }
             | Self::Forget { subject, .. }
             | Self::CatalogShard { subject, .. }
+            | Self::ClaimStatus { subject, .. }
             | Self::Takeover { subject, .. } => subject,
         }
     }
@@ -272,7 +294,7 @@ impl PartitionTransitionRequest {
             | Self::Release { subject, .. }
             | Self::Forget { subject, .. }
             | Self::CatalogShard { subject, .. } => subject.holder,
-            Self::Takeover { subject, .. } => subject.claimant,
+            Self::ClaimStatus { subject, .. } | Self::Takeover { subject, .. } => subject.claimant,
         }
     }
 }
@@ -320,6 +342,8 @@ pub enum PartitionTransitionAnswer {
     /// The holding unit gave up every key the forget named, and its node has stored that.
     Forgotten,
     CatalogShard(PartitionCatalogShard),
+    /// Whether the claimant has taken the key over, is still claiming it, or does not hold it.
+    ClaimStatus(PartitionKeyTakeover),
     Takeover(KeyTakeover),
 }
 
@@ -698,6 +722,10 @@ mod properties {
                     subject: self.subject(),
                     after: Some(fingerprint),
                 },
+                PartitionTransitionRequest::ClaimStatus {
+                    subject: self.subject(),
+                    fingerprint,
+                },
                 PartitionTransitionRequest::Takeover {
                     subject: self.subject(),
                     key: self.key(),
@@ -846,6 +874,15 @@ mod properties {
                             .collect(),
                         next,
                     },
+                )),
+                Ok(PartitionTransitionAnswer::ClaimStatus(
+                    PartitionKeyTakeover::Taken,
+                )),
+                Ok(PartitionTransitionAnswer::ClaimStatus(
+                    PartitionKeyTakeover::Claiming,
+                )),
+                Ok(PartitionTransitionAnswer::ClaimStatus(
+                    PartitionKeyTakeover::Absent,
                 )),
                 Ok(PartitionTransitionAnswer::Takeover(KeyTakeover::Settled)),
                 Ok(PartitionTransitionAnswer::Takeover(KeyTakeover::Pending)),
