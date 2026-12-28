@@ -1006,7 +1006,11 @@ impl HoldingUnit {
         let Ok(PartitionTransitionAnswer::CatalogShard(shard)) = answer else {
             panic!("a unit whose moves run has a catalog: {answer:?}");
         };
-        shard.keys.iter().map(|key| key.fingerprint).collect()
+        shard
+            .keys
+            .iter()
+            .map(|entry| entry.key.fingerprint)
+            .collect()
     }
 
     /// Replaces the stored lifecycle with a newer one. Until now a crash brought back the keys the

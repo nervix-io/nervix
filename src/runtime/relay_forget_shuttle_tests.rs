@@ -120,7 +120,11 @@ impl HoldingNode {
         let Ok(PartitionTransitionAnswer::CatalogShard(shard)) = answer else {
             panic!("a unit whose state task runs has a catalog: {answer:?}");
         };
-        shard.keys.iter().map(|key| key.fingerprint).collect()
+        shard
+            .keys
+            .iter()
+            .map(|entry| entry.key.fingerprint)
+            .collect()
     }
 
     /// Saves the holder's rows as they are now. Until the save ends a crash brings back the ones
