@@ -346,7 +346,10 @@ fn a_claimant_counts_the_keys_whose_input_waits_and_not_their_inputs() {
     assert_eq!(claimant.waiting(), 2);
     // The catalog names beta's holder: beta's input keeps waiting for its claim, while xi,
     // which no peer holds, begins with its input and waits no longer.
-    claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+    claimant.catalog_read(BTreeMap::from([(
+        beta.fingerprint(),
+        Unit::partition(1).into(),
+    )]));
     assert_eq!(claimant.waiting(), 1);
     assert_eq!(claimant.claiming(), 1);
     claimant.claim_settled(&beta);
@@ -358,7 +361,10 @@ fn a_claimant_counts_the_keys_whose_input_waits_and_not_their_inputs() {
 fn a_key_a_peer_holds_is_claimed_once_and_its_input_runs_after_the_claim_in_arrival_order() {
     let mut claimant = PartitionClaimant::new(8);
     let beta = tenant("beta");
-    claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+    claimant.catalog_read(BTreeMap::from([(
+        beta.fingerprint(),
+        Unit::partition(1).into(),
+    )]));
     assert_eq!(
         claimant.admit(beta.clone(), 1),
         ClaimAdmission::Parked {
@@ -391,8 +397,10 @@ fn a_catalog_read_claims_every_parked_key_a_peer_holds_and_begins_the_others() {
     let eta = tenant("eta");
     claimant.admit(beta.clone(), 1);
     claimant.admit(eta.clone(), 2);
-    let resolutions =
-        claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(5))]));
+    let resolutions = claimant.catalog_read(BTreeMap::from([(
+        beta.fingerprint(),
+        Unit::partition(5).into(),
+    )]));
     assert_eq!(
         resolutions,
         vec![
@@ -427,7 +435,10 @@ fn a_key_that_is_asked_for_settles_as_one_with_input_does_and_takes_no_place() {
     }
     assert!(!claimant.is_full(), "only inputs count toward the bound");
     assert_eq!(
-        claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))])),
+        claimant.catalog_read(BTreeMap::from([(
+            beta.fingerprint(),
+            Unit::partition(1).into()
+        )])),
         vec![
             CatalogResolution::Claim {
                 key: beta.clone(),
@@ -459,7 +470,10 @@ fn a_key_that_is_asked_for_settles_as_one_with_input_does_and_takes_no_place() {
 fn a_key_whose_holder_is_known_or_can_be_looked_up_is_asked_for_directly() {
     let beta = tenant("beta");
     let mut cataloged = PartitionClaimant::<u64>::new(1);
-    cataloged.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+    cataloged.catalog_read(BTreeMap::from([(
+        beta.fingerprint(),
+        Unit::partition(1).into(),
+    )]));
     assert_eq!(
         cataloged.demand(beta.clone()),
         Some(ClaimStart::Claim {
@@ -518,7 +532,7 @@ fn a_claim_that_is_given_up_returns_its_input_and_leaves_the_key_with_its_holder
     let eta = tenant("eta");
     let holder = Unit::partition(1);
     let mut cataloged = PartitionClaimant::new(2);
-    cataloged.catalog_read(BTreeMap::from([(beta.fingerprint(), holder)]));
+    cataloged.catalog_read(BTreeMap::from([(beta.fingerprint(), holder.into())]));
     cataloged.admit(beta.clone(), 1);
     cataloged.admit(beta.clone(), 2);
     assert!(cataloged.is_full());
@@ -597,8 +611,8 @@ fn a_unit_that_ends_its_claims_one_by_one_settles_those_it_chooses_and_keeps_the
     let beta = tenant("beta");
     let zeta = tenant("zeta");
     claimant.catalog_read(BTreeMap::from([
-        (beta.fingerprint(), Unit::partition(1)),
-        (zeta.fingerprint(), Unit::partition(1)),
+        (beta.fingerprint(), Unit::partition(1).into()),
+        (zeta.fingerprint(), Unit::partition(1).into()),
     ]));
     claimant.admit(beta.clone(), 1);
     claimant.admit(zeta.clone(), 2);
@@ -629,7 +643,7 @@ fn input_taken_from_waiting_keys_frees_its_places_and_leaves_their_claims_in_fli
     let mut claimant = PartitionClaimant::new(2);
     let [beta, xi, zeta] = ["beta", "xi", "zeta"].map(tenant);
     claimant.catalog_read(BTreeMap::from(
-        [&beta, &xi, &zeta].map(|key| (key.fingerprint(), Unit::partition(1))),
+        [&beta, &xi, &zeta].map(|key| (key.fingerprint(), Unit::partition(1).into())),
     ));
     claimant.admit(beta.clone(), 1);
     claimant.claim_installed(&beta);
@@ -666,8 +680,8 @@ fn a_read_catalog_names_a_keys_holder_until_the_key_is_claimed_or_its_holder_is_
     assert!(!claimant.has_read_catalog());
     assert_eq!(claimant.unclaimed_holder(&beta), None);
     claimant.catalog_read(BTreeMap::from([
-        (beta.fingerprint(), Unit::partition(1)),
-        (zeta.fingerprint(), Unit::partition(2)),
+        (beta.fingerprint(), Unit::partition(1).into()),
+        (zeta.fingerprint(), Unit::partition(2).into()),
     ]));
     assert!(claimant.has_read_catalog());
     assert_eq!(claimant.unclaimed_holder(&beta), Some(Unit::partition(1)));
@@ -690,13 +704,34 @@ fn a_read_catalog_names_a_keys_holder_until_the_key_is_claimed_or_its_holder_is_
 }
 
 #[test]
+fn a_saved_removal_names_its_holder_for_settlement_without_offering_a_copy_to_claim() {
+    let key = tenant("beta");
+    let holder = Unit::partition(1);
+    let mut catalog = ReadCatalog::default();
+    catalog.insert_with_status(
+        key.fingerprint(),
+        CatalogedKey {
+            key: key.clone(),
+            holder,
+        },
+        PartitionCatalogStatus::AwaitingReplicaRemoval,
+    );
+
+    let mut claimant = PartitionClaimant::<u64>::new(4);
+    assert!(claimant.catalog_read(catalog.holders()).is_empty());
+    assert_eq!(claimant.unclaimed_holder(&key), Some(holder));
+    assert!(!claimant.begin_claim(&key, holder));
+    assert_eq!(claimant.admit(key, 1), ClaimAdmission::Begin(1));
+}
+
+#[test]
 fn an_installed_keys_input_gives_its_place_to_other_keys_and_has_a_bound_of_its_own() {
     let mut claimant = PartitionClaimant::new(1);
     let beta = tenant("beta");
     let zeta = tenant("zeta");
     claimant.catalog_read(BTreeMap::from([
-        (beta.fingerprint(), Unit::partition(1)),
-        (zeta.fingerprint(), Unit::partition(1)),
+        (beta.fingerprint(), Unit::partition(1).into()),
+        (zeta.fingerprint(), Unit::partition(1).into()),
     ]));
     claimant.admit(beta.clone(), 1);
     assert!(
@@ -734,8 +769,8 @@ fn both_kinds_of_parked_input_together_never_exceed_twice_the_capacity() {
     let beta = tenant("beta");
     let zeta = tenant("zeta");
     claimant.catalog_read(BTreeMap::from([
-        (beta.fingerprint(), Unit::partition(1)),
-        (zeta.fingerprint(), Unit::partition(1)),
+        (beta.fingerprint(), Unit::partition(1).into()),
+        (zeta.fingerprint(), Unit::partition(1).into()),
     ]));
     claimant.admit(beta.clone(), 1);
     claimant.claim_installed(&beta);
@@ -766,7 +801,10 @@ fn both_kinds_of_parked_input_together_never_exceed_twice_the_capacity() {
 fn input_that_parks_after_the_unit_lost_an_installed_key_again_is_released_with_the_rest() {
     let mut claimant = PartitionClaimant::new(1);
     let beta = tenant("beta");
-    claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+    claimant.catalog_read(BTreeMap::from([(
+        beta.fingerprint(),
+        Unit::partition(1).into(),
+    )]));
     claimant.admit(beta.clone(), 1);
     claimant.claim_installed(&beta);
     // The partition ended the key's branch here before its claim settled, so its next input is
@@ -789,7 +827,10 @@ fn a_cataloged_key_claimed_before_its_input_parks_that_input_until_the_claim_set
         "one catalog read runs at a time"
     );
     let beta = tenant("beta");
-    claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+    claimant.catalog_read(BTreeMap::from([(
+        beta.fingerprint(),
+        Unit::partition(1).into(),
+    )]));
     assert!(claimant.begin_claim(&beta, Unit::partition(1)));
     assert!(
         !claimant.begin_claim(&beta, Unit::partition(1)),

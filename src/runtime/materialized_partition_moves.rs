@@ -1080,9 +1080,10 @@ impl MaterializedPartitionMoves {
     pub(super) fn progress(
         &mut self,
         runtime: &Runtime,
-        state: &MaterializedRelayStateRead,
+        originator: &MaterializedRelayStateOriginator,
         progress: RowClaimProgress,
     ) -> SettledRows {
+        let state = originator.read();
         let mut settled = SettledRows::default();
         match progress {
             RowClaimProgress::Located {
@@ -1152,6 +1153,25 @@ impl MaterializedPartitionMoves {
                             self.spawn_claim(runtime, key, LocatedKey::only_in(holder));
                         }
                     }
+                }
+                // A former holder may have saved a row's removal locally just before this
+                // claimant moved to another server. The old claimant's confirmation task ended
+                // with that move. The restored row can restart it after its new owner's replicas
+                // have the row; a holder with no local copy is never asked to release it again.
+                for cataloged in catalog.pending_removals() {
+                    if !state.holds_row(&Some(cataloged.key.clone())) {
+                        continue;
+                    }
+                    let revision = state.current_lsm();
+                    originator.request_offer(revision);
+                    let taken = TakenOver::within(state.placement().clone(), revision);
+                    self.spawn_forgets(
+                        runtime,
+                        vec![ForgetPage::of(&cataloged.key, cataloged.holder)],
+                        taken,
+                        ForgetAwaitedBy::Transition,
+                        None,
+                    );
                 }
                 if self.claims_catalog {
                     self.queued.extend(catalog.into_keys());

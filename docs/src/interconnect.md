@@ -872,7 +872,8 @@ failure is a misconfiguration and how long remains before it gives up its oldest
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
 key, whose answer can name the partition that key was given to before, the forget of several with
-its requested local or replica confirmation, and
+its requested local or replica confirmation, catalog entries that distinguish a releasable copy
+from a locally removed key still awaiting replica confirmation, and
 the question whether a partition has got a key that was given to it, the
 [joint streams](#joint-streams) that two of those requests travel on, with their numbered requests,
 withdrawals and answers, the mark of a listed branch checkpoint that its owner waits for, the

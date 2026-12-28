@@ -38,11 +38,12 @@
 use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
-    AwaitedUnitHoldings, ChangedUnitHoldings, PartitionCatalogKey, PartitionCatalogShard,
-    PartitionClaimSubject, PartitionForgetConfirmation, PartitionHoldingsAwaitedRequest,
-    PartitionHoldingsAwaitedResponse, PartitionReleaseTime, PartitionTransitionAnswer,
-    PartitionTransitionDrainStatus, PartitionTransitionRequest, RemoteOperationFailure,
-    RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
+    AwaitedUnitHoldings, ChangedUnitHoldings, PartitionCatalogEntry, PartitionCatalogKey,
+    PartitionCatalogShard, PartitionCatalogStatus, PartitionClaimSubject,
+    PartitionForgetConfirmation, PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse,
+    PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, RemoteOperationFailure, RemoteOperationSubject,
+    UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, InheritedCopyStanding,
@@ -176,16 +177,24 @@ impl UnitHoldings {
         &self,
         after: Option<BranchKeyFingerprint>,
     ) -> impl Iterator<Item = (&BranchKeyFingerprint, &MisplacedKey)> {
+        self.all_misplaced_after(after)
+            .filter(|(_, entry)| entry.is_claimable())
+    }
+
+    /// Includes locally removed keys until their replicas have stored the removal, for a claimant
+    /// that may need to resume the confirmation after its own owner changes.
+    fn all_misplaced_after(
+        &self,
+        after: Option<BranchKeyFingerprint>,
+    ) -> impl Iterator<Item = (&BranchKeyFingerprint, &MisplacedKey)> {
         let lower = match after {
             Some(after) => std::ops::Bound::Excluded(after),
             None => std::ops::Bound::Unbounded,
         };
-        self.misplaced
-            .range::<_, BranchKeyFingerprint>((
-                lower,
-                std::ops::Bound::<BranchKeyFingerprint>::Unbounded,
-            ))
-            .filter(|(_, entry)| entry.is_claimable())
+        self.misplaced.range::<_, BranchKeyFingerprint>((
+            lower,
+            std::ops::Bound::<BranchKeyFingerprint>::Unbounded,
+        ))
     }
 
     /// The keys this unit's part of the transition still has to move: those it holds outside
@@ -1312,20 +1321,30 @@ impl Runtime {
         let frame_bytes = PartitionTransitionRequest::CLASS.payload_limit(self.executor());
         let mut budget = super::branch_key::BranchKeyPageBudget::new(
             frame_bytes,
-            std::mem::size_of::<PartitionCatalogKey>(),
+            std::mem::size_of::<PartitionCatalogEntry>(),
         );
         let mut next = None;
-        for (fingerprint, misplaced) in published.misplaced_after(after) {
+        for (fingerprint, misplaced) in published.all_misplaced_after(after) {
             if misplaced.target.claimant() != Some(claimant) {
                 continue;
             }
             if keys.len() == limit || !budget.include(Some(&misplaced.key), keys.len()) {
-                next = keys.last().map(|key: &PartitionCatalogKey| key.fingerprint);
+                next = keys
+                    .last()
+                    .map(|entry: &PartitionCatalogEntry| entry.key.fingerprint);
                 break;
             }
-            keys.push(PartitionCatalogKey {
-                fingerprint: *fingerprint,
-                key: misplaced.for_claimant(),
+            let status = if misplaced.is_claimable() {
+                PartitionCatalogStatus::Claimable
+            } else {
+                PartitionCatalogStatus::AwaitingReplicaRemoval
+            };
+            keys.push(PartitionCatalogEntry {
+                key: PartitionCatalogKey {
+                    fingerprint: *fingerprint,
+                    key: misplaced.for_claimant(),
+                },
+                status,
             });
         }
         PartitionCatalogShard { keys, next }
@@ -1420,7 +1439,7 @@ impl Runtime {
                 let bytes = PartitionTransitionRequest::CLASS.payload_limit(self.executor());
                 let page = super::branch_key::BranchKeyPageBudget::new(
                     bytes,
-                    std::mem::size_of::<PartitionCatalogKey>(),
+                    std::mem::size_of::<PartitionCatalogEntry>(),
                 )
                 .entries()
                 .get();
@@ -2028,8 +2047,9 @@ mod tests {
 
     use super::{
         AskedProcessor, BranchKey, ClaimStepTurn, GivenKey, HolderStart, HolderStep,
-        HoldingsTracker, KeyPartitionTarget, MisplacedKeys, PartitionHoldingsRegistry,
-        ProcessorNodeCommand, Runtime, UnitHoldings, UnitHoldingsPublication,
+        HoldingsTracker, KeyPartitionTarget, MisplacedKeys, PartitionCatalogStatus,
+        PartitionHoldingsRegistry, ProcessorNodeCommand, Runtime, UnitHoldings,
+        UnitHoldingsPublication,
     };
     use crate::{
         registry::PlannedClusterRevision,
@@ -2161,6 +2181,53 @@ mod tests {
                 .misplaced()
                 .contains_key(&forgotten.fingerprint())
         );
+    }
+
+    /// A claimant restored after a handoff must find a former holder whose local save already
+    /// removed the key, so it can finish the replica-confirmed forget that the old owner began.
+    #[test]
+    fn a_catalog_still_names_a_key_waiting_for_its_holders_replicas() {
+        let runtime = Runtime::new();
+        let publication = publish_holding_unit(&runtime);
+        let mut tracker = HoldingsTracker {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            start: HolderStart {
+                lineage: CheckpointLineage::new(1),
+                sequence: 0,
+            },
+            misplaced: MisplacedKeys::new(),
+            unreplicated: None,
+            claimed: 0,
+            publication,
+        };
+        let key = branch_key("claimed");
+        let claimant = Unit::partition(2);
+        tracker.hold_unplaced(&key, InheritedCopyStanding::Begun);
+        assert!(tracker.gave(
+            &key,
+            GivenKey {
+                claimant,
+                asked_for: None,
+            },
+        ));
+        tracker.publish_keys(&[key.clone()], 0, 0);
+        tracker.leave_once_replicated(12, |_| false);
+        tracker.observe_stored(12);
+
+        let published = tracker.publication.published.load();
+        let catalog = runtime.partition_catalog_page(&published, claimant, None, 10);
+        assert_eq!(catalog.keys.len(), 1);
+        assert_eq!(catalog.keys[0].key.fingerprint, key.fingerprint());
+        assert_eq!(
+            catalog.keys[0].status,
+            PartitionCatalogStatus::AwaitingReplicaRemoval,
+        );
+        assert!(!runtime.inner.partition_holdings.misplaces(
+            &holding_unit(),
+            tracker.epoch,
+            &key.fingerprint(),
+        ));
     }
 
     /// Ending another key while a forget waits for replicas removes that key from the published

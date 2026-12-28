@@ -28,8 +28,9 @@ use std::num::NonZeroU64;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
-    BranchClaimRequest, BranchPublicationResponse, PartitionCatalogKey, PartitionCatalogShard,
-    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse, Transport,
+    BranchClaimRequest, BranchPublicationResponse, PartitionCatalogEntry, PartitionCatalogKey,
+    PartitionCatalogShard, PartitionCatalogStatus, PartitionTransitionAnswer,
+    PartitionTransitionRequest, PartitionTransitionResponse, Transport,
 };
 use nervix_models::{
     CoordinationIdentity, MaterializedRelayState, Model, NodeEndpoint, NodeSchedule,
@@ -134,7 +135,10 @@ impl FormerPartitionElsewhere {
                 self.asked.fetch_add(1, Ordering::SeqCst);
                 let mut keys = Vec::new();
                 if self.has_key.load(Ordering::SeqCst) {
-                    keys.push(PartitionCatalogKey::from(&self.key));
+                    keys.push(PartitionCatalogEntry {
+                        key: PartitionCatalogKey::from(&self.key),
+                        status: PartitionCatalogStatus::Claimable,
+                    });
                 }
                 PartitionTransitionAnswer::CatalogShard(PartitionCatalogShard { keys, next: None })
             }

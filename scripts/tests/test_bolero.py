@@ -818,7 +818,7 @@ class InventoryTests(unittest.TestCase):
             "backup-runtime-state-records": 35,
             "backup-streamed-state-records": 33,
             "consensus-raft-records-malformed": 156,
-            "partition-transition-wire": 13,
+            "partition-transition-wire": 14,
             "branch-ownership-wire": 6,
             "relay-wire-messages": 48,
             "relay-wire-messages-malformed": 48,

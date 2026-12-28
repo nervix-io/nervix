@@ -151,6 +151,10 @@ impl ClaimantUnit {
     }
 
     fn catalog_read(&mut self, holders: BTreeMap<BranchKeyFingerprint, Unit>) {
+        let holders = holders
+            .into_iter()
+            .map(|(fingerprint, holder)| (fingerprint, holder.into()))
+            .collect();
         for resolution in self.claimant.catalog_read(holders) {
             match resolution {
                 CatalogResolution::Begin { key, inputs } => {

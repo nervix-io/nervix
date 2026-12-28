@@ -40,10 +40,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BranchClaimRequest, InterconnectRequest, KeyTakeover, PartitionCatalogKey,
-    PartitionClaimOutcome, PartitionClaimSubject, PartitionForgetConfirmation,
-    PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionRequest,
-    PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest,
-    RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
+    PartitionCatalogStatus, PartitionClaimOutcome, PartitionClaimSubject,
+    PartitionForgetConfirmation, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
 };
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeUnitRef, InheritedPartitionOrigin,
@@ -270,8 +270,25 @@ pub(super) enum ClaimCatalog {
                 reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
             )
         )]
-        BTreeMap<BranchKeyFingerprint, Unit>,
+        BTreeMap<BranchKeyFingerprint, CatalogHolder>,
     ),
+}
+
+/// Which unit still counts a key, and whether it still has a copy to release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CatalogHolder {
+    pub(super) holder: Unit,
+    pub(super) status: PartitionCatalogStatus,
+}
+
+#[cfg(test)]
+impl From<Unit> for CatalogHolder {
+    fn from(holder: Unit) -> Self {
+        Self {
+            holder,
+            status: PartitionCatalogStatus::Claimable,
+        }
+    }
 }
 
 /// How a claimant proceeds with one input for a key it does not hold.
@@ -313,6 +330,13 @@ pub(super) struct CatalogedKey {
     pub(super) holder: Unit,
 }
 
+/// A cataloged key and the state of its former holder's copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadCatalogKey {
+    cataloged: CatalogedKey,
+    status: PartitionCatalogStatus,
+}
+
 /// The keys that other units hold for one claimant, by fingerprint: every such key its catalog read
 /// found, or some that it took over and that their holders still have.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -324,16 +348,31 @@ pub(super) struct ReadCatalog {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    keys: BTreeMap<BranchKeyFingerprint, CatalogedKey>,
+    keys: BTreeMap<BranchKeyFingerprint, ReadCatalogKey>,
 }
 
 impl ReadCatalog {
     pub(super) fn insert(&mut self, fingerprint: BranchKeyFingerprint, key: CatalogedKey) {
-        self.keys.insert(fingerprint, key);
+        self.insert_with_status(fingerprint, key, PartitionCatalogStatus::Claimable);
     }
 
-    /// The unit holding each key, by fingerprint.
-    pub(super) fn holders(&self) -> BTreeMap<BranchKeyFingerprint, Unit> {
+    pub(super) fn insert_with_status(
+        &mut self,
+        fingerprint: BranchKeyFingerprint,
+        key: CatalogedKey,
+        status: PartitionCatalogStatus,
+    ) {
+        self.keys.insert(
+            fingerprint,
+            ReadCatalogKey {
+                cataloged: key,
+                status,
+            },
+        );
+    }
+
+    /// The unit still counting each key and whether it has a copy to release, by fingerprint.
+    pub(super) fn holders(&self) -> BTreeMap<BranchKeyFingerprint, CatalogHolder> {
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -342,8 +381,14 @@ impl ReadCatalog {
             )
         )]
         let mut holders = BTreeMap::new();
-        for (fingerprint, cataloged) in &self.keys {
-            holders.insert(*fingerprint, cataloged.holder);
+        for (fingerprint, entry) in &self.keys {
+            holders.insert(
+                *fingerprint,
+                CatalogHolder {
+                    holder: entry.cataloged.holder,
+                    status: entry.status,
+                },
+            );
         }
         holders
     }
@@ -360,12 +405,24 @@ impl ReadCatalog {
 
     /// Every key the catalog names, in fingerprint order.
     pub(super) fn keys(&self) -> impl Iterator<Item = &BranchKey> {
-        self.keys.values().map(|cataloged| &cataloged.key)
+        self.keys.values().map(|entry| &entry.cataloged.key)
+    }
+
+    /// Keys whose former holder has removed its local copy but still needs its assigned replicas
+    /// to confirm that removal. A restored claimant that still holds one can resume the forget.
+    pub(super) fn pending_removals(&self) -> impl Iterator<Item = &CatalogedKey> {
+        self.keys.values().filter_map(|entry| {
+            (entry.status == PartitionCatalogStatus::AwaitingReplicaRemoval)
+                .then_some(&entry.cataloged)
+        })
     }
 
     /// Every key the catalog names with the unit that holds it, in fingerprint order.
     pub(super) fn into_keys(self) -> Vec<CatalogedKey> {
-        self.keys.into_values().collect()
+        self.keys
+            .into_values()
+            .map(|entry| entry.cataloged)
+            .collect()
     }
 }
 
@@ -608,7 +665,11 @@ impl<I> PartitionClaimant<I> {
             }
             ClaimCatalog::Reading => ClaimStart::Nothing,
             ClaimCatalog::Read(holders) => {
-                let holder = *holders.get(&key.fingerprint())?;
+                let listed = holders.get(&key.fingerprint())?;
+                if listed.status == PartitionCatalogStatus::AwaitingReplicaRemoval {
+                    return None;
+                }
+                let holder = listed.holder;
                 self.claiming.insert(key.clone(), holder);
                 ClaimStart::Claim { holder }
             }
@@ -628,7 +689,7 @@ impl<I> PartitionClaimant<I> {
     /// read, in the order their first input arrived.
     pub(super) fn catalog_read(
         &mut self,
-        holders: BTreeMap<BranchKeyFingerprint, Unit>,
+        holders: BTreeMap<BranchKeyFingerprint, CatalogHolder>,
     ) -> Vec<CatalogResolution<I>> {
         let mut resolutions = Vec::new();
         #[cfg_attr(
@@ -646,14 +707,12 @@ impl<I> PartitionClaimant<I> {
         }
         for key in waiting {
             match holders.get(&key.fingerprint()) {
-                Some(holder) => {
-                    self.claiming.insert(key.clone(), *holder);
-                    resolutions.push(CatalogResolution::Claim {
-                        key,
-                        holder: *holder,
-                    });
+                Some(listed) if listed.status == PartitionCatalogStatus::Claimable => {
+                    let holder = listed.holder;
+                    self.claiming.insert(key.clone(), holder);
+                    resolutions.push(CatalogResolution::Claim { key, holder });
                 }
-                None => {
+                Some(_) | None => {
                     let inputs = self.release(&key);
                     resolutions.push(CatalogResolution::Begin { key, inputs });
                 }
@@ -688,7 +747,9 @@ impl<I> PartitionClaimant<I> {
     /// of it is in flight already. Returns whether the claim began.
     pub(super) fn begin_claim(&mut self, key: &BranchKey, holder: Unit) -> bool {
         let listed = match &self.catalog {
-            ClaimCatalog::Read(holders) => holders.contains_key(&key.fingerprint()),
+            ClaimCatalog::Read(holders) => holders
+                .get(&key.fingerprint())
+                .is_some_and(|entry| entry.status == PartitionCatalogStatus::Claimable),
             ClaimCatalog::Lookup | ClaimCatalog::Unread | ClaimCatalog::Reading => false,
         };
         if !listed || self.claiming.contains_key(key) {
@@ -715,7 +776,7 @@ impl<I> PartitionClaimant<I> {
         if self.claiming.contains_key(key) {
             return None;
         }
-        holders.get(&key.fingerprint()).copied()
+        holders.get(&key.fingerprint()).map(|entry| entry.holder)
     }
 
     /// Takes `key` out of the read catalog, once no unit keeps it for this one any more.

@@ -160,11 +160,27 @@ pub struct PartitionCatalogKey {
     pub key: nervix_models::RemoteBranchKey,
 }
 
-/// One page of a catalog shard: the keys one holding unit holds that the current count places in
-/// the claimant, in fingerprint order.
+/// Whether a cataloged key can still be released from its holder. A locally saved removal remains
+/// listed until the holder's assigned replicas save it, so a restored claimant can finish the
+/// confirmation without trying to take the holder's already removed copy.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PartitionCatalogStatus {
+    Claimable,
+    AwaitingReplicaRemoval,
+}
+
+/// One key of a holder's catalog, with the state of its copy on that holder.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct PartitionCatalogEntry {
+    pub key: PartitionCatalogKey,
+    pub status: PartitionCatalogStatus,
+}
+
+/// One page of a catalog shard: the keys one holding unit still counts that the current count
+/// places in the claimant, in fingerprint order.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct PartitionCatalogShard {
-    pub keys: Vec<PartitionCatalogKey>,
+    pub keys: Vec<PartitionCatalogEntry>,
     /// Present when the shard continues after this page.
     pub next: Option<BranchKeyFingerprint>,
 }
@@ -807,7 +823,27 @@ mod properties {
                 )),
                 Ok(PartitionTransitionAnswer::CatalogShard(
                     PartitionCatalogShard {
-                        keys: self.named_keys(),
+                        keys: self
+                            .named_keys()
+                            .into_iter()
+                            .map(|key| PartitionCatalogEntry {
+                                key,
+                                status: PartitionCatalogStatus::Claimable,
+                            })
+                            .collect(),
+                        next,
+                    },
+                )),
+                Ok(PartitionTransitionAnswer::CatalogShard(
+                    PartitionCatalogShard {
+                        keys: self
+                            .named_keys()
+                            .into_iter()
+                            .map(|key| PartitionCatalogEntry {
+                                key,
+                                status: PartitionCatalogStatus::AwaitingReplicaRemoval,
+                            })
+                            .collect(),
                         next,
                     },
                 )),

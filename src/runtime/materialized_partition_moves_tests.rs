@@ -7,7 +7,7 @@
 use futures_util::FutureExt as _;
 use meticulous::OptionExt as _;
 use nervix_branches::{EpochLifetimes, KeyHold, StateOrigin};
-use nervix_interconnect::RuntimeState;
+use nervix_interconnect::{PartitionCatalogStatus, RuntimeState};
 #[cfg(feature = "shuttle")]
 use nervix_models::CheckpointRevision;
 use nervix_models::{
@@ -404,7 +404,7 @@ impl Claimant {
     /// Has the unit take what one of its claim tasks reports.
     fn report(&mut self, progress: RowClaimProgress) -> SettledRows {
         self.moves
-            .progress(&self.unit.runtime, self.unit.state.read(), progress)
+            .progress(&self.unit.runtime, &self.unit.state, progress)
     }
 
     /// Has `holder` demand in `epoch` that the unit takes over the row of `key`.
@@ -496,7 +496,7 @@ impl Claimant {
         catalog.insert(key.fingerprint(), CatalogedKey { key, holder });
         let progress = RowClaimProgress::CatalogRead(Ok(catalog));
         self.moves
-            .progress(&self.unit.runtime, self.unit.state.read(), progress);
+            .progress(&self.unit.runtime, &self.unit.state, progress);
     }
 
     /// Tells the moves that beta's row is installed, as the state task does.
@@ -665,6 +665,33 @@ async fn the_holder_of_a_row_that_was_offered_before_is_asked_again_at_once() {
     claimant.demand(beta()).await;
     assert!(!claimant.asks_for_an_offer(), "nothing is left to offer");
     assert_eq!(claimant.next_forget().await, asked);
+    claimant.end().await;
+}
+
+/// A new owner of a claimed row must resume a holder's pending replica-confirmed removal even
+/// when the holder has already saved that the row is gone locally.
+#[nervix_primitives::test]
+async fn a_restored_row_finishes_a_former_holders_pending_replica_removal() {
+    let mut claimant = Claimant::following_a_topic().await;
+    claimant.place_holder();
+    let key = beta();
+    let holder = transition().unit;
+    let mut catalog = ReadCatalog::default();
+    catalog.insert_with_status(
+        key.fingerprint(),
+        CatalogedKey {
+            key: key.clone(),
+            holder,
+        },
+        PartitionCatalogStatus::AwaitingReplicaRemoval,
+    );
+
+    claimant.report(RowClaimProgress::CatalogRead(Ok(catalog)));
+    assert!(
+        claimant.asks_for_an_offer(),
+        "the new owner must offer its restored row before clearing the former holder's replica"
+    );
+    assert_eq!(claimant.next_forget().await, ForgetPage::of(&key, holder));
     claimant.end().await;
 }
 
@@ -1108,8 +1135,7 @@ async fn a_row_is_the_units_own_once_a_record_of_its_inherited_key_arrived() {
             key,
             result: Ok(None),
         };
-        unit.moves
-            .progress(&unit.runtime, unit.state.read(), located);
+        unit.moves.progress(&unit.runtime, &unit.state, located);
         assert_eq!(unit.origin_of(&beta), Some(once_located));
     }
 }

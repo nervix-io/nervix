@@ -582,8 +582,10 @@ Keys then move one at a time, when they are needed:
   current count places in another unit, the keys it claimed in the epoch, the claims it has in
   flight and the keys whose input waits in it. A key removed in memory stays discoverable until
   the holder stores that removal, because a crash could still restore its earlier copy. After
-  that save it stays in the held count, but not the claimable catalog, until the committed
-  schedule's assigned replicas store the removal. Claimants read catalogs page by page;
+  that save it stays in the held count and the catalog, marked as awaiting replica removal rather
+  than claimable, until the committed schedule's assigned replicas store the removal. A claimant
+  that resumes on another server can then finish the confirmation without trying to take a copy
+  the holder already removed. Claimants read catalogs page by page;
   `DESCRIBE PARAMETRIZER` and the leader read only their counts.
 - A **claim** moves one key's state from the unit that holds it to the unit the current count places
   it in, the first time that unit receives one of the key's records. The record waits, and so do the

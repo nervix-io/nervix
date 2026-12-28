@@ -542,7 +542,7 @@ impl RelayStateRun {
         } else {
             None
         };
-        let settled = moves.progress(&self.runtime, self.state.read(), progress);
+        let settled = moves.progress(&self.runtime, &self.state, progress);
         let flow = self.settle(settled).await;
         drop(install);
         flow
