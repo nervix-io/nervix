@@ -358,15 +358,17 @@ needs the row right after the cut. The limit ends the wait of rows that the ones
 without being able to reach them, such as the right side of a correlation whose left side alone
 fills two parts.
 
-The rows of a part can come back to the node that sent it, in a delivery that needs the room of
-their own records. `RelayPartsMemory`, one atomic count on the node's transport, therefore holds how
-much of the relay class the node's parts take: each counts its body, its question and its records
-from before it asks for its charge, the first two until its delivery ends, and the records until
-their allocation ends with the last of them. A grant reads the count once before it waits for its
-charge, and a delivery that could not fit beside the parts is refused for its rows, so its sender
-asks again for fewer. The count orders nothing, wakes nobody and reserves nothing. A grant that
-reads it a moment too early waits as every other does, and its sender's next question is judged by
-the count of that moment.
+The rows of a part can come back to the node that sent it, in a delivery that needs room held in
+Data by those parts and by the unsent batch waiting behind them. `RelayPartsMemory`, one atomic
+count on the node's transport, therefore holds how much of Data the node's parts take: each counts
+its body, its question and its records from before it asks for its charge, the first two until its
+delivery ends, and the records until their allocation ends with the last of them. A grant reads the
+count once before it waits for its charge; while the count is nonzero, a multi-row delivery that
+cannot fit in free Data (beside the larger of Data's total and the parts count) is refused for its
+rows whenever free Data still exceeds the minimum fixed charge to decode a smaller part, so its
+sender asks again for fewer. The count orders nothing, wakes nobody and reserves nothing. A grant
+that reads it a moment too early waits as every other does, and its sender's next question is judged
+by the counts of that moment.
 
 Relay services retain the domain drain tracker resolved during construction. Received rows create
 ACK roots through that handle; they never register or discover the tracker per row. Watchers read
