@@ -176,3 +176,115 @@ async fn a_failed_change_brings_a_staged_partition_back_without_a_gap() {
     );
     runtime.clear_parametrizer_partitions(&domain).await;
 }
+
+/// Partition service snapshots, prior-epoch retirement, and activation walks all come from
+/// concurrent hash maps whose order every process draws anew. Each walk sorts its partition keys
+/// first so repeated runs retire and activate partitions in the same canonical order.
+#[nervix_primitives::test]
+async fn partition_service_snapshot_and_activation_order_are_independent_of_map_order() {
+    let domain = domain("default");
+    let parametrizer = named::<ParametrizerName>("by_tenant");
+    let expected_units = (0..8).map(Unit::partition).collect::<Vec<_>>();
+
+    for _ in 0..16 {
+        let runtime = Runtime::default();
+        install_unpaced_test_domain(&runtime, &domain);
+        let mut services = Vec::new();
+        for partition in (0..8).rev() {
+            let service = runtime
+                .install_test_owned_branch_partition(
+                    &domain,
+                    &parametrizer,
+                    Unit::partition(partition),
+                    named("node-1"),
+                )
+                .service;
+            services.push((Unit::partition(partition), service));
+        }
+        services.sort_by_key(|(unit, _)| *unit);
+
+        let snapshot_units = runtime
+            .snapshot_parametrizer_partition_services(&domain)
+            .into_iter()
+            .map(|(key, _)| key.unit)
+            .collect::<Vec<_>>();
+        assert_eq!(snapshot_units, expected_units);
+
+        // Stage partitions 0..4 as prior-epoch services and keep partitions 4..8 awaiting
+        // activation. Holding partition 0's lock must stall retirement before partition 3 is
+        // removed, and holding partition 4's lock must stall activation before partition 7 is
+        // activated.
+        let keep = services[4..]
+            .iter()
+            .map(|(_, service)| partition_key(&service.subject))
+            .collect::<Vec<_>>();
+        runtime.move_stale_partition_services(&domain, &keep);
+        for (_, service) in &services[4..] {
+            if let Some(owner) = service.owner.lock().await.as_mut() {
+                owner.awaiting_activation = true;
+            }
+        }
+
+        let hold_previous = services[0].1.owner.lock().await;
+        let hold_active = services[4].1.owner.lock().await;
+        let mut retiring = pin!(runtime.retire_previous_parametrizer_partitions(None));
+        assert!(
+            nervix_primitives::task::unconstrained(retiring.as_mut())
+                .now_or_never()
+                .is_none(),
+            "retirement waits on partition 0 before advancing to later staged partitions"
+        );
+        let staged_three = (
+            partition_key(&services[3].1.subject),
+            services[3].1.subject.epoch,
+        );
+        assert!(
+            runtime
+                .inner
+                .previous_parametrizer_partitions
+                .get(&staged_three)
+                .is_some(),
+            "partition 3 stays staged while partition 0 holds retirement"
+        );
+        drop(hold_previous);
+
+        assert!(
+            nervix_primitives::task::unconstrained(retiring.as_mut())
+                .now_or_never()
+                .is_none(),
+            "activation waits on partition 4 before advancing to later active partitions"
+        );
+        assert!(
+            runtime
+                .inner
+                .previous_parametrizer_partitions
+                .all()
+                .is_empty(),
+            "all prior-epoch partitions retired once partition 0 was released"
+        );
+        let seven_still_waiting = services[7]
+            .1
+            .owner
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|owner| owner.awaiting_activation);
+        assert!(
+            seven_still_waiting,
+            "partition 7 stays awaiting activation while partition 4 holds activation"
+        );
+        drop(hold_active);
+        retiring.await;
+
+        for (_, service) in &services[4..] {
+            let waiting = service
+                .owner
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|owner| owner.awaiting_activation);
+            assert!(!waiting, "every active partition completed activation");
+        }
+        runtime.clear_parametrizer_partitions(&domain).await;
+    }
+}
