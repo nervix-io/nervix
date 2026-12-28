@@ -930,7 +930,7 @@ fn a_statement_beside_a_planned_move(deadline: Instant) {
         ScheduledNodeTask::checkpoint_via(
             &unit.task.commands,
             UnitCheckpointPurpose::OwnershipHandoff {
-                coordination: hold.coordination.clone(),
+                coordination: nervix_models::GateOperation::Coordination(hold.coordination.clone()),
             },
         )
         .await

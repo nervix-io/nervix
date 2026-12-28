@@ -292,6 +292,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/stopped-retry.plexus`, `fixtures/generate-stopped-retry.jq`, `retry-destination.py` | The [stopped-retry](#stopped-retry) domain's graph, its burst records, and its external HTTP destination server: an acknowledged Kafka source, one relay, and an HTTP emitter retrying behind a 503 destination that recovers during `STOP` teardown |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
 | `fixtures/moved-timers.plexus`, `fixtures/generate-moved-timers.jq` | The [moved-timers](#moved-timers) domain's graph and its readings: a window three seconds wide behind a source without acknowledgements, and payloads that each hold the three readings of a branch of their own |
+| `fixtures/claimed-timers.plexus`, `fixtures/generate-claimed-timers.jq` | The [claimed-timers](#claimed-timers) domain's graph and its readings: a 28-second tumbling window over a 4-partition parametrizer grown to 8 partitions, with 60 claimed moving branches, 12 silent moving branches, and 12 silent staying branches |
 | `fixtures/stopped-timers.plexus`, `fixtures/generate-stopped-timers.jq` | The [stopped-timers](#stopped-timers) domain's graph and its readings: a window twelve seconds wide feeding a slow-flushing junction behind a source without acknowledgements, and bursts of twelve payloads that each hold the three readings of a branch of their own |
 | `fixtures/unplaced-reader.plexus`, `fixtures/generate-unplaced-reader.jq` | The [unplaced-reader](#unplaced-reader) domain's graph and its records: acknowledged and unacknowledged Kafka sources feeding one relay whose emitter becomes unplaced when surviving nodes are cordoned and its owner stops |
 | `fixtures/prometheus-exposition.plexus`, `fixtures/generate-prometheus-exposition.jq`, `prometheus_exposition_scraper.py`, `verify_prometheus_exposition.py` | The [prometheus-exposition](#prometheus-exposition) domain's graph, its Kafka rows, its 250 ms multi-node HTTP exposition scraper, and its strict verdict over scrape ledgers and negative outcomes |
@@ -713,6 +714,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-stopped-retry` | The option rules of [stopped-retry](#stopped-retry), its record generator, its placement and retrying checks, its reading of statements, and its verdict on a clean run and on a run where `STOP` delivered during teardown without telling the source |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-moved-timers` | The option rules of [moved-timers](#moved-timers), its load generator, the width and the branch limit its graph declares, the results it expects from accepted readings, its count of the windows that fell due during a move, and its verdict on an exact ledger, a result both servers sent, a result neither sent, results of too many and too few readings, and a refused move |
+| `just test-chaos-claimed-timers` | The option rules of [claimed-timers](#claimed-timers), its branch generator across partitions 0..7, expected results for claimed moving, silent moving, and silent staying branches, and its verdict on exact ledgers, stale partial duplicate results, missing unclaimed results, refused moves, and unexercised claim/move timing |
 | `just test-chaos-stopped-timers` | The option rules of [stopped-timers](#stopped-timers), its load generator, its node assignment, its target `STOP` launch-time calculation, its cut-clause detection on `STOP` answers, its count of windows that fell due during round `STOP`s, and its verdict on an exact ledger, a cut and lost result, a duplicate result and refused statements |
 | `just test-chaos-unplaced-reader` | The option rules of [unplaced-reader](#unplaced-reader), its fixture generator, and its strict verdict over exact and missing-record ledgers from both Kafka sources |
 | `just test-chaos-prometheus-exposition` | The option rules of [prometheus-exposition](#prometheus-exposition), its fixture generator, its Prometheus exposition text parser, and its strict verdict over passing, duplicate-family, scrape-failure, stale-owner, and double-reset ledgers |
@@ -6502,6 +6504,32 @@ ledger would say nothing about that move. `moved-timers/` holds the nodes, the a
 expected and observed results, each `RELOCATE` answer with its times, those counts, the settlement
 observations and the counter evidence. `just test-chaos-moved-timers` checks the option rules, the
 load generator, the expected results, those counts and the verdict without Docker.
+
+### Claimed Timers
+
+`just chaos run claimed-timers --nodes 3 --image IMAGE` reproduces the defect [Partition moves: Send
+a window's result only once when its key changes partition while the old partition is being moved to
+another server](https://app.clickup.com/t/1k5v1m79bcn) repairs.
+
+The domain `chaos_claimed_timers` installs `fixtures/claimed-timers.plexus` with a 28-second
+tumbling window (`WIDTH 28s DURATION STEP 28s DURATION`) over a parametrizer `by_customer` that
+starts at `PARTITIONS 4`. All four initial window partitions `0..3` are placed on `node-2`. The
+run sends initial reading `0` (`v: 10`, padded with a 10 KiB note) for 84 branches: 60 moving
+branches that will be claimed during the move, 12 silent moving branches that receive no second
+record, and 12 silent staying branches. It then grows `by_customer` to `PARTITIONS 8` (placing
+window partitions `4..7` on `node-1`), shapes `node-2` -> `node-3` to `1 Mbit` and adds `100 ms`
+delay between `node-1` and `node-3`, starts `RELOCATE` of old window partitions `0..3` from `node-2`
+to `node-3`, and while `node-2` is frozen and transferring its captured state, sends reading `1`
+(`v: 20`) for the 60 moving branches so partitions `4..7` on `node-1` claim them and emit
+`samples: 2, total: 30` before `RELOCATE` finishes on `node-3`.
+
+`verify-claimed-timers.jq` checks the strict ledger against `claimed-timers-expected.jq` (all 60
+claimed moving branches emit `samples: 2, total: 30` once; all 12 silent moving and 12 silent
+staying branches emit `samples: 1, total: 10` once; zero `unexpected-records` or
+`duplicate-records`), verifies `RELOCATE` succeeded, and asserts as an observation gate that the
+claims committed before the 28-second window fell due and `RELOCATE` finished after it fell due.
+It runs in soak shard 6 with a 12-minute budget. `just test-chaos-claimed-timers` verifies the
+generator, expected results, and verdict logic without Docker.
 
 ### Stopped Timers
 

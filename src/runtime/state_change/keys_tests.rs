@@ -95,6 +95,7 @@ impl PlayedSupervisor {
             task: blocking::Mutex::new(None),
             continued_copy: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         };
         self.instances.insert_restored(

@@ -358,6 +358,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
         continued_copy: None,
         claimed: None,
+        claim_rest: None,
         claimed_copy: None,
     };
 
@@ -409,6 +410,7 @@ async fn waiting_branch_task_for_test(
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         },
         has_ended,
@@ -967,6 +969,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         }),
     );
@@ -1047,6 +1050,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         }),
     );
@@ -1479,8 +1483,11 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         context,
         identity,
         branch,
-        input,
-        branch_commands,
+        BranchTaskChannels {
+            input,
+            commands: branch_commands,
+            claim_rest: None,
+        },
         counters.clone(),
         ProcessorSnapshotTask {
             shutdown_tx: snapshot_shutdown,
@@ -1606,7 +1613,16 @@ async fn run_junction_branch(
         requests: None,
     };
     run_processor_branch_task(
-        context, identity, branch, input, commands, counters, snapshot,
+        context,
+        identity,
+        branch,
+        BranchTaskChannels {
+            input,
+            commands,
+            claim_rest: None,
+        },
+        counters,
+        snapshot,
     )
     .await;
 }
@@ -2279,7 +2295,7 @@ mod waiting_for_required_state {
                 )
                 .await
                 .expect("the junction branch builds")
-                .start(VecDeque::new()),
+                .start(VecDeque::new(), None),
                 runtime,
                 domain,
                 junction,
