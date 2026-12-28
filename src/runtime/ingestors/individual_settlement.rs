@@ -215,7 +215,7 @@ where
                 }
             };
             match disposition {
-                BatchDisposition::Accepted => {}
+                BatchDisposition::Accepted | BatchDisposition::PauseUntil(_) => {}
                 // The transport cannot settle the remaining positions. Keep their graph waits
                 // owned until they complete before opening a consumer that replays their work.
                 BatchDisposition::Retry(mut next) => {
