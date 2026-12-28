@@ -492,8 +492,9 @@ impl StagedSnapshot {
         self.rewound = true;
     }
 
-    /// Read the next `length` bytes, charged against Data for as long as the caller holds them.
-    /// A caller with an admitted allowance draws from it. Reading past the end reports truncation.
+    /// Read the next `length` bytes when opening a staged checkpoint. Even the framing reads
+    /// draw from the opener's working memory, so they can use Quiesce Extra when Data is full.
+    /// Reading past the end reports truncation.
     pub(in crate::runtime) async fn read(
         &mut self,
         length: u64,
@@ -513,7 +514,7 @@ impl StagedSnapshot {
         let reservation = self
             .executor
             .reserve(
-                self.executor.working_data_kind(DataKind::Source),
+                self.executor.working_data_kind(DataKind::Quiesce),
                 length.max(1),
             )
             .await
@@ -521,8 +522,8 @@ impl StagedSnapshot {
         self.read_admitted(length, reservation).await
     }
 
-    /// Read a complete native checkpoint under the caller's conversion reservation. Transfer
-    /// charges end with the streamed pieces, before a local consumer admits the whole checkpoint.
+    /// Read the next bytes under the caller's reservation. Transfer charges end with the streamed
+    /// pieces, before a local consumer opens the checkpoint.
     pub(in crate::runtime) async fn read_admitted(
         &mut self,
         length: u64,

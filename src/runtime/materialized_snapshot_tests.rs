@@ -967,10 +967,20 @@ async fn a_snapshot_larger_than_the_transfer_budget_moves_through_bounded_chunks
         .await
         .assured("a complete transfer matches the length and digest it declared");
 
-    let restored =
-        RestoredMaterializedSnapshot::open_relay(&executor, &schema, SealedSource::staged(staged))
-            .await
-            .assured("a staged snapshot opens one bounded section at a time");
+    let data = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Source);
+    let held_data = executor
+        .try_reserve(nervix_execution::DataKind::Source, data)
+        .assured("the test holds the rest of normal Data memory");
+    let restored = nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(30),
+        RestoredMaterializedSnapshot::open_relay(&executor, &schema, SealedSource::staged(staged)),
+    )
+    .await
+    .assured("a staged snapshot opens while normal Data memory is full")
+    .assured("a staged snapshot opens one bounded section at a time");
+    drop(held_data);
 
     assert_eq!(restored.revision, 7);
     assert_eq!(restored.branch_generation, 5);
