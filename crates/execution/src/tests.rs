@@ -1703,6 +1703,94 @@ fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 #[test]
+fn work_that_takes_only_a_free_thread_never_queues_behind_a_full_pool() {
+    use std::time::Duration;
+
+    use nervix_primitives::{runtime::Builder, sync::oneshot, task, time::timeout};
+
+    let runtime = Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("the fixture runs its jobs one at a time");
+    runtime.block_on(async {
+        let executor = Executor::default();
+        let read_if_free = || {
+            timeout(
+                Duration::from_secs(10),
+                executor.run_blocking_if_free(
+                    executor.charge_nothing(MemoryClass::Management),
+                    |_, _| "read",
+                ),
+            )
+        };
+        assert_eq!(
+            read_if_free()
+                .await
+                .expect("a free thread takes the job at once")
+                .expect("the pool is open"),
+            Some("read")
+        );
+
+        let (release, released) = oneshot::channel::<()>();
+        let mut held = Some(released);
+        let mut jobs = Vec::new();
+        for _ in 0..executor.blocking_capacity().shared_threads().get() {
+            task::consume_budget().await;
+            let held = held.take();
+            let executor = executor.clone();
+            jobs.push(task::spawn(async move {
+                let charge = executor.charge_nothing(MemoryClass::Management);
+                executor
+                    .run_blocking(charge, move |_, _| {
+                        if let Some(held) = held {
+                            held.blocking_recv()
+                                .expect("the fixture releases the job that holds the thread");
+                        }
+                    })
+                    .await
+            }));
+        }
+        let handed_over = u64::try_from(jobs.len())
+            .expect("a pool's threads fit a count")
+            .checked_add(1)
+            .expect("one read beside a pool's threads");
+        while executor.ordinary_blocking().submitted < handed_over {
+            task::yield_now().await;
+        }
+        assert_eq!(
+            read_if_free()
+                .await
+                .expect("a full pool is answered without waiting for a thread")
+                .expect("the pool is open"),
+            None
+        );
+
+        let withdrawn = jobs.pop().expect("the pool has several threads");
+        withdrawn.abort();
+        withdrawn
+            .await
+            .expect_err("a queued job leaves with the caller that stopped waiting");
+        release
+            .send(())
+            .expect("the first job still holds the thread");
+        for job in jobs {
+            job.await
+                .expect("the fixture's job is joined")
+                .expect("the job completes");
+        }
+        assert_eq!(
+            read_if_free()
+                .await
+                .expect("a pool that finished its jobs has a free thread")
+                .expect("the pool is open"),
+            Some("read")
+        );
+    });
+}
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+#[test]
 fn embedded_node_io_uses_its_capacity_when_the_host_runtime_is_full() {
     use std::time::Duration;
 

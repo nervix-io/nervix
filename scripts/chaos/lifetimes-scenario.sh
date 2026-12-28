@@ -5,8 +5,9 @@
 # LRU bound; replaces materialized rows with higher, lower and equal timestamps; lets an expiring
 # branch expire; holds buffered route output until an alteration force-flushes it; makes an emitter
 # fail on a missing topic and recover; holds two table emitters behind a one-connection client pool
-# that table locks keep full; composes one fault with that state; and judges every output against
-# the external ledgers of what the sources accepted.
+# that table locks keep full; can fill the ingestion node, so that its sources wait for room; composes
+# one fault with that state; and judges every output against the external ledgers of what the sources
+# accepted.
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
@@ -15,8 +16,8 @@ source "${script_dir}/node-faults.sh"
 # shellcheck source=materialized-profile.sh
 source "${script_dir}/materialized-profile.sh"
 
-# The lifetimes entities, by the kind their RELOCATE statement spells. The ingestors run apart from
-# the state owner, so a fault on the owner leaves their Kafka consumers in place.
+# The lifetimes entities, by the kind their RELOCATE statement spells. The ingestion entities run
+# apart from the state owner, so a fault on the owner leaves their Kafka consumers in place.
 lifetimes_owned_entities=(
     'RELAY chaos_life_profiles' 'RELAY chaos_life_records' 'JUNCTION chaos_life_enrich'
     'RELAY chaos_life_enriched' 'EMITTER chaos_life_enriched_emitter' 'GENERATOR chaos_life_generator'
@@ -29,13 +30,23 @@ lifetimes_owned_entities=(
     'EMITTER chaos_life_expiring_emitter' 'RELAY chaos_life_pooled'
     'EMITTER chaos_life_pool_first' 'EMITTER chaos_life_pool_second'
 )
-lifetimes_ingestors=(
+lifetimes_ingestion_entities=(
     'INGESTOR chaos_life_profile_ingestor' 'INGESTOR chaos_life_ingestor'
     'INGESTOR chaos_life_expiring_profile_ingestor' 'INGESTOR chaos_life_expiring_ingestor'
     'INGESTOR chaos_life_pool_ingestor'
 )
 lifetimes_output_topics=(chaos_life_enriched_output chaos_life_generated_output chaos_life_window_output
     chaos_life_rotating_output chaos_life_expiring_output)
+lifetimes_pool_tables=(chaos_life_pool_first chaos_life_pool_second)
+# The verdicts of verify-lifetimes-evidence.sh the run is judged by.
+lifetimes_verdicts=(enrich generator window rotation expiring late flush pool)
+# A run that fills the ingestion node also places the fill path there and judges it.
+if [[ "${fill_data:-false}" == true ]]; then
+    # shellcheck source=lifetimes-fill.sh
+    source "${script_dir}/lifetimes-fill.sh"
+    lifetimes_ingestion_entities+=("${lifetimes_fill_entities[@]}")
+    lifetimes_verdicts+=(fill)
+fi
 
 # The lifetimes fixture and its boundaries, by record number of the life load. Blue publishes no
 # profile until the load holds after `lifetimes_parked_until`, so blue's first records park on
@@ -225,16 +236,16 @@ lifetimes_reach() {
     printf '%s\n' "${count}" >>"${output_dir}/boundaries.txt"
 }
 
-# Writes OUTPUT_DIR.json, one object naming the owner of every lifetimes entity, read through HOST
-# from the dry run of a relocation of all of them, which reports each entity's owner and moves
-# nothing. DESCRIBE has no form for a generator, so the dry run is the one read that covers every
-# kind.
+# Writes OUTPUT_DIR.json, one object naming the owner of every lifetimes entity and the side it is
+# placed with, state or ingestion, read through HOST from the dry run of a relocation of all of them,
+# which reports each entity's owner and moves nothing. DESCRIBE has no form for a generator, so the
+# dry run is the one read that covers every kind.
 lifetimes_placement() {
     local host="$1"
     local output_dir="$2"
     mkdir -p "${output_dir}"
     local selection
-    selection="$(printf '%s, ' "${lifetimes_owned_entities[@]}" "${lifetimes_ingestors[@]}")"
+    selection="$(printf '%s, ' "${lifetimes_owned_entities[@]}" "${lifetimes_ingestion_entities[@]}")"
     local previous_host="${cli_host}"
     local status=0
     cli_host="${host}"
@@ -254,22 +265,23 @@ lifetimes_placement() {
             if (name != "") printf "%s %s\n", name, owner
         }' "${output_dir}/describe-relocation.txt" \
         | jq -R -n '[inputs | split(" ") | {key: .[0], value: .[1]}] | from_entries')" || return 1
-    local entity
-    for entity in "${lifetimes_owned_entities[@]}" "${lifetimes_ingestors[@]}"; do
-        jq -n --arg entity "${entity}" --arg name "${entity##* }" --argjson owners "${owners}" \
-            '{key: $entity, value: {owner: ($owners[$name] // "")}}'
-    done | jq -s 'from_entries' >"${output_dir}.json"
+    {
+        printf 'state\t%s\n' "${lifetimes_owned_entities[@]}"
+        printf 'ingestion\t%s\n' "${lifetimes_ingestion_entities[@]}"
+    } | jq -R -n --argjson owners "${owners}" '
+        [inputs | split("\t") as [$side, $entity]
+         | {key: $entity, value: {side: $side, owner: ($owners[$entity | split(" ") | last] // "")}}]
+        | from_entries' >"${output_dir}.json"
 }
 
-# True when every lifetimes entity is owned by OWNER and every lifetimes ingestor by INGEST_NODE.
+# True when OWNER owns every lifetimes entity of the state side and INGEST_NODE every ingestion entity.
 lifetimes_placed_on() {
     local owner="$1"
     local ingest_node="$2"
     local output_dir="$3"
     lifetimes_placement "${node_hosts[0]}" "${output_dir}" || return 1
     jq -e --arg owner "${owner}" --arg ingest "${ingest_node}" '
-        to_entries | all(.[]; if (.key | startswith("INGESTOR ")) then .value.owner == $ingest
-                              else .value.owner == $owner end)
+        all(.[]; .owner == (if .side == "ingestion" then $ingest else $owner end))
     ' "${output_dir}.json" >/dev/null
 }
 
@@ -279,8 +291,8 @@ lifetimes_moved_off() {
     local output_dir="$3"
     lifetimes_placement "${host}" "${output_dir}" || return 1
     jq -e --arg away "${away}" '
-        to_entries | map(select(.key | startswith("INGESTOR ") | not))
-        | all(.[]; (.value.owner | test("^node-[0-9]+$")) and .value.owner != $away)
+        map(select(.side == "state"))
+        | all(.[]; (.owner | test("^node-[0-9]+$")) and .owner != $away)
     ' "${output_dir}.json" >/dev/null
 }
 
@@ -542,26 +554,53 @@ lifetimes_recreation() {
         || recovery_finding "${case_dir}" 'the recreated green profile is not version 2'
 }
 
-# Runs one SQL statement against the pooled emitters' database and prints its unaligned answer.
+# Runs one SQL statement against the table emitters' database and prints its unaligned answer.
 lifetimes_sql() {
     compose exec -T postgres psql -U postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -At -c "$1" </dev/null
 }
 
-# True when each pooled table holds COUNT rows.
-lifetimes_pool_tables_hold() {
+# True when each TABLE holds COUNT rows.
+lifetimes_tables_hold() {
     local count="$1"
+    shift
     local table rows
-    for table in chaos_life_pool_first chaos_life_pool_second; do
+    for table in "$@"; do
         rows="$(lifetimes_sql "SELECT count(*) FROM ${table}")" || return 1
         [[ "${rows}" == "${count}" ]] || return 1
     done
 }
 
-# True when the lock session holds its exclusive lock on both pooled tables.
-lifetimes_pool_locked() {
+# True when a session holds an exclusive lock on each TABLE.
+lifetimes_tables_locked() {
+    local names
+    names="$(printf "'%s', " "$@")"
     [[ "$(lifetimes_sql "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
-        WHERE c.relname IN ('chaos_life_pool_first', 'chaos_life_pool_second')
-          AND l.mode = 'AccessExclusiveLock' AND l.granted")" == 2 ]]
+        WHERE c.relname IN (${names%, })
+          AND l.mode = 'AccessExclusiveLock' AND l.granted")" == "$#" ]]
+}
+
+# Locks every TABLE against every other session in a database session named SESSION, which holds the
+# locks until lifetimes_unlock_tables ends it.
+lifetimes_lock_tables() {
+    local session="$1"
+    shift
+    local tables
+    tables="$(printf '%s, ' "$@")"
+    compose exec -d -T -e PGAPPNAME="${session}" postgres psql -U postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -q -c \
+        "BEGIN; LOCK TABLE ${tables%, } IN ACCESS EXCLUSIVE MODE;
+         SELECT pg_sleep(3600); COMMIT;" </dev/null
+    wait_for "tables locked by ${session}: ${tables%, }" 60 lifetimes_tables_locked "$@" \
+        || lifetimes_fail setup 'the table locks were not granted'
+}
+
+# Ends the database session SESSION and with it its table locks, and writes how many sessions it
+# ended to OUTPUT.
+lifetimes_unlock_tables() {
+    local session="$1"
+    local output="$2"
+    lifetimes_sql "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = '${session}'" \
+        >"${output}" \
+        || lifetimes_fail controller 'the table locks could not be ended'
 }
 
 # True when a pooled insert waits for a table lock while it holds the pool's one connection.
@@ -606,13 +645,9 @@ lifetimes_pool_exhaustion() {
     phase 'lifetimes: a full pool holds an emitter back'
     lifetimes_produce chaos_life_pool_input pool 1 "${lifetimes_pool_batch}"
     wait_for 'pooled records written to both tables' "${lifetimes_phase_bound}" \
-        lifetimes_pool_tables_hold "${lifetimes_pool_batch}" \
+        lifetimes_tables_hold "${lifetimes_pool_batch}" "${lifetimes_pool_tables[@]}" \
         || lifetimes_fail product 'the pooled emitters did not write their first records'
-    compose exec -d -T -e PGAPPNAME=chaos_lock postgres psql -U postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -q -c \
-        'BEGIN; LOCK TABLE chaos_life_pool_first, chaos_life_pool_second IN ACCESS EXCLUSIVE MODE;
-         SELECT pg_sleep(3600); COMMIT;' </dev/null
-    wait_for 'both pooled tables locked' 60 lifetimes_pool_locked \
-        || lifetimes_fail setup 'the table locks were not granted'
+    lifetimes_lock_tables chaos_life_pool_lock "${lifetimes_pool_tables[@]}"
     lifetimes_produce chaos_life_pool_input pool "$((lifetimes_pool_batch + 1))" \
         "$((lifetimes_pool_records - lifetimes_pool_batch))"
     wait_for 'a pooled insert waiting for its table lock' "${lifetimes_phase_bound}" lifetimes_pool_insert_blocked \
@@ -634,11 +669,9 @@ lifetimes_pool_recovery() {
             lifetimes_pool_waiting "${case_dir}/pool-waiting-after-fault" \
             || recovery_finding "${case_dir}" 'no pooled emitter reported its wait for the full pool after the fault'
     fi
-    lifetimes_sql "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'chaos_lock'" \
-        >"${case_dir}/pool-lock-released.txt" \
-        || lifetimes_fail controller 'the table locks could not be ended'
+    lifetimes_unlock_tables chaos_life_pool_lock "${case_dir}/pool-lock-released.txt"
     wait_for 'every pooled record written to both tables' "${lifetimes_drain_bound}" \
-        lifetimes_pool_tables_hold "${lifetimes_pool_records}" \
+        lifetimes_tables_hold "${lifetimes_pool_records}" "${lifetimes_pool_tables[@]}" \
         || recovery_finding "${case_dir}" 'the pooled emitters did not write every record once the locks ended'
     local emitter
     for emitter in chaos_life_pool_first chaos_life_pool_second; do
@@ -647,7 +680,7 @@ lifetimes_pool_recovery() {
             || recovery_finding "${case_dir}" "${emitter} did not return to OK after the locks ended"
     done
     local table
-    for table in chaos_life_pool_first chaos_life_pool_second; do
+    for table in "${lifetimes_pool_tables[@]}"; do
         lifetimes_sql "SELECT coalesce(json_agg(json_build_object('event_id', event_id, 'sequence', sequence)
             ORDER BY sequence), '[]') FROM ${table}" >"${artifact_dir}/traffic/${table}.json" \
             || lifetimes_fail controller "the ${table} rows could not be read"
@@ -663,6 +696,9 @@ lifetimes_failover() {
         lifetimes_moved_off "${lifetimes_target_node}" "${lifetimes_survivor}" "${lifetimes_case_dir}/placement-during" \
         || recovery_finding "${lifetimes_case_dir}" "the lifetimes work stayed on ${lifetimes_target_node} during its fault"
     lifetimes_failover_ms=$(($(epoch_ms) - started_ms))
+    if [[ "${fill_data:-false}" == true ]]; then
+        lifetimes_fill_observe "${lifetimes_case_dir}" faulted 1
+    fi
 }
 
 lifetimes_before_fault() {
@@ -708,6 +744,9 @@ lifetimes_final_boundary() {
         lifetimes_read_topic "${topic}" "${case_dir}" \
             || lifetimes_fail product "the ${topic} ledger did not cover its final boundary"
     done
+    if [[ "${fill_data:-false}" == true ]]; then
+        lifetimes_fill_ledgers
+    fi
     lifetimes_final_source="${life_end}"
 }
 
@@ -765,8 +804,11 @@ lifetimes_verify() {
                 waiting_emitter:(if $pool_waiting == "" then null else $pool_waiting end),
                 waiting_after_fault:(if $pool_waiting_after_fault == "" then null else $pool_waiting_after_fault end),
                 connections_while_waiting:$pool_connections[0]}}' >"${case_dir}/boundaries.json"
+    if [[ "${fill_data:-false}" == true ]]; then
+        lifetimes_fill_boundaries "${case_dir}"
+    fi
     local mode status
-    for mode in enrich generator window rotation expiring late flush pool; do
+    for mode in "${lifetimes_verdicts[@]}"; do
         status=0
         "${script_dir}/verify-lifetimes-evidence.sh" "${mode}" \
             --traffic "${artifact_dir}/traffic" \
@@ -819,9 +861,9 @@ run_lifetimes() {
         selection="$(printf '%s, ' "${lifetimes_owned_entities[@]}")"
         domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${state_owner} IGNORE PREFERENCES;" \
             >"${case_dir}/relocate-state.txt" 2>&1
-        selection="$(printf '%s, ' "${lifetimes_ingestors[@]}")"
+        selection="$(printf '%s, ' "${lifetimes_ingestion_entities[@]}")"
         domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${ingest_node} IGNORE PREFERENCES;" \
-            >"${case_dir}/relocate-ingestors.txt" 2>&1
+            >"${case_dir}/relocate-ingestion.txt" 2>&1
     fi
     wait_for "lifetimes work on ${state_owner}, ingestion on ${ingest_node}" "${lifetimes_placement_bound}" \
         lifetimes_placed_on "${state_owner}" "${ingest_node}" "${case_dir}/placement-before"
@@ -847,6 +889,9 @@ run_lifetimes() {
     lifetimes_force_flush "${case_dir}"
     lifetimes_pool_exhaustion "${case_dir}"
     lifetimes_expiry "${case_dir}"
+    if [[ "${fill_data:-false}" == true ]]; then
+        lifetimes_fill "${case_dir}" "${ingest_node}"
+    fi
     check_support_containers
     lifetimes_load_running
 
@@ -891,6 +936,9 @@ run_lifetimes() {
             lifetimes_state_is chaos_life_profiles "${node_hosts[0]}" "${case_dir}/state-after-fault" red=5 gold=1 green=1 blue=1 \
             || recovery_finding "${case_dir}" 'the materialized relay did not hold every branch at its latest version after the fault'
     fi
+    if [[ "${fill_data:-false}" == true ]]; then
+        lifetimes_fill_release "${case_dir}"
+    fi
     lifetimes_recovered_source="$(lifetimes_source_end)"
     check_support_containers
     lifetimes_recreation "${case_dir}"
@@ -916,7 +964,7 @@ run_lifetimes() {
           failover_ms: $failover_ms, recovered_records: $recovered_records, final_records: $final_records,
           boundaries: $boundaries[0], outputs: $outputs[0]}' >"${artifact_dir}/results/lifetimes-progress.json"
     local mode
-    for mode in enrich generator window rotation expiring late flush pool; do
+    for mode in "${lifetimes_verdicts[@]}"; do
         jq --slurpfile verdict "${case_dir}/verdict-${mode}.json" --arg mode "${mode}" \
             '.verdicts[$mode] = $verdict[0]' "${artifact_dir}/results/lifetimes-progress.json" \
             >"${artifact_dir}/results/lifetimes-progress.json.next"
