@@ -34,9 +34,9 @@ Feature: NATS TLS resource mounts
         CREATE NATS CLIENT nats_tls
         MOUNT nats_tls_identity VERSION 1
         CONFIG {
-          'addr' = '{{nats_tls_addr}}',
-          'max_message_size' = 1048576,
-          'tls_ca_file' = '{{nats_tls_identity}}/ca.pem'
+          addr = '{{nats_tls_addr}}',
+          max_message_size = 1048576,
+          tls_ca_file = '{{nats_tls_identity}}/ca.pem'
         };
         CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_tls SUBJECT 'notifications_{{test_id}}' QUEUE GROUP 'nats_tls_notifications_group_{{test_id}}' INSTANCES 1 MODE NO ACK

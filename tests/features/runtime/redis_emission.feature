@@ -26,8 +26,8 @@ Feature: Redis emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingress-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingress-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -40,7 +40,7 @@ Feature: Redis emission
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{redis_addr}}'
+          addr = '{{redis_addr}}'
         };
         CREATE REDIS PUBSUB EMITTER redis_notifications FROM notifications TO redis_main CHANNEL '<channel>_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -106,7 +106,7 @@ Feature: Redis emission
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{refused_redis_addr}}'
+        addr = '{{refused_redis_addr}}'
       };
       CREATE REDIS PUBSUB EMITTER refused FROM events
         TO redis_main CHANNEL 'refused_{{test_id}}'
@@ -173,8 +173,8 @@ Feature: Redis emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN <pool_min> MAX 1 CONFIG {
-        'addr' = '{{wrong_redis_addr}}',
-        'connect_timeout_ms' = '1000'
+        addr = '{{wrong_redis_addr}}',
+        connect_timeout_ms = '1000'
       };
       CREATE REDIS PUBSUB EMITTER refused FROM events
         TO redis_main CHANNEL 'login_{{test_id}}'
@@ -227,7 +227,7 @@ Feature: Redis emission
         SET note = CASE WHEN message.seq = 1 THEN repeat('x', 1048576) ELSE message.note END
         UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{redis_small_bulk_limit_addr}}'
+        addr = '{{redis_small_bulk_limit_addr}}'
       };
       CREATE REDIS PUBSUB EMITTER published FROM events
         TO redis_main CHANNEL 'bulk_{{test_id}}'
@@ -286,8 +286,8 @@ Feature: Redis emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN <pool_min> MAX 2 CONFIG {
-        'addr' = '{{counted_redis_addr}}',
-        'connect_timeout_ms' = '1000'
+        addr = '{{counted_redis_addr}}',
+        connect_timeout_ms = '1000'
       };
       CREATE REDIS PUBSUB EMITTER refused FROM events
         TO redis_main CHANNEL 'connect_{{test_id}}'

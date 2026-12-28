@@ -15,9 +15,9 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
       CREATE RELAY events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'tcp', addr = '{{syslog_ingest_addr}}'
       } INGESTOR {
-        'max_message_size' = '512', 'max_connections' = '64'
+        max_message_size = '512', max_connections = '64'
       };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM syslog_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING syslog_codec
@@ -71,7 +71,7 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA wire_event TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}/events', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}/events', timeout_ms = 60000
       };
       CREATE HTTP REQUEST INGESTOR intake FROM api METHOD 'GET' MAX BODY SIZE 1KiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
@@ -119,7 +119,7 @@ Feature: Connector buffers contribute to the node's held memory
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER output FROM events TO api METHOD 'POST' PATH '/events'
         RESPONSE FORMAT RAW MAX RESPONSE SIZE 32KiB
@@ -169,7 +169,7 @@ Feature: Connector buffers contribute to the node's held memory
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}', 'protocol' = 'http/protobuf', 'timeout_ms' = 60000
+        endpoint = '{{otlp_receiver.collector}}', protocol = 'http/protobuf', timeout_ms = 60000
       };
       CREATE OTEL LOGS EMITTER output FROM events TO otel_main
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES {time = now(), body = input.body}
@@ -215,7 +215,7 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA wire_sample TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prometheus CONFIG {
-        'addr' = '{{http_receiver.prometheus}}', 'timeout_ms' = 60000
+        addr = '{{http_receiver.prometheus}}', timeout_ms = 60000
       };
       CREATE PROMETHEUS QUERY INGESTOR intake FROM prometheus QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
@@ -255,7 +255,7 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE WIRE JSON SCHEMA wire_event MODE STRICT (seq integer, body string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA wire_event TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'max_message_size' = '4096', 'idle_timeout_ms' = '60000'};
+      CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {addr = '{{redis_addr}}', max_message_size = '4096', idle_timeout_ms = '60000'};
       CREATE REDIS PUBSUB INGESTOR intake FROM broker CHANNEL 'held_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;

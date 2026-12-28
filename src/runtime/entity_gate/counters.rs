@@ -201,12 +201,14 @@ impl NodeQuiesceCounters {
 
     pub(in crate::runtime) fn outstanding_work_for(&self, purpose: EntityGatePurpose) -> usize {
         match purpose {
-            EntityGatePurpose::OwnershipHandoff => self.work_before_a_copy(),
+            EntityGatePurpose::OwnershipHandoff | EntityGatePurpose::IngestorLayoutChange => {
+                self.work_before_a_copy()
+            }
             // A partition change carries parked messages to the unit's next supervisor.
             EntityGatePurpose::PartitionChange => self.owed_flushes_and_admitted_work(),
-            EntityGatePurpose::ModelAlteration | EntityGatePurpose::WasmStateReset(_) => {
-                self.outstanding_work()
-            }
+            EntityGatePurpose::ModelAlteration
+            | EntityGatePurpose::DepartingIngestorUnits
+            | EntityGatePurpose::WasmStateReset(_) => self.outstanding_work(),
         }
     }
 

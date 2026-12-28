@@ -1223,6 +1223,8 @@ impl Runtime {
                             runtime.end_released_ingestors(&engaged_scope.domain).await;
                         }
                         EntityGatePurpose::OwnershipHandoff
+                        | EntityGatePurpose::IngestorLayoutChange
+                        | EntityGatePurpose::DepartingIngestorUnits
                         | EntityGatePurpose::WasmStateReset(_) => {}
                     }
                     let completion = runtime.clone().complete_entity_gate_engagement(
@@ -1431,7 +1433,9 @@ impl Runtime {
             }
             // A coordinated hold waits for the relays to empty before any node changes a route,
             // so it holds producers only: what the relays accepted goes on to its consumers.
-            EntityGatePurpose::OwnershipHandoff => self.engage_entity_unit_gates(
+            EntityGatePurpose::OwnershipHandoff
+            | EntityGatePurpose::IngestorLayoutChange
+            | EntityGatePurpose::DepartingIngestorUnits => self.engage_entity_unit_gates(
                 domain,
                 &scope.relays,
                 &scope.targets,
@@ -1465,11 +1469,12 @@ impl Runtime {
             return;
         }
         let quiesce_cause = match purpose {
-            EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange => {
-                IngestorQuiesceCause::EntityHold
-            }
+            EntityGatePurpose::ModelAlteration
+            | EntityGatePurpose::PartitionChange
+            | EntityGatePurpose::IngestorLayoutChange
+            | EntityGatePurpose::WasmStateReset(_) => IngestorQuiesceCause::EntityHold,
             EntityGatePurpose::OwnershipHandoff => IngestorQuiesceCause::OwnershipHandoff,
-            EntityGatePurpose::WasmStateReset(_) => IngestorQuiesceCause::EntityHold,
+            EntityGatePurpose::DepartingIngestorUnits => IngestorQuiesceCause::DepartingUnit,
         };
         let quiesced_ingestors = self
             .quiesce_held_ingestors(domain, &scope.targets, None, quiesce_cause)
@@ -1484,7 +1489,7 @@ impl Runtime {
         if !matches!(purpose, EntityGatePurpose::WasmStateReset(_)) {
             self.force_flush_domain(domain);
         }
-        if purpose == EntityGatePurpose::OwnershipHandoff {
+        if purpose.is_ownership_handoff() {
             self.inner
                 .fault_injection
                 .pause_ownership_handoff_flush_if_armed(domain)
@@ -1562,8 +1567,8 @@ impl Runtime {
         domain: &DomainName,
         relays: &[RelayName],
         targets: &EntityGateTargets,
+        purpose: EntityGatePurpose,
     ) -> EntityDrainStatus {
-        let purpose = EntityGatePurpose::OwnershipHandoff;
         let status = self.entity_drain_status(domain, relays, targets, purpose);
         if !status.is_drained() {
             return status;
@@ -1674,12 +1679,13 @@ impl Runtime {
         }
         // The caller keeps the exact operation registered while publishing its freeze. Its
         // release cannot remove the hold between this drained observation and capture readiness.
-        let status = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+        let status = if scope.purpose.is_ownership_handoff() {
             let status = self.freeze_drained_ownership_handoff(
                 held_for,
                 &scope.domain,
                 &scope.relays,
                 &scope.targets,
+                scope.purpose,
             );
             // The state may be captured from here on, so no deadline ends the hold any more. A hold
             // whose end won against this reading lifts its freeze with its release.
@@ -1700,7 +1706,7 @@ impl Runtime {
         let mut holds = Vec::new();
         for entry in self.inner.entity_gate_holds.iter() {
             let scope = entry.value().scope();
-            if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+            if scope.purpose.is_ownership_handoff() {
                 holds.push(OwnershipHold {
                     held_for: entry.key().clone(),
                     domain: scope.domain.clone(),
@@ -1737,7 +1743,7 @@ impl Runtime {
     pub(crate) fn ownership_hold(&self, held_for: &GateOperation) -> Option<OwnershipHold> {
         let operation = self.inner.entity_gate_holds.get(held_for)?;
         let scope = operation.scope();
-        if scope.purpose != EntityGatePurpose::OwnershipHandoff {
+        if !scope.purpose.is_ownership_handoff() {
             return None;
         }
         Some(OwnershipHold {
@@ -1838,11 +1844,16 @@ impl Runtime {
             return false;
         };
         let scope = operation.scope();
+        let purpose_matches = if purpose.is_ownership_handoff() {
+            scope.purpose.is_ownership_handoff()
+        } else {
+            scope.purpose == purpose
+        };
         operation.is_held()
             && &scope.domain == domain
-            && scope.purpose == purpose
+            && purpose_matches
             && scope.targets.contains(member)
-            && (purpose != EntityGatePurpose::OwnershipHandoff
+            && (!purpose.is_ownership_handoff()
                 || self
                     .inner
                     .frozen_ownership_handoff_entities
@@ -2020,7 +2031,7 @@ impl Runtime {
         domain: &DomainName,
         hold: EntityAlterHold,
     ) {
-        if hold.purpose == EntityGatePurpose::OwnershipHandoff {
+        if hold.purpose.is_ownership_handoff() {
             Self::lift_ownership_freeze(
                 frozen_ownership_handoff_entities,
                 handoff_releases,
@@ -2141,12 +2152,13 @@ impl Runtime {
         // Any other hold empties the relays it closed. The order of these reads is the order in which
         // a batch is counted: in its relay, in its reader's queue, then as the reader's work.
         let (moving, held_by_relays) = match purpose {
-            EntityGatePurpose::OwnershipHandoff => {
+            EntityGatePurpose::OwnershipHandoff | EntityGatePurpose::IngestorLayoutChange => {
                 let moving = self.move_relays(domain, relays, targets, revision.as_deref());
                 (moving, 0)
             }
             EntityGatePurpose::ModelAlteration
             | EntityGatePurpose::PartitionChange
+            | EntityGatePurpose::DepartingIngestorUnits
             | EntityGatePurpose::WasmStateReset(_) => (
                 MoveRelays::default(),
                 self.batches_held_by(domain, relays, targets, revision.as_deref()),

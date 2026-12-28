@@ -20,10 +20,10 @@ Feature: Refused MQTT subscriptions never become ready through an empty retained
       CREATE WIRE JSON CODEC held_item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
       CREATE RELAY received SCHEMA item UNPARAMETRIZED;
       CREATE MQTT CLIENT broker CONFIG {
-        'addr' = '{{mqtt_auth_addr}}',
-        'client_id' = 'refused_{{test_id}}',
-        'username' = '{{mqtt_auth_username}}',
-        'password' = '{{mqtt_auth_password}}'
+        addr = '{{mqtt_auth_addr}}',
+        client_id = 'refused_{{test_id}}',
+        username = '{{mqtt_auth_username}}',
+        password = '{{mqtt_auth_password}}'
       };
       CREATE MQTT TOPIC INGESTOR refused
         FROM broker TOPIC 'refused_{{test_id}}' SESSION PERSISTENT QOS 1

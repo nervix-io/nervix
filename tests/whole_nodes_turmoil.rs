@@ -161,6 +161,22 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapsho
 }
 
 #[test]
+fn whole_nodes_end_a_superseded_sign_in_when_the_isolated_node_installs_a_snapshot() {
+    Scenario {
+        name: "credential changes end a sign-in at the serving node's application",
+        fault_plan: "isolate the follower holding an open session, change its password and then \
+                     renew the original password on the majority, compact the missed log and heal \
+                     the follower",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::PasswordRotation)
+    });
+}
+
+#[test]
 fn whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns() {
     for (name, fault, fault_plan) in [
         (
@@ -1074,6 +1090,12 @@ fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or
              wait to be changed, let them be changed, and repair the link",
         ),
         (
+            StateChangeFault::LostLists,
+            "break the link between the units' owner and the node that keeps their branch lists, \
+             ask the leader for the statement, look on while nobody can confirm the lists, and \
+             repair the link",
+        ),
+        (
             StateChangeFault::OwnerRestart,
             "crash the units' owner while both units wait to be changed, and start it again with \
              its own files",
@@ -1186,6 +1208,7 @@ enum Check {
     DelayedAnswer,
     SlowLink,
     CredentialReload,
+    PasswordRotation,
     FilteredStateTable,
     StateChange(StateChangeFault),
     CalledOffStateChange,
@@ -1200,6 +1223,21 @@ enum Check {
     Handover(HandoverFault),
     ReplannedCommit,
     MemoryReading,
+}
+
+impl Check {
+    fn bootstrap_replica_count(self) -> Option<usize> {
+        match self {
+            // In Disrupt, the leader coordinates the move without holding its state. The
+            // forwarding case fills each node's bulk pool with client deliveries, and the state
+            // change restart recovers from the owner's own files.
+            Self::Disrupt
+            | Self::ForwardedConsumers
+            | Self::StateChange(StateChangeFault::OwnerRestart) => Some(0),
+            Self::BackupOwnerDeparture | Self::OneWayLoss(_) => Some(1),
+            _ => None,
+        }
+    }
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1550,6 +1588,7 @@ impl Fixture {
             | Check::DelayedAnswer
             | Check::SlowLink
             | Check::CredentialReload
+            | Check::PasswordRotation
             | Check::FilteredStateTable
             | Check::StateChange(_)
             | Check::CalledOffStateChange
@@ -1621,6 +1660,11 @@ impl Fixture {
         if identity.allow_bootstrap && first_start {
             settings.parameter_seeds.password_iterations =
                 Some(nervix_models::PasswordIterations::MINIMUM);
+            if let Some(replica_count) = check.bootstrap_replica_count() {
+                settings.scheduling =
+                    nervix_server::application::SchedulingSettings::resolve(Some(replica_count))
+                        .map_err(|report| io::Error::other(report.into_error()))?;
+            }
             if let Check::Retirement(_) = check {
                 settings.parameter_seeds.state_snapshot_interval =
                     Some(RETIREMENT_SNAPSHOT_INTERVAL);
@@ -1629,7 +1673,10 @@ impl Fixture {
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
         }
-        if check == Check::Registry(RegistryFault::SnapshotCatchUp) {
+        if matches!(
+            check,
+            Check::Registry(RegistryFault::SnapshotCatchUp) | Check::PasswordRotation
+        ) {
             settings.raft_retention = nervix_consensus::RaftRetentionSettings::resolve(
                 nervix_consensus::RaftRetentionBounds {
                     snapshot_entry_threshold: Some(REGISTRY_SNAPSHOT_ENTRIES),
@@ -2027,6 +2074,9 @@ async fn exercise(
         Check::Registry(fault) => {
             return registry_admission_plan(trace, faults, pauses, leader, fault).await;
         }
+        Check::PasswordRotation => {
+            return password_rotation_plan(trace, faults, pauses, leader).await;
+        }
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
                 .await;
@@ -2076,6 +2126,22 @@ async fn exercise(
     first.set_domain(Some(domain())).await;
     command(&first, "BEGIN;").await?;
     command(&first, GRAPH).await?;
+    if check == Check::BackupOwnerDeparture {
+        // The section-opening hold can pause either the ingestor's lifecycle or the
+        // deduplicator's state. Both sections must come from the server the test crashes.
+        let capture_owner = NODES
+            .into_iter()
+            .find(|name| *name != initial_leader)
+            .assured("the backup has a remote section owner to choose");
+        command(
+            &first,
+            &format!(
+                "CREATE PLACEMENT capture_owner FOR ingest, dedupe PREFER NODES WHERE node.name = \
+                 '{capture_owner}';"
+            ),
+        )
+        .await?;
+    }
     command(&first, "COMMIT;").await?;
     command(&first, "START;").await?;
     command(&first, &format!("UNCORDON NODE {initial_leader};")).await?;
@@ -2115,6 +2181,12 @@ async fn exercise(
         _ => {}
     }
     if check == Check::BackupOwnerDeparture {
+        let ingestor = command(&first, "DESCRIBE INGESTOR ingest;").await?;
+        assert_eq!(
+            described_owner(&ingestor.message),
+            Some(owner.as_str()),
+            "the ingestor and deduplicator must stage their sections on the same server"
+        );
         assert_ne!(owner, leader, "the section must come from another node");
         return backup_owner_departure(
             first,
@@ -3098,6 +3170,119 @@ fn begin_read(
         let outcome = command(&session, &format!("SHOW CREATE RELAY {relay};")).await?;
         Ok(outcome.message)
     }))
+}
+
+async fn password_rotation_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    use futures_util::FutureExt as _;
+
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|host| *host != leader_host);
+    let isolated_host = followers.next().assured("three voters leave two followers");
+    let majority_host = followers
+        .next()
+        .assured("the other follower stays on the majority side");
+    let isolated_name = isolated_host
+        .parse()
+        .assured("the fixture names its follower");
+    let majority_name = majority_host
+        .parse()
+        .assured("the fixture names its remaining voter");
+    let administrator = ready(leader_host).await?;
+    command(
+        &administrator,
+        "CREATE USER operator WITH PASSWORD 'password-before-change';",
+    )
+    .await?;
+    let origin = format!("http://{isolated_host}:{SESSION_PORT}");
+    let sign_in =
+        || ConnectOptions::default().with_basic_auth("operator", "password-before-change");
+    let held = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let isolated = controls.consensus_observer(&isolated_name);
+    let cutoff = isolated.raft_log_retention().last_log_index;
+    request(&faults, Fault::Partition(isolated_host)).await?;
+    command(
+        &administrator,
+        "ALTER USER operator SET PASSWORD 'password-between-changes';",
+    )
+    .await?;
+    controls.request_leadership_transfer(leader.clone(), majority_name);
+    let successor = observe_leader(&administrator, Some(&leader)).await?;
+    command(
+        &administrator,
+        "ALTER USER operator SET PASSWORD 'password-before-change';",
+    )
+    .await?;
+    trace.record(
+        "observer",
+        "the quorum changed the credential twice while the follower stayed isolated",
+    );
+
+    let retention = controls.consensus_observer(&successor);
+    timeout(READY, async {
+        let mut round = 0_u64;
+        while retention.raft_log_retention().purged_index <= cutoff {
+            consume_budget().await;
+            round = round
+                .checked_add(1)
+                .assured("the test runs within its simulation budget");
+            command(
+                &administrator,
+                &format!("SET LABELS ON USER operator {{ 'note' = 'round-{round}' }};"),
+            )
+            .await?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the majority never compacted the isolated follower's missing log")
+    })??;
+
+    let mut ending = std::pin::pin!(async {
+        loop {
+            consume_budget().await;
+            if let Err(report) = held.next_server_event().await {
+                return report;
+            }
+        }
+    });
+    assert!(
+        ending.as_mut().now_or_never().is_none(),
+        "the isolated follower has applied neither password change"
+    );
+    request(&faults, Fault::Repair(isolated_host)).await?;
+    let outcome = timeout(READY, ending).await.map_err(|_| {
+        io::Error::other("the isolated follower never revoked the session it authenticated")
+    })?;
+    assert!(
+        matches!(
+            outcome.current_context(),
+            ClientError::AuthenticationRevoked
+        ),
+        "{outcome:#}"
+    );
+    assert!(
+        isolated.raft_log_retention().snapshot_index > cutoff,
+        "the follower skipped the missing log and installed the snapshot"
+    );
+
+    let fresh = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    command(&fresh, "SHOW CLUSTER STATUS;").await?;
+    trace.record(
+        "observer",
+        "the follower ended the earlier sign-in and accepted a fresh sign-in with the repeated \
+         password",
+    );
+    Ok(())
 }
 
 async fn registry_admission_plan(
@@ -5679,6 +5864,16 @@ async fn one_way_loss_plan(
                 &format!("RELOCATE EMITTER output ONTO NODE {receiver} IGNORE PREFERENCES;"),
             )
             .await?;
+            let owner = format!("owner={sender}");
+            let replica = format!("replicas={receiver}");
+            wait_for_status_line(
+                sender_session,
+                "ingestor",
+                "ingest",
+                "on the sender with a replica on the emitter's server",
+                |fields| fields.contains(&owner.as_str()) && fields.contains(&replica.as_str()),
+            )
+            .await?;
             pauses.pause_remote_relay_admission(DOMAIN);
             trace.record(
                 "observer",
@@ -5733,7 +5928,13 @@ async fn one_way_loss_plan(
         "observer",
         format!("{bystander} committed {committed} statements, each within its bound"),
     );
-    drop(sending);
+    // Finish delivery cleanup while the simulated hosts can still run it.
+    sending.abort();
+    match sending.await {
+        Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
+    }
+    request(&faults, Fault::Repair(receiver)).await?;
+    command(bystander_session, "STOP;").await?;
     Ok(())
 }
 

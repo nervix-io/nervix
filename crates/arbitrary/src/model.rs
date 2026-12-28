@@ -10,7 +10,9 @@ use crate::Arbitrary;
 /// Builds an unpooled client of the named type from the parts every client declares.
 macro_rules! unpooled_client {
     ($arbitrary:ident, $Variant:ident, $Client:ident $(, $field:ident = $value:expr)?) => {{
-        let parts = $arbitrary.client_parts();
+        let parts = $arbitrary.client_parts_for(
+            nervix_models::$Client::<RequestedResourceVersion>::CONNECTOR,
+        );
         Model::$Variant(nervix_models::$Client {
             labels: Default::default(),
             name: parts.name,
@@ -24,7 +26,8 @@ macro_rules! unpooled_client {
 /// Builds a pooled client of the named type, which declares its connection-pool bounds too.
 macro_rules! pooled_client {
     ($arbitrary:ident, $Variant:ident, $Client:ident) => {{
-        let parts = $arbitrary.client_parts();
+        let parts = $arbitrary
+            .client_parts_for(nervix_models::$Client::<RequestedResourceVersion>::CONNECTOR);
         let pool = $arbitrary.pool_bounds();
         Model::$Variant(nervix_models::$Client {
             labels: Default::default(),

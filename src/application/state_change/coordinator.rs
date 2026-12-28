@@ -24,8 +24,9 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::state_change::{
-    HolderVisit, StartStateChangeRequest, StateChangeRunEnding, StateChangeScope, StateTableChange,
-    VISITED_BYTES_MAX, VISITED_KEYS_MAX, VisitedKey,
+    ConfirmedBranchTables, ConfirmedPartitions, HolderVisit, StartStateChangeRequest,
+    StateChangeRunEnding, StateChangeScope, StateTableChange, UnitTaskId, VISITED_BYTES_MAX,
+    VISITED_KEYS_MAX, VisitedKey,
 };
 use nervix_models::{
     BranchKeyFingerprint, BranchKeyPosition, ChangeState, CheckpointLineage, ClusterNodeName,
@@ -203,6 +204,10 @@ impl SessionServiceImpl {
                 after: Some(cursor.clone()),
                 through: Some(cursor),
                 visits,
+                confirmed: Some(ConfirmedBranchTables {
+                    task: UnitTaskId::new([u8::MAX; 16]),
+                    partitions: ConfirmedPartitions::EachInChange,
+                }),
             },
         };
         self.inner
@@ -259,6 +264,9 @@ impl SessionServiceImpl {
                 report.failed_branches.merge(&part.progress.failed);
                 if let Some(tally) = tallies.get_mut(&part.unit) {
                     tally.add(&part);
+                }
+                if let Some(tables) = part.progress.left.confirmed() {
+                    rounds.confirmed(part.unit, tables);
                 }
                 match part.ending {
                     PartEnding::Finished => rounds.finished(part.unit),
@@ -556,6 +564,14 @@ impl Progress {
             }
         }
     }
+
+    /// Records that a run of the part had the branch tables `tables` confirmed, so the next one in
+    /// the same task of the unit need not ask their owners again.
+    fn go_by(&mut self, tables: ConfirmedBranchTables) {
+        if let StateChangeScope::Placed { confirmed, .. } = &mut self.left {
+            *confirmed = Some(tables);
+        }
+    }
 }
 
 /// A part that is over.
@@ -671,6 +687,9 @@ impl UnitPart<'_> {
         };
         self.progress.counts.add(end.counts);
         self.progress.failed.merge(&end.failed);
+        if let Some(tables) = end.confirmed {
+            self.progress.go_by(tables);
+        }
         match end.ending {
             StateChangeRunEnding::Finished | StateChangeRunEnding::Visited { .. }
                 if self.lost_its_state() =>

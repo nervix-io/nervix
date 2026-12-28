@@ -557,6 +557,8 @@ well as the report.
 
 ## Errors
 
+`AuthenticationRevokedException` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
+
 Every classified failure derives from `ClientException`. Its `kind()`, optional execution reference
 and optional open refusal let the application branch on typed information. Its message preserves
 the complete reported cause; do not parse it to choose recovery.

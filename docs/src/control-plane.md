@@ -1035,8 +1035,13 @@ Nervix computes the complete target schedule before it engages a hold. It then f
 the affected subgraph boundary on every live node that runs part of it, stops new intake for each
 moved ingestor, and drains work already admitted to the moved unit. Ownership-handoff intake does
 not consult `ON QUIESCE`: an already admitted payload continues through its routes, while polling
-and endpoint admission stop. The drain includes relay rings, processor work, moved-ingestor ACK
-roots, emitter buffers and active publishing, and an Iceberg emitter's staged commit.
+and endpoint admission stop. An `ALTER` that changes an ingestor's `INSTANCES` layout is distinct
+from a node-to-node relocation: departing instances first drain under a departing-unit hold while
+the graph is still open (disabling quiesce buffering and unsubscribing cleanly from the broker),
+and the subsequent layout-change ownership freeze (`IngestorLayoutChange`) preserves surviving
+instances' declared `ON QUIESCE` mode while still freezing and projecting unit ownership state into
+the new layout. The drain includes relay rings, processor work, moved-ingestor ACK roots, emitter
+buffers and active publishing, and an Iceberg emitter's staged commit.
 
 A hold fences every relay the moved units take their work from, and every relay it moves, with one
 exception. A relay stays open when everything that writes into it moves too and its rows never leave
@@ -1429,6 +1434,9 @@ handoff from that run could not complete, since the run can neither drain nor ha
 and its hold would first wait, until the gate deadline, for work in motion to the run, which no
 answer ends. The leader starts no failover of a domain while a transaction or an alteration of that
 domain is under way, so the change delays the failover of its domain by its own commit.
+In a running domain, a model run that keeps the graph nodes, placement rules and unit topology
+also leaves a lost replica's replacement to failover. An unused schema can commit before failover
+replaces the lost copy. Listeners that run on every node still follow live membership.
 
 Every survivor applies the failover revision on its own, and a partitioned parametrizer promotes
 each unit's replica separately, so a relay unit and an attached consumer it routes to can continue

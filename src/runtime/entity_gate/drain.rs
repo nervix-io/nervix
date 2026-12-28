@@ -73,6 +73,9 @@ impl DrainOwners {
         let mut counts = Vec::new();
         for control in &self.ingestors {
             counts.push(control.reads_underway().observe());
+            if purpose == EntityGatePurpose::DepartingIngestorUnits {
+                counts.push(control.subscriptions_underway().observe());
+            }
         }
         for counters in &self.counters {
             counts.push(counters.drain_count(purpose).observe());
@@ -314,7 +317,10 @@ impl Runtime {
 
     fn entity_drain_owners(&self, scope: &EntityGateScope, step: EntityDrainStep) -> DrainOwners {
         let mut owners = DrainOwners::default();
-        if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+        if matches!(
+            scope.purpose,
+            EntityGatePurpose::OwnershipHandoff | EntityGatePurpose::IngestorLayoutChange
+        ) {
             let revision = self
                 .inner
                 .executions
@@ -344,7 +350,12 @@ impl Runtime {
             EntityDrainStep::EmptyRelays => false,
             EntityDrainStep::HandOn | EntityDrainStep::Settle => true,
         };
-        if reads_units && scope.purpose == EntityGatePurpose::OwnershipHandoff {
+        if reads_units
+            && matches!(
+                scope.purpose,
+                EntityGatePurpose::OwnershipHandoff | EntityGatePurpose::IngestorLayoutChange
+            )
+        {
             let mut wasm_units = units.clone();
             wasm_units.retain(|unit| unit.node.kind == ModelKind::WasmProcessor);
             owners.guest_units = self.quiesce_counters_of(&scope.domain, &wasm_units);

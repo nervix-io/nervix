@@ -292,6 +292,8 @@ fn engagement_reason(purpose: EntityGatePurpose) -> &'static str {
         EntityGatePurpose::ModelAlteration => "leader-orchestrated entity alteration",
         EntityGatePurpose::PartitionChange => "leader-orchestrated partition count change",
         EntityGatePurpose::OwnershipHandoff => "leader-orchestrated ownership handoff",
+        EntityGatePurpose::IngestorLayoutChange => "leader-orchestrated ingestor layout change",
+        EntityGatePurpose::DepartingIngestorUnits => "leader-orchestrated departing ingestor drain",
         EntityGatePurpose::WasmStateReset(_) => "leader-orchestrated WASM guest-state reset",
     }
 }
@@ -559,6 +561,10 @@ fn entity_drain_status_envelope(status: EntityDrainStatus) -> EntityDrainStatusE
 }
 
 impl ClusterEntityGate {
+    pub(in crate::application) const fn purpose(&self) -> EntityGatePurpose {
+        self.purpose
+    }
+
     /// Drains the gate as `drain` says from now on: a planned move's hold drains each scope it grows
     /// to as that scope's phase does.
     pub(in crate::application) fn drains_as(&mut self, drain: EntityHoldDrain) {
@@ -622,7 +628,7 @@ impl ClusterEntityGate {
     /// sent again until the node confirms it. Any other hold ends at its deadline.
     fn leave_to_background(&mut self, node: ClusterNodeName) {
         self.nodes.remove(&node);
-        if self.purpose == EntityGatePurpose::OwnershipHandoff {
+        if self.purpose.is_ownership_handoff() {
             self.background_releases.insert(node);
         }
     }
@@ -683,7 +689,7 @@ impl SessionServiceImpl {
     ) -> Result<EntityDrainStatusEnvelope, RemoteOperationFailure> {
         // A drained reading takes the hold of a recorded move up, after which no deadline ends the
         // hold, so only the leadership this node sees leading may read it.
-        if purpose == EntityGatePurpose::OwnershipHandoff {
+        if purpose.is_ownership_handoff() {
             self.require_leading_move_holder(held_for, domain)?;
         }
         let status = self
@@ -710,7 +716,7 @@ impl SessionServiceImpl {
             .drain_held_entity_gate(
                 hold,
                 |purpose, held_for, domain| {
-                    if purpose == EntityGatePurpose::OwnershipHandoff {
+                    if purpose.is_ownership_handoff() {
                         self.require_leading_move_holder(held_for, domain)?;
                     }
                     Ok(())
@@ -836,7 +842,7 @@ impl SessionServiceImpl {
         // the participant can carry it, until the participant answers, leaves the live set or ends
         // the run the engagement started with, or the gate's deadline passes. Any other engagement
         // goes once.
-        let response = if purpose == EntityGatePurpose::OwnershipHandoff {
+        let response = if purpose.is_ownership_handoff() {
             let mut sends = self
                 .inner
                 .interconnect
@@ -898,7 +904,7 @@ impl SessionServiceImpl {
         let remaining = deadline.saturating_duration_since(nervix_primitives::time::Instant::now());
         let deadline_millis = u64::try_from(remaining.as_millis().max(1)).unwrap_or(u64::MAX);
         #[cfg(feature = "testing")]
-        if purpose == EntityGatePurpose::OwnershipHandoff
+        if purpose.is_ownership_handoff()
             && self
                 .inner
                 .runtime
@@ -918,7 +924,7 @@ impl SessionServiceImpl {
                 }));
         }
         #[cfg(feature = "testing")]
-        if purpose == EntityGatePurpose::OwnershipHandoff
+        if purpose.is_ownership_handoff()
             && self
                 .inner
                 .runtime
@@ -1271,7 +1277,7 @@ impl SessionServiceImpl {
         // The whole hold now closes every relay and suspends every ingestor the phases did. Their
         // lifetimes overlap, so ending the phases reopens nothing, and neither does a cancellation.
         gate.phases = phases;
-        if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+        if scope.purpose.is_ownership_handoff() {
             return Ok(gate);
         }
         if let Err(error) = self.end_hold_phases(&mut gate, recorder).await {

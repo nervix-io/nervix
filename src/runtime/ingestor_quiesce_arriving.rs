@@ -48,7 +48,29 @@ impl IngestorQuiesceControl {
             return ArrivingQuiesceIntake::Stream;
         };
         match handling {
-            IngestorQuiesceHandling::Suspend => ArrivingQuiesceIntake::Stream,
+            IngestorQuiesceHandling::Suspend => {
+                // Never let an arriving answer jump ahead of records an earlier pause still
+                // retains while replay is paused.
+                if self.retains_payloads() {
+                    return match IngestorQuiesceHandling::declared_by(
+                        &decided.publication.modes.active,
+                    ) {
+                        IngestorQuiesceHandling::Buffer { max_size, .. }
+                        | IngestorQuiesceHandling::EndpointBuffer { max_size, .. } => {
+                            ArrivingQuiesceIntake::Retain { max_size }
+                        }
+                        IngestorQuiesceHandling::Reject { .. } => {
+                            self.record_rejected(1);
+                            ArrivingQuiesceIntake::Rejected
+                        }
+                        _ => {
+                            self.record_dropped(1);
+                            ArrivingQuiesceIntake::Dropped
+                        }
+                    };
+                }
+                ArrivingQuiesceIntake::Stream
+            }
             IngestorQuiesceHandling::SuspendAndShed
             | IngestorQuiesceHandling::Shed { .. }
             | IngestorQuiesceHandling::Drop => {

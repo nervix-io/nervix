@@ -945,6 +945,7 @@ fn client_key(key: &ClientConfigKey) -> Value {
         ClientConfigValue::File(ClientConfigFile::MountedFile) => "driver file",
         _ => "none",
     };
-    json!({ "name": name, "presence": presence, "type": value, "owner": owner,
-        "confidential": confidential, "file": file, "block": block.keyword(), "readers": readers })
+    json!({ "name": name, "written": key.written_form().label(), "presence": presence,
+        "type": value, "owner": owner, "confidential": confidential, "file": file,
+        "block": block.keyword(), "readers": readers })
 }

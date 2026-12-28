@@ -601,6 +601,10 @@ struct ScenarioWorld {
     worker_saturation: worker_saturation::SaturatedSemaphores,
     whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
+    /// Native sessions kept open on each node across an account change, by user and node name.
+    credential_sessions: BTreeMap<String, BTreeMap<String, TestSession>>,
+    credential_consoles: BTreeMap<String, password_credentials::HeldCredentialConsole>,
+    credential_backpressure: Option<crate::common::unread_session::UnreadSession>,
     unread_session: Option<session_protocol::UnreadSession>,
     /// A bounded next-row reader installed before the publication whose delay it measures.
     subscription_arrival: Option<ArrivalObservation<SubscriptionReceipt>>,
@@ -7850,8 +7854,8 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE MQTT CLIENT logic_mqtt
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-logic-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-logic-{{test_id}}'
         };
 "#
             }
@@ -7859,7 +7863,7 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE NATS CLIENT logic_nats
         CONFIG {
-          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_addr}}', max_message_size = 1048576
         };
 "#
             }
@@ -7876,11 +7880,11 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE ZEROMQ CLIENT logic_zeromq
         CONFIG {
-          'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_ingest_addr}}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
 "#
             }
@@ -28047,57 +28051,57 @@ impl UnacknowledgedSourceFixture {
             Self::Mqtt => {
                 r#"
       CREATE MQTT CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-unacknowledged-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-unacknowledged-{{test_id}}'
       };"#
             }
             Self::Nats => {
                 r#"
       CREATE NATS CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+        addr = '{{nats_addr}}', max_message_size = 1048576
       };"#
             }
             Self::Pulsar => {
                 r#"
       CREATE PULSAR CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
       };"#
             }
             Self::RabbitMq => {
                 r#"
       CREATE RABBITMQ CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };"#
+        addr = '{{rabbitmq_addr}}'
+      } INGESTOR { max_message_size = 1048576 };"#
             }
             Self::RedisPubSub => {
                 r#"
       CREATE REDIS CLIENT unacknowledged_client POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{redis_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };"#
             }
             Self::Syslog => {
                 r#"
       CREATE SYSLOG CLIENT unacknowledged_client CONFIG {
-        'protocol' = 'udp',
-        'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp',
+        addr = '{{syslog_ingest_addr}}'
       };"#
             }
             Self::WebsocketClient => {
                 r#"
       CREATE WEBSOCKETS CLIENT unacknowledged_client CONFIG {
-        'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+        endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
       };"#
             }
             Self::ZeroMq => {
                 r#"
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };"#
             }
         }
@@ -36835,6 +36839,22 @@ async fn when_mqtt_message_is_published(
         .expect("failed to publish mqtt message");
 }
 
+#[when(expr = "One MQTT message is published to topic {string}")]
+async fn when_one_mqtt_message_is_published(
+    world: &mut ScenarioWorld,
+    topic: String,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let payload = expand_placeholders(world, docstring(step));
+    world.last_publish_at = Some(Instant::now());
+    world
+        .cluster()
+        .publish_mqtt(&topic, &payload)
+        .await
+        .expect("failed to publish one MQTT message");
+}
+
 #[when(expr = "these MQTT messages are rapidly published to topic {string}")]
 async fn when_these_mqtt_messages_are_rapidly_published(
     world: &mut ScenarioWorld,
@@ -37081,6 +37101,13 @@ async fn when_readings_flow_through_alterations(
                             .await
                             .assured("Redis accepted one numbered reading");
                     }
+                    "MQTT" => {
+                        world
+                            .cluster()
+                            .publish_mqtt(&source, &payload)
+                            .await
+                            .assured("MQTT accepted one numbered reading");
+                    }
                     _ => panic!("unexpected publication source {broker}"),
                 }
                 next += 1;
@@ -37168,6 +37195,72 @@ async fn then_the_relay_accounts_for_the_stream(
     world
         .placeholders
         .insert("stream_drops".into(), (earlier_drops + missing).to_string());
+}
+
+/// Reads until every sequence in `first..=last` has appeared once, in any cross-instance order,
+/// failing immediately on any duplicate or out-of-range sequence.
+#[then(
+    expr = "within {string} the relay receives every reading in the stream from {int} through \
+            {string} exactly once"
+)]
+async fn then_the_relay_receives_every_stream_reading_exactly_once(
+    world: &mut ScenarioWorld,
+    budget: String,
+    first: i64,
+    last: String,
+) {
+    let last = expand_placeholders(world, &last)
+        .parse::<i64>()
+        .assured("the step expanded the final sequence");
+    let expected = usize::try_from(last - first + 1)
+        .assured("the stream has a non-negative number of readings");
+    let budget = parse_duration_text(&budget).assured("the step specifies a receive budget");
+    let session = world
+        .active_session
+        .as_mut()
+        .assured("the scenario subscribed to the relay");
+    let mut seen = BTreeSet::new();
+    let deadline = Instant::now() + budget;
+    let _ = nervix_primitives::time::timeout(budget, async {
+        while seen.len() < expected {
+            nervix_primitives::task::consume_budget().await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Some(event) = session
+                .try_next_subscription(remaining)
+                .await
+                .assured("the output subscription stays connected")
+            else {
+                break;
+            };
+            let payload = match event.payload.split_once(" payload=") {
+                Some((_, payload)) => payload,
+                None => event.payload.as_str(),
+            };
+            let row: serde_json::Value =
+                serde_json::from_str(payload).assured("each reading is a JSON object");
+            let seq = row["seq"].as_i64().assured("the reading has a sequence");
+            assert!(
+                seq >= first && seq <= last,
+                "received out-of-range reading {seq}, expected {first}..={last}"
+            );
+            assert!(seen.insert(seq), "received duplicate reading {seq}");
+        }
+    })
+    .await;
+    if seen.len() < expected {
+        let missing = (first..=last)
+            .filter(|seq| !seen.contains(seq))
+            .take(20)
+            .collect::<Vec<_>>();
+        panic!(
+            "timed out waiting for {expected} readings ({first}..={last}); received {}, missing \
+             (up to 20): {missing:?}",
+            seen.len()
+        );
+    }
 }
 
 /// Publishes once without waiting for a subscriber, and requires that Redis delivered the message

@@ -43,7 +43,7 @@ impl Runtime {
         for entry in self.inner.entity_gate_holds.iter() {
             let hold = entry.value();
             let scope = hold.scope();
-            if scope.purpose != EntityGatePurpose::OwnershipHandoff || &scope.domain != domain {
+            if !scope.purpose.is_ownership_handoff() || &scope.domain != domain {
                 continue;
             }
             let held = scope.targets.entities();
@@ -98,7 +98,7 @@ impl Runtime {
         operations.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (_, operation) in operations {
             let scope = operation.scope();
-            if scope.purpose != EntityGatePurpose::OwnershipHandoff
+            if !scope.purpose.is_ownership_handoff()
                 || &scope.domain != domain
                 || !operation.is_held()
                 || operation.has_ended()

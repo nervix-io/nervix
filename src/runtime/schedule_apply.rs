@@ -1749,6 +1749,7 @@ impl Runtime {
             let step = journal.record(IngestorSwap::new(ingestor.clone()));
             for unit in self.running_ingestor_units(domain, ingestor) {
                 nervix_primitives::task::consume_budget().await;
+                self.keep_ingestor_listener(desired, ingestor, unit, local_node_id);
                 let route_stop =
                     Self::ingestor_swap_route_stop(desired, ingestor, unit, local_node_id);
                 self.stop_ingestor_unit(domain, ingestor, unit, route_stop)

@@ -236,7 +236,13 @@ impl RestingOwner {
             term: 1,
             recorded_at: 1,
         });
-        let held = runtime.freeze_drained_ownership_handoff(&held_for, domain, &[], &targets);
+        let held = runtime.freeze_drained_ownership_handoff(
+            &held_for,
+            domain,
+            &[],
+            &targets,
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
+        );
         assert!(
             held.is_drained(),
             "no relay feeds a parametrizer, so its hold has nothing to wait for"

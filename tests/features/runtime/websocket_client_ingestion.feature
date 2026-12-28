@@ -36,7 +36,7 @@ Feature: Websocket client ingestion
 
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
-          'endpoint' = '{{mock_ws_dns_addr}}/ws/{{test_id}}'
+          endpoint = '{{mock_ws_dns_addr}}/ws/{{test_id}}'
         };
 
       CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
@@ -93,7 +93,7 @@ Feature: Websocket client ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_ws_notifications;
         CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
-          'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+          endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
         };
         CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK
@@ -136,7 +136,7 @@ Feature: Websocket client ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -169,7 +169,7 @@ Feature: Websocket client ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -212,7 +212,7 @@ Feature: Websocket client ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -256,7 +256,7 @@ Feature: Websocket client ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -311,7 +311,7 @@ Feature: Websocket client ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -367,7 +367,7 @@ Feature: Websocket client ingestion
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.user_id == 42' TIMEOUT 30s;
       CREATE WEBSOCKETS CLIENT ws_main WITH SIGNALING PROTOCOL subscribe_user
-        CONFIG { 'endpoint' = '{{websocket_peer}}' };
+        CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -439,14 +439,14 @@ Feature: Websocket client ingestion
 
       CREATE WEBSOCKETS CLIENT ws_untrusted
         CONFIG {
-          'endpoint' = '{{mock_wss_dns_addr}}/ws/{{test_id}}'
+          endpoint = '{{mock_wss_dns_addr}}/ws/{{test_id}}'
         };
 
       CREATE WEBSOCKETS CLIENT ws_trusted
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'endpoint' = '{{mock_wss_dns_addr}}/ws/{{test_id}}',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem'
+          endpoint = '{{mock_wss_dns_addr}}/ws/{{test_id}}',
+          tls_ca_file = '{{dev_tls}}/ca.pem'
         };
 
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
@@ -511,7 +511,7 @@ Feature: Websocket client ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -561,7 +561,7 @@ Feature: Websocket client ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -614,7 +614,7 @@ Feature: Websocket client ingestion
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.user_id == 42' FAIL JAQ '.error' TIMEOUT 30s;
       CREATE WEBSOCKETS CLIENT ws_main WITH SIGNALING PROTOCOL subscribe_user
-        CONFIG { 'endpoint' = '{{websocket_peer}}' };
+        CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;

@@ -441,3 +441,93 @@ async fn a_discard_deadline_starts_after_the_host_settles_its_ordinary_prefix() 
             .assured("the discard has its own acknowledgement deadline after prefix processing");
     assert!(matches!(size, IngestorBatch::Oversized { payloads } if payloads.get() == 1));
 }
+
+#[nervix_primitives::test]
+async fn unsubscribe_and_drain_collects_publishes_until_unsuback() {
+    struct UnsubEvents {
+        events: mpsc::Receiver<Event>,
+    }
+
+    impl ConnectionEvents for UnsubEvents {
+        async fn next_event(
+            &mut self,
+            allow_publish: bool,
+            interest_changed: impl Future<Output = ()> + Send,
+        ) -> Result<PublishPoll, ConnectionError> {
+            if !allow_publish {
+                interest_changed.await;
+                return Ok(PublishPoll::InterestChanged);
+            }
+            match self.events.recv().await {
+                Some(event) => Ok(PublishPoll::Event(event)),
+                None => Err(ConnectionError::Io(
+                    std::io::ErrorKind::ConnectionReset.into(),
+                )),
+            }
+        }
+    }
+
+    struct UnsubClient {
+        unsubscribed:
+            nervix_primitives::sync::Arc<nervix_primitives::sync::blocking::Mutex<Vec<String>>>,
+        events_tx: mpsc::Sender<Event>,
+    }
+
+    impl AcknowledgementRequests for UnsubClient {
+        async fn request(&self, _acknowledgement: &ManualAck) -> Result<(), ClientError> {
+            Ok(())
+        }
+
+        async fn unsubscribe(&self, filter: &str) -> Result<(), ClientError> {
+            self.unsubscribed.lock().push(filter.to_string());
+            let _ = self
+                .events_tx
+                .send(Event::Incoming(Incoming::Publish(Publish::new(
+                    "sensors/a",
+                    QoS::AtMostOnce,
+                    b"first".to_vec(),
+                    None,
+                ))))
+                .await;
+            let _ = self
+                .events_tx
+                .send(Event::Incoming(Incoming::Publish(Publish::new(
+                    "sensors/a",
+                    QoS::AtMostOnce,
+                    b"second".to_vec(),
+                    None,
+                ))))
+                .await;
+            let _ = self
+                .events_tx
+                .send(Event::Incoming(Incoming::UnsubAck(rumqttc::UnsubAck {
+                    pkid: 1,
+                    reasons: vec![rumqttc::UnsubAckReason::Success],
+                    properties: None,
+                })))
+                .await;
+            Ok(())
+        }
+    }
+
+    let (events_tx, events) = mpsc::channel(8);
+    let unsubscribed = nervix_primitives::sync::Arc::new(
+        nervix_primitives::sync::blocking::Mutex::new(Vec::new()),
+    );
+    let mut connection = MqttConnection::start(
+        UnsubClient {
+            unsubscribed: unsubscribed.clone(),
+            events_tx,
+        },
+        UnsubEvents { events },
+        AckMode::Automatic,
+        Some(Duration::from_secs(5)),
+        default_admission(),
+        super::SubscriptionGrant::Held,
+    );
+
+    let drained = connection.unsubscribe_and_drain("$share/g/sensors/#").await;
+    assert_eq!(*unsubscribed.lock(), vec!["$share/g/sensors/#"]);
+    let payloads: Vec<&[u8]> = drained.iter().map(|p| p.payload.as_ref()).collect();
+    assert_eq!(payloads, vec![b"first".as_slice(), b"second".as_slice()]);
+}

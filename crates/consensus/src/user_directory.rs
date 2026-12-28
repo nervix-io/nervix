@@ -125,10 +125,11 @@ fn inspect_user_description(
     name: &UserName,
 ) -> Result<UserDescription, Report<UserDirectoryReadError>> {
     let policy = label_policy(state)?;
-    let record = state
+    let committed = state
         .users
         .get(name)
         .ok_or_else(|| Report::new(UserDirectoryReadError::UserNotFound { name: name.clone() }))?;
+    let record = &committed.record;
     UserDescription::new(
         record.name.clone(),
         UserAccessStatus::Enabled,
@@ -154,10 +155,11 @@ fn inspect_user_create_declaration(
     name: &UserName,
 ) -> Result<UserCreateDeclaration, Report<UserDirectoryReadError>> {
     let policy = label_policy(state)?;
-    let record = state
+    let committed = state
         .users
         .get(name)
         .ok_or_else(|| Report::new(UserDirectoryReadError::UserNotFound { name: name.clone() }))?;
+    let record = &committed.record;
     UserCreateDeclaration::new(
         record.name.clone(),
         UserAccessStatus::Enabled,

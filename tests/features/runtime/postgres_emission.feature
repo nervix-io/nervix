@@ -29,7 +29,7 @@ Feature: Postgres emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER to_pg FROM readings TO postgres_client TABLE 'native_arrays_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES {
@@ -99,7 +99,7 @@ Feature: Postgres emission
       CREATE CLIENT PRODUCER INGESTOR events_in FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER list_sink FROM events TO db TABLE 'list_destination_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "seq" = input.seq, "items" = [input.seq, 10] }
@@ -162,8 +162,8 @@ Feature: Postgres emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-postgres-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-postgres-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'postgres_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -177,7 +177,7 @@ Feature: Postgres emission
         CREATE POSTGRES CLIENT postgres_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
         CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'Sales_{{test_id}}.Notifications_pg_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = CASE WHEN NOW() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -237,8 +237,8 @@ Feature: Postgres emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-postgres-conflict-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-postgres-conflict-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'postgres_conflict_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -251,7 +251,7 @@ Feature: Postgres emission
         CREATE POSTGRES CLIENT postgres_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
         CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'notifications_pg_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = LOWER(input.action) } ON CONFLICT <conflict_target> <conflict_action> BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -319,8 +319,8 @@ Feature: Postgres emission
       CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-postgres-poison-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-postgres-poison-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'postgres_poison_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -332,7 +332,7 @@ Feature: Postgres emission
       CREATE POSTGRES CLIENT postgres_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
-        'addr' = '{{postgres_addr}}'
+        addr = '{{postgres_addr}}'
       };
       CREATE POSTGRES TABLE EMITTER to_pg
       FROM notifications
@@ -454,7 +454,7 @@ Feature: Postgres emission
       CREATE POSTGRES CLIENT postgres_shared
         POOL SIZE MIN 1 MAX 1
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER to_pg FROM notifications
         TO postgres_shared TABLE 'poison_pg_{{test_id}}'
@@ -564,8 +564,8 @@ Feature: Postgres emission
       CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-postgres-values-error-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-postgres-values-error-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'postgres_values_error_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -577,7 +577,7 @@ Feature: Postgres emission
       CREATE POSTGRES CLIENT postgres_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
-        'addr' = '{{postgres_addr}}'
+        addr = '{{postgres_addr}}'
       };
       CREATE POSTGRES TABLE EMITTER to_pg
       FROM notifications
@@ -641,8 +641,8 @@ Feature: Postgres emission
       TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-postgres-batch-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-postgres-batch-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'postgres_batch_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -652,7 +652,7 @@ Feature: Postgres emission
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 2 MAX 8 CONFIG {
-        'addr' = '{{postgres_addr}}'
+        addr = '{{postgres_addr}}'
       };
       CREATE POSTGRES TABLE EMITTER to_pg
       FROM notifications

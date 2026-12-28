@@ -1154,6 +1154,53 @@ pub(in crate::application) fn format_planned_ownership_move(
     )
 }
 
+/// Ingestor units that an `ALTER` layout change removes or moves off their current primary node
+/// (plus any ingestor units moved across nodes in the same batch). Disabling quiesce buffering on
+/// these units before pausing surviving units lets them cleanly unsubscribe and drain into the
+/// still-running graph while surviving units remain subscribed.
+pub(in crate::application) fn departing_ingestor_units(
+    current: Option<&ScheduledDomain>,
+    planned: Option<&ScheduledDomain>,
+) -> Vec<NodeUnitRef> {
+    let (Some(current), Some(planned)) = (current, planned) else {
+        return Vec::new();
+    };
+    let moves = planned_ownership_moves(Some(current), Some(planned));
+    let has_ingestor_layout_change = moves
+        .iter()
+        .any(|moved| matches!(moved.input, PlannedOwnershipInput::IngestorUnits(_)));
+    if !has_ingestor_layout_change {
+        return Vec::new();
+    }
+    let mut departing = BTreeSet::new();
+    for moved in &moves {
+        match &moved.input {
+            PlannedOwnershipInput::IngestorUnits(layout) => {
+                let planned_node = planned.node(&moved.entity);
+                for (unit, old_owner) in &layout.sources {
+                    let stays_on_same_node = match planned_node {
+                        Some(node) => match node.placement.unit(*unit) {
+                            Some(placement) => placement.primary_node.as_ref() == Some(old_owner),
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    if !stays_on_same_node {
+                        departing.insert(NodeUnitRef::new(moved.entity.clone(), *unit));
+                    }
+                }
+            }
+            PlannedOwnershipInput::Unit
+                if moved.entity.kind == nervix_models::ModelKind::Ingestor =>
+            {
+                departing.insert(NodeUnitRef::new(moved.entity.clone(), moved.unit));
+            }
+            PlannedOwnershipInput::Unit => {}
+        }
+    }
+    departing.into_iter().collect()
+}
+
 pub(in crate::application) fn planned_relocation_count(
     current: Option<&ScheduledDomain>,
     planned: Option<&ScheduledDomain>,
@@ -1214,6 +1261,21 @@ pub(in crate::application) fn planned_move_change(
     let change = inputs.placement_change(Some(planned));
     let handoff = planned_handoff_dependencies(inputs.scheduled(), Some(planned));
     inputs.depending_on(change, &handoff)
+}
+
+fn planned_ownership_handoff_gate_purpose(moves: &[PlannedOwnershipMove]) -> EntityGatePurpose {
+    // An ALTER that changes an ingestor's INSTANCES freezes unit state without overriding
+    // surviving instances' ON QUIESCE mode; departing instances are already suspended by the
+    // departing-units drain before surviving instances pause. Real node-to-node moves keep
+    // EntityGatePurpose::OwnershipHandoff and ignore ON QUIESCE.
+    if moves
+        .iter()
+        .any(|moved| matches!(moved.input, PlannedOwnershipInput::IngestorUnits(_)))
+    {
+        EntityGatePurpose::IngestorLayoutChange
+    } else {
+        EntityGatePurpose::OwnershipHandoff
+    }
 }
 
 impl SessionServiceImpl {
@@ -1849,6 +1911,7 @@ impl SessionServiceImpl {
             preparation_deadline,
             handoff,
         } = later;
+        let gate_purpose = handoff.gate.purpose();
         for scope in scopes {
             nervix_primitives::task::consume_budget().await;
             let scope_participants = ownership_handoff_gate_participants(
@@ -1868,7 +1931,7 @@ impl SessionServiceImpl {
                             domain,
                             relays: scope.relays(),
                             targets: scope.targets(),
-                            purpose: EntityGatePurpose::OwnershipHandoff,
+                            purpose: gate_purpose,
                             holder: GateHolder::Move(&handoff.step),
                             participants: EntityGateParticipants::AvailableAmong(
                                 &scope_participants,
@@ -1888,7 +1951,7 @@ impl SessionServiceImpl {
                 Err(_) => {
                     return Err(Report::new(DomainAlterError::EntityGate {
                         domain: domain.clone(),
-                        operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                        operation: gate_purpose.operation_name(),
                         reason: "timed out growing the ownership-handoff gate to its next scope"
                             .to_string(),
                     }));
@@ -1899,7 +1962,7 @@ impl SessionServiceImpl {
                 &handoff.gate,
                 scope.relays(),
                 scope.targets(),
-                EntityGatePurpose::OwnershipHandoff,
+                gate_purpose,
                 former_owners,
                 preparation_deadline,
             )
@@ -2062,6 +2125,7 @@ impl SessionServiceImpl {
         // A node that hands batches to the owner of a relay the hold fences engages before that
         // owner, so that the batches it still sends enter the relay.
         let engagement_order = gate_plan.engagement_order(Some(current));
+        let handoff_purpose = planned_ownership_handoff_gate_purpose(&moves);
         let engagement = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -2072,7 +2136,7 @@ impl SessionServiceImpl {
                         domain,
                         relays: first_scope.relays(),
                         targets: first_scope.targets(),
-                        purpose: EntityGatePurpose::OwnershipHandoff,
+                        purpose: handoff_purpose,
                         holder: GateHolder::Move(&step),
                         participants: EntityGateParticipants::AvailableAmong(&first_participants),
                         required_live_nodes: &former_owners,
@@ -2093,7 +2157,7 @@ impl SessionServiceImpl {
             () = self.leadership_ended(&tenure) => {
                 return Err(Report::new(DomainAlterError::EntityGate {
                     domain: domain.clone(),
-                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                    operation: handoff_purpose.operation_name(),
                     reason: "this node stopped leading the cluster before every participant held \
                              the planned move"
                         .to_string(),
@@ -2112,7 +2176,7 @@ impl SessionServiceImpl {
                     .await;
                 return Err(Report::new(DomainAlterError::EntityGate {
                     domain: domain.clone(),
-                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                    operation: handoff_purpose.operation_name(),
                     reason: "timed out preparing the ownership-handoff gate".to_string(),
                 }));
             }
@@ -2143,7 +2207,7 @@ impl SessionServiceImpl {
                 &handoff.gate,
                 first_scope.relays(),
                 first_scope.targets(),
-                EntityGatePurpose::OwnershipHandoff,
+                handoff_purpose,
                 &former_owners,
                 preparation_deadline,
             )

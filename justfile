@@ -2674,7 +2674,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/authentication,cluster/user_directory,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -6236,6 +6236,12 @@ test-chaos-missed-move:
 # the other external harness checks.
 test-chaos-missed-inherited-move:
     exec bash scripts/chaos/tests/missed-inherited-move-self-test.sh
+
+# Run the missed-rows option checks, its record generator, where it places the lists and the rows, the
+# order of its cuts and statements, the runs it refuses, the answers it reads and its strict verdict
+# without the other external harness checks.
+test-chaos-missed-rows:
+    exec bash scripts/chaos/tests/missed-rows-self-test.sh
 
 # Run the controls of a run's own name server, its overlay, its answers, the questions read in its
 # log and the start in which the last node comes late, without the other external harness checks.

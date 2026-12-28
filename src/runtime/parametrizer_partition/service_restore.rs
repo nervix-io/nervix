@@ -73,13 +73,16 @@ impl Runtime {
         &self,
         domain: &DomainName,
     ) -> Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)> {
-        self.inner
+        let mut services = self
+            .inner
             .parametrizer_partitions
             .all()
             .iter()
             .filter(|(key, _)| &key.entity.domain == domain)
             .map(|(key, service)| (key.clone(), service.clone()))
-            .collect()
+            .collect::<Vec<_>>();
+        services.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        services
     }
 
     #[cfg_attr(
@@ -99,7 +102,7 @@ impl Runtime {
         // it is, one it replaced is replaced again in one step, and one it staged as the previous
         // epoch's is back in its place before it leaves the staged ones. So none is ever missing.
         let installed = self.inner.parametrizer_partitions.all();
-        let added = {
+        let mut added = {
             let restored = previous.iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
             installed
                 .keys()
@@ -107,6 +110,7 @@ impl Runtime {
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        added.sort_unstable();
         for key in added {
             nervix_primitives::task::consume_budget().await;
             self.retire_parametrizer_partition_service(&key, false)
@@ -158,6 +162,10 @@ impl Runtime {
                     false
                 }
             };
+            // What the owner told this node while the other service was in this one's place can be
+            // missing here. What a unit needed meanwhile, and what a statement had the owner
+            // confirm, was about that other one's table.
+            service.need_answer();
             service.resume(replaced);
             self.install_partition_service(&service);
             if was_staged {
@@ -175,13 +183,19 @@ impl Runtime {
         // The services that were taken back let go of their branches only now, so that a branch the
         // restored ones hold as well lives on throughout.
         let restored = self.inner.parametrizer_partitions.all();
-        for (key, service) in installed.iter() {
-            let is_back = restored
-                .get(key)
-                .is_some_and(|restored| Arc::ptr_eq(restored, service));
-            if &key.entity.domain == domain && !is_back {
-                service.give_up();
-            }
+        let mut given_up = installed
+            .iter()
+            .filter(|(key, service)| {
+                &key.entity.domain == domain
+                    && !restored
+                        .get(*key)
+                        .is_some_and(|restored| Arc::ptr_eq(restored, service))
+            })
+            .map(|(key, service)| (key.clone(), service.clone()))
+            .collect::<Vec<_>>();
+        given_up.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        for (_, service) in given_up {
+            service.give_up();
         }
     }
 }
