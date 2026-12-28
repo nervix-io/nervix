@@ -144,7 +144,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "8ed53af3e9d68c9e", "_", $role)
+        concat!("raft_", "865c47cf8916a2d5", "_", $role)
     };
 }
 
@@ -329,7 +329,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 122,
+    ClusterState = 123,
 }
 
 #[derive(Debug)]
@@ -609,7 +609,11 @@ impl StateMachineData {
         for (_, user) in self.users.iter() {
             if self
                 .password_work
-                .is_none_or(|work| work.get() < user.password_credential.cost().get())
+                .is_none_or(|work| work.get() < user.record.password_credential.cost().get())
+                || user.credential_revision.revision() > self.credential_revision().revision()
+                || user.credential_change.as_ref().is_some_and(|change| {
+                    change.replaced.revision() >= user.credential_revision.revision()
+                })
             {
                 return Err(io::Error::other(StorageFailure::InvalidState));
             }
@@ -924,6 +928,7 @@ pub(super) struct StoreState {
     sm: Keyspace,
     snapshot: Keyspace,
     pub(super) state_machine: RwLock<StateMachineData>,
+    pub(super) credential_sessions: crate::credential_sessions::CredentialSessions,
     pub(super) snapshots: SnapshotGenerations,
     /// Appended entry bytes since the last completed snapshot, which the byte-based snapshot
     /// cadence watches, and the announcement that they crossed its threshold. Truncation leaves
@@ -1258,11 +1263,13 @@ impl StoreInner {
             Some(id) => id.index,
             None => 0,
         };
-        // Swap one coherent revision; destruction and notifications run after releasing the lock.
+        // Swap one coherent revision and revoke its superseded credentials before releasing the
+        // lock. Destruction and other notifications run after releasing it.
         // The derived announcements compare tree roots of the two revisions while both are held.
         let mut current = self.state_machine.write();
         let preceding = std::mem::replace(&mut *current, state);
         let derived = current.derived_changes_since(&preceding);
+        self.credential_sessions.publish(&current, &preceding);
         drop(current);
         drop(preceding);
         self.applied_tx.send_replace(revision);
@@ -1900,6 +1907,8 @@ impl FjallStore {
                                 sm,
                                 snapshot,
                                 state_machine: RwLock::new(empty_state),
+                                credential_sessions:
+                                    crate::credential_sessions::CredentialSessions::default(),
                                 snapshots: generations,
                                 snapshot_threshold: SnapshotThreshold::opened(
                                     snapshot_byte_threshold,

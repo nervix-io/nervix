@@ -167,9 +167,8 @@ pub(in crate::runtime) fn persistent_runtime(directory: &Path) -> Runtime {
         .assured("the runtime opens its state store")
 }
 
-/// The executor of a node with 8 GiB of memory and the declared defaults. Its bulk class, a
-/// thirty-second of that, holds the gathered columns, selection views and run records of a page at
-/// the session's transfer bound.
+/// The executor of a node with 8 GiB of memory and the declared defaults. It can read a page
+/// at the session's transfer bound.
 pub(in crate::runtime) fn executor_for_whole_pages() -> Executor {
     let settings = ExecutionSettings::resolve(
         ExecutionOverrides::default(),

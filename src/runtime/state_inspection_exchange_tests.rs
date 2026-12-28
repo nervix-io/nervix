@@ -54,7 +54,6 @@ use crate::{
                 text_columns, until_it_waits_for_the_permit, wide_columns,
             },
         },
-        test_fixtures::small_bulk_executor,
     },
 };
 
@@ -430,7 +429,10 @@ async fn rows_beyond_the_bytes_of_the_read_are_refused_as_too_large() {
     let carried = CarriedRelay::of_texts(owner.clone(), Executor::default(), ["acme"], 100).await;
     let mut request = first_rows();
     let page = carried.page(&request, None).await;
-    let _held = hold_all_but(&owner, nervix_execution::DataKind::Transfer, 0);
+    let kind = nervix_execution::DataKind::Source;
+    let _held = owner
+        .try_reserve(kind, owner.data_memory().available_bytes(kind))
+        .assured("the node can fill its normal data budget");
     request.max_bytes = 10;
     let arrived = carried.carry(&request, Ok(page)).await;
     assert_eq!(
@@ -481,39 +483,26 @@ async fn a_full_page_of_a_wide_table_is_within_what_its_reader_takes() {
     carried.close().await;
 }
 
-/// A body that finds nothing left of what its page set aside is drawn through the page's
-/// allowance. A share without room for it runs the reply again within a larger one, and waits for
-/// that one while it holds nothing.
+/// A page's bodies fit inside its own scratch limit even while other work fills Commands.
 #[nervix_primitives::test]
-async fn bodies_beyond_what_a_page_set_aside_wait_for_a_larger_share() {
+async fn page_bodies_use_bounded_scratch_while_commands_are_full() {
     let executor = narrow_sections();
     let numbers = (0..48).collect::<Vec<_>>();
     // 48 rows of 4 KiB travel in four bodies.
     let rows = numbered(&numbers, 4 * 1024);
-    // Room for the first body, but not for a second one beside it.
-    let room = NARROW_SECTION
-        .checked_add(NARROW_SECTION / 2)
-        .assured("a section and a half fit u64");
-    let held = hold_all_but(&executor, nervix_execution::DataKind::Transfer, room);
-    let rows = &rows;
-    let mut replying = pin!(executor.within_allowance(
-        nervix_execution::DataKind::Transfer,
-        1,
-        |share| async move {
-            let mut charges = BodyCharges {
-                remaining: None,
-                framing: share.limits().snapshot_header_bytes.as_u64(),
-            };
-            section_bodies(&share, vec![rows.clone()], &mut charges).await
-        }
-    ));
-    until_it_waits_for_memory(&executor, replying.as_mut()).await;
-    drop(held);
-    let bodies = timeout(PATIENCE, replying)
+    let _held = hold_all_but(&executor, MemoryClass::Commands, 0);
+    let scratch = executor.within_bounded_scratch(
+        MemoryClass::Commands,
+        StateTableReply::scratch_limit(&executor),
+    );
+    let mut charges = BodyCharges {
+        remaining: None,
+        framing: scratch.limits().snapshot_header_bytes.as_u64(),
+    };
+    let bodies = timeout(PATIENCE, section_bodies(&scratch, vec![rows], &mut charges))
         .await
-        .assured("the reply goes on once the node has room")
-        .assured("the class holds four bodies")
-        .assured("the rows are encoded")
+        .assured("the reply does not wait for the node's Commands budget")
+        .assured("the rows are encoded within the page's scratch limit")
         .assured("no row outgrows a section");
     assert_eq!(bodies.len(), 4);
     for body in &bodies {
@@ -825,7 +814,7 @@ impl Breach {
             Ok(Ok(_)) => panic!("{name}: presented as a page"),
             Ok(Err(reason)) => panic!("{name}: read as the refusal {reason:?} of the owner"),
         };
-        let held = reader.reserved(nervix_execution::DataKind::Transfer);
+        let held = reader.memory(MemoryClass::Commands).reserved_bytes;
         assert_eq!(held, 0, "{name}: a refused page gives its memory back");
         error
     }
@@ -1081,7 +1070,7 @@ async fn a_stream_that_is_no_page_is_refused() {
     );
 }
 
-/// Runs `work` until it waits for room in the bulk memory of `executor`. The first in line takes
+/// Runs `work` until it waits for room in Commands. The first in line takes
 /// whatever is free while it waits.
 async fn until_it_waits_for_memory(executor: &Executor, mut work: Pin<&mut impl Future>) {
     for _ in 0..1024 {
@@ -1091,11 +1080,7 @@ async fn until_it_waits_for_memory(executor: &Executor, mut work: Pin<&mut impl 
             polled.is_pending(),
             "the work ended without the memory it needs"
         );
-        if executor
-            .data_memory()
-            .available_bytes(nervix_execution::DataKind::Transfer)
-            == 0
-        {
+        if executor.memory(MemoryClass::Commands).available_bytes() == 0 {
             return;
         }
         nervix_primitives::task::yield_now().await;
@@ -1180,11 +1165,7 @@ async fn a_reader_without_room_waits_and_then_presents_the_page() {
     let reader = Executor::default();
     let stream = page.stream(&reader).await;
     let request = first_retained_rows();
-    let held = hold_all_but(
-        &reader,
-        nervix_execution::DataKind::Transfer,
-        DESCRIPTOR_ROOM,
-    );
+    let held = hold_all_but(&reader, MemoryClass::Commands, DESCRIPTOR_ROOM);
     let mut receiving = pin!(received_by(&reader, stream, &request, PATIENCE));
     until_it_waits_for_memory(&reader, receiving.as_mut()).await;
     drop(held);
@@ -1212,7 +1193,7 @@ async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
     let stream = page.stream(&reader).await;
     let request = first_retained_rows();
     for room in [0, DESCRIPTOR_ROOM] {
-        let held = hold_all_but(&reader, nervix_execution::DataKind::Transfer, room);
+        let held = hold_all_but(&reader, MemoryClass::Commands, room);
         let asked_at = Instant::now();
         let refused = received_by(&reader, stream.clone(), &request, ALLOWED)
             .await
@@ -1222,9 +1203,7 @@ async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
             Some(StateInspectionRejection::Deadline.into())
         );
         assert_eq!(asked_at.elapsed(), ALLOWED);
-        let free = reader
-            .data_memory()
-            .available_bytes(nervix_execution::DataKind::Transfer);
+        let free = reader.memory(MemoryClass::Commands).available_bytes();
         assert_eq!(
             free, room,
             "a read that goes without its page holds nothing"
@@ -1243,13 +1222,9 @@ async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
 #[nervix_primitives::test]
 async fn a_page_the_reader_could_never_hold_is_refused_at_once() {
     let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
-    let reader = small_bulk_executor();
+    let reader = Executor::default().within_bounded_scratch(MemoryClass::Commands, 512 * 1024);
     let stream = page.stream(&reader).await;
-    let _held = hold_all_but(
-        &reader,
-        nervix_execution::DataKind::Transfer,
-        DESCRIPTOR_ROOM,
-    );
+    let _held = hold_all_but(&reader, MemoryClass::Commands, DESCRIPTOR_ROOM);
     let request = first_retained_rows();
     let refused = timeout(PATIENCE, received_by(&reader, stream, &request, PATIENCE))
         .await

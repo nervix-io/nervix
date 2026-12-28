@@ -11,6 +11,7 @@
 
 use std::{error::Error, fmt, marker::PhantomData};
 
+pub mod authentication;
 pub mod limits;
 
 use bytes::{Buf, BufMut, Bytes};

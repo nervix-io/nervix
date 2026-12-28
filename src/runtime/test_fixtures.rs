@@ -1965,6 +1965,7 @@ impl FreezingMove {
             &unit.entity.domain,
             &[],
             &EntityGateTargets::Units(vec![member]),
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
         if !drained.is_drained() {
             return None;
@@ -2477,8 +2478,8 @@ pub(crate) fn single_worker_executor() -> Executor {
     .expect("the default budgets hold the default operation limits")
 }
 
-/// An executor whose whole bulk class is half a mebibyte, for tests of work too large for it.
-pub(crate) fn small_bulk_executor() -> Executor {
+/// An executor with half a mebibyte of Data and Quiesce Extra combined.
+pub(crate) fn small_quiesce_executor() -> Executor {
     Executor::new(nervix_execution::ExecutionConfig {
         data: nervix_execution::DataLimits {
             data: ubyte::ByteUnit::Byte((ubyte::ByteUnit::Kibibyte(512)).as_u64() / 2),
@@ -2499,7 +2500,7 @@ pub(crate) fn small_bulk_executor() -> Executor {
         },
         ..nervix_execution::ExecutionConfig::default()
     })
-    .expect("a small bulk budget above two sections is valid")
+    .expect("the small quiesce budget can hold a section")
 }
 
 /// The CPU semaphore a job a test holds runs behind.

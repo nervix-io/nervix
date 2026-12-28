@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 
 use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
-use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{ExecutionConfig, OperationLimits};
 use nervix_models::FieldName;
 use ubyte::ByteUnit;
 

@@ -27,7 +27,7 @@ use crate::runtime::{
     RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
     branch_lru_state::{decode_branch_lru_snapshot, encode_branch_lru_snapshot},
     test_fixtures::{
-        domain, install_unpaced_test_domain, named, publish_state_identity, small_bulk_executor,
+        domain, install_unpaced_test_domain, named, publish_state_identity, small_quiesce_executor,
         string_branch_key,
     },
 };
@@ -638,7 +638,7 @@ async fn a_save_that_exceeds_the_whole_bulk_class_says_that_its_lifecycle_is_too
     const BRANCHES: u64 = 8_000;
 
     let directory = tempfile::tempdir().expect("the state directory opens");
-    let unit = SavingUnit::new(small_bulk_executor(), Some(&directory));
+    let unit = SavingUnit::new(small_quiesce_executor(), Some(&directory));
     let mut save = ClaimedLifecycleSave::default();
     save.start(
         &unit.runtime,

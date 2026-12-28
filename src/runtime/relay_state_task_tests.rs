@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use nervix_branches::EpochLifetimes;
-use nervix_execution::{CapacityWaits, MemoryClass};
+use nervix_execution::CapacityWaits;
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,

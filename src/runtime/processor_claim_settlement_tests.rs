@@ -55,7 +55,8 @@ use crate::runtime::{
     },
     test_fixtures::{
         FreezingMove, TestUnitFreeze, holder_start, install_test_domain_revision,
-        install_test_domain_status, place_test_units, small_bulk_executor, test_execution_revision,
+        install_test_domain_status, place_test_units, small_quiesce_executor,
+        test_execution_revision,
     },
 };
 
@@ -2241,7 +2242,7 @@ async fn a_unit_stores_a_lifecycle_too_large_for_a_claims_save_at_once() {
     /// The store takes no state of a branch whose key is much longer.
     const LONG_NAME: usize = 60_000;
 
-    let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
+    let unit = RepartitionedUnit::on(small_quiesce_executor(), SNAPSHOTS_LATER);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     // The count's change moves each of these keys from the holder to the claimant.

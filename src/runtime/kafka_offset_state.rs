@@ -1801,8 +1801,8 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn captured_kafka_offsets_stream_beyond_bulk_memory_with_every_position() {
-        use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
+    async fn captured_kafka_offsets_stream_beyond_quiesce_room_with_every_position() {
+        use nervix_execution::{ExecutionConfig, Executor};
 
         use crate::runtime::snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
 

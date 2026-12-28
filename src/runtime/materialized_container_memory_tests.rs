@@ -9,7 +9,7 @@ use arrow_array::{
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field};
 use meticulous::ResultExt as _;
-use nervix_execution::{BudgetedBuffer, ExecutionConfig, MemoryClass};
+use nervix_execution::{BudgetedBuffer, ExecutionConfig};
 use nervix_models::{
     DecimalDigits, DecimalValue, DurationValue, ExternalPartition, FieldName,
     InheritedPartitionOrigin, PartitionEpochNumber, Unit,

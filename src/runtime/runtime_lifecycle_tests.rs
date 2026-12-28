@@ -17,7 +17,7 @@ use std::time::Duration;
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array};
 use fjall::Database;
-use nervix_execution::{CapacityWaits, Executor, MemoryClass};
+use nervix_execution::{CapacityWaits, Executor};
 use nervix_models::{
     DiscardedWorkKind, DomainName, DomainNodeRef, DomainNodeUnitRef, EmitterName, GeneratorName,
     ModelKind, NodeRef, ParseAsType, ReingestorName, RelayName, SchemaFingerprint, StopEnding,

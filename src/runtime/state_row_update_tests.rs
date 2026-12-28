@@ -20,7 +20,7 @@ use arrow_schema::DataType;
 use chrono::DateTime;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, fields_of_every_type};
-use nervix_execution::{AdmissionError, ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{AdmissionError, ExecutionConfig, OperationLimits};
 use nervix_models::{ChangeState, CreateSchema, ParseAsType, StateRowChange, Statement};
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{CompileErrorCode, UdfParameter, UdfSignature};

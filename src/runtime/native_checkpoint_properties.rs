@@ -20,7 +20,7 @@ use nervix_backup::{
     ArchiveRecord as _, BranchLifecycleEntry, BranchLifecycleRecord, KafkaOffsetsRecord,
     KafkaPartitionOffset, StateField, StateValue, StreamedBranchLifecycle, StreamedKafkaOffsets,
 };
-use nervix_execution::{Cancellation, ExecutionConfig, Executor, MemoryClass};
+use nervix_execution::{Cancellation, ExecutionConfig, Executor};
 use nervix_models::{DomainName, ModelKind, ModelName, SchemaFingerprint, Timestamp};
 
 use super::{

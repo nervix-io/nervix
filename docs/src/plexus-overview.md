@@ -71,8 +71,12 @@ The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `lo
 or CBOR `array` is bare; the codec's `ENCODE <field> AS ...` rule on a list field governs its
 innermost elements.
 
-A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
-most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+A `CREATE USER` or `ALTER USER … SET PASSWORD` password needs at least 15 characters, each Unicode
+code point counted once, and at most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+Submit a password change on its own, outside a domain transaction. Any signed-in user can change
+their own password or reset one for another existing account. The account keeps its labels and work.
+Each server ends the account's earlier sessions when it applies the change, so a person or program
+using the account signs in again. Repeating the same password still ends earlier sessions.
 
 To inspect committed cluster accounts without exposing password material, Plexus provides four
 cluster-scoped read statements that work without `USE`, including beside an attached transaction:
@@ -112,6 +116,7 @@ unit rule.
 
 ```plexus,ignore
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
+ALTER USER <name> SET PASSWORD '<new password>';
 
 CREATE [IF NOT EXISTS] SCHEMA <name> (<field> <type> [OPTIONAL], ...);
 CREATE [IF NOT EXISTS] WIRE JSON SCHEMA <name> MODE STRICT|LOOSE (<field> <json_type> [OPTIONAL], ...);

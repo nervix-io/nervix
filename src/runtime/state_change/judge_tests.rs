@@ -12,7 +12,7 @@
 
 use arrow_array::{ArrayRef, Int64Array, StringArray};
 use meticulous::ResultExt as _;
-use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{ExecutionConfig, OperationLimits};
 use nervix_models::{
     BinaryOperator, Expression, FieldName, FieldReference, FieldScope, Literal, ParseAsType,
     SchemaField,

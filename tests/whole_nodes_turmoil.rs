@@ -161,6 +161,22 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapsho
 }
 
 #[test]
+fn whole_nodes_end_a_superseded_sign_in_when_the_isolated_node_installs_a_snapshot() {
+    Scenario {
+        name: "credential changes end a sign-in at the serving node's application",
+        fault_plan: "isolate the follower holding an open session, change its password and then \
+                     renew the original password on the majority, compact the missed log and heal \
+                     the follower",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::PasswordRotation)
+    });
+}
+
+#[test]
 fn whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns() {
     for (name, fault, fault_plan) in [
         (
@@ -687,9 +703,8 @@ fn whole_nodes_count_on_through_a_partition_of_a_guests_replica() {
 fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
     Scenario {
         name: "consumers forwarded both ways between two full nodes",
-        fault_plan: "none; a client emitter on node-1 and one on node-2 fill their nodes' bulk \
-                     pools with deliveries for a consumer that reads each through the other node, \
-                     then both consumers read every delivery",
+        fault_plan: "hold Data full on node-1 and node-2 after each emitter retains its \
+                     deliveries, then read each consumer through the other node",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -1120,6 +1135,7 @@ enum Check {
     DelayedAnswer,
     SlowLink,
     CredentialReload,
+    PasswordRotation,
     FilteredStateTable,
     StateChange(StateChangeFault),
     CalledOffStateChange,
@@ -1134,6 +1150,20 @@ enum Check {
     Handover(HandoverFault),
     ReplannedCommit,
     MemoryReading,
+}
+
+impl Check {
+    fn bootstrap_replica_count(self) -> Option<usize> {
+        match self {
+            // Disrupt moves state from its owner, ForwardedConsumers exercises delivery between
+            // full nodes, and the state change restart recovers from the owner's own files.
+            Self::Disrupt
+            | Self::ForwardedConsumers
+            | Self::StateChange(StateChangeFault::OwnerRestart) => Some(0),
+            Self::BackupOwnerDeparture | Self::OneWayLoss(_) => Some(1),
+            _ => None,
+        }
+    }
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1474,6 +1504,7 @@ impl Fixture {
             | Check::DelayedAnswer
             | Check::SlowLink
             | Check::CredentialReload
+            | Check::PasswordRotation
             | Check::FilteredStateTable
             | Check::StateChange(_)
             | Check::CalledOffStateChange
@@ -1545,12 +1576,20 @@ impl Fixture {
         if identity.allow_bootstrap && first_start {
             settings.parameter_seeds.password_iterations =
                 Some(nervix_models::PasswordIterations::MINIMUM);
+            if let Some(replica_count) = check.bootstrap_replica_count() {
+                settings.scheduling =
+                    nervix_server::application::SchedulingSettings::resolve(Some(replica_count))
+                        .map_err(|report| io::Error::other(report.into_error()))?;
+            }
             if let Check::Retirement(_) = check {
                 settings.parameter_seeds.state_snapshot_interval =
                     Some(RETIREMENT_SNAPSHOT_INTERVAL);
             }
         }
-        if check == Check::Registry(RegistryFault::SnapshotCatchUp) {
+        if matches!(
+            check,
+            Check::Registry(RegistryFault::SnapshotCatchUp) | Check::PasswordRotation
+        ) {
             settings.raft_retention = nervix_consensus::RaftRetentionSettings::resolve(
                 nervix_consensus::RaftRetentionBounds {
                     snapshot_entry_threshold: Some(REGISTRY_SNAPSHOT_ENTRIES),
@@ -1742,7 +1781,7 @@ async fn exercise(
             .await;
         }
         Check::ForwardedConsumers => {
-            return forwarded_consumers_plan(trace, &first, &second).await;
+            return forwarded_consumers_plan(trace, &first, &second, &pauses).await;
         }
         Check::ForwardedProducerRows(link) => {
             return producer_rows::exercise(
@@ -1948,6 +1987,9 @@ async fn exercise(
         Check::Registry(fault) => {
             return registry_admission_plan(trace, faults, pauses, leader, fault).await;
         }
+        Check::PasswordRotation => {
+            return password_rotation_plan(trace, faults, pauses, leader).await;
+        }
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
                 .await;
@@ -1996,6 +2038,22 @@ async fn exercise(
     first.set_domain(Some(domain())).await;
     command(&first, "BEGIN;").await?;
     command(&first, GRAPH).await?;
+    if check == Check::BackupOwnerDeparture {
+        // The section-opening hold can pause either the ingestor's lifecycle or the
+        // deduplicator's state. Both sections must come from the server the test crashes.
+        let capture_owner = NODES
+            .into_iter()
+            .find(|name| *name != initial_leader)
+            .assured("the backup has a remote section owner to choose");
+        command(
+            &first,
+            &format!(
+                "CREATE PLACEMENT capture_owner FOR ingest, dedupe PREFER NODES WHERE node.name = \
+                 '{capture_owner}';"
+            ),
+        )
+        .await?;
+    }
     command(&first, "COMMIT;").await?;
     command(&first, "START;").await?;
     command(&first, &format!("UNCORDON NODE {initial_leader};")).await?;
@@ -2031,6 +2089,12 @@ async fn exercise(
         _ => {}
     }
     if check == Check::BackupOwnerDeparture {
+        let ingestor = command(&first, "DESCRIBE INGESTOR ingest;").await?;
+        assert_eq!(
+            described_owner(&ingestor.message),
+            Some(owner.as_str()),
+            "the ingestor and deduplicator must stage their sections on the same server"
+        );
         assert_ne!(owner, leader, "the section must come from another node");
         return backup_owner_departure(
             first,
@@ -3016,6 +3080,119 @@ fn begin_read(
     }))
 }
 
+async fn password_rotation_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    use futures_util::FutureExt as _;
+
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|host| *host != leader_host);
+    let isolated_host = followers.next().assured("three voters leave two followers");
+    let majority_host = followers
+        .next()
+        .assured("the other follower stays on the majority side");
+    let isolated_name = isolated_host
+        .parse()
+        .assured("the fixture names its follower");
+    let majority_name = majority_host
+        .parse()
+        .assured("the fixture names its remaining voter");
+    let administrator = ready(leader_host).await?;
+    command(
+        &administrator,
+        "CREATE USER operator WITH PASSWORD 'password-before-change';",
+    )
+    .await?;
+    let origin = format!("http://{isolated_host}:{SESSION_PORT}");
+    let sign_in =
+        || ConnectOptions::default().with_basic_auth("operator", "password-before-change");
+    let held = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let isolated = controls.consensus_observer(&isolated_name);
+    let cutoff = isolated.raft_log_retention().last_log_index;
+    request(&faults, Fault::Partition(isolated_host)).await?;
+    command(
+        &administrator,
+        "ALTER USER operator SET PASSWORD 'password-between-changes';",
+    )
+    .await?;
+    controls.request_leadership_transfer(leader.clone(), majority_name);
+    let successor = observe_leader(&administrator, Some(&leader)).await?;
+    command(
+        &administrator,
+        "ALTER USER operator SET PASSWORD 'password-before-change';",
+    )
+    .await?;
+    trace.record(
+        "observer",
+        "the quorum changed the credential twice while the follower stayed isolated",
+    );
+
+    let retention = controls.consensus_observer(&successor);
+    timeout(READY, async {
+        let mut round = 0_u64;
+        while retention.raft_log_retention().purged_index <= cutoff {
+            consume_budget().await;
+            round = round
+                .checked_add(1)
+                .assured("the test runs within its simulation budget");
+            command(
+                &administrator,
+                &format!("SET LABELS ON USER operator {{ 'note' = 'round-{round}' }};"),
+            )
+            .await?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the majority never compacted the isolated follower's missing log")
+    })??;
+
+    let mut ending = std::pin::pin!(async {
+        loop {
+            consume_budget().await;
+            if let Err(report) = held.next_server_event().await {
+                return report;
+            }
+        }
+    });
+    assert!(
+        ending.as_mut().now_or_never().is_none(),
+        "the isolated follower has applied neither password change"
+    );
+    request(&faults, Fault::Repair(isolated_host)).await?;
+    let outcome = timeout(READY, ending).await.map_err(|_| {
+        io::Error::other("the isolated follower never revoked the session it authenticated")
+    })?;
+    assert!(
+        matches!(
+            outcome.current_context(),
+            ClientError::AuthenticationRevoked
+        ),
+        "{outcome:#}"
+    );
+    assert!(
+        isolated.raft_log_retention().snapshot_index > cutoff,
+        "the follower skipped the missing log and installed the snapshot"
+    );
+
+    let fresh = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    command(&fresh, "SHOW CLUSTER STATUS;").await?;
+    trace.record(
+        "observer",
+        "the follower ended the earlier sign-in and accepted a fresh sign-in with the repeated \
+         password",
+    );
+    Ok(())
+}
+
 async fn registry_admission_plan(
     trace: SemanticTrace,
     faults: mpsc::Sender<FaultRequest>,
@@ -3399,23 +3576,16 @@ async fn check_session_response_date(node: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The bulk pool of every node in the forwarded consumer check: the smallest whole number of
-/// mebibytes that holds a sealed snapshot section's working set beside one body chunk, which every
-/// node's startup preflight requires, and eight of its deliveries fill it.
 /// The padding of each row, so that a delivery of one row takes two mebibytes.
 const FORWARDED_PADDING_BYTES: usize = 2 * 1024 * 1024;
-/// The rows each producer sends, more than one node's bulk pool holds deliveries of, which its
-/// ingestor's route collects into one relay batch within the relay batch bound.
+/// The rows each producer sends, collected into one relay batch by its ingestor.
 const FORWARDED_ROWS: i64 = 10;
-/// The deliveries one node's bulk pool holds: eight two-mebibyte payloads and their Arrow framing
-/// fit seventeen mebibytes, and a ninth does not.
-const FORWARDED_FULL: &str = "retained batches: 8";
 
 /// Two client emitters, each sending one row per delivery and keeping several attempts outstanding.
 /// Each ingestor's route collects what its producer submits into one relay batch: an emitter that
 /// waits for its application's ACK takes the next batch of its relay only once every message of the
 /// one before is confirmed, and one submission carries no more than one session frame, so only a
-/// relay batch of many submissions brings an emitter more deliveries than its node's bulk pool holds.
+/// relay batch of many submissions puts all these deliveries in flight together.
 const FORWARDED_GRAPH: &str = "
     CREATE SCHEMA reading ( reading_id I64, padding STRING );
     CREATE RELAY east SCHEMA reading UNPARAMETRIZED;
@@ -3450,14 +3620,14 @@ fn reading_fields() -> Vec<SchemaField> {
 }
 
 /// Runs `east_out` on node-1 and `west_out` on node-2 and reads each through the other node, so
-/// each node serves a consumer of the emitter the other runs. Both emitters fill their nodes' bulk
-/// pools with deliveries before either consumer reads; the east consumer then reads all of its
-/// deliveries while node-2's pool is still full of west's, and the west consumer after it. Every
-/// row arrives once, and every batch the producers sent completes.
+/// each node serves a consumer of the emitter the other runs. Once both emitters hold their rows,
+/// the test fills Data on both nodes. Both readers must receive every row once and both producers
+/// must receive their acknowledgements while those holds are active.
 async fn forwarded_consumers_plan(
     trace: SemanticTrace,
     first: &Client,
     second: &Client,
+    pauses: &ConfiguredFaultInjection,
 ) -> io::Result<()> {
     command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
     first.set_domain(Some(domain())).await;
@@ -3484,11 +3654,28 @@ async fn forwarded_consumers_plan(
     );
     let (east_producer, east_sent) = send_rows(first, "east_in").await?;
     let (west_producer, west_sent) = send_rows(second, "west_in").await?;
-    wait_for_description(first, "east_out", FORWARDED_FULL).await?;
-    wait_for_description(first, "west_out", FORWARDED_FULL).await?;
+    let retained = format!("retained batches: {FORWARDED_ROWS}");
+    wait_for_description(first, "east_out", &retained).await?;
+    wait_for_description(first, "west_out", &retained).await?;
+    let held = [NODES[0], NODES[1]]
+        .into_iter()
+        .map(|node| {
+            let node = ClusterNodeName::parse(node).assured("the fixture node name is valid");
+            let executor = pauses.executor_on(&node);
+            let kind = nervix_execution::DataKind::Source;
+            let reservation = executor
+                .try_reserve(kind, executor.data_memory().available_bytes(kind))
+                .map_err(|error| io::Error::other(error.into_error()))?;
+            assert_eq!(
+                executor.data_memory().total_bytes,
+                executor.data_limits().data.as_u64()
+            );
+            Ok(reservation)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     trace.record(
         "observer",
-        "both emitters hold as many deliveries as their nodes' bulk pools allow",
+        "both nodes hold Data full with all deliveries outstanding",
     );
     let east_read = read_every_row(&east).await?;
     trace.record(
@@ -3520,6 +3707,7 @@ async fn forwarded_consumers_plan(
             }
         }
     }
+    drop(held);
     trace.record("observer", "every batch both producers sent completed");
     Ok(())
 }
@@ -5594,6 +5782,16 @@ async fn one_way_loss_plan(
                 &format!("RELOCATE EMITTER output ONTO NODE {receiver} IGNORE PREFERENCES;"),
             )
             .await?;
+            let owner = format!("owner={sender}");
+            let replica = format!("replicas={receiver}");
+            wait_for_status_line(
+                sender_session,
+                "ingestor",
+                "ingest",
+                "on the sender with a replica on the emitter's server",
+                |fields| fields.contains(&owner.as_str()) && fields.contains(&replica.as_str()),
+            )
+            .await?;
             pauses.pause_remote_relay_admission(DOMAIN);
             trace.record(
                 "observer",
@@ -5648,7 +5846,13 @@ async fn one_way_loss_plan(
         "observer",
         format!("{bystander} committed {committed} statements, each within its bound"),
     );
-    drop(sending);
+    // Finish delivery cleanup while the simulated hosts can still run it.
+    sending.abort();
+    match sending.await {
+        Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
+    }
+    request(&faults, Fault::Repair(receiver)).await?;
+    command(bystander_session, "STOP;").await?;
     Ok(())
 }
 

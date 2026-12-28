@@ -13,7 +13,7 @@
 )]
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{ExecutionConfig, OperationLimits};
 use nervix_interconnect::RuntimeState;
 use nervix_models::{
     ChangeState, DomainName, ModelKind, ModelName, ParseAsType, SchemaField, SchemaFingerprint,
