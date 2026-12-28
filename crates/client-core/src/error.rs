@@ -185,6 +185,8 @@ pub enum ClientError {
     BuildAuthenticationMetadata(#[source] InvalidMetadataValue),
     #[error("session exchange closed")]
     SessionClosed,
+    #[error("authentication has ended. Sign in again.")]
+    AuthenticationRevoked,
     /// A panic in the client's own code poisoned the session: a defect in the Nervix client, never
     /// an outcome of a call. Every later call on the session fails with it. Stop the process.
     #[error(

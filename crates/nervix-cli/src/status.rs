@@ -42,6 +42,8 @@ impl RunEnd {
             CommandDisposition::Completed { .. } => Self::Completed,
             CommandDisposition::OutcomeUnknown(_) => Self::Uncertain,
             CommandDisposition::Failed
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
             | CommandDisposition::NotLeader(_)
             | CommandDisposition::TransactionDetached { .. }
             | CommandDisposition::TransactionTakenOver { .. }

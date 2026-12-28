@@ -1965,6 +1965,7 @@ impl FreezingMove {
             &unit.entity.domain,
             &[],
             &EntityGateTargets::Units(vec![member]),
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
         if !drained.is_drained() {
             return None;

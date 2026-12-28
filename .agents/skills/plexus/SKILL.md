@@ -516,7 +516,7 @@ belongs to one already-existing domain: `BEGIN` binds it to the selected domain 
 statement must select that same domain. Transactions and commit progress are replicated and
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
-`CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
+`CREATE DOMAIN`, `CREATE USER`, `ALTER USER … SET PASSWORD`, other read-only statements, subscriptions, `USE`,
 `ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, `UPDATE ... STATE`, resource uploads,
 backups, restores, and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
@@ -1464,7 +1464,7 @@ instead of inventing syntax.
 For password creation policy, read [Node Settings → Password Creation Policy](../../../docs/src/node-settings.md#password-creation-policy)
 and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#password-credentials).
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
-Give `CREATE USER` and `--initial-user-password` a password of at least 15 characters and at most 128
+Give `CREATE USER`, `ALTER USER … SET PASSWORD` and `--initial-user-password` a password of at least 15 characters and at most 128
 bytes, the [password profile](../../../docs/src/cryptography.md#the-password-profile); Nervix refuses any other.
 Prefer interactive entry over TLS rather than shell arguments, source files, or `?auth=` browser URLs;
 `nervix-cli` and the web console omit password-bearing commands from REPL history and redact passwords in
