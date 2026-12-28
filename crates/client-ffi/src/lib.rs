@@ -166,9 +166,11 @@ pub use inspection::{
 };
 pub use nervix_client_host::{
     ClusterStatus, DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection,
-    Inspection, PartitionChangeOutcome, StateChangeCancellation, StateChangeFailure,
-    StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport,
-    UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
+    Inspection, InspectionUnitKind, OwnershipStateComponent, PartitionChangeOutcome,
+    PartitionSyncOutcome, StateChangeCancellation, StateChangeFailure, StateChangeOperation,
+    StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport, SyncEnding, SyncFailure,
+    SyncLevel, SyncReport, SyncWaitKind, UserAccessStatus, UserInspection, UserInspectionKind,
+    UserInspectionRefusal,
 };
 pub use node_inspection::*;
 pub use state_change::*;

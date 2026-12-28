@@ -57,7 +57,6 @@ pub(crate) struct SealedSnapshotEnvelope {
     pub(in crate::runtime) digest: [u8; 32],
     pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) revision: u64,
-    pub(in crate::runtime) fence: u64,
     pub(in crate::runtime) branch_generation: u64,
 }
 

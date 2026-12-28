@@ -209,11 +209,8 @@ async fn prepare_materialized_checkpoint(
         )
     )]
     let mut branches = ahash::HashSet::new();
-    // The archived fence describes its source process. The restored assignment establishes its
-    // own authority; source fence numbers cannot authorize or block a different cluster.
     let header = materialized_container_header(
         descriptor.revision,
-        0,
         descriptor.branch_generation,
         descriptor.record_count,
         descriptor.groups,
@@ -830,9 +827,7 @@ async fn prepare_regrouped_materialized_checkpoint(
     if records == 0 {
         return Ok(None);
     }
-    // The archived fences describe their source process; the restored assignment establishes its
-    // own authority.
-    let header = materialized_container_header(revision, 0, branch_generation, records, groups)
+    let header = materialized_container_header(revision, branch_generation, records, groups)
         .change_context(MaterializedRestoreError::Encoding)?;
     let header = executor
         .charge_owned(MemoryClass::Bulk, header)
