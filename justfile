@@ -4877,7 +4877,7 @@ clippy_foundation_packages_3 := ["nervix-licensing-vocabulary", "nervix-licensin
 # brokers, and the streams and stores of messages.
 clippy_service_connector_packages_1 := ["nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry"]
 
-clippy_service_connector_packages_2 := ["nervix-connector-clickhouse", "nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres"]
+clippy_service_connector_packages_2 := ["nervix-connector-clickhouse", "nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-snowflake"]
 
 clippy_messaging_connector_packages_1 := ["nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-nats", "nervix-connector-pulsar", "nervix-connector-rabbitmq"]
 
@@ -4886,7 +4886,7 @@ clippy_messaging_connector_packages_2 := ["nervix-connector-redis", "nervix-conn
 # The libraries linted under the Shuttle mode, by lane: the connectors, and the runtime below them.
 clippy_shuttle_connector_packages_1 := ["nervix-connector-fake", "nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry", "nervix-connector-clickhouse"]
 
-clippy_shuttle_connector_packages_2 := ["nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-mqtt", "nervix-connector-nats"]
+clippy_shuttle_connector_packages_2 := ["nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-snowflake", "nervix-connector-mqtt", "nervix-connector-nats"]
 
 clippy_shuttle_connector_packages_3 := [
     "nervix-connector-pulsar",
@@ -5369,7 +5369,7 @@ validate-targets: fmt lint-targets validate-skill validate-client-suites validat
 validate-dns-dependencies:
     #!/usr/bin/env bash
     set -euo pipefail
-    for package in nervix-connector-http nervix-connector-prometheus nervix-connector-sentry nervix-connector-otel nervix-connector-iceberg nervix-connector-elasticsearch; do
+    for package in nervix-connector-http nervix-connector-prometheus nervix-connector-sentry nervix-connector-otel nervix-connector-iceberg nervix-connector-elasticsearch nervix-connector-snowflake; do
         graph="$(cargo tree --package "${package}" --edges normal --format '{p} {f}' --prefix none)"
         if ! rg -q '^reqwest v0\.13\.[0-9]+ .*hickory-dns' <<< "${graph}"; then
             echo "${package} lacks Reqwest 0.13 Hickory DNS" >&2

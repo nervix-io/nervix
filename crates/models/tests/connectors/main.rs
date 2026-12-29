@@ -1124,12 +1124,12 @@ fn every_client_model_names_the_connector_it_configures_and_no_other_model_does(
             ConnectorKind::Postgres,
             ConnectorKind::MySql,
             ConnectorKind::MongoDb,
-            ConnectorKind::Snowflake,
             ConnectorKind::S3,
             ConnectorKind::Gcs,
             ConnectorKind::AzureBlob,
             ConnectorKind::IcebergRest,
             ConnectorKind::Elasticsearch,
+            ConnectorKind::Snowflake,
         ]
     );
 }

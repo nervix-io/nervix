@@ -28,8 +28,8 @@ use nervix_execution::{
     Attempt, CpuForm, CpuSemaphore, DataKind, Executor, GrowingCharge, INLINE_JOB_BYTES,
 };
 use nervix_models::ConnectorOutcome;
+use nervix_primitives::time::uuid_v7;
 use thiserror::Error;
-use uuid::Uuid;
 
 use super::{
     encode::{EncodedRequest, StatementSource, encode},
@@ -452,7 +452,7 @@ impl TargetLookup<'_> {
                 .change_context_lazy(|| unavailable(self.table))?;
         let question = StatementQuestion::Submission {
             // A lookup changes nothing, so every attempt at one is a statement of its own.
-            id: Uuid::now_v7(),
+            id: uuid_v7(),
             submission: Submission::First,
             body,
         };

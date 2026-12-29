@@ -13,7 +13,7 @@
 
 use std::num::NonZeroU32;
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 
 use super::*;
 use crate::{

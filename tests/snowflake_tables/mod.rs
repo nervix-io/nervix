@@ -14,7 +14,7 @@
 )]
 
 use nervix_test_environment::snowflake::{
-    CompletedStatement, FrontAnswer, InsertIntervention, SYNTHETIC_BEARER_TOKEN,
+    CompletedStatement, FrontAnswer, InsertIntervention, SYNTHETIC_BEARER_TOKEN, ScriptedReply,
     SnowflakeClientError, SnowflakeFront, SnowflakeIdentifier, SnowflakeOperation, SnowflakeScope,
     StatementRequest, contains_secret,
 };
@@ -40,6 +40,16 @@ struct SubmittedInsert {
     retry: bool,
     body: Vec<u8>,
     answer: Option<FrontAnswer>,
+    /// How many rows Snowflake said it appended, where it answered that.
+    appended_rows: Option<u64>,
+}
+
+impl SubmittedInsert {
+    /// Whether the emitter never learned what became of the insert: its answer was lost on the way,
+    /// or none was ever given.
+    fn stayed_unanswered(&self) -> bool {
+        matches!(self.answer, None | Some(FrontAnswer::Lost(_)))
+    }
 }
 
 impl SnowflakeTables {
@@ -66,6 +76,7 @@ impl SnowflakeTables {
                 retry,
                 body: received.request.body,
                 answer: received.answer,
+                appended_rows: received.appended_rows,
             });
         }
         inserts
@@ -126,23 +137,65 @@ async fn snowflake_is_running(world: &mut ScenarioWorld) {
 /// authority it trusts, into a directory that commands read as `{{<placeholder>}}`.
 #[given(expr = "node {string} has the Snowflake sign-in in resource directory {string}")]
 async fn mounted_sign_in(world: &mut ScenarioWorld, node: String, placeholder: String) {
-    let node = expand_placeholders(world, &node);
+    write_sign_in(world, &node, &placeholder, SYNTHETIC_BEARER_TOKEN);
+}
+
+/// Writes the same files with `token` as their access token. An empty one leaves a file that holds
+/// no token.
+#[given(
+    expr = "node {string} has a Snowflake sign-in with the access token {string} in resource \
+            directory {string}"
+)]
+#[when(
+    expr = "node {string} has a Snowflake sign-in with the access token {string} in resource \
+            directory {string}"
+)]
+async fn mounted_sign_in_with_token(
+    world: &mut ScenarioWorld,
+    node: String,
+    token: String,
+    placeholder: String,
+) {
+    write_sign_in(world, &node, &placeholder, &token);
+}
+
+fn write_sign_in(world: &mut ScenarioWorld, node: &str, placeholder: &str, token: &str) {
+    let node = expand_placeholders(world, node);
     let authority = snowflake(world).front.ca_pem().to_vec();
-    let directory = fresh_resource_directory(world, &node, &placeholder);
-    std::fs::write(directory.join("pat"), format!("{SYNTHETIC_BEARER_TOKEN}\n"))
+    let directory = fresh_resource_directory(world, &node, placeholder);
+    std::fs::write(directory.join("pat"), format!("{token}\n"))
         .expect("the access token is written before its upload");
     std::fs::write(directory.join("ca.pem"), authority)
         .expect("the certificate authority is written before its upload");
 }
 
+/// Accepts `token` from now on and refuses every other one, as after an administrator replaced a
+/// token.
+#[when(expr = "Snowflake accepts only the access token {string}")]
+async fn only_token_accepted(world: &mut ScenarioWorld, token: String) {
+    snowflake(world).front.accept_token(token);
+}
+
 /// Creates a table as its operator does, with the columns the step's table lists: each one's exact
 /// name and its type.
+#[given(expr = "Snowflake table {string} exists with columns")]
+#[when(expr = "the operator creates Snowflake table {string} with columns")]
+async fn table_with_columns(world: &mut ScenarioWorld, table: String, #[step] step: &Step) {
+    create_table(world, "CREATE TABLE", &table, step).await;
+}
+
+/// Puts an empty table with the listed columns in the place of the one that has the name.
+#[when(expr = "the operator replaces Snowflake table {string} with one that has columns")]
+async fn table_is_replaced(world: &mut ScenarioWorld, table: String, #[step] step: &Step) {
+    create_table(world, "CREATE OR REPLACE TABLE", &table, step).await;
+}
+
+/// Runs `command` for a table with the columns the step's table lists.
 ///
 /// The local service keeps no element type for a list column. It gets such a column as a plain
 /// `ARRAY`, and the front shows the type the scenario declares.
-#[given(expr = "Snowflake table {string} exists with columns")]
-async fn table_with_columns(world: &mut ScenarioWorld, table: String, #[step] step: &Step) {
-    let table = expand_placeholders(world, &table);
+async fn create_table(world: &ScenarioWorld, command: &str, table: &str, step: &Step) {
+    let table = expand_placeholders(world, table);
     let tables = snowflake(world);
     let reference = tables.table(&table);
     let declared = step.table.as_ref().expect("the step lists the columns");
@@ -165,12 +218,35 @@ async fn table_with_columns(world: &mut ScenarioWorld, table: String, #[step] st
         };
         columns.push(format!("{} {created}{constraint}", quoted(name)));
     }
-    let create = format!("CREATE TABLE {reference} ({})", columns.join(", "));
+    let create = format!("{command} {reference} ({})", columns.join(", "));
     tables
         .scope
         .execute_ok(StatementRequest::new(create))
         .await
         .expect("the local Snowflake service should create the table");
+}
+
+/// Changes a table as its operator does. Each line of the docstring is one change: what follows
+/// `ALTER TABLE` and the table's name.
+#[when(expr = "the operator alters Snowflake table {string}")]
+async fn table_is_altered(world: &mut ScenarioWorld, table: String, #[step] step: &Step) {
+    let table = expand_placeholders(world, &table);
+    let changes = expand_placeholders(world, docstring(step));
+    let tables = snowflake(world);
+    let reference = tables.table(&table);
+    for change in changes.lines() {
+        nervix_primitives::task::consume_budget().await;
+        let change = change.trim();
+        if change.is_empty() {
+            continue;
+        }
+        let alter = format!("ALTER TABLE {reference} {change}");
+        tables
+            .scope
+            .execute_ok(StatementRequest::new(alter))
+            .await
+            .expect("the local Snowflake service should change the table");
+    }
 }
 
 /// Lets the next insert reach Snowflake and be carried out, and closes the connection before the
@@ -181,6 +257,71 @@ async fn next_answer_is_lost(world: &mut ScenarioWorld) {
     snowflake(world)
         .front
         .intervene_in_insert(InsertIntervention::LoseAnswer);
+}
+
+/// Takes the next insert and leaves it without any answer, on a connection that stays open.
+#[given("Snowflake never answers the next insert")]
+#[when("Snowflake never answers the next insert")]
+async fn next_insert_is_never_answered(world: &mut ScenarioWorld) {
+    snowflake(world)
+        .front
+        .intervene_in_insert(InsertIntervention::Reply(ScriptedReply::Silence));
+}
+
+/// Refuses the next insert before Snowflake runs it, and asks its client to wait.
+#[given(
+    expr = "Snowflake refuses the next insert with HTTP status {int}, code {string} and a wait of \
+            {int} second(s)"
+)]
+#[when(
+    expr = "Snowflake refuses the next insert with HTTP status {int}, code {string} and a wait of \
+            {int} second(s)"
+)]
+async fn next_insert_is_refused(world: &mut ScenarioWorld, status: u16, code: String, wait: u32) {
+    let status = reqwest::StatusCode::from_u16(status).expect("the step names an HTTP status");
+    let refusal =
+        serde_json::json!({ "code": code, "message": "the scenario refuses this insert" });
+    let headers = vec![("Retry-After".to_owned(), wait.to_string())];
+    snowflake(world)
+        .front
+        .intervene_in_insert(InsertIntervention::Reply(ScriptedReply::json_with_headers(
+            status, headers, refusal,
+        )));
+}
+
+/// Lets Snowflake take the next insert and say that it still runs, until the scenario finishes it.
+#[given("the next Snowflake insert keeps running until it is finished")]
+#[when("the next Snowflake insert keeps running until it is finished")]
+async fn next_insert_keeps_running(world: &mut ScenarioWorld) {
+    snowflake(world)
+        .front
+        .intervene_in_insert(InsertIntervention::KeepRunningUntilFinished);
+}
+
+#[then(expr = "within {string} Snowflake is running an insert")]
+async fn an_insert_is_running(world: &mut ScenarioWorld, within: String) {
+    let within = parse_duration_text(&within).expect("within must be a valid duration");
+    let front = &snowflake(world).front;
+    let deadline = Instant::now() + within;
+    while front.running_inserts() == 0 {
+        nervix_primitives::task::consume_budget().await;
+        assert!(
+            Instant::now() < deadline,
+            "no insert that Snowflake still runs arrived within {within:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[when("Snowflake finishes the running insert")]
+async fn running_insert_finishes(world: &mut ScenarioWorld) {
+    let front = &snowflake(world).front;
+    assert_eq!(
+        front.running_inserts(),
+        1,
+        "the scenario finishes the one insert that Snowflake runs"
+    );
+    front.finish_running_inserts();
 }
 
 /// Checks the stored rows against the docstring, which writes one row per line with its values
@@ -253,39 +394,91 @@ async fn every_insert_arrived_once(world: &mut ScenarioWorld) {
     assert_separate_inserts(&inserts.iter().collect::<Vec<_>>());
 }
 
-/// Checks that the insert whose answer was lost was asked about again exactly once, under the same
-/// request ID, marked as a repetition and with the same bytes, and that every other insert is new
-/// work of its own.
-#[then(
-    "Snowflake received the insert whose answer was lost again, unchanged and under its request ID"
-)]
-async fn lost_insert_arrived_again(world: &mut ScenarioWorld) {
+/// Checks that the insert the emitter learned no answer to was asked about again exactly once,
+/// under the same request ID, marked as a repetition and with the same bytes, and that every other
+/// insert is new work of its own.
+#[then("Snowflake received the unanswered insert again, unchanged and under its request ID")]
+async fn unanswered_insert_arrived_again(world: &mut ScenarioWorld) {
     let inserts = snowflake(world).inserts();
-    let lost = inserts
+    let unanswered = inserts
         .iter()
-        .find(|insert| matches!(insert.answer, Some(FrontAnswer::Lost(_))))
-        .expect("the answer to one insert was lost");
-    let mut separate = vec![lost];
+        .find(|insert| insert.stayed_unanswered())
+        .expect("one insert stayed without an answer");
+    let mut separate = vec![unanswered];
     let mut repeats = Vec::new();
     for insert in &inserts {
-        if insert.request_id != lost.request_id {
+        if insert.request_id != unanswered.request_id {
             separate.push(insert);
-        } else if !std::ptr::eq(insert, lost) {
+        } else if !std::ptr::eq(insert, unanswered) {
             repeats.push(insert);
         }
     }
     let [repeat] = repeats.as_slice() else {
         panic!(
-            "the insert whose answer was lost arrived {} more times instead of once",
+            "the unanswered insert arrived {} more times instead of once",
             repeats.len()
         );
     };
     assert!(repeat.retry, "the repeated insert is not marked as one");
     assert!(
-        repeat.body == lost.body,
+        repeat.body == unanswered.body,
         "the repeated insert carries other content than the first one"
     );
     assert_separate_inserts(&separate);
+}
+
+#[then(expr = "Snowflake received {int} insert(s)")]
+async fn insert_count(world: &mut ScenarioWorld, expected: usize) {
+    let inserts = snowflake(world).inserts();
+    assert_eq!(inserts.len(), expected, "the inserts Snowflake received");
+}
+
+/// Counts every statement submitted to Snowflake: the inserts and the lookups of a table.
+#[then(expr = "Snowflake received {int} statement(s)")]
+async fn statement_count(world: &mut ScenarioWorld, expected: usize) {
+    let mut submitted = Vec::new();
+    for received in snowflake(world).front.requests() {
+        if let SnowflakeOperation::Submit { keyword, .. } = received.operation {
+            submitted.push(keyword);
+        }
+    }
+    assert_eq!(
+        submitted.len(),
+        expected,
+        "the statements Snowflake received: {submitted:?}"
+    );
+}
+
+/// Checks how many rows Snowflake said each insert appended, in the order the inserts arrived. An
+/// insert it did not answer with a number reads `-`.
+#[then(expr = "the Snowflake inserts appended {string} rows")]
+async fn appended_rows(world: &mut ScenarioWorld, expected: String) {
+    let mut appended = Vec::new();
+    for insert in snowflake(world).inserts() {
+        appended.push(match insert.appended_rows {
+            Some(rows) => rows.to_string(),
+            None => "-".to_owned(),
+        });
+    }
+    assert_eq!(appended.join(", "), expected);
+}
+
+/// Checks the exact uncompressed body of every insert against a `MAX SIZE`.
+#[then(expr = "every Snowflake insert carried at most {string}")]
+async fn inserts_within(world: &mut ScenarioWorld, limit: String) {
+    let limit = limit
+        .parse::<ubyte::ByteUnit>()
+        .expect("the step names a size")
+        .as_u64();
+    let inserts = snowflake(world).inserts();
+    assert!(!inserts.is_empty(), "no insert reached Snowflake");
+    for insert in inserts {
+        let carried = u64::try_from(insert.body.len()).expect("a body's length fits in 64 bits");
+        assert!(
+            carried <= limit,
+            "an insert carried {carried} bytes, above the limit of {limit}"
+        );
+    }
 }
 
 /// Asserts that no insert repeats another one.

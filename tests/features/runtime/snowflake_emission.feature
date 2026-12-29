@@ -192,7 +192,7 @@ Feature: Snowflake emission
       south | 8 | 18.00
       south | 8 | 19.00
       """
-    And Snowflake received the insert whose answer was lost again, unchanged and under its request ID
+    And Snowflake received the unanswered insert again, unchanged and under its request ID
 
     Examples:
       | cluster_size |
@@ -293,7 +293,7 @@ Feature: Snowflake emission
       south | 7 | [1.5,2.5,3.5] | []
       south | 8 | [-1.5,-2.5,-3.5] | NULL
       """
-    And Snowflake received the insert whose answer was lost again, unchanged and under its request ID
+    And Snowflake received the unanswered insert again, unchanged and under its request ID
 
     Examples:
       | cluster_size |

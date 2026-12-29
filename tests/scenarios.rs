@@ -22809,6 +22809,12 @@ fn given_active_domain_is_saved_as_placeholder(world: &mut ScenarioWorld, placeh
 
 /// Saves `count` repetitions of `text` as a placeholder, for a literal longer than a step can spell,
 /// such as a request target one byte past its bound.
+/// Saves text that several statements of a scenario share.
+#[given(expr = "placeholder {string} holds {string}")]
+fn given_placeholder_holds(world: &mut ScenarioWorld, placeholder: String, text: String) {
+    world.placeholders.insert(placeholder, text);
+}
+
 #[given(expr = "placeholder {string} holds {int} repetitions of {string}")]
 fn given_placeholder_holds_repetitions(
     world: &mut ScenarioWorld,

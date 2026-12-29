@@ -124,6 +124,11 @@ impl PlannedRowWrite {
 
     /// The write of the rows of this one that `kept` keeps, given the place and the source position
     /// of each. Every row keeps the values mapped for it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "a divided or refused write chooses the rows of its \
+                                   successor; local callback bodies remain checked")
+    )]
     fn only(&self, kept: impl Fn(usize, EmitterRecordPosition) -> bool) -> Self {
         let mut write = Self::default();
         let mut members = self.members.iter().copied().enumerate();

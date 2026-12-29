@@ -581,7 +581,9 @@ async fn verify_async_cancellation_and_gzip_continuation(
     let cancel = client.cancel_statement(&slow.statement_handle).await?;
     assert_eq!(cancel.code, "000000");
 
-    let cancel_deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(5);
+    // A cancellation that arrives before Fakesnow's engine has begun the query interrupts nothing.
+    // The query then runs to its end before its status says that it was cancelled.
+    let cancel_deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(60);
     let (cancel_code, cancel_sql_state) = loop {
         nervix_primitives::task::consume_budget().await;
         match client.statement_status(&slow.statement_handle).await? {
@@ -834,6 +836,23 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
         assert_eq!(finished.data, vec![vec![Some("1".into())]]);
         assert_eq!(stored_ids(&scope, &table).await?, ["1", "2"]);
 
+        // One that runs until the test ends it, however often it is asked about.
+        front.intervene_in_insert(InsertIntervention::KeepRunningUntilFinished);
+        let started = client
+            .execute(&insert(3), &named(&Uuid::new_v4(), false))
+            .await?;
+        let StatementOutcome::Running(running) = started else {
+            panic!("the front answers that the insert still runs: {started:?}");
+        };
+        for _ in 0..4 {
+            let asked = client.statement_status(&running.statement_handle).await?;
+            assert!(matches!(asked, StatementOutcome::Running(_)), "{asked:?}");
+        }
+        front.finish_running_inserts();
+        let finished = finished_statement(&client, &running.statement_handle).await?;
+        assert_eq!(finished.data, vec![vec![Some("1".into())]]);
+        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2", "3"]);
+
         // An answer the service never gave, and none at all: neither insert reaches the service.
         front.intervene_in_insert(InsertIntervention::Reply(ScriptedReply::json_with_headers(
             StatusCode::TOO_MANY_REQUESTS,
@@ -841,7 +860,7 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
             serde_json::json!({"code": "390505", "message": "too many requests"}),
         )));
         let throttled = client
-            .execute(&insert(3), &named(&Uuid::new_v4(), false))
+            .execute(&insert(4), &named(&Uuid::new_v4(), false))
             .await?
             .into_rejected()?;
         assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
@@ -854,10 +873,10 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
             Duration::from_millis(300),
         )?;
         let held = impatient
-            .execute(&insert(4), &named(&Uuid::new_v4(), false))
+            .execute(&insert(5), &named(&Uuid::new_v4(), false))
             .await;
         assert!(held.is_err(), "nobody answers the insert: {held:?}");
-        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2"]);
+        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2", "3"]);
 
         // The element type the service leaves out of a list column.
         // Fakesnow describes a table only for a request that names its database and schema.
@@ -880,11 +899,11 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
         // Another token is refused and never reaches the service.
         front.accept_token("another-token");
         let refused = client
-            .execute(&insert(5), &named(&Uuid::new_v4(), false))
+            .execute(&insert(6), &named(&Uuid::new_v4(), false))
             .await?
             .into_rejected()?;
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2"]);
+        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2", "3"]);
 
         let mut inserts = Vec::new();
         for request in front.requests() {
@@ -901,6 +920,14 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
             } = request.operation
                 && keyword == "INSERT"
             {
+                // Only an insert the service answered itself says how many rows it appended.
+                let counted = match request.answer {
+                    Some(FrontAnswer::Sent(status) | FrontAnswer::Lost(status)) => {
+                        status == StatusCode::OK
+                    }
+                    Some(FrontAnswer::Dropped) | None => false,
+                };
+                assert_eq!(request.appended_rows, counted.then_some(1));
                 inserts.push((request_id, retry, request.answer));
             }
         }
@@ -920,6 +947,7 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
         assert_eq!(
             answers,
             [
+                Some(FrontAnswer::Sent(StatusCode::ACCEPTED)),
                 Some(FrontAnswer::Sent(StatusCode::ACCEPTED)),
                 Some(FrontAnswer::Sent(StatusCode::TOO_MANY_REQUESTS)),
                 None,

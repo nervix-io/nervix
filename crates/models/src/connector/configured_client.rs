@@ -661,8 +661,7 @@ mod tests {
         ));
         assert_eq!(
             limit_error.to_string(),
-            "MAX REQUESTS is only available on HTTP, ClickHouse and Snowflake clients, but \
-             'orders_api' is KAFKA"
+            "KAFKA client 'orders_api' does not declare MAX REQUESTS"
         );
     }
 
@@ -672,12 +671,12 @@ mod tests {
 
         use super::{AlterClient, AlterClientOperation, ClientConfig, ClientDeclaration};
         use crate::{
-            ClientName, ConnectorKind, CreateClientClickHouse, CreateClientHttp,
-            CreateClientSnowflake, Model,
+            ClientName, ConnectorKind, CreateClientClickHouse, CreateClientElasticsearch,
+            CreateClientHttp, CreateClientSnowflake, Model,
         };
 
         let name = ClientName::try_from("limited").assured("valid client name");
-        let models: [Model<u64>; 3] = [
+        let models: [Model<u64>; 4] = [
             Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
                 name: name.clone(),
@@ -693,6 +692,13 @@ mod tests {
                 config: ClientConfig::default(),
             }),
             Model::ClientSnowflake(CreateClientSnowflake {
+                labels: Default::default(),
+                name: name.clone(),
+                max_requests: nonzero!(4u32),
+                mount: None,
+                config: ClientConfig::default(),
+            }),
+            Model::ClientElasticsearch(CreateClientElasticsearch {
                 labels: Default::default(),
                 name: name.clone(),
                 max_requests: nonzero!(4u32),

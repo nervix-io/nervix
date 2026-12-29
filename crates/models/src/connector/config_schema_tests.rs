@@ -1130,6 +1130,10 @@ fn an_origin_names_a_host_with_or_without_a_port_and_nothing_else() {
         "https://account.example.com?warehouse=other",
         "https://account.example.com/?",
         "https://account.example.com#fragment",
+        "https://account.example.com/.",
+        "https://@account.example.com",
+        " https://account.example.com",
+        "https:\\\\account.example.com",
     ] {
         let report = origin
             .validate(refused)
@@ -1138,7 +1142,7 @@ fn an_origin_names_a_host_with_or_without_a_port_and_nothing_else() {
             report.current_context(),
             &ClientConfigSchemaError::InvalidValue {
                 key: "endpoint".to_string(),
-                expected: "URL naming only a host and, where it needs one, a port",
+                expected: "origin URL with only a scheme, host and optional port",
             },
             "{refused:?}"
         );
@@ -1673,8 +1677,7 @@ fn bolero_schema_checked_client_entries_round_trip() {
                             address_scheme(&mut arbitrary, &address_schemes, key.name, schemes);
                         format!("{scheme}://user:password@example.com/api")
                     }
-                    ClientConfigValue::HostPortUrl(schemes)
-                    | ClientConfigValue::Origin(schemes) => {
+                    ClientConfigValue::HostPortUrl(schemes) => {
                         let scheme =
                             address_scheme(&mut arbitrary, &address_schemes, key.name, schemes);
                         let host =

@@ -939,10 +939,9 @@ fn client_key(key: &ClientConfigKey) -> Value {
             "URL naming only a host and a port ({})",
             schemes.join(" or ")
         ),
-        ClientConfigValue::Origin(schemes) => format!(
-            "URL naming only a host and, where it needs one, a port ({})",
-            schemes.join(" or ")
-        ),
+        ClientConfigValue::Origin(schemes) => {
+            format!("{} ({})", declared_value.label(), schemes.join(" or "))
+        }
         ClientConfigValue::DriverUrl(url) => {
             let mut owned_options = Vec::with_capacity(url.owned.len());
             for option in url.owned {

@@ -66,7 +66,6 @@ pub enum ModelVariant {
     ClientPostgres,
     ClientMySql,
     ClientMongoDb,
-    ClientSnowflake,
     ClientS3,
     ClientGcs,
     ClientAzureBlob,
@@ -91,6 +90,7 @@ pub enum ModelVariant {
     Placement,
     Udf,
     ClientElasticsearch,
+    ClientSnowflake,
 }
 
 impl ModelVariant {
@@ -119,7 +119,6 @@ impl ModelVariant {
         Self::ClientPostgres,
         Self::ClientMySql,
         Self::ClientMongoDb,
-        Self::ClientSnowflake,
         Self::ClientS3,
         Self::ClientGcs,
         Self::ClientAzureBlob,
@@ -144,6 +143,7 @@ impl ModelVariant {
         Self::Placement,
         Self::Udf,
         Self::ClientElasticsearch,
+        Self::ClientSnowflake,
     ];
 
     /// The variant `model` is. The match is exhaustive, so a new Model family does not compile

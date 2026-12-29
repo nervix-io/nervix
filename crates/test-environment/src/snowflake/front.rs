@@ -131,6 +131,8 @@ pub struct FrontRequest {
     pub operation: SnowflakeOperation,
     /// `None` while the service works on the request or the front holds it.
     pub answer: Option<FrontAnswer>,
+    /// How many rows the service said an insert appended, whether or not its answer left.
+    pub appended_rows: Option<u64>,
 }
 
 /// What the front does with an insert instead of passing its answer back at once.
@@ -141,6 +143,9 @@ pub enum InsertIntervention {
     /// The service carries the insert out behind an answer that it still runs. The next `reads`
     /// questions about it get the same answer, and the service answers those after them.
     KeepRunning { reads: usize },
+    /// The service carries the insert out behind an answer that it still runs. Every question about
+    /// it gets the same answer until [`SnowflakeFront::finish_running_inserts`].
+    KeepRunningUntilFinished,
     /// `reply` answers the insert, which never reaches the service.
     Reply(ScriptedReply),
 }
@@ -226,6 +231,18 @@ impl SnowflakeFront {
         self.desk.state.lock().interventions.push_back(intervention);
     }
 
+    /// How many inserts the front still calls running.
+    #[must_use]
+    pub fn running_inserts(&self) -> usize {
+        self.desk.state.lock().running.len()
+    }
+
+    /// Ends every insert the front still calls running, so that the service answers the next
+    /// question about it.
+    pub fn finish_running_inserts(&self) {
+        self.desk.state.lock().running.clear();
+    }
+
     /// Every request so far, in the order they arrived.
     #[must_use]
     pub fn requests(&self) -> Vec<FrontRequest> {
@@ -241,8 +258,16 @@ struct SubmittedStatement {
 
 /// An insert the service has started and the front still calls running.
 struct RunningInsert {
-    reads_left: usize,
+    until: RunningUntil,
     answer: Response<Bytes>,
+}
+
+/// What ends an insert that the front calls running.
+enum RunningUntil {
+    /// So many further questions about it.
+    Read(usize),
+    /// The test alone.
+    Finished,
 }
 
 struct FrontState {
@@ -340,7 +365,7 @@ impl FrontDesk {
         let answer = if !self.accepts(&parts.headers) {
             Ok(refused_sign_in())
         } else if operation.is_insert() {
-            self.insert(&parts, body).await
+            self.insert(&parts, body, position).await
         } else {
             self.other(&parts, body, &operation, statement.as_deref())
                 .await
@@ -364,6 +389,7 @@ impl FrontDesk {
             request: CapturedRequest::of(parts, body.to_vec()),
             operation,
             answer: None,
+            appended_rows: None,
         };
         let mut state = self.state.lock();
         let position = state.requests.len();
@@ -377,40 +403,50 @@ impl FrontDesk {
         presented.is_some_and(|presented| presented.as_bytes() == accepted.as_bytes())
     }
 
-    /// Answers an insert, or says how it stays without an answer.
+    /// Answers the insert recorded at `position`, or says how it stays without an answer.
     async fn insert(
         &self,
         parts: &Parts,
         body: Bytes,
+        position: usize,
     ) -> Result<Response<Full<Bytes>>, FrontAnswer> {
         let intervention = self.state.lock().interventions.pop_front();
-        let target = self.target(parts);
-        match intervention {
-            None => Ok(self.pass_on(parts, target, body).await.map(Full::new)),
+        let until = match intervention {
+            None => return Ok(self.append(parts, body, position).await.map(Full::new)),
             Some(InsertIntervention::LoseAnswer) => {
-                let lost = self.pass_on(parts, target, body).await;
-                Err(FrontAnswer::Lost(lost.status()))
+                let lost = self.append(parts, body, position).await;
+                return Err(FrontAnswer::Lost(lost.status()));
             }
-            Some(InsertIntervention::KeepRunning { reads }) => {
-                let mut target = target;
-                target.query_pairs_mut().append_pair("async", "true");
-                let answer = self.pass_on(parts, target, body).await;
-                if let Some(handle) = statement_handle(answer.body()) {
-                    self.state.lock().running.insert(
-                        handle,
-                        RunningInsert {
-                            reads_left: reads,
-                            answer: answer.clone(),
-                        },
-                    );
-                }
-                Ok(answer.map(Full::new))
+            Some(InsertIntervention::Reply(reply)) => {
+                return match reply.answer().await {
+                    Ok(answer) => Ok(answer),
+                    Err(ConnectionEnded) => Err(FrontAnswer::Dropped),
+                };
             }
-            Some(InsertIntervention::Reply(reply)) => match reply.answer().await {
-                Ok(answer) => Ok(answer),
-                Err(ConnectionEnded) => Err(FrontAnswer::Dropped),
-            },
+            Some(InsertIntervention::KeepRunning { reads }) => RunningUntil::Read(reads),
+            Some(InsertIntervention::KeepRunningUntilFinished) => RunningUntil::Finished,
+        };
+        let mut target = self.target(parts);
+        target.query_pairs_mut().append_pair("async", "true");
+        let answer = self.pass_on(parts, target, body).await;
+        if let Some(handle) = statement_handle(answer.body()) {
+            let running = RunningInsert {
+                until,
+                answer: answer.clone(),
+            };
+            self.state.lock().running.insert(handle, running);
         }
+        Ok(answer.map(Full::new))
+    }
+
+    /// Lets the service carry an insert out, and keeps how many rows it says it appended.
+    async fn append(&self, parts: &Parts, body: Bytes, position: usize) -> Response<Bytes> {
+        let answer = self.pass_on(parts, self.target(parts), body).await;
+        let appended_rows = appended_rows(answer.body());
+        if let Some(recorded) = self.state.lock().requests.get_mut(position) {
+            recorded.appended_rows = appended_rows;
+        }
+        answer
     }
 
     /// Answers a request that is no insert.
@@ -438,11 +474,13 @@ impl FrontDesk {
     fn still_running(&self, handle: &str) -> Option<Response<Bytes>> {
         let mut state = self.state.lock();
         let running = state.running.get_mut(handle)?;
-        let Some(reads_left) = running.reads_left.checked_sub(1) else {
-            state.running.remove(handle);
-            return None;
-        };
-        running.reads_left = reads_left;
+        if let RunningUntil::Read(reads) = &mut running.until {
+            let Some(left) = reads.checked_sub(1) else {
+                state.running.remove(handle);
+                return None;
+            };
+            *reads = left;
+        }
         Some(running.answer.clone())
     }
 
@@ -541,6 +579,13 @@ fn result_column(result: &serde_json::Value, name: &str) -> Option<usize> {
         .as_array()?
         .iter()
         .position(|column| column.get("name").and_then(serde_json::Value::as_str) == Some(name))
+}
+
+/// The number of rows an insert's answer says it appended, if it says one.
+fn appended_rows(answer: &[u8]) -> Option<u64> {
+    let answer: serde_json::Value = serde_json::from_slice(answer).ok()?;
+    let stated = answer.get("data")?.get(0)?.get(0)?.as_str()?;
+    stated.parse().ok()
 }
 
 /// The handle an answer names, if it names one.

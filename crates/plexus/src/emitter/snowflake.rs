@@ -61,7 +61,7 @@ pub(super) fn change<'src>()
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
         ClientName, EmitterBody, EmitterEntity, EmitterRetryPolicy, FlushPolicy, Model,
         RetryPolicy, SnowflakeEmitter, SnowflakeTableEmitter, SnowflakeTableName,
@@ -197,11 +197,10 @@ mod tests {
     }
 
     #[test]
-    fn its_table_mode_and_values_are_changed_one_at_a_time() {
+    fn its_table_and_mode_are_changed_one_at_a_time() {
         for change in [
             "SET TABLE 'Archive of 2026'",
             "SET MODE ACK RETRY POLICY BACKOFF 1s MAX 1m GIVE UP AFTER 10m",
-            "SET VALUES { 'Device' = input.device_id }",
         ] {
             let source = format!("ALTER SNOWFLAKE TABLE EMITTER archive {change};");
             let statement = parse_statement(&source).assured("the change parses");
