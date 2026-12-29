@@ -3374,19 +3374,18 @@ ascending order of their entity's kind's text and name and then of their `StopCu
 and a kind at most once and never with a count of zero. Every request that joined one stop receives
 the same report. A `STOP` that was refused, cancelled or withdrawn carries none.
 
-`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the
-steps a node had in hand and the batches it had queued, collected or buffered for a route,
-`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took a
-batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
+`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the steps
+a node had in hand and the batches it had queued, collected or buffered for a route,
+`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took
+a batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
 held to publish and its connector had not confirmed, the records of a publish on the wire included,
-and `PublishOnTheWire` the publish attempts on the wire. An enforced stop can carry each of them, and
-a completed one `RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain
-had rested. The other kinds are held work that has no saved form yet and an ingestor's discarded
-pause buffer. Each kind names what its count is, and the counts of the states of motion overlap: one
-record whose publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
-`PublishOnTheWire`. A reader reports each count under its own kind and never adds the counts of
-different kinds together. [Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each
-state counts.
+and `PublishOnTheWire` the publish attempts on the wire. An enforced stop can carry each of them,
+and a completed one `RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its
+drain had rested. The other kinds are held work and an ingestor's discarded pause buffer. Each kind
+names what its count is, and the counts of the states of motion overlap: one record whose publish is
+on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one `PublishOnTheWire`. A
+reader reports each count under its own kind and never adds the counts of different kinds together.
+[Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each state counts.
 
 The message of either answer is rendered from the same value, so a client reads the tables and shows
 the message. Every entity and node name, domain and execution reference is validated as the
