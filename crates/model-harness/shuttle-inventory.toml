@@ -910,3 +910,9 @@ checks = [
   "exposition::shuttle_tests::shuttle_unregistration_racing_scrape_never_exposes_ended_emitter_family",
 ]
 name = "nervix-connector-prometheus"
+
+[[package]]
+checks = [
+  "upload::shuttle_checks::shuttle_finishing_an_attempt_during_an_upload_preserves_the_boundary",
+]
+name = "nervix-connector-elasticsearch"

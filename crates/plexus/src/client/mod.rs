@@ -18,9 +18,9 @@ use nervix_models::{
     AlterClient, AlterClientOperation, ClientConfig, ClientConfigBlock, ClientConfigEntry,
     ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigSchema, ClientConfigSchemaError,
     ClientDeclaration, ClientName, ClientPoolBounds, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientAzureBlob, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
@@ -567,6 +567,9 @@ macro_rules! declare_client_parsers {
                         create.map_body(Model::$LimitedVariant).map_body(Box::new)
                     }),
                 )+
+                create_client_elasticsearch_parser().map(|create| {
+                    create.map_body(Model::ClientElasticsearch).map_body(Box::new)
+                })
             )
         }
     };
@@ -602,6 +605,27 @@ declare_client_parsers! {
         create_client_http_parser: Http => CreateClientHttp(ClientHttp),
         create_client_clickhouse_parser: Clickhouse => CreateClientClickHouse(ClientClickHouse),
     }
+}
+
+pub fn create_client_elasticsearch_parser<'src>() -> impl Parser<
+    'src,
+    &'src [Token],
+    CreateStatement<CreateClientElasticsearch<RequestedResourceVersion>>,
+    extra::Err<ParseError<'src>>,
+> + Clone {
+    create_client_parser(
+        CreateClientElasticsearch::<RequestedResourceVersion>::CONNECTOR,
+        Identifier::Elasticsearch,
+        CreateClientElasticsearch::<RequestedResourceVersion>::DECLARATION.config,
+        kw_phrase2(Identifier::Max, Identifier::Requests).ignore_then(max_requests_value()),
+        |name, max_requests, mount, config| CreateClientElasticsearch {
+            labels: Default::default(),
+            name,
+            max_requests,
+            mount,
+            config,
+        },
+    )
 }
 
 pub fn create_client_websockets_parser<'src>() -> impl Parser<

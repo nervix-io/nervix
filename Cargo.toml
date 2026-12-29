@@ -72,6 +72,7 @@ shuttle = [
   "nervix-client-core/shuttle",
   "nervix-connector/shuttle",
   "nervix-connector-clickhouse/shuttle",
+  "nervix-connector-elasticsearch/shuttle",
   "nervix-connector-http/shuttle",
   "nervix-connector-iceberg/shuttle",
   "nervix-connector-kafka/shuttle",
@@ -194,6 +195,7 @@ nervix-client-wire = { workspace = true, features = ["grpc"] }
 nervix-columnar-json = { workspace = true }
 nervix-connector = { workspace = true }
 nervix-connector-clickhouse = { workspace = true }
+nervix-connector-elasticsearch = { workspace = true }
 nervix-connector-fake = { workspace = true, optional = true }
 nervix-connector-http = { workspace = true }
 nervix-connector-iceberg = { workspace = true }
@@ -438,6 +440,8 @@ members = [
   "crates/connector-fake",
   "crates/connectors/clickhouse",
   "crates/connectors/clickhouse/declarations",
+  "crates/connectors/elasticsearch",
+  "crates/connectors/elasticsearch/declarations",
   "crates/connectors/http",
   "crates/connectors/http/declarations",
   "crates/connectors/iceberg",
@@ -775,6 +779,8 @@ nervix-connector = { package = "nervix-connector", path = "crates/connector" }
 nervix-connector-clickhouse = { package = "nervix-connector-clickhouse", path = "crates/connectors/clickhouse" }
 nervix-connector-clickhouse-declarations = { package = "nervix-connector-clickhouse-declarations", path = "crates/connectors/clickhouse/declarations" }
 nervix-connector-declarations = { package = "nervix-connector-declarations", path = "crates/connector/declarations" }
+nervix-connector-elasticsearch = { package = "nervix-connector-elasticsearch", path = "crates/connectors/elasticsearch" }
+nervix-connector-elasticsearch-declarations = { package = "nervix-connector-elasticsearch-declarations", path = "crates/connectors/elasticsearch/declarations" }
 nervix-connector-fake = { package = "nervix-connector-fake", path = "crates/connector-fake" }
 nervix-connector-http = { package = "nervix-connector-http", path = "crates/connectors/http" }
 nervix-connector-http-declarations = { package = "nervix-connector-http-declarations", path = "crates/connectors/http/declarations" }
@@ -1095,6 +1101,7 @@ yup-oauth2 = { version = "12.1.2", default-features = false, features = [
 ] }
 zeroize = "1.9"
 zeromq = "0.4"
+serde-jsonlines = "0.7"
 
 [patch.crates-io]
 # Keep the Iceberg REST catalog's typed status and OAuth error code for connector outcomes.

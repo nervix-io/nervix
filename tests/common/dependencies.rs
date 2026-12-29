@@ -26,6 +26,7 @@ pub(crate) use nervix_test_environment::{
 use nervix_test_environment::{
     ContainerMode, DependencyEnvironment, PostgresClients, TeardownFailures,
     configure_process_lifecycle,
+    elasticsearch::{Fixture as ElasticsearchFixture, peer::FaultProxy as ElasticsearchFaultProxy},
 };
 
 static SUITE_DEPENDENCIES: OnceLock<Mutex<DependencyEnvironment>> = OnceLock::new();
@@ -188,6 +189,7 @@ impl TestDependencies {
         start_redis_that_requires_a_password => "redis-required-password",
         start_mqtt => "mqtt",
         start_clickhouse => "clickhouse",
+        start_elasticsearch => "elasticsearch",
         start_postgres => "postgres",
         start_mysql => "mysql",
         start_mariadb => "mariadb",
@@ -211,6 +213,21 @@ impl TestDependencies {
         start_jaeger => "jaeger",
         start_sentry => "sentry",
         start_vault => "vault",
+    }
+
+    /// Share the suite's ready service while giving this scenario its own fault proxy and scope.
+    pub(crate) async fn elasticsearch_fixture(
+        &self,
+    ) -> io::Result<(ElasticsearchFixture, ElasticsearchFaultProxy)> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other("Elasticsearch is unavailable; start the suite dependency first")
+        })?;
+        let mut environment = suite.lock().await;
+        let fixture = environment.elasticsearch()?.clone();
+        let proxy = environment
+            .start_elasticsearch_fault_proxy(Vec::new())
+            .await?;
+        Ok((fixture, proxy))
     }
 
     /// Gives `user` a SCRAM-SHA-512 credential for `password` on the suite's Kafka broker.

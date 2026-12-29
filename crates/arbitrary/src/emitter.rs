@@ -454,6 +454,28 @@ impl Arbitrary<'_> {
                     conflict_action,
                 }))
             }
+            EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => {
+                let mut retry_policy = self.emitter_retry_policy();
+                retry_policy.lost_in_flight = Some(self.entropy.pick([
+                    LostInFlightAction::Resend,
+                    LostInFlightAction::AssumeDelivered,
+                    LostInFlightAction::Fail,
+                ]));
+                let index = self.entropy.pick(["readings", "iot-sensors_01", "série"]);
+                EmitterEntity::Elasticsearch(ElasticsearchEmitter::Index(
+                    ElasticsearchIndexEmitter {
+                        client: self.name(),
+                        index: ElasticsearchIndexName::try_from(index)
+                            .verified("the generator supplies a concrete Elasticsearch index name"),
+                        document_id: self
+                            .entropy
+                            .flag()
+                            .then(|| ElasticsearchDocumentId::new(self.expression())),
+                        mode: ElasticsearchIndexPublishingMode::Ack { retry_policy },
+                        values: self.value_mappings(1),
+                    },
+                ))
+            }
             EmitterEntityKind::Client(ClientEmitterEntity::Consumer) => {
                 EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
                     mode: self.client_consumer_publication(),

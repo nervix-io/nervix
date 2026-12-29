@@ -397,6 +397,7 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
         | EmitterEntity::Sentry(_)
         | EmitterEntity::Iceberg(_)
         | EmitterEntity::ClickHouse(_)
+        | EmitterEntity::Elasticsearch(_)
         | EmitterEntity::Postgres(_)
         | EmitterEntity::MySql(_)
         | EmitterEntity::MongoDb(_) => {}
@@ -649,6 +650,15 @@ fn validate_emitter_value_keys(
                 key: mapping.column.clone(),
             }));
         }
+        if matches!(emitter.connector.as_ref(), EmitterEntity::Elasticsearch(_))
+            && (mapping.column.is_empty()
+                || mapping.column == nervix_models::ELASTICSEARCH_DOCUMENT_ID
+                || mapping.column.contains('\0'))
+        {
+            return Err(invalid(ConnectorDeclarationIssue::ElasticsearchFieldName {
+                key: mapping.column.clone(),
+            }));
+        }
         if !keys.insert(&mapping.column) {
             return Err(invalid(ConnectorDeclarationIssue::DuplicateValue {
                 key: mapping.column.clone(),
@@ -772,7 +782,16 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                     key: mapping.mapping.column.clone(),
                 })
             })?;
-        if let nervix_models::MappedValueTypes::Columns(encodings) = types
+        let store = match types {
+            nervix_models::MappedValueTypes::Columns(encodings) => Some(encodings),
+            nervix_models::MappedValueTypes::Document(encodings)
+                if mapping.section == nervix_models::MappedValueSection::Values =>
+            {
+                Some(encodings)
+            }
+            _ => None,
+        };
+        if let Some(encodings) = store
             && let Some(refusal) = encodings.type_refusal(&field.data_type)
         {
             let issue = match refusal {
@@ -807,6 +826,22 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                 expected,
                 actual: field.data_type.clone(),
             }));
+        }
+        if mapping.section == nervix_models::MappedValueSection::DocumentId {
+            if field.nullable {
+                return Err(invalid(
+                    ConnectorDeclarationIssue::NullableElasticsearchDocumentId,
+                ));
+            }
+            let maximum = nervix_models::ELASTICSEARCH_MAX_DOCUMENT_ID_BYTES;
+            if let Expression::Literal(nervix_models::Literal::String(id)) =
+                &mapping.mapping.expression
+                && !nervix_models::admits_elasticsearch_document_id_size(id.len())
+            {
+                return Err(invalid(
+                    ConnectorDeclarationIssue::ElasticsearchDocumentIdSize { maximum },
+                ));
+            }
         }
         if field.sensitive {
             return Err(Report::new(RegistryError::SensitiveEmitterValue {

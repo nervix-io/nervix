@@ -120,8 +120,13 @@ pub struct ObservedRequest {
 struct ProxyState {
     upstream_origin: Url,
     upstream_client: reqwest::Client,
-    actions: Mutex<VecDeque<ProxyAction>>,
+    actions: Mutex<VecDeque<QueuedAction>>,
     observed: Mutex<Vec<ObservedRequest>>,
+}
+
+struct QueuedAction {
+    bulk_only: bool,
+    action: ProxyAction,
 }
 
 /// A local verified-HTTPS proxy in front of the real Elasticsearch fixture.
@@ -183,7 +188,15 @@ impl FaultProxy {
         let state = Arc::new(ProxyState {
             upstream_origin,
             upstream_client,
-            actions: Mutex::new(actions.into()),
+            actions: Mutex::new(
+                actions
+                    .into_iter()
+                    .map(|action| QueuedAction {
+                        bulk_only: false,
+                        action,
+                    })
+                    .collect(),
+            ),
             observed: Mutex::new(Vec::new()),
         });
         let end = CancellationToken::new();
@@ -209,6 +222,27 @@ impl FaultProxy {
 
     pub fn authority(&self) -> &[u8] {
         &self.authority_pem
+    }
+
+    /// Shortens the next successful bulk reply while allowing metadata requests through.
+    pub async fn shorten_next_bulk_reply(&self, keep_items: usize) {
+        self.script_next_bulk(ProxyAction::IncompleteBulkItems {
+            keep_items,
+            received: None,
+        })
+        .await;
+    }
+
+    /// Applies a transport fault to the next write, leaving read-only verification alone.
+    pub async fn script_next_bulk(&self, action: ProxyAction) {
+        self.state.actions.lock().await.push_back(QueuedAction {
+            bulk_only: true,
+            action,
+        });
+    }
+
+    pub async fn observed_requests(&self) -> Vec<ObservedRequest> {
+        self.state.observed.lock().await.clone()
     }
 
     /// Stops the proxy, requires every scripted action to have been exercised, and returns the
@@ -299,6 +333,7 @@ async fn handle_request(
     disconnect: CancellationToken,
 ) -> HttpResponse<Full<Bytes>> {
     let method = request.method().clone();
+    let is_bulk = method == Method::POST && request.uri().path().ends_with("/_bulk");
     let path_and_query = match request.uri().path_and_query() {
         Some(pq) => pq.as_str().to_owned(),
         None => "/".to_owned(),
@@ -342,12 +377,18 @@ async fn handle_request(
         body: body.to_vec(),
     });
 
-    let action = state
-        .actions
-        .lock()
-        .await
-        .pop_front()
-        .unwrap_or(ProxyAction::Forward { received: None });
+    let action = {
+        let mut actions = state.actions.lock().await;
+        if actions
+            .front()
+            .is_some_and(|queued| !queued.bulk_only || is_bulk)
+        {
+            actions.pop_front().map(|queued| queued.action)
+        } else {
+            None
+        }
+    }
+    .unwrap_or(ProxyAction::Forward { received: None });
 
     match action {
         ProxyAction::Forward { received } => {
