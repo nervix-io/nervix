@@ -1829,6 +1829,14 @@ impl<T: Clone> RelayBroadcast<T> {
     }
 }
 
+/// One batch taken from a consumer queue together with the caller's handoff guard and whether a
+/// publisher is waiting on the freed room.
+struct TakenBatch<T, G> {
+    batch: T,
+    guard: G,
+    freed: RelayAdmissionFreed,
+}
+
 impl<T> RelayFanout<T> {
     /// Meets the parent's ending after publishing an audience's receiver. If this read-modify-write
     /// comes first, the ending acquires the registration; otherwise this read acquires the ending
@@ -1957,19 +1965,32 @@ impl<T> RelayFanout<T> {
         }
     }
 
-    /// Takes the oldest batch delivered to `consumer`, returns its admission, and reports whether a
-    /// publisher waits for the room it freed.
-    fn take_from(
+    /// Takes the oldest batch delivered to `consumer`, runs `on_take` before returning its
+    /// admission so quiesce accounting overlaps the dequeue without pulsing on an empty queue, and
+    /// reports whether a publisher waits for the room it freed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the quiesce handoff guard taken on a \
+                                   popped batch; local callback bodies remain checked")
+    )]
+    fn take_from_with<G>(
         &self,
         consumer: &RelayConsumerQueue<T>,
-    ) -> Result<(T, RelayAdmissionFreed), PopError> {
-        let batch = consumer.take()?;
+        on_take: impl FnOnce() -> G,
+    ) -> Result<TakenBatch<T, G>, PopError> {
+        let (batch, guard) = consumer.take_with(on_take)?;
         // Relaxed: returning the admission was a read-modify-write, which acquires the read of a
         // publisher that raised this count before it.
-        if self.waiting_publishers.load(Ordering::Relaxed) > 0 {
-            return Ok((batch, RelayAdmissionFreed::PublisherWaiting));
-        }
-        Ok((batch, RelayAdmissionFreed::NobodyWaiting))
+        let freed = if self.waiting_publishers.load(Ordering::Relaxed) > 0 {
+            RelayAdmissionFreed::PublisherWaiting
+        } else {
+            RelayAdmissionFreed::NobodyWaiting
+        };
+        Ok(TakenBatch {
+            batch,
+            guard,
+            freed,
+        })
     }
 
     fn register(&self, consumer: &Arc<RelayConsumerQueue<T>>, audience: Option<RelayAudienceId>) {
@@ -2070,11 +2091,18 @@ impl<T> RelayConsumerQueue<T> {
         }
     }
 
-    /// Takes the oldest delivered batch and returns its admission.
-    fn take(&self) -> Result<T, PopError> {
+    /// Takes the oldest delivered batch, runs `on_take` while its admission is still counted, and
+    /// then returns that admission. An empty or closed queue never invokes `on_take`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the quiesce handoff guard taken on a \
+                                   popped batch; local callback bodies remain checked")
+    )]
+    fn take_with<G>(&self, on_take: impl FnOnce() -> G) -> Result<(T, G), PopError> {
         let batch = self.batches.pop()?;
+        let guard = on_take();
         self.release_admission();
-        Ok(batch)
+        Ok((batch, guard))
     }
 
     /// Returns one admission. The read-modify-write releases the consumer's progress to a drain
@@ -2210,24 +2238,61 @@ impl<T> RelayReceiver<T> {
     }
 
     pub(in crate::runtime) fn try_recv(&mut self) -> RelayTryRecv<T> {
-        match self.take() {
-            Ok(batch) => RelayTryRecv::Batch(batch),
+        match self.try_recv_with(|| ()) {
+            RelayTryRecv::Batch((batch, ())) => RelayTryRecv::Batch(batch),
+            RelayTryRecv::Empty => RelayTryRecv::Empty,
+            RelayTryRecv::Closed => RelayTryRecv::Closed,
+        }
+    }
+
+    /// Tries to take the oldest batch, invoking `on_take` only when a batch is popped and before
+    /// its relay admission is released.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the quiesce handoff guard taken on a \
+                                   popped batch; local callback bodies remain checked")
+    )]
+    pub(in crate::runtime) fn try_recv_with<G>(
+        &mut self,
+        on_take: impl FnOnce() -> G,
+    ) -> RelayTryRecv<(T, G)> {
+        match self.take_with(on_take) {
+            Ok(taken) => RelayTryRecv::Batch(taken),
             Err(PopError::Empty) => RelayTryRecv::Empty,
             Err(PopError::Closed) => RelayTryRecv::Closed,
         }
     }
 
     pub(in crate::runtime) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        match self.take() {
-            Ok(batch) => return Poll::Ready(Some(batch)),
+        match self.poll_recv_with(cx, || ()) {
+            Poll::Ready(Some((batch, ()))) => Poll::Ready(Some(batch)),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Polls for the oldest batch, invoking `on_take` only when a batch is popped and before its
+    /// relay admission is released.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the quiesce handoff guard taken on a \
+                                   popped batch; local callback bodies remain checked")
+    )]
+    pub(in crate::runtime) fn poll_recv_with<G>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut on_take: impl FnMut() -> G,
+    ) -> Poll<Option<(T, G)>> {
+        match self.take_with(&mut on_take) {
+            Ok(taken) => return Poll::Ready(Some(taken)),
             Err(PopError::Closed) => return Poll::Ready(None),
             Err(PopError::Empty) => {}
         }
         self.consumer.delivered.register(cx.waker());
         // A delivery that landed after the attempt above and before the registration woke no
         // one, so look again now that the waker is registered.
-        match self.take() {
-            Ok(batch) => Poll::Ready(Some(batch)),
+        match self.take_with(on_take) {
+            Ok(taken) => Poll::Ready(Some(taken)),
             Err(PopError::Closed) => Poll::Ready(None),
             Err(PopError::Empty) => Poll::Pending,
         }
@@ -2245,12 +2310,17 @@ impl<T> RelayReceiver<T> {
         }
     }
 
-    fn take(&self) -> Result<T, PopError> {
-        let (batch, freed) = self.fanout.take_from(&self.consumer)?;
-        if freed == RelayAdmissionFreed::PublisherWaiting {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the quiesce handoff guard taken on a \
+                                   popped batch; local callback bodies remain checked")
+    )]
+    fn take_with<G>(&self, on_take: impl FnOnce() -> G) -> Result<(T, G), PopError> {
+        let taken = self.fanout.take_from_with(&self.consumer, on_take)?;
+        if taken.freed == RelayAdmissionFreed::PublisherWaiting {
             self.fanout.admission.notify_waiters();
         }
-        Ok(batch)
+        Ok((taken.batch, taken.guard))
     }
 }
 
@@ -2269,7 +2339,7 @@ impl<T> RelayReceiver<T> {
         self.consumer.batches.close();
         self.fanout.admission.notify_waiters();
         let mut delivered = Vec::new();
-        while let Ok(batch) = self.take() {
+        while let Ok((batch, ())) = self.take_with(|| ()) {
             delivered.push(batch);
         }
         delivered
