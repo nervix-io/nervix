@@ -1704,8 +1704,7 @@ if [[ "${node_settings_scenario}" == true || "${fill_data}" == true ]]; then
     if [[ "${fill_data}" == true ]]; then
         # The lifetimes ingestors run on the first node that is not the state owner, which is nervix-1
         # unless the run places the state there. That node gets a small Data. The largest delivery
-        # between nodes, the largest request body and a connection's read buffer must fit into it, so
-        # they get smaller too.
+        # between nodes, the largest request body and a connection's read buffer must fit into it.
         launch_number=1
         if [[ "${fault_node}" == node-1 ]]; then
             launch_number=2
@@ -1718,6 +1717,11 @@ if [[ "${node_settings_scenario}" == true || "${fill_data}" == true ]]; then
             NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES=64KiB \
             NERVIX_PUBLIC_LISTENER_HTTP1_BUFFER_BYTES=8KiB \
             >"${node_launch_dir}/nervix-${launch_number}/settings.env"
+        # Only the first node seeds the limits that all nodes use for WebSocket receives.
+        printf '%s\n' \
+            NERVIX_ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES=64KiB \
+            NERVIX_ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES=64KiB \
+            >>"${node_launch_dir}/nervix-1/settings.env"
     fi
     export CHAOS_NODE_LAUNCH_DIR="${node_launch_dir}"
 fi

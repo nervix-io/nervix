@@ -715,13 +715,13 @@ including endpoint ingestors, which serve on every node, and ingestors whose sch
 move. It also ignores `ON QUIESCE`. Already admitted payloads continue through their routes, route
 buffers are force-flushed whatever their `FLUSH EACH` cadence, and Nervix waits for their ACK roots
 to resolve before the ingestor session stops, so offsets, acknowledgements, and deletes complete for
-work that reached its emitters. The save waits for those roots with no limit of its own; a root
-that waits on held work with no saved form yet is cut with that work and negatively acknowledged,
-and the ingestor's redelivery contract applies. A raw quiesce buffer is outside runtime
-graph work, so a shutdown discards what it retained instead of replaying it. See
-[Planned Ownership Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover)
-and [Shutdown And Recovery](shutdown.md#connector-contracts) for the per-ingestor acknowledgement and
-redelivery contract at shutdown.
+work that reached its emitters. The save waits for those roots with no limit of its own; a root that
+waits on held work is cut with that work and negatively acknowledged, and the ingestor's redelivery
+contract applies. A raw quiesce buffer is outside runtime graph work, so a shutdown discards what it
+retained instead of replaying it. See [Planned Ownership Handoffs And
+Failover](control-plane.md#planned-ownership-handoffs-and-failover) and [Shutdown And
+Recovery](shutdown.md#connector-contracts) for the per-ingestor acknowledgement and redelivery
+contract at shutdown.
 
 Ordinary model-alteration quiesce still does not wait for downstream ACK chains. Already admitted
 route batches continue downstream, and an ingestor item not yet acknowledged, committed, or deleted is
@@ -2302,9 +2302,8 @@ librdkafka reconnects to a broker it lost by itself, first after `reconnect.back
 then at most `reconnect.backoff.max.ms` (10 s) apart, which the client's `CONFIG` can set; the
 cadence paces when the ingestor calls it again.
 
-`OFFSET BY DOMAIN` is at-least-once. A commit records the partition's next offset in memory. Nervix
-persists the offsets on the runtime state snapshot interval, whenever a node stops executing the
-domain and when a [`SYNC`](domains-and-time.md#saving-a-domain-on-request) asks for it. When the
+`OFFSET BY DOMAIN` is at-least-once. A commit records the partition's next offset in memory, and
+Nervix saves the offsets [like every other state](shutdown.md#when-state-is-saved). When the
 ingestor has state replicas, a commit completes only after every replica has acknowledged it. Crash
 recovery may therefore restart from a slightly stale persisted offset snapshot. The leader watches
 Kafka partition topology and commits any rebalance through the strongly consistent domain schedule,
@@ -4388,12 +4387,17 @@ and inherits its [transport contract](connector-contract.md#http-client-transpor
 ### `HTTP ENDPOINT` And `WEBSOCKETS ENDPOINT`
 
 Both endpoints use the node's [Listener Bounds](node-settings.md#listener-bounds) for connection
-admission, HTTP parsing, and TLS. The tables below give each endpoint's input bounds. If a
-WebSocket frame or assembled message is too large, or the socket runs out of idle time while
-waiting for input, Nervix ends that session without sending a WebSocket Close frame. Other
-sessions keep running. An HTTP request never runs out of idle time while its endpoint prepares
-the answer, from its complete body until the graph's outcome or the end of a pause: its client is
-waiting for Nervix, and that wait ends only as the table's network waits declare.
+admission, HTTP parsing and TLS. They wait for Data memory before taking more request or message
+bytes. Time spent waiting for memory does not use the HTTP body, WebSocket signaling or
+connection idle deadlines. The WebSocket frame and message limits are shared by every node in
+the cluster.
+
+If a WebSocket frame or assembled message exceeds its limit, or its peer is idle for too long
+while Nervix is ready to read, Nervix ends that session without sending a WebSocket Close frame.
+Other sessions keep running. A ping cannot pass an unread data frame, so a client's own ping
+deadline can end its connection while Nervix waits for room. After an HTTP endpoint receives
+the complete body, the request can wait for the graph's outcome or the end of a pause without
+using its connection idle time.
 
 #### HTTP ENDPOINT
 
@@ -4428,7 +4432,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | a request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--endpoint-http-max-request-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-data-memory-bytes`; when full, immediately refuses the request for its sender to retry<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
+| Buffers | a request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--endpoint-http-max-request-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-data-memory-bytes`; when full, holds back what fills it<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
 | Network waits | a client's request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>a client's request body: node setting `--endpoint-http-request-body-timeout`; at the bound, refuses the request as timed out<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete body arrival, client disconnect, or intake ending`<br>HTTP MODE NO ACK response under RESPOND AFTER RESUME, or for a restarting ingestor: `resume, the ingestor's next run, client disconnect, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
@@ -4469,7 +4473,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | the upgrade request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of the upgrade request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>an incoming frame payload, per session: set by node setting `--endpoint-websocket-max-frame-bytes`; when exceeded, closes only that peer's session<br>an incoming message assembled from frames, per session: set by node setting `--endpoint-websocket-max-message-bytes`; when exceeded, closes only that peer's session<br>outgoing frames collected before a write, per session: set by node setting `--public-listener-websocket-write-buffer-bytes`; when full, holds back what fills it<br>unresolved data frames under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>data frames and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when exceeded, closes only that peer's session<br>a data frame under MODE ACK waiting for its paused or restarting ingestor: at most 1 frame per connection; when exceeded, closes only that peer's session<br>a data frame under MODE NO ACK waiting for its restarting ingestor: at most 1 frame per connection; when full, holds back what fills it<br>a message read as the previous frame enters the graph: at most 1 message per connection; when full, holds back what fills it |
+| Buffers | the upgrade request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of the upgrade request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>an incoming frame payload, per session: set by cluster parameter `ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES`; when exceeded, closes only that peer's session<br>an incoming message assembled from frames, per session: set by cluster parameter `ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES`; when exceeded, closes only that peer's session<br>incoming endpoint WebSocket data, including frame and assembly buffers, across all connections on the node: set by node setting `--execution-data-memory-bytes`; when full, holds back what fills it<br>outgoing frames collected before a write, per session: set by node setting `--public-listener-websocket-write-buffer-bytes`; when full, holds back what fills it<br>unresolved data frames under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>data frames and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when exceeded, closes only that peer's session<br>a data frame under MODE ACK waiting for its paused or restarting ingestor: at most 1 frame per connection; when exceeded, closes only that peer's session<br>a data frame under MODE NO ACK waiting for its restarting ingestor: at most 1 frame per connection; when full, holds back what fills it<br>a message read as the previous frame enters the graph: at most 1 message per connection; when full, holds back what fills it |
 | Network waits | the upgrade request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>the signaling handshake: `the signaling protocol's TIMEOUT`<br>reading the next frame: node setting `--public-listener-io-idle-timeout`; at the bound, closes that session after no read or write byte progress<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete frame arrival, client disconnect, or intake ending`<br>a data frame under MODE NO ACK for its restarting ingestor: `the ingestor's next run, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |

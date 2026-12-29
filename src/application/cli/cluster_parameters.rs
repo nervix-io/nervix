@@ -68,6 +68,10 @@ pub struct ClusterParameterArgs {
     pub http_header_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::COUNT, long = nervix_models::HttpHeaderFields::NAME, env = "NERVIX_CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::HttpHeaderFields, "The most distinct application header fields one HTTP request may carry"))]
     pub http_header_fields: Option<u64>,
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_models::EndpointWebsocketMaxMessageBytes::NAME, env = "NERVIX_ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::EndpointWebsocketMaxMessageBytes, "Largest incoming message on a WebSocket endpoint"))]
+    pub endpoint_websocket_max_message_bytes: Option<HumanBytes>,
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_models::EndpointWebsocketMaxFrameBytes::NAME, env = "NERVIX_ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::EndpointWebsocketMaxFrameBytes, "Largest incoming frame on a WebSocket endpoint"))]
+    pub endpoint_websocket_max_frame_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::COUNT, long = nervix_models::ClientBatchRows::NAME, env = "NERVIX_CLIENT_BATCH_ROWS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ClientBatchRows, "The most rows one client payload batch may contain"))]
     pub client_batch_rows: Option<u64>,
 }
@@ -118,6 +122,12 @@ impl ClusterParameterArgs {
                 .map(|bytes| HumanBytes(ubyte::ByteUnit::Byte(bytes))),
             client_batch_rows: seeds.client_batch_rows,
             http_header_fields: seeds.http_header_fields,
+            endpoint_websocket_max_message_bytes: seeds
+                .endpoint_websocket_max_message_bytes
+                .map(|bytes| HumanBytes(ubyte::ByteUnit::Byte(bytes))),
+            endpoint_websocket_max_frame_bytes: seeds
+                .endpoint_websocket_max_frame_bytes
+                .map(|bytes| HumanBytes(ubyte::ByteUnit::Byte(bytes))),
         }
     }
     pub(super) fn render(&self, command_line: &mut CommandLine) {
@@ -213,6 +223,14 @@ impl ClusterParameterArgs {
         command_line.optional(
             nervix_models::HttpHeaderFields::NAME,
             self.http_header_fields,
+        );
+        command_line.optional(
+            nervix_models::EndpointWebsocketMaxMessageBytes::NAME,
+            self.endpoint_websocket_max_message_bytes,
+        );
+        command_line.optional(
+            nervix_models::EndpointWebsocketMaxFrameBytes::NAME,
+            self.endpoint_websocket_max_frame_bytes,
         );
     }
 }

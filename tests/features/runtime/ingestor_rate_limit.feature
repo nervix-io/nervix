@@ -1165,25 +1165,25 @@ Feature: Ingestor rate limits
     When within "30s" client "first" opens producer "p1" on ingestor "shared_pause" expecting fields "seq I64"
     And within "30s" client "second" opens producer "p2" on ingestor "shared_pause" expecting fields "seq I64"
     And the rate limit start is recorded
-    And producer "p1" submits batch "b1" with 6 sequential rows starting at 1
     And producer "p2" submits batch "b2" with 6 sequential rows starting at 101
+    And producer "p1" submits batch "b1" with 6 sequential rows starting at 1
     Then batch "b1" completes
     And batch "b2" completes
     And batches "b1, b2" complete no sooner than "400ms, 1800ms" after the recorded rate limit start, in completion order
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "seq":1
-      "seq":2
-      "seq":3
-      "seq":4
-      "seq":5
-      "seq":6
-      "seq":101
-      "seq":102
-      "seq":103
-      "seq":104
-      "seq":105
-      "seq":106
+      "seq":1}
+      "seq":2}
+      "seq":3}
+      "seq":4}
+      "seq":5}
+      "seq":6}
+      "seq":101}
+      "seq":102}
+      "seq":103}
+      "seq":104}
+      "seq":105}
+      "seq":106}
       """
 
     Examples:
