@@ -996,6 +996,7 @@ rustyline = "19.0.0"
 ryu = "1"
 sentry-types = "0.49.6"
 serde = { version = "1", features = ["derive"] }
+serde-jsonlines = "0.7"
 # `float_roundtrip` reads a decimal as the float nearest to it. serde_json's default reader is
 # best-effort and names a neighbouring float for 10 to 25 percent of the sixteen- and
 # seventeen-digit decimals that computed floats print as, which changed an F64 on its way through
@@ -1101,7 +1102,6 @@ yup-oauth2 = { version = "12.1.2", default-features = false, features = [
 ] }
 zeroize = "1.9"
 zeromq = "0.4"
-serde-jsonlines = "0.7"
 
 [patch.crates-io]
 # Keep the Iceberg REST catalog's typed status and OAuth error code for connector outcomes.
