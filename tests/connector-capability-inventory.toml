@@ -1304,6 +1304,14 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "PULSAR TOPIC INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Pulsar ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Pulsar ingestor honors a measured bytes PAUSE clause across delivery modes without losing or throttling messages" },
+]
+
+[[capability]]
 capability = "BATCH"
 entity = "RABBITMQ EXCHANGE EMITTER"
 scenarios = [

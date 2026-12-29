@@ -81,6 +81,7 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
     for kind in [
         IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic),
         IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
+        IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
         IngestorEntityKind::Client(ClientIngestorEntity::Producer),
         IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
     ] {
@@ -110,35 +111,18 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         }
     }
 
-    for kind in [IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic)] {
-        let capabilities = crate::IngestorEntityCapabilities::of(kind);
-        let declaration = capabilities.rate_limit;
-        assert!(!declaration.supports_return_in_some_mode(), "{kind}");
-        for delivery in capabilities.delivery {
-            assert_eq!(
-                declaration.allowed_behaviors(delivery.kind),
-                &[RateLimitBehavior::Pause, RateLimitBehavior::Skip],
-                "{kind} {}",
-                delivery.kind.phrase()
-            );
-            assert!(!declaration.supports_return(delivery.kind), "{kind}");
-            assert_eq!(
-                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, false),
-                None
-            );
-            assert_eq!(
-                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, true),
-                Some(RateLimitRefusal::MeasuredPauseUnsupported { entity: kind })
-            );
-            assert_eq!(
-                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip, true),
-                None
-            );
-        }
-    }
-
     let rabbit = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     let rabbit_decl = crate::IngestorEntityCapabilities::of(rabbit).rate_limit;
+    assert!(!rabbit_decl.supports_return_in_some_mode(), "{rabbit}");
+    assert_eq!(
+        rabbit_decl.behavior_refusal(
+            rabbit,
+            IngestDeliveryKind::AckSequential,
+            RateLimitBehavior::Pause,
+            true
+        ),
+        Some(RateLimitRefusal::MeasuredPauseUnsupported { entity: rabbit })
+    );
     assert_eq!(
         rabbit_decl.allowed_behaviors(IngestDeliveryKind::AckSequential),
         &[RateLimitBehavior::Pause, RateLimitBehavior::Skip]

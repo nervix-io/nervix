@@ -181,7 +181,6 @@ written = "Once the acknowledgement is written to the connection. AMQP does not 
 
 [rate_limit]
 paced = "The entity reads on its `EVERY` cadence, which already decides how often it reads."
-pause_and_skip = "Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors."
 pause_and_skip_return = "Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors."
 pause_in = "Acknowledged modes accept both `PAUSE` and `SKIP`. Other modes accept `SKIP` only."
 skip_only = "Every excess message becomes a `THROTTLED` error; `PAUSE` is refused."
