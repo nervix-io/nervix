@@ -131,6 +131,7 @@ mod sync_report;
 mod timestamp;
 mod udf;
 mod unit_placement;
+mod user_access;
 mod user_inspection;
 mod vhost_hostnames;
 mod wasm_state_generation;
@@ -655,6 +656,10 @@ pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
 pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
+};
+pub use user_access::{
+    RestoreUserEntryAction, RestoreUsersSafety, SetUserAccess, UserAccessDecision,
+    decide_restore_users_safety, decide_user_access_change, restore_user_entry_action,
 };
 pub use user_inspection::{
     CurrentUserInspection, DescribeUser, REDACTED_USER_PASSWORD_MARKER, ShowCreateUser,

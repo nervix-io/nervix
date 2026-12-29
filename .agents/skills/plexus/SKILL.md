@@ -536,7 +536,7 @@ belongs to one already-existing domain: `BEGIN` binds it to the selected domain 
 statement must select that same domain. Transactions and commit progress are replicated and
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
-`CREATE DOMAIN`, `CREATE USER`, `ALTER USER … SET PASSWORD`, other read-only statements, subscriptions, `USE`,
+`CREATE DOMAIN`, `CREATE USER`, `ALTER USER … SET PASSWORD`, `ALTER USER … DISABLE | ENABLE`, other read-only statements, subscriptions, `USE`,
 `ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, `UPDATE ... STATE`, resource uploads,
 backups, restores, and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.

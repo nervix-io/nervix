@@ -454,8 +454,15 @@ source cluster never opens on it. Restoring into a fresh cluster is a clone with
 UUID and key. Recovering a licensed installation requires an administrative transfer to the rebuilt
 cluster.
 
-- **Users.** Each archived user, with its exact labels and complete credential. `ON EXISTING USER SKIP`
-  keeps both on the destination. `ON EXISTING USER REPLACE` imports both from the archive.
+- **Users.** Each archived user, with its access status (`enabled` or `disabled`), exact labels, and
+  complete credential. `ON EXISTING USER SKIP` keeps existing accounts untouched on the destination
+  and creates only absent archived users with their archived status. `ON EXISTING USER REPLACE`
+  imports the archived access status, labels, and credential without restoring any session, ending
+  active sessions for replaced accounts. Before mutating any user, restore planning (dry run and
+  apply) and consensus apply validate the complete candidate set: `REPLACE` rejects any archive that
+  would disable the initiating account (even if another account stays enabled) or leave zero enabled
+  accounts. An enabled credential-only self-replacement remains allowed and ends the initiating
+  session under the password-change session rule. A domain archive has no effect on accounts.
 - **Domains.** Each restored domain is initially created stopped, with its archived pace, labels,
   start generation and latest start point. Named placement rules are restored with the Models.
   Complete publication releases its installation

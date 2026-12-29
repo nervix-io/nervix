@@ -39,6 +39,7 @@ host_enum! { UserInspectionKind from UserInspectionKind {
 
 host_enum! { UserAccessStatus from UserAccessStatus {
     Enabled = 1 as "ENABLED",
+    Disabled = 2 as "DISABLED",
 } }
 
 host_enum! { UserInspectionRefusal from UserInspectionRefusal {
@@ -237,6 +238,9 @@ Completed = 1 as "COMPLETED",
         UserNotFound = 10 as "USER_NOT_FOUND",
         PasswordTooShort = 11 as "PASSWORD_TOO_SHORT",
         PasswordTooLong = 12 as "PASSWORD_TOO_LONG",
+        Unchanged = 13 as "UNCHANGED",
+        UserAccessSelfTarget = 14 as "USER_ACCESS_SELF_TARGET",
+        LastEnabledUser = 15 as "LAST_ENABLED_USER",
 } }
 
 host_enum! { UploadFailure from UploadFailure {

@@ -826,11 +826,11 @@ class InventoryTests(unittest.TestCase):
         }
         for target, version in {
             "client-wire-entity-labels": 13,
-            "client-wire-user-inspection": 1,
-            "client-wire-user-inspection-malformed": 1,
+            "client-wire-user-inspection": 3,
+            "client-wire-user-inspection-malformed": 2,
             "client-wire-node-inspection": 24,
             "client-wire-command-reports": 9,
-            "client-wire-cluster-status": 2,
+            "client-wire-cluster-status": 3,
             "client-wire-sync-report-malformed": 1,
             "client-host-command-reports": 5,
             "client-python-command-reports": 9,
@@ -846,9 +846,9 @@ class InventoryTests(unittest.TestCase):
             "backup-native-lifecycle": 10,
             "backup-runtime-state-records": 38,
             "backup-streamed-state-records": 35,
-            "consensus-raft-records-malformed": 160,
+            "consensus-raft-records-malformed": 161,
             "partition-transition-wire": 12,
-            "branch-ownership-wire": 6,
+            "branch-ownership-wire": 7,
             "relay-wire-messages": 50,
             "relay-wire-messages-malformed": 50,
             "remote-relay-rows": 40,
@@ -871,14 +871,14 @@ class InventoryTests(unittest.TestCase):
             "codec-bounded-encodings": 38,
             "plexus-model": 115,
             "plexus-archive-model": 119,
-            "plexus-statement": 138,
-            "plexus-statement-text": 136,
+            "plexus-statement": 139,
+            "plexus-statement-text": 137,
             "plexus-format-document": 134,
             "plexus-format-text": 133,
-            "models-archived-models": 127,
-            "consensus-state-records": 181,
-            "consensus-state-corruption": 181,
-            "consensus-raft-records": 182,
+            "models-archived-models": 128,
+            "consensus-state-records": 182,
+            "consensus-state-corruption": 182,
+            "consensus-raft-records": 183,
             "domain-writes": 11,
             "client-config-schema": 38,
             "console-client-drafts": 39,
@@ -895,10 +895,10 @@ class InventoryTests(unittest.TestCase):
             "inferencer-state-snapshots": 14,
             "backup-inferencer-values": 10,
             "backup-inferencer-malformed": 10,
-            "backup-record-manifest": 46,
-            "backup-complete-archives": 48,
-            "backup-malformed-records": 47,
-            "backup-corrupt-archives": 49,
+            "backup-record-manifest": 47,
+            "backup-complete-archives": 49,
+            "backup-malformed-records": 48,
+            "backup-corrupt-archives": 50,
             "backup-capture-wire": 6,
             "backup-capture-wire-malformed": 6,
             "backup-section-mapping": 5,
@@ -938,12 +938,16 @@ class InventoryTests(unittest.TestCase):
 
     def test_state_read_transport_domains_are_bounded_and_have_malformed_input(self) -> None:
         targets = {target.id: target for target in bolero.load_inventory().targets}
-        for name in ("interconnect-state-counts", "interconnect-state-table-page"):
-            for target in (targets[name], targets[f"{name}-malformed"]):
-                with self.subTest(target=target.id):
-                    self.assertEqual(target.domain_version, 1)
-                    self.assertEqual(target.max_input_bytes, 1024)
-                    self.assertEqual(target.random_iterations, 256)
+        for name, version in (
+            ("interconnect-state-counts", 2),
+            ("interconnect-state-counts-malformed", 1),
+            ("interconnect-state-table-page", 2),
+            ("interconnect-state-table-page-malformed", 1),
+        ):
+            with self.subTest(target=name):
+                self.assertEqual(targets[name].domain_version, version)
+                self.assertEqual(targets[name].max_input_bytes, 1024)
+                self.assertEqual(targets[name].random_iterations, 256)
 
     def test_invalid_case_budget_and_duplicate_id_fail(self) -> None:
         text = bolero.INVENTORY.read_text()

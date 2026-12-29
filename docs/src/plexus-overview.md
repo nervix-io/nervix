@@ -78,10 +78,16 @@ innermost elements.
 
 A `CREATE USER` or `ALTER USER … SET PASSWORD` password needs at least 15 characters, each Unicode
 code point counted once, and at most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
-Submit a password change on its own, outside a domain transaction. Any signed-in user can change
-their own password or reset one for another existing account. The account keeps its labels and work.
-Each server ends the account's earlier sessions when it applies the change, so a person or program
-using the account signs in again. Repeating the same password still ends earlier sessions.
+Submit a password or access change on its own, outside a domain transaction. Any signed-in user can
+change their own password or reset one for another existing account. Another signed-in user can
+suspend (`ALTER USER <name> DISABLE;`) or restore (`ALTER USER <name> ENABLE;`) an existing account
+without changing its password, ownership, or labels; a user cannot disable themselves, and no
+operation may leave zero enabled accounts. Requesting the account's current access state succeeds
+with an unchanged outcome without ending sessions. The account keeps its labels and work.
+Each server ends the account's earlier sessions when it applies a password change or suspension, so
+a person or program using the account must sign in again after re-enablement or rotation. Repeating
+the same password still ends earlier sessions. Changing a disabled user's password or labels leaves
+it disabled.
 
 To inspect committed cluster accounts without exposing password material, Plexus provides four
 cluster-scoped read statements that work without `USE`, including beside an attached transaction:
@@ -95,7 +101,7 @@ SHOW CREATE USER <name> [FORMAT TEXT | JSON];
 
 - `SHOW USERS` returns one keyset-paged slice of the committed user directory at one applied
   revision, ordered by canonical lower-case login name, with each account's effective access status
-  (`enabled`). When omitted, `LIMIT` defaults to the session collection limit; a positive `LIMIT`
+  (`enabled` or `disabled`). When omitted, `LIMIT` defaults to the session collection limit; a positive `LIMIT`
   above that bound is refused. `AFTER <name>` starts strictly after the canonical name. When more
   entries remain or the session byte bound is reached, the page returns `next_after` to resume the
   walk.
@@ -109,8 +115,9 @@ SHOW CREATE USER <name> [FORMAT TEXT | JSON];
   and the unquoted password placeholder `<redacted>` beside the account's access status. `<redacted>`
   is not a valid password literal, so a copied template must be given a new password before it can
   execute.
-- Completion derives existing user names from the same committed directory for `DESCRIBE USER`,
-  `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`, and `SHOW LABELS ON USER`.
+- Completion derives existing user names from the same committed directory for `ALTER USER`,
+  `DESCRIBE USER`, `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`, and
+  `SHOW LABELS ON USER`.
 - Every read defaults to `FORMAT TEXT` and never exposes password hashes, salts, PBKDF2 iteration
   counts, or authentication history.
 
@@ -122,6 +129,7 @@ unit rule.
 ```plexus,ignore
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
 ALTER USER <name> SET PASSWORD '<new password>';
+ALTER USER <name> DISABLE | ENABLE;
 
 CREATE [IF NOT EXISTS] SCHEMA <name> (<field> <type> [OPTIONAL], ...);
 CREATE [IF NOT EXISTS] WIRE JSON SCHEMA <name> MODE STRICT|LOOSE (<field> <json_type> [OPTIONAL], ...);

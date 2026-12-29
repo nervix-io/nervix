@@ -334,7 +334,9 @@ Nervix refuses input outside the profile before it has any effect:
 - A stored, restored or archived credential whose cost is below 1,000 fails to decode. State that
   holds one fails to load.
 - A sign-in that presents a password outside the profile is refused the way a wrong password is,
-  with the same answer for every name, and costs no password work.
+  with the same answer for every name, and costs no password work. A disabled account with an
+  in-profile password is refused with the same equal-work verification, pacing, generic response,
+  and log policy as an absent account.
 
 Accounts created with a shorter password before the profile existed can no longer sign in and are
 created again. A cluster where every account has such a password is recreated.

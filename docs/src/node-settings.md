@@ -2522,9 +2522,13 @@ The value is cluster policy, because every node must honor the same creation pro
 The next `CREATE USER` or `ALTER USER … SET PASSWORD` uses the cost that its admission captures.
 Changing the policy preserves existing credentials and the evidence kept by already admitted
 commands. `ALTER USER … SET PASSWORD` replaces only the named account's credential. The account
-keeps its labels and work, and each server ends earlier sign-ins when it applies the change.
+keeps its access status, labels and work, and each server ends earlier sign-ins when it applies the
+change. `ALTER USER <name> DISABLE` and `ALTER USER <name> ENABLE` change only the account's access
+status; disabling ends the account's sessions on each server that applies the change, and enabling
+requires a fresh sign-in.
 Verification uses a persisted common work count that never falls below any cost the cluster has
-admitted, preserving equal work for known and unknown names across changes, restart and restore.
+admitted, preserving equal work for enabled, disabled and unknown names across changes, restart and
+restore.
 Each node draws the salts used for the extra verification work when it starts. The stored salt
 and cost in each user's credential continue to determine the actual password check.
 [Cryptography](cryptography.md#password-credentials) owns the credential and workload contract.

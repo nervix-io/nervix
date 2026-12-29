@@ -43,12 +43,18 @@ pub(in crate::application) enum CommandDisposition {
         /// The statement found the entity it creates already present and changed nothing.
         already_existed: bool,
     },
+    /// The command was permitted and succeeded because the target already had the requested state.
+    Unchanged,
     /// The command failed definitively; the message and diagnostics say why.
     Failed,
-    /// A password change named an account that did not exist.
+    /// A password or user access change named an account that did not exist.
     UserNotFound(UserName),
     /// A password change was refused before it could prepare a credential.
     PasswordProfileRefused(PasswordProfileRefusal),
+    /// A user access change or restore attempted to disable the submitting user.
+    UserAccessSelfTarget(UserName),
+    /// A user access change or restore would leave zero enabled accounts.
+    LastEnabledUser,
     /// The command needs the writable cluster leader, and this node cannot act as it: another
     /// node leads, no leader is known, or this node could not confirm its lease. Nothing was
     /// admitted.

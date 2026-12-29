@@ -217,6 +217,7 @@ prerequisite-refusal  A follower restarted with a Raft heartbeat outside the com
                       keep serving, then restored (three-node)
 credential-renewal  SIGHUP file reloads under load: unchanged files, interconnect credentials renewed
 password-rotation   An election and account password replacement under continuous traffic
+user-access         An election, account suspension, and re-enablement under continuous traffic
                     in place from the run's authority, held until the signal and then presented to
                     new handshakes, and a key that does not match its certificate, refused while the
                     node keeps its files, then corrected; judged strictly: no restart, leadership or
@@ -647,7 +648,7 @@ case "${command_name}" in
             hostname-handover | drained-expiry)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | password-rotation \
+            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | password-rotation | user-access \
                 | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move | missed-rows | lost-list-owner)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;

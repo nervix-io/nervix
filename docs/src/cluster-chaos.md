@@ -4295,6 +4295,17 @@ password must be refused, and a new client must sign in with the replacement. Af
 node returns, the shared ledger checks every accepted record and allows zero duplicates. Run the
 same scenario under the release and Deloxide diagnostic images.
 
+### User Access
+
+The `user-access` scenario creates a labeled operator account that follows a domain clock from a
+follower while another user's Kafka workload runs continuously, then stops the leader. The new
+leader disables the account (`ALTER USER sam DISABLE;`), verifying the open clock ends with revoked
+authentication, new sign-ins receive the generic authentication refusal, and `DESCRIBE USER` reports
+`disabled` with the retained labels. The new leader then re-enables the account (`ALTER USER sam
+ENABLE;`), verifying a fresh sign-in succeeds with the original password and reports `enabled`.
+After the stopped leader returns, the shared ledger checks every accepted record and allows zero
+duplicates. Run the same scenario under the release and Deloxide diagnostic images.
+
 ### Credential Renewal
 
 ```bash

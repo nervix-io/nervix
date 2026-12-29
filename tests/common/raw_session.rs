@@ -657,9 +657,12 @@ fn subscription_outcome(
     }
 }
 
-/// Whether a command completed.
+/// Whether a command completed or succeeded as an unchanged access-status no-op.
 pub(crate) fn outcome_succeeded(outcome: &CommandOutcome) -> bool {
-    matches!(outcome.disposition, CommandDisposition::Completed { .. })
+    matches!(
+        outcome.disposition,
+        CommandDisposition::Completed { .. } | CommandDisposition::Unchanged
+    )
 }
 
 /// Whether the leader that admitted the command lost leadership before its outcome was known: the
