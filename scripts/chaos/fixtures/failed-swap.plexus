@@ -55,12 +55,14 @@ CREATE HTTP ENDPOINT INGESTOR swap_http
 
 CREATE WINDOW PROCESSOR swap_totals
   FROM swap_readings
-  WIDTH 3 MESSAGES STEP 3 MESSAGES
+  ATTACHED
+  WIDTH 3 MESSAGES
+  STEP 3 MESSAGES
   PARAMETRIZED BY by_swap_customer
   TO swap_summaries
-    SET tenant = FIRST(input.tenant),
-        count = COUNT(input.amount),
-        total = SUM(input.amount);
+    SET tenant = first(input.tenant),
+        count = count(input.amount),
+        total = sum(input.amount);
 
 CREATE KAFKA TOPIC EMITTER swap_out
   FROM swap_summaries

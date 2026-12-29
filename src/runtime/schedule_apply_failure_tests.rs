@@ -270,7 +270,6 @@ async fn a_reassignment_names_the_execution_or_the_node_it_cannot_find() {
 
     let uninstalled = runtime
         .rebind_reassigned_nodes(
-            &domain,
             &revision,
             std::slice::from_ref(&absent),
             Some(&local),
@@ -296,7 +295,6 @@ async fn a_reassignment_names_the_execution_or_the_node_it_cannot_find() {
     );
     let unplanned = runtime
         .rebind_reassigned_nodes(
-            &domain,
             &revision,
             std::slice::from_ref(&absent),
             Some(&local),

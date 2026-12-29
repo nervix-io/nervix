@@ -691,7 +691,6 @@ impl Runtime {
     /// the schedule did not reassign are never touched.
     pub(super) async fn rebind_reassigned_nodes(
         &self,
-        domain: &DomainName,
         revision: &ExecutionRevision,
         reassignments: &[NodeRef],
         local_node_id: Option<&ClusterNodeName>,
@@ -699,6 +698,7 @@ impl Runtime {
         journal: &mut EntitySwapJournal,
         deferred: &mut DeferredSwapWork,
     ) -> error_stack::Result<bool, RuntimeError> {
+        let domain = &revision.domain;
         let Some(local_node_id) = local_node_id else {
             return Ok(false);
         };
@@ -1516,7 +1516,6 @@ impl Runtime {
         let registrations = InstalledRegistrations::new(installed, &repartitioned);
         let mut deferred = DeferredSwapWork::default();
         let mut materialized_routing_changed = Box::pin(self.rebind_reassigned_nodes(
-            domain,
             revision,
             &placement_changes,
             local_node_id,

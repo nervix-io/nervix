@@ -338,7 +338,6 @@ async fn regroup_reinstalls_prepared_offsets(
 
     runtime
         .rebind_reassigned_nodes(
-            &fixture.domain,
             &installed_revision,
             std::slice::from_ref(&unit_ref.entity.node),
             Some(node),
@@ -553,7 +552,6 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
     let started = kept.current();
     let swapped = runtime
         .rebind_reassigned_nodes(
-            &fixture.domain,
             &revision,
             std::slice::from_ref(&unit_ref.entity.node),
             Some(node),
