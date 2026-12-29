@@ -2970,9 +2970,9 @@ Feature: Changing a running parametrizer's partition count
         TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.amount);
       CREATE ZEROMQ CLIENT summary_zmq
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER summary_out
         FROM summaries TO summary_zmq MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s

@@ -142,7 +142,10 @@ failed_swap_install() {
     local node
     local followers=()
     failed_swap_leader="$(status_value "${case_dir}/cluster-status.txt" raft.current_leader)"
-    for node in node-2 node-3 node-1; do
+    # Prefer node-2 (which owns only the baseline relay and has no baseline Kafka traffic) as the
+    # claimant whose broker link is dropped, and node-3 as the holder, so blocking broker ->
+    # claimant packets stalls only swap_out without dropping ACKs for the baseline Kafka emitter.
+    for node in node-3 node-2 node-1; do
         [[ "${node}" == "${failed_swap_leader}" ]] || followers+=("${node}")
     done
     [[ "${#followers[@]}" -eq 2 ]] \
