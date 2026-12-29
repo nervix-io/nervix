@@ -22,27 +22,28 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ChoiceRequirement, ClickHouseEmitter, ClickHouseEmitterChange, ClientEmitter,
-    ClientEmitterChange, DeclaredBounds, EnvelopeClauseKind, ExternalAnswers,
-    ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, HttpEmitter,
-    HttpEmitterChange, IcebergEmitter, IcebergEmitterChange, KafkaEmitter, KafkaEmitterChange,
-    LocatorDeclaration, MongoDbEmitter, MongoDbEmitterChange, MqttEmitter, MqttEmitterChange,
-    MySqlEmitter, MySqlEmitterChange, NatsEmitter, NatsEmitterChange, OptionDeclaration,
-    OtelEmitter, OtelEmitterChange, PostgresEmitter, PostgresEmitterChange, PrometheusEmitter,
-    PrometheusEmitterChange, PulsarEmitter, PulsarEmitterChange, RabbitMqEmitter,
-    RabbitMqEmitterChange, RedisEmitter, RedisEmitterChange, RuntimeCapability, SentryEmitter,
-    SentryEmitterChange, SqsEmitter, SqsEmitterChange, SyslogEmitter, SyslogEmitterChange,
-    WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange, entity_union::emitter_destinations,
+    BigQueryEmitter, BigQueryEmitterChange, ChoiceRequirement, ClickHouseEmitter,
+    ClickHouseEmitterChange, ClientEmitter, ClientEmitterChange, DeclaredBounds,
+    EnvelopeClauseKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    HeaderModel, HttpEmitter, HttpEmitterChange, IcebergEmitter, IcebergEmitterChange,
+    KafkaEmitter, KafkaEmitterChange, LocatorDeclaration, MongoDbEmitter, MongoDbEmitterChange,
+    MqttEmitter, MqttEmitterChange, MySqlEmitter, MySqlEmitterChange, NatsEmitter,
+    NatsEmitterChange, OptionDeclaration, OtelEmitter, OtelEmitterChange, PostgresEmitter,
+    PostgresEmitterChange, PrometheusEmitter, PrometheusEmitterChange, PulsarEmitter,
+    PulsarEmitterChange, RabbitMqEmitter, RabbitMqEmitterChange, RedisEmitter, RedisEmitterChange,
+    RuntimeCapability, SentryEmitter, SentryEmitterChange, SqsEmitter, SqsEmitterChange,
+    SyslogEmitter, SyslogEmitterChange, WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange,
+    entity_union::emitter_destinations,
 };
 use crate::{
-    AlterEmitterError, ClickHouseTableEmitterMode, ClientEmitterMode, ClientName, ConnectorKind,
-    EmitterBatchLegality, EmitterEntityKind, EmitterPublishing, EmitterPublishingModeKind,
-    EndpointName, EndpointType, Expression, HttpRequestEmitterMode, IcebergTableEmitterMode,
-    KafkaTopicEmitterMode, MongoDbCollectionEmitterMode, MqttTopicEmitterMode,
-    MySqlTableEmitterMode, NatsEmitterMode, OtelEmitterMode, PostgresTableEmitterMode,
-    PrometheusEmitterMode, PulsarTopicEmitterMode, RabbitMqEmitterMode, RedisPubSubEmitterMode,
-    SchemaName, SentryEventEmitterMode, SqsQueueEmitterMode, SyslogCollectorEmitterMode,
-    ZeroMqPushEmitterMode,
+    AlterEmitterError, BigQueryTableEmitterMode, ClickHouseTableEmitterMode, ClientEmitterMode,
+    ClientName, ConnectorKind, EmitterBatchLegality, EmitterEntityKind, EmitterPublishing,
+    EmitterPublishingModeKind, EndpointName, EndpointType, Expression, HttpRequestEmitterMode,
+    IcebergTableEmitterMode, KafkaTopicEmitterMode, MongoDbCollectionEmitterMode,
+    MqttTopicEmitterMode, MySqlTableEmitterMode, NatsEmitterMode, OtelEmitterMode,
+    PostgresTableEmitterMode, PrometheusEmitterMode, PulsarTopicEmitterMode, RabbitMqEmitterMode,
+    RedisPubSubEmitterMode, SchemaName, SentryEventEmitterMode, SqsQueueEmitterMode,
+    SyslogCollectorEmitterMode, ZeroMqPushEmitterMode,
 };
 
 /// One column, attribute or field a direct `VALUES` emitter writes, and the expression that computes
@@ -263,6 +264,8 @@ pub enum EmitterPayloadFormat {
     Parquet,
     #[strum(serialize = "Prometheus exposition")]
     PrometheusExposition,
+    #[strum(serialize = "BigQuery Storage Write proto2 rows")]
+    BigQueryProtoRows,
 }
 
 /// One publishing mode an emitter entity offers, and what a statement writes beside it.
@@ -448,6 +451,9 @@ impl EmitterEntityCapabilities {
             EmitterEntityKind::Iceberg(entity) => {
                 super::iceberg::emitter_entity_capabilities(entity)
             }
+            EmitterEntityKind::BigQuery(entity) => {
+                super::bigquery::emitter_entity_capabilities(entity)
+            }
         }
     }
 
@@ -481,6 +487,9 @@ impl EmitterEntityCapabilities {
             EmitterEntityKind::MySql(entity) => super::mysql::emitter_external_answers(entity),
             EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_external_answers(entity),
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_external_answers(entity),
+            EmitterEntityKind::BigQuery(entity) => {
+                super::bigquery::emitter_external_answers(entity)
+            }
         }
     }
 
@@ -512,6 +521,7 @@ impl EmitterEntityCapabilities {
             EmitterEntityKind::MySql(entity) => super::mysql::emitter_store_encodings(entity),
             EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_store_encodings(entity),
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_store_encodings(entity),
+            EmitterEntityKind::BigQuery(entity) => super::bigquery::emitter_store_encodings(entity),
         }
     }
 
@@ -547,6 +557,9 @@ impl EmitterEntityCapabilities {
             EmitterEntityKind::MySql(entity) => super::mysql::emitter_external_outcomes(entity),
             EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_external_outcomes(entity),
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_external_outcomes(entity),
+            EmitterEntityKind::BigQuery(entity) => {
+                super::bigquery::emitter_external_outcomes(entity)
+            }
         }
     }
 
@@ -732,6 +745,7 @@ emitter_destinations! {
         MySql(MySqlEmitter, MySqlTableEmitterMode, MySqlEmitterChange),
         MongoDb(MongoDbEmitter, MongoDbCollectionEmitterMode, MongoDbEmitterChange),
         Iceberg(IcebergEmitter, IcebergTableEmitterMode, IcebergEmitterChange),
+        BigQuery(BigQueryEmitter, BigQueryTableEmitterMode, BigQueryEmitterChange),
     }
 }
 

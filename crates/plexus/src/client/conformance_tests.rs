@@ -88,18 +88,22 @@ fn statement(connector: ConnectorKind, declaration: ClientDeclaration, between: 
     words.join(" ")
 }
 
-/// What a statement of a client with `pooling` writes after its name before anything else.
-fn pool_bounds(pooling: ClientPooling) -> Vec<&'static str> {
-    match pooling {
+/// What a statement of a client with `declaration` must write after its name before anything else.
+fn required_clauses(declaration: ClientDeclaration) -> Vec<&'static str> {
+    let mut clauses = match declaration.pooling {
         ClientPooling::Pooled => vec![POOL],
         ClientPooling::Unpooled => Vec::new(),
+    };
+    if declaration.requires_request_limit() {
+        clauses.push("MAX REQUESTS 4");
     }
+    clauses
 }
 
 #[test]
 fn every_client_parses_into_the_connector_it_configures_and_round_trips() {
     for (connector, declaration) in every_client() {
-        let text = statement(connector, declaration, &pool_bounds(declaration.pooling));
+        let text = statement(connector, declaration, &required_clauses(declaration));
         let Some(model) = created_model(&text) else {
             panic!("the grammar refuses what {connector} declares: {text}");
         };
@@ -114,7 +118,7 @@ fn every_client_parses_into_the_connector_it_configures_and_round_trips() {
 #[test]
 fn client_usage_blocks_round_trip_as_sibling_clauses() {
     for (connector, declaration) in every_client() {
-        let base = statement(connector, declaration, &pool_bounds(declaration.pooling));
+        let base = statement(connector, declaration, &required_clauses(declaration));
         let base = base.trim_end_matches(';');
         let mut text = base.to_owned();
         let mut expected_entries = Vec::new();
@@ -195,7 +199,7 @@ fn kafka_completion_keeps_shared_receive_and_send_keys_in_their_blocks() {
 #[test]
 fn every_declared_client_accepts_the_common_metadata_tail() {
     for (connector, declaration) in every_client() {
-        let text = statement(connector, declaration, &pool_bounds(declaration.pooling));
+        let text = statement(connector, declaration, &required_clauses(declaration));
         crate::conformance_support::assert_entity_labels_tail(&text);
     }
 }
@@ -217,8 +221,8 @@ fn every_client_head_is_offered_as_one_composed_phrase() {
 #[test]
 fn config_completion_offers_exactly_the_selected_clients_declared_keys() {
     for (connector, declaration) in every_client() {
-        let pool = pool_bounds(declaration.pooling).join(" ");
-        let prefix = format!("CREATE {connector} CLIENT generated {pool} CONFIG {{");
+        let required = required_clauses(declaration).join(" ");
+        let prefix = format!("CREATE {connector} CLIENT generated {required} CONFIG {{");
         let suggestions = crate::statement::suggest_statement(&prefix, prefix.len());
         let mut expected: Vec<String> = declaration
             .config
@@ -262,7 +266,7 @@ fn config_completion_offers_exactly_the_selected_clients_declared_keys() {
 #[test]
 fn every_client_head_is_case_insensitive_and_keeps_the_create_guard() {
     for (connector, declaration) in every_client() {
-        let text = statement(connector, declaration, &pool_bounds(declaration.pooling));
+        let text = statement(connector, declaration, &required_clauses(declaration));
         let guarded = text
             .to_ascii_lowercase()
             .replacen("create ", "cReAtE iF NoT eXiStS ", 1);
@@ -280,7 +284,11 @@ fn a_pool_is_written_exactly_where_the_client_declares_one() {
     for (connector, declaration) in every_client() {
         let text = match declaration.pooling {
             ClientPooling::Pooled => statement(connector, declaration, &[]),
-            ClientPooling::Unpooled => statement(connector, declaration, &[POOL]),
+            ClientPooling::Unpooled => {
+                let mut clauses = required_clauses(declaration);
+                clauses.push(POOL);
+                statement(connector, declaration, &clauses)
+            }
         };
         assert!(
             refused(&text),
@@ -302,7 +310,10 @@ fn every_declared_option_parses_and_no_other_does() {
         }
     }
     for (connector, declaration) in every_client() {
-        let pool = pool_bounds(declaration.pooling);
+        let pool = match declaration.pooling {
+            ClientPooling::Pooled => vec![POOL],
+            ClientPooling::Unpooled => Vec::new(),
+        };
         for (keywords, written) in &examples {
             let declared = declaration
                 .options
@@ -310,6 +321,9 @@ fn every_declared_option_parses_and_no_other_does() {
                 .any(|option| option.keywords == *keywords);
             for example in written {
                 let mut between = pool.clone();
+                if declaration.requires_request_limit() && *keywords != "MAX REQUESTS" {
+                    between.push("MAX REQUESTS 4");
+                }
                 between.push(example);
                 let text = statement(connector, declaration, &between);
                 if declared {
@@ -329,6 +343,11 @@ fn completion_after_the_client_name_offers_exactly_its_declared_clauses() {
         let mut continuations = Vec::new();
         match declaration.pooling {
             ClientPooling::Pooled => continuations.push(POOL.to_owned()),
+            ClientPooling::Unpooled if declaration.requires_request_limit() => {
+                for option in declaration.options {
+                    continuations.extend(option.examples().iter().map(|s| (*s).to_owned()));
+                }
+            }
             ClientPooling::Unpooled => {
                 for option in declaration.options {
                     continuations.extend(option.examples().iter().map(|s| (*s).to_owned()));
@@ -346,7 +365,11 @@ fn completion_after_the_client_name_offers_exactly_its_declared_clauses() {
 
 #[test]
 fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
-    for connector in [ConnectorKind::Http, ConnectorKind::ClickHouse] {
+    for connector in [
+        ConnectorKind::Http,
+        ConnectorKind::ClickHouse,
+        ConnectorKind::BigQuery,
+    ] {
         let declaration = ClientDeclaration::of(connector).expect("client declaration");
         let text = statement(connector, declaration, &["MAX REQUESTS 4294967295"]);
         let model = created_model(&text).expect("the maximum count is valid");

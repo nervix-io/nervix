@@ -8723,3 +8723,48 @@ random_iterations = 256
 source = "crates/test-environment/src/snowflake/encoding.rs"
 test = "snowflake::encoding::tests::bolero_snowflake_timestamp_nanos_round_trip"
 test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/bigquery/src/__fuzz__/encode__tests__bolero_bigquery_first_request_sizer_matches_prost_encoded_len/corpus"
+domain_version = 1
+features = []
+id = "bigquery-first-request-sizer"
+invariant = "FirstRequestSizer predicts the exact prost::Message::encoded_len of every first AppendRowsRequest carrying write_stream, writer_schema, and 1..=16 serialized rows of bounded sizes without over- or under-counting a single byte."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-connector-bigquery"
+random_iterations = 256
+source = "crates/connectors/bigquery/src/encode.rs"
+test = "encode::tests::bolero_bigquery_first_request_sizer_matches_prost_encoded_len"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/bigquery/src/__fuzz__/errors__tests__bolero_bigquery_row_errors_validation_enforces_strict_bounds/corpus"
+domain_version = 1
+features = []
+id = "bigquery-row-errors-validation"
+invariant = "BigQuery row_errors validation returns Some only when non-empty and every index is in 0..batch_len without duplicates, and otherwise returns None so malformed indices never manufacture row rejections."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-connector-bigquery"
+random_iterations = 256
+source = "crates/connectors/bigquery/src/errors.rs"
+test = "errors::tests::bolero_bigquery_row_errors_validation_enforces_strict_bounds"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_bigquery_table_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "bigquery-table-emitter-plan"
+invariant = "A BigQuery table emitter start plan keeps the exact client, table name, batch limits, reopen policy, and ordered column bindings."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_bigquery_table_emitter_plan"
+test_target = "lib"

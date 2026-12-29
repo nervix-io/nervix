@@ -2897,3 +2897,45 @@ entity = "PROMETHEUS EXPOSITION EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Histogram families with explicit BUCKETS are served on the owning node and empty on non-owners on <cluster_size> nodes" },
 ]
+
+[[capability]]
+capability = "BATCH"
+entity = "BIGQUERY TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/bigquery_emission.feature", scenario = "BigQuery writes exact types and nested lists while refusing invalid values and oversize batches" },
+]
+
+[[capability]]
+capability = "GIVE UP AFTER"
+entity = "BIGQUERY TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/bigquery_emission.feature", scenario = "A BigQuery emitter gives up unresolved rows after GIVE UP AFTER when the peer stays unavailable" },
+]
+
+[[capability]]
+capability = "MODE ACK"
+entity = "BIGQUERY TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/bigquery_emission.feature", scenario = "Two readings for a device append two BigQuery rows" },
+]
+
+[[capability]]
+capability = "STALLED PEER connect_timeout_ms"
+entity = "BIGQUERY TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/bigquery_emission.feature", scenario = "A BigQuery emitter whose peer never completes TLS connect is reported within connect_timeout_ms" },
+]
+
+[[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "BIGQUERY TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/bigquery_emission.feature", scenario = "A BigQuery emitter whose peer stops answering an append is reported within timeout_ms" },
+]
+
+[[capability]]
+capability = "error.external_code"
+entity = "BIGQUERY TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/bigquery_emission.feature", scenario = "BigQuery row_errors reject only identified rows with error.external_code and reoffer unaffected rows in order" },
+]

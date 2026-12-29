@@ -19,9 +19,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConfigSchema, ClientDeclaration,
     ClientName, ClientPoolBounds, ClientPoolBoundsError, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, Model, ModelKind, NodeRef,
@@ -40,12 +40,14 @@ macro_rules! declare_transports {
         unpooled { $($variant:ident => $model:ident($ty:ident),)+ }
         pooled { $($pooled:ident => $pooled_model:ident($pooled_ty:ident),)+ }
         request_limit { $($limited:ident => $limited_model:ident($limited_ty:ident),)+ }
+        required_request_limit { $($req_limited:ident => $req_limited_model:ident($req_limited_ty:ident),)+ }
     ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(super) enum ClientTransport {
             $($variant,)+
             $($pooled,)+
             $($limited,)+
+            $($req_limited,)+
             Websockets,
         }
 
@@ -58,6 +60,7 @@ macro_rules! declare_transports {
                         $(ConnectorKind::$variant => Self::$variant,)+
                         $(ConnectorKind::$pooled => Self::$pooled,)+
                         $(ConnectorKind::$limited => Self::$limited,)+
+                        $(ConnectorKind::$req_limited => Self::$req_limited,)+
                         ConnectorKind::Websockets => Self::Websockets,
                         ConnectorKind::Client | ConnectorKind::Iceberg => return None,
                     })
@@ -74,6 +77,7 @@ macro_rules! declare_transports {
                     $(Self::$variant => ConnectorKind::$variant,)+
                     $(Self::$pooled => ConnectorKind::$pooled,)+
                     $(Self::$limited => ConnectorKind::$limited,)+
+                    $(Self::$req_limited => ConnectorKind::$req_limited,)+
                     Self::Websockets => ConnectorKind::Websockets,
                 }
             }
@@ -100,6 +104,10 @@ macro_rules! declare_transports {
                     .supports_request_limit()
             }
 
+            pub(super) fn requires_request_limit(self) -> bool {
+                matches!(self, $(Self::$req_limited)|+)
+            }
+
             fn model(
                 self,
                 name: ClientName,
@@ -119,6 +127,12 @@ macro_rules! declare_transports {
                     }),)+
                     $(Self::$limited => Model::$limited_model($limited_ty { labels: Default::default(),
                         name, max_requests, mount, config,
+                    }),)+
+                    $(Self::$req_limited => Model::$req_limited_model($req_limited_ty { labels: Default::default(),
+                        name,
+                        max_requests: max_requests.verified("the draft validated its required max_requests"),
+                        mount,
+                        config,
                     }),)+
                     Self::Websockets => Model::ClientWebsockets(CreateClientWebsockets { labels: Default::default(),
                         name, mount, signaling_protocol, config,
@@ -156,6 +170,9 @@ declare_transports! {
     request_limit {
         Http => ClientHttp(CreateClientHttp),
         ClickHouse => ClientClickHouse(CreateClientClickHouse),
+    }
+    required_request_limit {
+        BigQuery => ClientBigQuery(CreateClientBigQuery),
     }
 }
 
@@ -295,7 +312,12 @@ impl ClientDraft {
             None
         };
         let max_requests = self.max_requests.trim();
-        let max_requests = if transport.supports_request_limit() && !max_requests.is_empty() {
+        let max_requests = if transport.requires_request_limit() {
+            let count = max_requests.parse::<NonZeroU32>().map_err(|cause| {
+                Report::new(cause).change_context(ClientDraftError::MaxRequests)
+            })?;
+            Some(count)
+        } else if transport.supports_request_limit() && !max_requests.is_empty() {
             let count = max_requests.parse::<NonZeroU32>().map_err(|cause| {
                 Report::new(cause).change_context(ClientDraftError::MaxRequests)
             })?;
@@ -438,6 +460,9 @@ mod tests {
         if transport.pooled() {
             draft.minimum = "1".to_string();
             draft.maximum = "4".to_string();
+        }
+        if transport.requires_request_limit() {
+            draft.max_requests = "4".to_string();
         }
         let schema = draft
             .config_schema()

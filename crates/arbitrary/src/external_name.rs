@@ -8,7 +8,7 @@
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ClickHouseTableName, ExternalName, KafkaConsumerGroupName, KafkaTopicName,
+    BigQueryTableName, ClickHouseTableName, ExternalName, KafkaConsumerGroupName, KafkaTopicName,
     MONGODB_NAMESPACE_MAX_BYTES, MongoDbCollectionName, MqttTopicFilter, MqttTopicName,
     MySqlTableName, NatsConsumerName, NatsPublishSubjectName, NatsQueueGroupName, NatsStreamName,
     NatsSubjectName, PostgresTableName, PrometheusLabelName, PrometheusMetricName,
@@ -294,6 +294,14 @@ impl Arbitrary<'_> {
         };
         ClickHouseTableName::parse(&text)
             .assured("the generated ClickHouse locator has one or two nonempty parts")
+    }
+
+    /// A BigQuery literal table ID inside the client's project and dataset.
+    pub fn bigquery_table_name(&mut self) -> BigQueryTableName {
+        let pieces = ["a", "Z", "0", "9", "_", "-"];
+        let text = self.pieces_text(pieces, 128);
+        BigQueryTableName::parse(&text)
+            .assured("the generated BigQuery table locator uses only valid table ID characters")
     }
 
     /// An external table identifier within its current lexical bound, with both cases.

@@ -137,6 +137,12 @@ envelope = "This implementation maps payloads; it declares no additional per-rec
 mirror = "The ClickHouse connector inserts mapped rows into an existing table; its client declares TCP keep-alive and HTTP pool idle-reuse intervals. It declares no change-data-capture or query ingestor."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
+[entity."BIGQUERY TABLE"]
+emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
+envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
+mirror = "The BigQuery connector appends mapped rows to an existing table through the Storage Write API `_default` stream using a mounted OAuth access token and verifies table metadata through REST `tables.get`. It declares no query or change-data ingestor."
+properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
+
 [entity."POSTGRES TABLE"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."

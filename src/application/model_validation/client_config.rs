@@ -22,7 +22,8 @@ use nervix_models::{
     IngestorEntityKind, IngestorInput, IngestorName, Model, ModelKind, MqttClientConfig,
     MqttClientConfigError, NodeRef, PrometheusApiRoot, PrometheusClientConfigError, SyslogIngestor,
     SyslogIngestorEntity, SyslogListenerClient, WebsocketsClientConfig,
-    WebsocketsClientConfigError, validate_clickhouse_client_config, validate_syslog_client_config,
+    WebsocketsClientConfigError, validate_bigquery_client_config,
+    validate_clickhouse_client_config, validate_syslog_client_config,
 };
 
 use super::{ModelBindingValidationError, SessionServiceImpl};
@@ -193,6 +194,8 @@ impl SessionServiceImpl {
                             .change_context(ClientValidationError::Resolve)?;
                         let validation = if connector == ConnectorKind::ClickHouse {
                             validate_clickhouse_client_config(&resolved.entries)
+                        } else if connector == ConnectorKind::BigQuery {
+                            validate_bigquery_client_config(&resolved.entries)
                         } else {
                             declaration.config.validate_rendered(&resolved.entries)
                         };
@@ -337,6 +340,7 @@ fn validate_driver(
         ConnectorKind::Websockets => {
             nervix_connector_websockets::validate_client_configuration(config)
         }
+        ConnectorKind::BigQuery => nervix_connector_bigquery::validate_client_configuration(config),
         _ => Ok(()),
     }
 }

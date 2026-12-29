@@ -26,6 +26,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
+mod bigquery;
 mod bounds;
 mod clickhouse;
 mod client;
@@ -85,10 +86,10 @@ mod zeromq;
 pub use nervix_connector_declarations::*;
 
 pub use self::{
-    bounds::*, clickhouse::*, client::*, configured_client::*, declaration::*, emitter::*,
-    external_name::ExternalNameError, header_model::*, host_policy::*, http::*, http_responses::*,
-    iceberg::*, ingestor::*, ingestor_metadata::*, ingestor_payload::*, kafka::*,
-    lost_in_flight::*, mapped_values::*, mongodb::*, mqtt::*, mysql::*, nats::*, otel::*,
+    bigquery::*, bounds::*, clickhouse::*, client::*, configured_client::*, declaration::*,
+    emitter::*, external_name::ExternalNameError, header_model::*, host_policy::*, http::*,
+    http_responses::*, iceberg::*, ingestor::*, ingestor_metadata::*, ingestor_payload::*,
+    kafka::*, lost_in_flight::*, mapped_values::*, mongodb::*, mqtt::*, mysql::*, nats::*, otel::*,
     postgres::*, prometheus::*, pulsar::*, rabbitmq::*, rate_limit::*, redis::*, sentry::*, sqs::*,
     store_encoding::*, syslog::*, websockets::*, zeromq::*,
 };
@@ -139,6 +140,9 @@ pub const fn defined_names(kind: ConnectorKind) -> ConnectorDefinedNames {
         ConnectorKind::Otel => nervix_connector_otel_declarations::OtelDeclarations::DEFINED_NAMES,
         ConnectorKind::ClickHouse => {
             nervix_connector_clickhouse_declarations::ClickHouseDeclarations::DEFINED_NAMES
+        }
+        ConnectorKind::BigQuery => {
+            nervix_connector_bigquery_declarations::BigQueryDeclarations::DEFINED_NAMES
         }
         ConnectorKind::Postgres => {
             nervix_connector_postgres_declarations::PostgresDeclarations::DEFINED_NAMES

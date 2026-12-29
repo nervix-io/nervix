@@ -869,3 +869,27 @@ solver = "cadical"
 source = "crates/rate-limit/src/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 6
+
+[[proof]]
+assumptions = "each encoded proto2 row fits within BigQuery's strict < 20 MB (19,999,999-byte) single-request bound"
+bound = "every pair of encoded row lengths in 0..=20_000_000"
+harness = "encode::kani_proofs::first_request_sizer_length_arithmetic_is_monotonic_and_overflow_free"
+id = "bigquery-first-request-sizer-bounds"
+invariant = "row entry byte accounting and length-delimited field sizing never overflow u64, strictly exceed raw row length, and remain monotonic across every protobuf varint boundary"
+package = "nervix-connector-bigquery"
+solver = "cadical"
+source = "crates/connectors/bigquery/src/encode.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "a BigQuery AppendRowsResponse reports two RowError entries with arbitrary i64 indices and i32 codes against a batch of 0..=4 rows"
+bound = "every batch length in 0..=4 and every pair of full-width i64 row indices and i32 error codes"
+harness = "errors::kani_proofs::validate_row_errors_accepts_only_in_bounds_unique_indices"
+id = "bigquery-row-errors-index-bounds"
+invariant = "validate_row_errors accepts only when every reported row index lies in 0..batch_len, deduplicates repeated valid indices, and returns None whenever any index is negative or out of range"
+package = "nervix-connector-bigquery"
+solver = "cadical"
+source = "crates/connectors/bigquery/src/errors.rs"
+timeout_seconds = 45
+witnesses = 4

@@ -8,7 +8,7 @@
 
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
 use nervix_models::{
-    ClickHouseTableName, ExternalNameError, IcebergNamespace, IcebergTableName,
+    BigQueryTableName, ClickHouseTableName, ExternalNameError, IcebergNamespace, IcebergTableName,
     KafkaConsumerGroupName, KafkaTopicName, MongoDbCollectionName, MqttTopicFilter, MqttTopicName,
     MySqlTableName, NatsConsumerName, NatsPublishSubjectName, NatsQueueGroupName, NatsStreamName,
     NatsSubjectName, PostgresTableName, PrometheusLabelName, PrometheusMetricName,
@@ -146,6 +146,7 @@ macro_rules! for_every_external_name_type {
         $assertion!(NatsConsumerName, $text);
         $assertion!(MqttTopicFilter, $text);
         $assertion!(ClickHouseTableName, $text);
+        $assertion!(BigQueryTableName, $text);
         $assertion!(PostgresTableName, $text);
         $assertion!(MySqlTableName, $text);
         $assertion!(MongoDbCollectionName, $text);
@@ -169,6 +170,7 @@ fn bolero_external_names_round_trip_through_every_representation() {
                 ClickHouseTableName,
                 arbitrary.clickhouse_table_name()
             );
+            assert_external_name_round_trips!(BigQueryTableName, arbitrary.bigquery_table_name());
             assert_external_name_round_trips!(PostgresTableName, arbitrary.postgres_table_name());
             assert_external_name_round_trips!(MySqlTableName, arbitrary.mysql_table_name());
             assert_external_name_round_trips!(

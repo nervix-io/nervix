@@ -155,6 +155,10 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
         EmitterEntity::Prometheus(PrometheusEmitter::Exposition(value)) => {
             prometheus_exposition(&mut draft, value);
         }
+        EmitterEntity::BigQuery(nervix_models::BigQueryEmitter::Table(value)) => {
+            draft.locator = value.table.to_string();
+            draft.values = mappings(&value.values);
+        }
     }
     draft
 }

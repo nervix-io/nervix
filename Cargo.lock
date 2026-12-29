@@ -7408,6 +7408,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-bigquery"
+version = "0.1.0-dev"
+dependencies = [
+ "arch-into",
+ "arrow-array",
+ "arrow-schema",
+ "async-trait",
+ "bolero",
+ "bytes",
+ "error-stack",
+ "futures-util",
+ "googleapis-tonic-google-cloud-bigquery-storage-v1",
+ "http",
+ "hyper",
+ "hyper-util",
+ "meticulous",
+ "nervix-connector",
+ "nervix-connector-bigquery-declarations",
+ "nervix-connector-fake",
+ "nervix-dns",
+ "nervix-execution",
+ "nervix-models",
+ "nervix-primitives",
+ "nervix-test-environment",
+ "percent-encoding",
+ "prost 0.14.6",
+ "prost-reflect",
+ "prost-types 0.14.6",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tonic",
+ "tonic-types",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "nervix-connector-bigquery-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "error-stack",
+ "nervix-connector-declarations",
+ "url",
+]
+
+[[package]]
 name = "nervix-connector-clickhouse"
 version = "0.1.0-dev"
 dependencies = [
@@ -8540,6 +8592,7 @@ dependencies = [
  "meticulous",
  "nervix-approx-into",
  "nervix-arbitrary",
+ "nervix-connector-bigquery-declarations",
  "nervix-connector-clickhouse-declarations",
  "nervix-connector-declarations",
  "nervix-connector-http-declarations",
@@ -8805,6 +8858,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "globwalk",
+ "googleapis-tonic-google-cloud-bigquery-storage-v1",
  "h2",
  "http",
  "http-body-util",
@@ -8853,6 +8907,7 @@ dependencies = [
  "playwright-rs",
  "prost 0.13.5",
  "prost 0.14.6",
+ "prost-types 0.14.6",
  "pulsar",
  "rcgen 0.13.2",
  "rcgen 0.14.12",
@@ -8875,6 +8930,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic",
+ "tonic-prost",
  "tonic-types",
  "tower-service",
  "tracing",
@@ -8950,6 +9006,7 @@ dependencies = [
  "nervix-client-wire",
  "nervix-columnar-json",
  "nervix-connector",
+ "nervix-connector-bigquery",
  "nervix-connector-clickhouse",
  "nervix-connector-fake",
  "nervix-connector-http",

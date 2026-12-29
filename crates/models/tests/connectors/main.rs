@@ -17,22 +17,23 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
 use nervix_models::{
     AckWindow, AlterEmitter, AlterEmitterError, AlterEmitterOperation, BatchMessageLimit,
-    BatchUnavailability, ClickHouseEmitter, ClickHouseEmitterEntity, ClickHouseTableEmitter,
-    ClientConsumerEmitter, ClientEmitterEntity, ClientIngestMode, ClientIngestorEntity, ClientName,
-    ConnectorKind, DeclaredIntakeBatch, DeclaredPolls, EmitterBatchLegality, EmitterBatchPolicy,
-    EmitterBodyForm, EmitterClientReference, EmitterEntity, EmitterEntityCapabilities,
-    EmitterEntityKind, EmitterReference, EmitterValueMapping, EndpointIngestMode, EndpointType,
-    Expression, FirstPoll, HeaderLayout, HeaderModel, HttpEmitterEntity, HttpEndpointIngestor,
-    HttpIngestor, HttpIngestorEntity, IcebergCatalog, IcebergEmitter, IcebergEmitterEntity,
-    IcebergTableEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestorDrive, IngestorEntity, IngestorEntityCapabilities, IngestorEntityKind,
-    IngestorExecution, IngestorHostPolicy, IngestorMetadataType, IngestorReferenceKind,
-    IntakeFlush, KafkaEmitterEntity, KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode,
-    KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, ModelKind, MongoDbCollectionEmitter,
-    MongoDbConflictAction, MongoDbEmitter, MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode,
-    MqttIngestorEntity, MqttQos, MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter,
-    MySqlEmitterEntity, MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse,
-    OtelEmitter, OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
+    BatchUnavailability, BigQueryEmitter, BigQueryEmitterEntity, BigQueryTableEmitter,
+    ClickHouseEmitter, ClickHouseEmitterEntity, ClickHouseTableEmitter, ClientConsumerEmitter,
+    ClientEmitterEntity, ClientIngestMode, ClientIngestorEntity, ClientName, ConnectorKind,
+    DeclaredIntakeBatch, DeclaredPolls, EmitterBatchLegality, EmitterBatchPolicy, EmitterBodyForm,
+    EmitterClientReference, EmitterEntity, EmitterEntityCapabilities, EmitterEntityKind,
+    EmitterReference, EmitterValueMapping, EndpointIngestMode, EndpointType, Expression, FirstPoll,
+    HeaderLayout, HeaderModel, HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor,
+    HttpIngestorEntity, IcebergCatalog, IcebergEmitter, IcebergEmitterEntity, IcebergTableEmitter,
+    IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow, IngestorDrive, IngestorEntity,
+    IngestorEntityCapabilities, IngestorEntityKind, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataType, IngestorReferenceKind, IntakeFlush, KafkaEmitterEntity, KafkaIngestMode,
+    KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model,
+    ModelKind, MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter,
+    MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode, MqttIngestorEntity, MqttQos,
+    MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter, MySqlEmitterEntity,
+    MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse, OtelEmitter,
+    OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
     OtelMetricsEmitter, OtelTracesEmitter, PollIntakeBatch, PostgresConflictAction,
     PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitter, PrometheusEmitterEntity,
     PrometheusIngestorEntity, PulsarEmitterEntity, PulsarIngestorEntity, PulsarTopicEmitter,
@@ -121,6 +122,7 @@ fn every_connector_kind_is_spelled_as_plexus_spells_it() {
             "SENTRY",
             "OTEL",
             "CLICKHOUSE",
+            "BIGQUERY",
             "POSTGRES",
             "MYSQL",
             "MONGODB",
@@ -192,6 +194,7 @@ fn the_emitter_kinds_name_every_pair_once_with_its_phrase() {
             "OTEL TRACES",
             "OTEL METRICS",
             "CLICKHOUSE TABLE",
+            "BIGQUERY TABLE",
             "POSTGRES TABLE",
             "MYSQL TABLE",
             "MONGODB COLLECTION",
@@ -964,6 +967,7 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
             OtelEmitterEntity::Logs | OtelEmitterEntity::Traces | OtelEmitterEntity::Metrics,
         )
         | EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
+        | EmitterEntityKind::BigQuery(BigQueryEmitterEntity::Table)
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
         | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection) => request(required),
         EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => EmitterDeclaration {
@@ -1120,6 +1124,7 @@ fn every_client_model_names_the_connector_it_configures_and_no_other_model_does(
             ConnectorKind::Gcs,
             ConnectorKind::AzureBlob,
             ConnectorKind::IcebergRest,
+            ConnectorKind::BigQuery,
         ]
     );
 }
@@ -1300,6 +1305,21 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                     },
                     give_up_after: None,
                     lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
+                },
+            },
+            client: client.clone(),
+            table: named("events"),
+            values: single_value(),
+        })),
+        EmitterEntity::BigQuery(BigQueryEmitter::Table(BigQueryTableEmitter {
+            mode: nervix_models::BigQueryTablePublishingMode::Ack {
+                retry_policy: nervix_models::EmitterRetryPolicy {
+                    pacing: nervix_models::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: client.clone(),

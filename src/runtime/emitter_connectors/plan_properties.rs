@@ -236,6 +236,55 @@ fn bolero_clickhouse_table_emitter_plan() {
 }
 
 #[test]
+fn bolero_bigquery_table_emitter_plan() {
+    let emitter: nervix_models::EmitterName = named("bigquery_rows");
+    let mapping = MappedValuesPlan::decide(
+        &emitter,
+        &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::BigQuery),
+        &[nervix_models::EmitterValueMapping {
+            column: "id".to_string(),
+            expression: nervix_plexus::parse_expression("input.id")
+                .expect("input.id is a valid expression"),
+        }],
+        None,
+    )
+    .expect("one mapped column lowers");
+    let mapped_schema = nervix_primitives::sync::StdArc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+    ]));
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let entries = generator.config_entries();
+            let table = generator.bigquery_table_name();
+            let batch = generator.batch_policy();
+            let max_requests = generator
+                .client_max_requests()
+                .unwrap_or(std::num::NonZeroU32::MIN);
+            let opened = BigQueryTableEmitterPlan {
+                max_requests,
+                client: EmitterClientSpec {
+                    name: named("bigquery_writer"),
+                    config: ResolvedClientConfig {
+                        entries: entries.clone(),
+                        mounts: None,
+                    },
+                },
+                table: table.clone(),
+                mapping: mapping.clone(),
+                batch,
+            }
+            .connector_config(mapped_schema.clone());
+            assert_eq!(opened.config, entries);
+            assert_eq!(opened.table, table);
+            assert_eq!(opened.batch, batch);
+            assert_eq!(opened.target_columns, vec!["id".to_string()]);
+        });
+}
+
+#[test]
 fn bolero_iceberg_commit_plan() {
     bolero::check!()
         .with_iterations(CASES)

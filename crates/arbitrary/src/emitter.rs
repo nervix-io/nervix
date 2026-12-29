@@ -417,6 +417,14 @@ impl Arbitrary<'_> {
                     values: self.value_mappings(1),
                 }))
             }
+            EmitterEntityKind::BigQuery(BigQueryEmitterEntity::Table) => {
+                EmitterEntity::BigQuery(BigQueryEmitter::Table(BigQueryTableEmitter {
+                    mode: self.bigquery_table_publication(),
+                    client: self.name(),
+                    table: self.bigquery_table_name(),
+                    values: self.value_mappings(1),
+                }))
+            }
             EmitterEntityKind::Postgres(PostgresEmitterEntity::Table) => {
                 let client = self.name();
                 let table = self.postgres_table_name();
@@ -810,6 +818,7 @@ publication_generators! {
     otel_traces_publication(arbitrary) -> OtelTracesPublishingMode for OtelTracesEmitter = [OtelTracesPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     otel_metrics_publication(arbitrary) -> OtelMetricsPublishingMode for OtelMetricsEmitter = [OtelMetricsPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     clickhouse_table_publication(arbitrary) -> ClickHouseTablePublishingMode for ClickHouseTableEmitter = [ClickHouseTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    bigquery_table_publication(arbitrary) -> BigQueryTablePublishingMode for BigQueryTableEmitter = [BigQueryTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     postgres_table_publication(arbitrary) -> PostgresTablePublishingMode for PostgresTableEmitter = [PostgresTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     mysql_table_publication(arbitrary) -> MySqlTablePublishingMode for MySqlTableEmitter = [MySqlTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     mongodb_collection_publication(arbitrary) -> MongoDbCollectionPublishingMode for MongoDbCollectionEmitter = [MongoDbCollectionPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];

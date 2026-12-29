@@ -102,6 +102,7 @@ macro_rules! consumer_mode {
     };
 }
 
+mod bigquery;
 mod clickhouse;
 mod client;
 mod delivery;
@@ -874,6 +875,7 @@ fn declared_creation<'src>()
         creation::<OtelTracesEmitter, _>(otel::traces_body()),
         creation::<OtelMetricsEmitter, _>(otel::metrics_body()),
         creation::<ClickHouseTableEmitter, _>(clickhouse::table_body()),
+        creation::<BigQueryTableEmitter, _>(bigquery::table_body()),
         creation::<PostgresTableEmitter, _>(postgres::table_body()),
         creation::<MySqlTableEmitter, _>(mysql::table_body()),
         creation::<MongoDbCollectionEmitter, _>(mongodb::collection_body()),
@@ -941,6 +943,7 @@ fn declared_alteration<'src>()
         alteration::<OtelTracesEmitter, _, _>(otel::traces_body(), otel::traces_change()),
         alteration::<OtelMetricsEmitter, _, _>(otel::metrics_body(), otel::metrics_change()),
         alteration::<ClickHouseTableEmitter, _, _>(clickhouse::table_body(), clickhouse::change()),
+        alteration::<BigQueryTableEmitter, _, _>(bigquery::table_body(), bigquery::change()),
         alteration::<PostgresTableEmitter, _, _>(postgres::table_body(), postgres::change()),
         alteration::<MySqlTableEmitter, _, _>(mysql::table_body(), mysql::change()),
         alteration::<MongoDbCollectionEmitter, _, _>(mongodb::collection_body(), mongodb::change()),

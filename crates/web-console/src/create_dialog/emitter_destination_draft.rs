@@ -408,6 +408,9 @@ impl EmitterDestinationDraft {
             EmitterEntityKind::ClickHouse(vocabulary::ClickHouseEmitterEntity::Table) => {
                 self.clickhouse_entity()
             }
+            EmitterEntityKind::BigQuery(vocabulary::BigQueryEmitterEntity::Table) => {
+                self.bigquery_entity()
+            }
             EmitterEntityKind::Postgres(vocabulary::PostgresEmitterEntity::Table) => {
                 self.postgres_entity()
             }
@@ -608,6 +611,17 @@ impl EmitterDestinationDraft {
                 values: Self::mappings(&self.values)?,
             }),
         ))
+    }
+
+    fn bigquery_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
+        Ok(EmitterEntity::BigQuery(vocabulary::BigQueryEmitter::Table(
+            vocabulary::BigQueryTableEmitter {
+                mode: self.publication.bigquery()?,
+                client: self.client()?,
+                table: self.locator()?,
+                values: Self::mappings(&self.values)?,
+            },
+        )))
     }
 
     fn iceberg_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {

@@ -988,7 +988,8 @@ namespace goes to the driver for the block that contains it.
 `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` clients require `POOL SIZE MIN <n> MAX <n>` after the
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
-requests per node. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
+requests per node, and `BIGQUERY` clients require it. See
+[Limiting active requests](database-client-pools.md#limiting-active-requests).
 `DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
 without a connector in their head; `ALTER <CONNECTOR> CLIENT` repeats the client's connector. `DESCRIBE CLIENT <name>` reports the connector and the effective
 settings by block, marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>`
@@ -1012,7 +1013,8 @@ key at most once in the settings any single use receives. Nervix checks the resu
 and the entities that already use it before saving. A rejected change leaves the stored client
 definition in effect.
 
-Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
+Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP`, `CLICKHOUSE`, or
+`BIGQUERY` client.
 
 ```plexus
 ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
@@ -1078,6 +1080,7 @@ Current built-in client transport kinds include:
 - `GCS`
 - `AZURE_BLOB`
 - `CLICKHOUSE`
+- `BIGQUERY`
 - `POSTGRES`
 - `MYSQL`
 - `MONGODB`

@@ -24,17 +24,18 @@
 
 use crate::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CreateClientAzureBlob,
-    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
-    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
-    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
-    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator,
-    CreateDeduplicator, CreateEmitter, CreateEndpoint, CreateGenerator, CreateInferencer,
-    CreateIngestor, CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement,
-    CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateSignalingProtocol,
-    CreateUdf, CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema,
-    ErrorArms, FlushPolicy, MaterializedStateDependency, MaterializedStatePolicy, Model,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName,
+    CreateClientBigQuery, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
+    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
+    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
+    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
+    CreateEmitter, CreateEndpoint, CreateGenerator, CreateInferencer, CreateIngestor,
+    CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement, CreateReingestor,
+    CreateRelay, CreateReorderer, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
+    CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, ErrorArms, FlushPolicy,
+    MaterializedStateDependency, MaterializedStatePolicy, Model, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, RelayName,
 };
 
 /// The relays one node reads and writes.
@@ -638,6 +639,13 @@ impl<Version> Model<Version> {
                 config: _,
             })
             | Self::ClientClickHouse(CreateClientClickHouse {
+                labels: _,
+                name: _,
+                max_requests: _,
+                mount: _,
+                config: _,
+            })
+            | Self::ClientBigQuery(CreateClientBigQuery {
                 labels: _,
                 name: _,
                 max_requests: _,

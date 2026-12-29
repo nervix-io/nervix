@@ -188,6 +188,7 @@ impl TestDependencies {
         start_redis_that_requires_a_password => "redis-required-password",
         start_mqtt => "mqtt",
         start_clickhouse => "clickhouse",
+        start_bigquery => "bigquery",
         start_postgres => "postgres",
         start_mysql => "mysql",
         start_mariadb => "mariadb",
@@ -294,6 +295,44 @@ impl TestDependencies {
                  running'",
             )
         })
+    }
+
+    pub(crate) async fn bigquery_authority(&self) -> io::Result<Vec<u8>> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other(
+                "BigQuery test container is unavailable; add 'Given BigQuery is running'",
+            )
+        })?;
+        Ok(suite.lock().await.bigquery()?.authority().to_vec())
+    }
+
+    pub(crate) async fn bigquery_rest(
+        &self,
+    ) -> io::Result<nervix_test_environment::bigquery::RestClient> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other(
+                "BigQuery test container is unavailable; add 'Given BigQuery is running'",
+            )
+        })?;
+        suite.lock().await.bigquery()?.rest()
+    }
+
+    pub(crate) async fn bigquery_prepare_default_stream(
+        &self,
+        dataset: &str,
+        table: &str,
+    ) -> io::Result<nervix_test_environment::bigquery::PreparedDefaultStream> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other(
+                "BigQuery test container is unavailable; add 'Given BigQuery is running'",
+            )
+        })?;
+        suite
+            .lock()
+            .await
+            .bigquery()?
+            .prepare_default_stream(dataset, table)
+            .await
     }
 
     pub(crate) async fn shutdown_suite() -> Result<(), TeardownFailures> {

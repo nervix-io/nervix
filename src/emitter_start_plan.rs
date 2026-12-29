@@ -30,21 +30,22 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{ClientConfigReader, ParsedRetryPolicy, ResolvedClientConfig};
 use nervix_models::{
-    AckWindow, Assignment, AssignmentTarget, ClickHouseEmitter, ClickHouseTableEmitter,
-    ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConsumerEmitter, ClientEmitter,
-    ClientName, ClientPoolBounds, ClientResourceMount, ConnectorKind, CreateEmitter,
-    EmitterBatchLegality, EmitterBatchPolicy, EmitterDeclaration, EmitterEntity, EmitterEntityKind,
-    EmitterEntityModel, EmitterRetryPolicy, EmitterValueMapping, Expression, FieldName,
-    HttpBodyMode, HttpEmitter, HttpMethod, HttpOrigin, HttpRequestEmitter, HttpRequestHeader,
-    HttpTarget, IcebergCatalog, IcebergEmitter, IcebergStorageBackend, IcebergTableEmitter,
-    KafkaEmitter, KafkaTopicEmitter, Literal, LostInFlightAction, Model, MongoDbCollectionEmitter,
-    MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter,
-    MySqlTableEmitter, NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter,
-    OtelMappings, OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter,
-    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
-    RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter,
-    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
-    ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
+    AckWindow, Assignment, AssignmentTarget, BigQueryEmitter, BigQueryTableEmitter,
+    ClickHouseEmitter, ClickHouseTableEmitter, ClientConfig, ClientConfigBlock, ClientConfigEntry,
+    ClientConsumerEmitter, ClientEmitter, ClientName, ClientPoolBounds, ClientResourceMount,
+    ConnectorKind, CreateEmitter, EmitterBatchLegality, EmitterBatchPolicy, EmitterDeclaration,
+    EmitterEntity, EmitterEntityKind, EmitterEntityModel, EmitterRetryPolicy, EmitterValueMapping,
+    Expression, FieldName, HttpBodyMode, HttpEmitter, HttpMethod, HttpOrigin, HttpRequestEmitter,
+    HttpRequestHeader, HttpTarget, IcebergCatalog, IcebergEmitter, IcebergStorageBackend,
+    IcebergTableEmitter, KafkaEmitter, KafkaTopicEmitter, Literal, LostInFlightAction, Model,
+    MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter,
+    MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter, NatsEmitter, NatsStreamEmitter,
+    NatsSubjectEmitter, OtelEmitter, OtelMappings, OtelMetricsEmitter, PostgresEmitter,
+    PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter, RabbitMqEmitter,
+    RabbitMqExchangeEmitter, RabbitMqQueueEmitter, RedisEmitter, RedisPubSubEmitter, RetryPolicy,
+    RouteConstruction, SchemaName, SentryEmitter, SqsEmitter, SqsQueueEmitter,
+    SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement, ZeroMqEmitter,
+    ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
     SemanticScopePolicy, lower_route_construction,
@@ -496,6 +497,12 @@ pub(super) enum ClickHouseEmitterPlan<Config = ResolvedClientConfig> {
     Table(ClickHouseTableEmitterPlan<Config>),
 }
 
+/// The table entity planned for BigQuery execution.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum BigQueryEmitterPlan<Config = ResolvedClientConfig> {
+    Table(BigQueryTableEmitterPlan<Config>),
+}
+
 /// The table entity planned for Postgres execution.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum PostgresEmitterPlan<Config = ResolvedClientConfig> {
@@ -536,6 +543,7 @@ pub(super) enum EmitterConnectorPlan<Config = ResolvedClientConfig> {
     Sentry(SentryEmitterPlan<Config>),
     Otel(OtelEmitterPlan<Config>),
     ClickHouse(ClickHouseEmitterPlan<Config>),
+    BigQuery(BigQueryEmitterPlan<Config>),
     Postgres(PostgresEmitterPlan<Config>),
     MySql(MySqlEmitterPlan<Config>),
     MongoDb(MongoDbEmitterPlan<Config>),
@@ -693,6 +701,9 @@ impl<Config> EmitterConnectorPlan<Config> {
                     plan.batch,
                 )
             }
+            Self::BigQuery(BigQueryEmitterPlan::Table(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::BigQueryTableEmitter, _>(plan.batch)
+            }
             Self::Postgres(PostgresEmitterPlan::Table(plan)) => {
                 PlannedEmitterDeclaration::of::<nervix_models::PostgresTableEmitter, _>(plan.batch)
             }
@@ -769,6 +780,9 @@ impl EmitterConnectorPlan<DeclaredClientConfig> {
                     plan.resolve_clients(resolve)?,
                 ))
             }
+            Self::BigQuery(BigQueryEmitterPlan::Table(plan)) => EmitterConnectorPlan::BigQuery(
+                BigQueryEmitterPlan::Table(plan.resolve_clients(resolve)?),
+            ),
             Self::Postgres(PostgresEmitterPlan::Table(plan)) => EmitterConnectorPlan::Postgres(
                 PostgresEmitterPlan::Table(plan.resolve_clients(resolve)?),
             ),
@@ -1254,6 +1268,28 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 Model::ClientClickHouse(client),
             ) => EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(
                 ClickHouseTableEmitterPlan {
+                    batch: required_batch(),
+                    max_requests: client.max_requests,
+                    client: EmitterClientSpec::declared(
+                        expected,
+                        &client.name,
+                        client.mount.as_ref(),
+                        &client.config,
+                    )?,
+                    table: table.clone(),
+                    mapping: decide_values(values)?,
+                },
+            )),
+            (
+                EmitterEntity::BigQuery(BigQueryEmitter::Table(BigQueryTableEmitter {
+                    client: expected,
+                    table,
+                    values,
+                    ..
+                })),
+                Model::ClientBigQuery(client),
+            ) => EmitterConnectorPlan::BigQuery(BigQueryEmitterPlan::Table(
+                BigQueryTableEmitterPlan {
                     batch: required_batch(),
                     max_requests: client.max_requests,
                     client: EmitterClientSpec::declared(

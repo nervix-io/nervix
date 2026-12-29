@@ -42,11 +42,11 @@ use crate::{
     AssignmentTargetScope, AvroType, Backup, BackupCapture, BackupResources, BackupScope,
     BinaryOperator, CborType, ClientConfigEntry, ClientIngestMode, ClientResourceMount,
     CodecEncodingRule, CodecJaqTransformations, CodecName, CodecWireFormat,
-    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs,
-    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
-    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
-    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse,
+    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
+    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
+    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
+    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
     CreateEmitter, CreateEndpoint, CreateGenerator, CreateInferencer, CreateIngestor,
     CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement, CreateReingestor,
@@ -1494,6 +1494,7 @@ impl<Version: Display> Model<Version> {
             Self::ClientWebsockets(client) => client.to_canonical_plexus(),
             Self::ClientSyslog(client) => client.to_canonical_plexus(),
             Self::ClientClickHouse(client) => client.to_canonical_plexus(),
+            Self::ClientBigQuery(client) => client.to_canonical_plexus(),
             Self::ClientPostgres(client) => client.to_canonical_plexus(),
             Self::ClientMySql(client) => client.to_canonical_plexus(),
             Self::ClientMongoDb(client) => client.to_canonical_plexus(),
@@ -1874,6 +1875,12 @@ macro_rules! client_capacity_clauses {
             None => Vec::new(),
         }
     };
+    ($client:expr, required_request_limit) => {
+        vec![Clause::line(format!(
+            "MAX REQUESTS {}",
+            $client.max_requests
+        ))]
+    };
 }
 
 macro_rules! impl_standard_client_canonical {
@@ -1925,6 +1932,7 @@ impl_standard_client_canonical! {
     CreateClientIcebergRest => unpooled;
     CreateClientSyslog => unpooled;
     CreateClientClickHouse => request_limit;
+    CreateClientBigQuery => required_request_limit;
     CreateClientRedis => pooled;
     CreateClientPostgres => pooled;
     CreateClientMySql => pooled;

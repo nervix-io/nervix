@@ -211,6 +211,9 @@ pub enum StorePrecision {
     Exact,
     /// Every finite float; NaN, `+Inf` and `-Inf` are refused.
     Finite,
+    /// Every float whose exact bits survive BigQuery FLOAT64 storage; `-0.0` and `NaN` are
+    /// refused while `+0.0`, finite values, subnormals and infinities pass unchanged.
+    NoNegativeZeroOrNaN,
     /// Every `U64` up to the signed 64-bit maximum; a larger one is refused.
     SignedSixtyFourBit,
     /// Every `DATETIME` that falls on a whole millisecond; one with finer digits is refused.
@@ -230,6 +233,7 @@ impl StorePrecision {
         match self {
             Self::Exact => true,
             Self::Finite => matches!(scalar, StoreScalar::F32 | StoreScalar::F64),
+            Self::NoNegativeZeroOrNaN => matches!(scalar, StoreScalar::F64),
             Self::SignedSixtyFourBit => matches!(scalar, StoreScalar::U64),
             Self::WholeMilliseconds | Self::WholeMicroseconds => {
                 matches!(scalar, StoreScalar::Datetime)
@@ -248,6 +252,7 @@ impl StorePrecision {
         match self {
             Self::Exact | Self::DestinationDecimal | Self::DecimalDigits { .. } => None,
             Self::Finite => Some("a NaN or infinite float"),
+            Self::NoNegativeZeroOrNaN => Some("a negative zero or NaN float"),
             Self::SignedSixtyFourBit => Some("a U64 above the signed 64-bit maximum"),
             Self::WholeMilliseconds => Some("a DATETIME finer than whole milliseconds"),
             Self::WholeMicroseconds => Some("a DATETIME finer than whole microseconds"),
@@ -259,6 +264,9 @@ impl StorePrecision {
         let description = match self {
             Self::Exact => "every value",
             Self::Finite => "finite values; NaN and infinities are refused",
+            Self::NoNegativeZeroOrNaN => {
+                "exact finite values, subnormals and infinities; negative zero and NaN are refused"
+            }
             Self::SignedSixtyFourBit => {
                 "values up to the signed 64-bit maximum; larger ones are refused"
             }

@@ -4,10 +4,11 @@ Database clients declare how many connections Nervix may open for them. The pool
 types are `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS`. Every client of those types states both a
 minimum and a maximum connection count as part of its definition.
 
-The four client types above use `POOL SIZE` to control connections. `HTTP` and `CLICKHOUSE`
-clients can limit active requests with [`MAX REQUESTS`](#limiting-active-requests). Other client
-types use their transport's connection policy. [ClickHouse connections](#clickhouse-connections)
-describes how a ClickHouse emitter reuses its connections.
+The four client types above use `POOL SIZE` to control connections. `HTTP`, `CLICKHOUSE`, and
+`BIGQUERY` clients limit active requests with [`MAX REQUESTS`](#limiting-active-requests) (optional
+on `HTTP` and `CLICKHOUSE`, required on `BIGQUERY`). Other client types use their transport's
+connection policy. [ClickHouse connections](#clickhouse-connections) describes how a ClickHouse
+emitter reuses its connections.
 
 ## Declaring the bounds
 
@@ -451,10 +452,10 @@ describes the client's keys.
 
 ## Limiting active requests
 
-Set `MAX REQUESTS` on an `HTTP` or `CLICKHOUSE` client to limit concurrent requests per named
-client, per domain, per Nervix node. The clause goes after the name and before an optional
-`MOUNT`. It takes a positive whole number as large as 4,294,967,295. Omit it to leave concurrent
-requests uncapped.
+Set `MAX REQUESTS` on an `HTTP`, `CLICKHOUSE`, or `BIGQUERY` client to limit concurrent requests per
+named client, per domain, per Nervix node. The clause goes after the name and before an optional
+`MOUNT`. It takes a positive whole number as large as 4,294,967,295. It is required on `BIGQUERY`
+clients; omit it on `HTTP` or `CLICKHOUSE` to leave concurrent requests uncapped.
 
 ```plexus
 CREATE HTTP CLIENT partner MAX REQUESTS 2 CONFIG {
@@ -477,6 +478,6 @@ result is known. Further inserts, including those used to isolate a rejected row
 places.
 
 `DESCRIBE CLIENT` shows the configured limit and the answering node's current counts in use and
-waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `ALTER HTTP CLIENT` or
-`ALTER CLICKHOUSE CLIENT` installs the new
+waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `ALTER HTTP CLIENT`,
+`ALTER CLICKHOUSE CLIENT`, or `ALTER BIGQUERY CLIENT` installs the new
 limit through the [configuration change lifecycle](control-plane.md#alter-lock-and-quiesce-classification).

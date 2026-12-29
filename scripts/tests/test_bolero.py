@@ -721,10 +721,14 @@ class InventoryTests(unittest.TestCase):
             "prometheus-exposition-emitter-plan",
             "snowflake-identifier-encoding",
             "snowflake-timestamp-nanos-encoding",
+            "bigquery-first-request-sizer",
+            "bigquery-row-errors-validation",
+            "bigquery-table-emitter-plan",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
             "nervix-cli",
             "nervix-benchmark",
+            "nervix-connector-bigquery",
             "nervix-connector-nats",
             "nervix-client-core",
             "nervix-client-wire",

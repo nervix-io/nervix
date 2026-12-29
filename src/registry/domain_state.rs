@@ -185,6 +185,37 @@ impl DomainState {
                         domain: domain.clone(),
                         client: client.name.clone(),
                     })?;
+                if client.connector == nervix_models::ConnectorKind::BigQuery {
+                    if client.config.ingestor.is_some() {
+                        return Err(Report::new(
+                            nervix_models::ClientConfigSchemaError::UnsupportedBlock {
+                                connector: client.connector,
+                                block: nervix_models::ClientConfigBlock::Ingestor,
+                            },
+                        )
+                        .change_context(RegistryError::ClientConfig {
+                            domain: domain.clone(),
+                            client: client.name.clone(),
+                        }));
+                    }
+                    let entity = nervix_models::ClientConfigEntity::Emitter(
+                        nervix_models::EmitterEntityKind::BigQuery(
+                            nervix_models::BigQueryEmitterEntity::Table,
+                        ),
+                    );
+                    declaration
+                        .config
+                        .validate_entity_requirements(
+                            &client
+                                .config
+                                .entries_for(nervix_models::ClientConfigBlock::Emitter),
+                            entity,
+                        )
+                        .change_context(RegistryError::ClientConfig {
+                            domain: domain.clone(),
+                            client: client.name.clone(),
+                        })?;
+                }
             }
             let validation = ModelValidationContext {
                 domain,
@@ -294,6 +325,7 @@ impl DomainState {
                 | Model::ClientZeroMq(_)
                 | Model::ClientSqs(_)
                 | Model::ClientClickHouse(_)
+                | Model::ClientBigQuery(_)
                 | Model::ClientPostgres(_)
                 | Model::ClientMySql(_)
                 | Model::ClientMongoDb(_)

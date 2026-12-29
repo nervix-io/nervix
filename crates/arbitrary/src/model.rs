@@ -63,6 +63,7 @@ pub enum ModelVariant {
     ClientWebsockets,
     ClientSyslog,
     ClientClickHouse,
+    ClientBigQuery,
     ClientPostgres,
     ClientMySql,
     ClientMongoDb,
@@ -93,7 +94,7 @@ pub enum ModelVariant {
 
 impl ModelVariant {
     /// Every variant, in declaration order.
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::Schema,
         Self::WireJsonSchema,
         Self::WireCborSchema,
@@ -140,6 +141,7 @@ impl ModelVariant {
         Self::Emitter,
         Self::Placement,
         Self::Udf,
+        Self::ClientBigQuery,
     ];
 
     /// The variant `model` is. The match is exhaustive, so a new Model family does not compile
@@ -166,6 +168,7 @@ impl ModelVariant {
             Model::ClientWebsockets(_) => Self::ClientWebsockets,
             Model::ClientSyslog(_) => Self::ClientSyslog,
             Model::ClientClickHouse(_) => Self::ClientClickHouse,
+            Model::ClientBigQuery(_) => Self::ClientBigQuery,
             Model::ClientPostgres(_) => Self::ClientPostgres,
             Model::ClientMySql(_) => Self::ClientMySql,
             Model::ClientMongoDb(_) => Self::ClientMongoDb,
@@ -243,6 +246,16 @@ impl Arbitrary<'_> {
                     ClientClickHouse,
                     CreateClientClickHouse,
                     max_requests = self.client_max_requests()
+                )
+            }
+            ModelVariant::ClientBigQuery => {
+                unpooled_client!(
+                    self,
+                    ClientBigQuery,
+                    CreateClientBigQuery,
+                    max_requests = self
+                        .client_max_requests()
+                        .unwrap_or(std::num::NonZeroU32::MIN)
                 )
             }
             ModelVariant::ClientPostgres => {

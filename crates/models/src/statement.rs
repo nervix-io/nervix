@@ -36,23 +36,24 @@ use crate::{
     AlterReingestor, AlterRelay, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup,
     CborType, ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind,
     CorrelatorName, CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob,
-    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
-    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
-    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
-    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator,
-    CreateDeduplicator, CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction,
-    CreatePlacement, CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateUdf,
-    CreateWasmProcessor, CreateWindowProcessor, DeduplicatorName, DescribeInferencer,
-    DescribeWasmProcessor, DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName,
-    DomainTimeRate, DurationValue, EmitterName, EndpointName, FieldName, GeneratorName,
-    InferencerName, IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName,
-    NodeRef, ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput,
-    ProcessorOutputs, RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense,
-    ReordererName, RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
-    ResourceName, Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName,
-    ShowWasmProcessorState, SignalingProtocolName, SubscriptionName, Timestamp,
-    TransactionInspectionRequest, UdfName, Unit, VhostName, WindowProcessorName, WireSchemaName,
+    CreateClientBigQuery, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
+    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
+    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
+    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator, CreateDeduplicator,
+    CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction, CreatePlacement,
+    CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateUdf, CreateWasmProcessor,
+    CreateWindowProcessor, DeduplicatorName, DescribeInferencer, DescribeWasmProcessor,
+    DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName, DomainTimeRate,
+    DurationValue, EmitterName, EndpointName, FieldName, GeneratorName, InferencerName,
+    IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName, NodeRef,
+    ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
+    RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
+    RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
+    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
+    SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
+    Unit, VhostName, WindowProcessorName, WireSchemaName,
 };
 
 #[derive(
@@ -1597,6 +1598,7 @@ declare_models! {
     ClientWebsockets(CreateClientWebsockets<Version>) => Client, Some(CreateClientWebsockets::<Version>::CONNECTOR), shared;
     ClientSyslog(CreateClientSyslog<Version>) => Client, Some(CreateClientSyslog::<Version>::CONNECTOR), shared;
     ClientClickHouse(CreateClientClickHouse<Version>) => Client, Some(CreateClientClickHouse::<Version>::CONNECTOR), shared;
+    ClientBigQuery(CreateClientBigQuery<Version>) => Client, Some(CreateClientBigQuery::<Version>::CONNECTOR), shared;
     ClientPostgres(CreateClientPostgres<Version>) => Client, Some(CreateClientPostgres::<Version>::CONNECTOR), shared;
     ClientMySql(CreateClientMySql<Version>) => Client, Some(CreateClientMySql::<Version>::CONNECTOR), shared;
     ClientMongoDb(CreateClientMongoDb<Version>) => Client, Some(CreateClientMongoDb::<Version>::CONNECTOR), shared;

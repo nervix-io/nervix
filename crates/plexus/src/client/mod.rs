@@ -18,9 +18,9 @@ use nervix_models::{
     AlterClient, AlterClientOperation, ClientConfig, ClientConfigBlock, ClientConfigEntry,
     ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigSchema, ClientConfigSchemaError,
     ClientDeclaration, ClientName, ClientPoolBounds, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
@@ -444,6 +444,9 @@ macro_rules! declare_client_parsers {
         request_limit {
             $($limited_parser:ident: $LimitedKeyword:ident => $LimitedClient:ident($LimitedVariant:ident),)+
         }
+        required_request_limit {
+            $($req_limited_parser:ident: $ReqLimitedKeyword:ident => $ReqLimitedClient:ident($ReqLimitedVariant:ident),)+
+        }
     ) => {
         $(
             pub fn $before_parser<'src>() -> impl Parser<
@@ -534,6 +537,29 @@ macro_rules! declare_client_parsers {
                 )
             }
         )+
+        $(
+            pub fn $req_limited_parser<'src>() -> impl Parser<
+                'src,
+                &'src [Token],
+                CreateStatement<$ReqLimitedClient<RequestedResourceVersion>>,
+                extra::Err<ParseError<'src>>,
+            > + Clone {
+                create_client_parser(
+                    <$ReqLimitedClient<RequestedResourceVersion>>::CONNECTOR,
+                    Identifier::$ReqLimitedKeyword,
+                    <$ReqLimitedClient<RequestedResourceVersion>>::DECLARATION.config,
+                    kw_phrase2(Identifier::Max, Identifier::Requests)
+                        .ignore_then(max_requests_value()),
+                    |name, max_requests, mount, config| $ReqLimitedClient {
+                        labels: Default::default(),
+                        name,
+                        max_requests,
+                        mount,
+                        config,
+                    },
+                )
+            }
+        )+
 
         pub fn create_client_model_parser<'src>() -> impl Parser<
             'src,
@@ -565,6 +591,11 @@ macro_rules! declare_client_parsers {
                 $(
                     $limited_parser().map(|create| {
                         create.map_body(Model::$LimitedVariant).map_body(Box::new)
+                    }),
+                )+
+                $(
+                    $req_limited_parser().map(|create| {
+                        create.map_body(Model::$ReqLimitedVariant).map_body(Box::new)
                     }),
                 )+
             )
@@ -601,6 +632,9 @@ declare_client_parsers! {
     request_limit {
         create_client_http_parser: Http => CreateClientHttp(ClientHttp),
         create_client_clickhouse_parser: Clickhouse => CreateClientClickHouse(ClientClickHouse),
+    }
+    required_request_limit {
+        create_client_bigquery_parser: Bigquery => CreateClientBigQuery(ClientBigQuery),
     }
 }
 

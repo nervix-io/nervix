@@ -272,6 +272,18 @@ single_client_emitter_plan! {
 }
 
 single_client_emitter_plan! {
+    /// A BigQuery emitter: the table it appends into through the Storage Write API `_default`
+    /// stream, the mapping of each column, its required `MAX REQUESTS` ceiling and its `BATCH`
+    /// bounds.
+    BigQueryTableEmitterPlan {
+        max_requests: std::num::NonZeroU32,
+        table: nervix_models::BigQueryTableName,
+        mapping: MappedValuesPlan,
+        batch: EmitterBatchPolicy,
+    }
+}
+
+single_client_emitter_plan! {
     /// A Postgres emitter: the table it inserts into, the mapping of each column, what a conflicting
     /// row does, the most rows one insert carries, and the bounds of the pool its client shares.
     PostgresTableEmitterPlan {

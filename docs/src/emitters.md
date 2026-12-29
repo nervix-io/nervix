@@ -69,7 +69,7 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
 The declared pairs are `CLIENT CONSUMER`, `HTTP REQUEST`, `KAFKA TOPIC`, `PULSAR TOPIC`,
 `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE`, `REDIS PUBSUB`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM`, `ZEROMQ PUSH`, `SQS QUEUE`,
 `SENTRY EVENT`, `SYSLOG COLLECTOR`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`,
-`CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION` and `ICEBERG TABLE`.
+`CLICKHOUSE TABLE`, `BIGQUERY TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION` and `ICEBERG TABLE`.
 A client consumer uses `TO SCHEMA <schema> MODE ACK ...`, with native output in place of a codec.
 All other destinations name a configured client. An Iceberg destination names its storage client;
 Nervix resolves S3, GCS or Azure Blob from that client's kind. Its `NAMESPACE`, `LOCATION`, `CATALOG` and
@@ -1790,7 +1790,7 @@ Each emitter that writes transport headers declares a
 | `NATS STREAM` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `SQS QUEUE` | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
 
-`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` refuse `write_header`: their records write no headers of their own.
+`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `BIGQUERY TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` refuse `write_header`: their records write no headers of their own.
 <!-- connector-matrix:emit-headers:end -->
 
 Where an emitter keeps one value per name, a second `write_header` whose name is a string literal equal,
@@ -4349,6 +4349,129 @@ The insert names every mapped column, so ClickHouse refuses a missing `VALUES` c
 `timeout_ms` and takes a place under the client's `MAX REQUESTS` like an insert. The account's
 `INSERT` grant on the table lets it read the description. A missing table shows as
 `misconfigured: table '<name>' does not exist`, and the emitter writes once the operator creates it.
+
+### BigQuery
+
+<!-- connector-matrix:emit-bigquery-table:start -->
+```plexus,ignore
+CREATE BIGQUERY TABLE EMITTER <name>
+  FROM <relay>
+  TO <client> TABLE 'Readings'
+    MODE <mode>
+    VALUES { '<field>' = <expression>, ... }
+  <construction>
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
+  FLUSH IMMEDIATE;
+```
+
+Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
+
+| Capability | Declaration |
+| --- | --- |
+| Reference | BIGQUERY client |
+| Locator and validation rule | TABLE 'Readings' (bigquery_table) |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |
+| Options in statement order | No entity-specific options. |
+| Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
+| Connector events | None declared. |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| BATCH | required |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
+| Batch transformation required | no |
+| Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
+| PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | BigQuery gRPC status, Google REST error reason or Storage Write row error code: canonical Google reason, gRPC status name or Storage Write row error code; for example `FIELDS_ERROR` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `text containing FIELDS_ERROR`: record rejection<br>`text containing ROW_ERROR_CODE_UNSPECIFIED`: record rejection<br>`text containing INVALID_VALUE`: record rejection<br>`text containing PAYLOAD_TOO_LARGE`: record rejection<br>`text containing UNAUTHENTICATED`: misconfigured<br>`text containing PERMISSION_DENIED`: misconfigured<br>`text containing NOT_FOUND`: misconfigured<br>`text containing FAILED_PRECONDITION`: misconfigured<br>`text containing SCHEMA_MISMATCH`: misconfigured<br>`text containing authError`: misconfigured<br>`text containing accessDenied`: misconfigured<br>`text containing forbidden`: misconfigured<br>`text containing billingNotEnabled`: misconfigured<br>`text containing notFound`: misconfigured<br>`text containing RESOURCE_EXHAUSTED`: transient<br>`text containing UNAVAILABLE`: transient<br>`text containing DEADLINE_EXCEEDED`: transient<br>`text containing ABORTED`: transient<br>`text containing INTERNAL`: transient<br>`text containing rateLimitExceeded`: transient<br>`text containing userRateLimitExceeded`: transient<br>`text containing quotaExceeded`: transient<br>`text containing backendError`: transient<br>`text containing internalError`: transient |
+| Buffers | The connector holds no buffer between its transport and the host. |
+| Network waits | a client place under the required MAX REQUESTS ceiling: unbounded<br>DNS resolution, TCP connect and TLS handshake for REST and gRPC endpoints: `connect_timeout_ms`; required<br>one Storage Write API AppendRows attempt or tables.get metadata verification: `timeout_ms`; required |
+| Driver limits | None declared. |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
+| VALUES held at the top level | `BOOL`: BOOL; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: INT64; every value<br>`U64`: NUMERIC (scale-zero decimal digits, no floating-point step); every value<br>`I64`: INT64; every value<br>`F32`: refused when the statement is created: BigQuery has no 32-bit float column; cast explicitly to F64<br>`F64`: FLOAT64; exact finite values, subnormals and infinities; negative zero and NaN are refused<br>`STRING`: STRING; every value<br>`BYTES`: BYTES; every value<br>`DATETIME`: TIMESTAMP; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BigQuery column holds a DURATION losslessly<br>`DECIMAL`: NUMERIC or BIGNUMERIC (checked against column precision and scale); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
+| VALUES held in a list (BigQuery REPEATED field (or STRUCT&lt;items ARRAY&lt;...&gt;&gt; for optional and nested lists)) | `BOOL`: BOOL; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: INT64; every value<br>`U64`: NUMERIC (scale-zero decimal digits, no floating-point step); every value<br>`I64`: INT64; every value<br>`F32`: refused when the statement is created: BigQuery has no 32-bit float column; cast explicitly to F64<br>`F64`: FLOAT64; exact finite values, subnormals and infinities; negative zero and NaN are refused<br>`STRING`: STRING; every value<br>`BYTES`: BYTES; every value<br>`DATETIME`: TIMESTAMP; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BigQuery column holds a DURATION losslessly<br>`DECIMAL`: NUMERIC or BIGNUMERIC (checked against column precision and scale); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
+
+See the [BIGQUERY TABLE capability and mirror reference](connector-capabilities.md#bigquery-table-emit).
+<!-- connector-matrix:emit-bigquery-table:end -->
+
+```plexus
+CREATE BIGQUERY CLIENT readings_writer MAX REQUESTS 4
+  MOUNT writer_identity VERSION 1
+  CONFIG {
+    endpoint = 'https://bigquery.googleapis.com',
+    project = 'nervix-test',
+    dataset = 'lab',
+    token_file = '{{ writer_identity }}/access-token',
+    connect_timeout_ms = 5000
+  }
+  EMITTER {
+    write_endpoint = 'https://bigquerystorage.googleapis.com',
+    timeout_ms = 30000
+  };
+
+CREATE BIGQUERY TABLE EMITTER archive_readings
+  FROM readings
+  ATTACHED
+  TO readings_writer TABLE 'Readings'
+    MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
+    VALUES {
+      'device_id' = input.device_id,
+      'temperature' = input.temperature
+    }
+  BATCH MAX MESSAGES 1000 MAX SIZE 512KiB
+  FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+```
+
+BigQuery clients always require `MAX REQUESTS <positive count>` and an `EMITTER` block with
+`write_endpoint` and `timeout_ms`. Common `CONFIG` keys are `endpoint` (HTTPS origin of the
+BigQuery REST API), `project`, `dataset`, `connect_timeout_ms`, the confidential mounted
+`token_file` carrying an OAuth access token, and an optional mounted `tls_ca_file` for a private
+trust root. Both `endpoint` and `write_endpoint` must be HTTPS origins with no userinfo, path,
+query or fragment; Nervix never follows redirects or `selfLink` URLs with credentials. Renew an
+access token by uploading a new resource version and running `REBIND RESOURCE`; a pending append
+finishes once across rotation and never falls back to another identity.
+
+The emitter writes only through the Storage Write API `_default` stream
+(`projects/{project}/datasets/{dataset}/tables/{table}/streams/_default`) using direct Arrow-to-proto2
+encoding with a self-contained `DescriptorProto`, regional `x-goog-request-params` routing
+metadata, node DNS resolution, and verified HTTP/2 TLS under the node's outward TLS policy. On
+resume, reconnect, schema mismatch, or after a confirmed response carrying `updated_schema`, the
+emitter performs a read-only `tables.get` check (`bigquery.tables.get`) verifying the table kind,
+case-insensitive column names, modes, lengths, decimal precision/scale, nested `RECORD`/`STRUCT`
+depth (at most 15 levels), and omission rules for unmapped columns. Appends require
+`bigquery.tables.updateData` on the target table.
+
+Every append respects both `BATCH` limits and the Storage Write API's strict less-than-20-MB
+(`19,999,999` byte) protobuf bound, counting the complete first `AppendRowsRequest` (including
+`write_stream`, `writer_schema`, tags, nested lengths and row envelopes) so any reconnect can repeat
+it intact. A singleton exceeding `MAX SIZE` is rejected as an `encode` `limit` error before send; a
+singleton within `MAX SIZE` exceeding `19,999,999` bytes is rejected as a `publish`
+`destination_limit` error before send.
+
+Mapped `VALUES` follow BigQuery's exact type and list contract:
+
+- `BOOL`, `STRING`, `BYTES`, and `F64` map to `BOOL`, `STRING`, `BYTES`, and `FLOAT64`. `F32` and
+  `DURATION` are refused at `CREATE` and `ALTER`. On `F64`, `-0.0` and `NaN` are refused per row;
+  exact finite values, subnormals, `+0.0`, and `±inf` are preserved.
+- `DATETIME` maps to microsecond `TIMESTAMP` (sub-microsecond values are refused per row; civil
+  BigQuery `DATETIME` is rejected as incompatible).
+- Signed integers and unsigned integers through `U32` map to `INT64`. `U64` maps to scale-zero
+  `NUMERIC` via exact base-ten protobuf string encoding with no floating-point step. `DECIMAL`
+  maps to `NUMERIC` or `BIGNUMERIC` with zero rounding or truncation.
+- A required `VEC<T>` or `ARRAY<T, n>` maps to a `REPEATED` column (with exact fixed length `n`
+  checked per row). Because GoogleSQL cannot directly nest arrays or distinguish a null array from
+  an empty one, an optional top-level list and every list nested inside another list map to a
+  `STRUCT<items ARRAY<...>>` (`NULL` record means absent; present record with zero items means
+  present and empty). Every list element is required at every depth.
+
+BigQuery accepts or rejects each `AppendRows` request as a whole. On a structured rejection with
+valid `row_errors` proving zero rows were accepted, Nervix rejects only the identified rows with
+their Google error code in `error.external_code` and reoffers unaffected rows in order as a new
+write. Malformed indices, service errors, or schema failures never manufacture rejected rows. When
+a reply is lost after send, Nervix preserves the exact write membership and evaluated Arrow columns,
+counts the unresolved rows in `nervix_emitter_records_unanswered_total`, and retries that exact
+write unchanged before any newly arriving row; because `_default` streams have no deduplication
+token, retrying an uncertain write can store a duplicate copy.
 
 For ClickHouse, Postgres, and MySQL, a failed multi-row insert is classified first as record-specific
 or infrastructure-wide. Failures that leave rows pending retry with backpressure. A record-specific

@@ -24,6 +24,7 @@ humantime = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
+nervix-connector-bigquery-declarations = { workspace = true }
 nervix-connector-clickhouse-declarations = { workspace = true }
 nervix-connector-declarations = { workspace = true }
 nervix-connector-http-declarations = { workspace = true }

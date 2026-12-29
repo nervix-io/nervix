@@ -176,6 +176,13 @@ fn holds(array: &dyn Array, index: usize, domain: StorePrecision) -> bool {
                 .verified("a finite-only domain is decided for an F32 or F64 column only");
             values.value(index).is_finite()
         }
+        StorePrecision::NoNegativeZeroOrNaN => {
+            let values = any
+                .downcast_ref::<Float64Array>()
+                .verified("a no-negative-zero-or-NaN domain is decided for an F64 column only");
+            let value = values.value(index);
+            !value.is_nan() && !(value == 0.0 && value.is_sign_negative())
+        }
         StorePrecision::SignedSixtyFourBit => {
             let values = any
                 .downcast_ref::<UInt64Array>()

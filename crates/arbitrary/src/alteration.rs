@@ -321,6 +321,9 @@ impl Arbitrary<'_> {
             EmitterEntity::ClickHouse(ClickHouseEmitter::Table(entity)) => {
                 self.clickhouse_table_emitter_change(entity)
             }
+            EmitterEntity::BigQuery(BigQueryEmitter::Table(entity)) => {
+                self.bigquery_table_emitter_change(entity)
+            }
             EmitterEntity::Postgres(PostgresEmitter::Table(entity)) => {
                 self.postgres_table_emitter_change(entity)
             }
@@ -450,6 +453,16 @@ impl Arbitrary<'_> {
             ClickHouseTableEmitterChange::Table(entity.table)
         } else {
             ClickHouseTableEmitterChange::Mode(entity.mode)
+        };
+        change.into()
+    }
+
+    /// A change to the body of `entity`, a `BIGQUERY TABLE` emitter.
+    fn bigquery_table_emitter_change(&mut self, entity: BigQueryTableEmitter) -> EmitterChange {
+        let change = if self.entropy.flag() {
+            BigQueryTableEmitterChange::Table(entity.table)
+        } else {
+            BigQueryTableEmitterChange::Mode(entity.mode)
         };
         change.into()
     }

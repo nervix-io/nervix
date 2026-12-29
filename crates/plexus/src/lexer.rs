@@ -338,6 +338,7 @@ pub enum Identifier {
     Kafka,
     Pulsar,
     Clickhouse,
+    Bigquery,
     Postgres,
     Mysql,
     Mongodb,
@@ -638,6 +639,7 @@ pub enum Identifier {
     CredentialsFile,
     CredentialsJson,
     Database,
+    Dataset,
     DisableConfigLoad,
     DisableEc2Metadata,
     DisableVmMetadata,
@@ -665,6 +667,7 @@ pub enum Identifier {
     PoolMaintenanceIntervalMs,
     PoolMaxLifetimeMs,
     PoolTestBeforeAcquire,
+    Project,
     Proxy,
     Region,
     SasToken,
@@ -681,10 +684,12 @@ pub enum Identifier {
     TlsHostnameVerificationEnabled,
     TlsKeyFile,
     Token,
+    TokenFile,
     Uri,
     Username,
     Warehouse,
     WriteBufferSize,
+    WriteEndpoint,
 }
 
 impl Identifier {

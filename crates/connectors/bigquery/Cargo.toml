@@ -1,0 +1,74 @@
+[package]
+description = "The BigQuery emitter connector for Nervix"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-connector-bigquery"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+shuttle = [
+  "nervix-connector/shuttle",
+  "nervix-connector-fake/shuttle",
+  "nervix-primitives/shuttle",
+]
+
+[dependencies]
+arch-into = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+error-stack = { workspace = true }
+futures-util = { workspace = true }
+googleapis-tonic-google-cloud-bigquery-storage-v1 = { workspace = true }
+http = { workspace = true }
+hyper-util = { workspace = true, features = [
+  "client-legacy",
+  "http2",
+  "tokio",
+] }
+meticulous = { workspace = true }
+nervix-connector = { workspace = true }
+nervix-connector-bigquery-declarations = { workspace = true }
+nervix-dns = { workspace = true }
+nervix-execution = { workspace = true }
+nervix-models = { workspace = true, features = ["arrow"] }
+nervix-primitives = { workspace = true, features = ["native"] }
+percent-encoding = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = [
+  "hickory-dns",
+  "http2",
+  "json",
+  "rustls",
+] }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tonic = { workspace = true }
+tonic-types = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }
+hyper = { workspace = true }
+nervix-connector-fake = { workspace = true }
+nervix-primitives = { workspace = true, features = ["test-util"] }
+nervix-test-environment = { workspace = true }
+prost-reflect = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+] }
