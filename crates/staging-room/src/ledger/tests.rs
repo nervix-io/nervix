@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, num::NonZeroU64};
 
-use bolero::{TypeGenerator, check};
+use bolero::TypeGenerator;
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use super::{Decided, Keeping, Ledger, RequestId};
@@ -715,7 +715,7 @@ fn choose(from: &[RequestId], index: u8) -> Option<RequestId> {
 /// room in the end, and leaves the area empty.
 #[test]
 fn bolero_staging_room_never_stands_still_and_never_gives_more_than_it_has() {
-    check!()
+    bolero::check!()
         .with_type::<(u8, Vec<Step>)>()
         .for_each(|(area, steps)| {
             let area = NonZeroU64::new(u64::from(*area) % 48).unwrap_or(NonZeroU64::MIN);

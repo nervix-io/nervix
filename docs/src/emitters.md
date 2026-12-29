@@ -5276,7 +5276,7 @@ positive whole-byte size syntax as `BATCH MAX SIZE`.
 The four Iceberg client schemas distinguish Nervix-owned options from driver properties.
 Nervix validates declared addresses, booleans and deadlines at `CREATE CLIENT`; for example,
 `path_style_access = 'yes'` and `no_auth = 'yes'` are refused. A Boolean option means the value
-it states: `'no_auth' = false` keeps the GCS client's authentication, and only `true` makes it send
+it states: `no_auth = false` keeps the GCS client's authentication, and only `true` makes it send
 unsigned requests without loading credentials. Unknown unprefixed keys are
 refused rather than treated as driver settings. The generated
 [client key tables](./connector-capabilities.md#s3-client) list the current keys and file roles.
