@@ -82,6 +82,7 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic),
         IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
         IngestorEntityKind::Client(ClientIngestorEntity::Producer),
+        IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
     ] {
         let capabilities = crate::IngestorEntityCapabilities::of(kind);
         let declaration = capabilities.rate_limit;
@@ -109,10 +110,7 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         }
     }
 
-    for kind in [
-        IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
-        IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
-    ] {
+    for kind in [IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic)] {
         let capabilities = crate::IngestorEntityCapabilities::of(kind);
         let declaration = capabilities.rate_limit;
         assert!(!declaration.supports_return_in_some_mode(), "{kind}");

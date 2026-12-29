@@ -2905,7 +2905,7 @@ return support), through `IngestorBatchRequest::max_messages` (while it still us
 budgets), and through the optional `IngestorReadHold` session-control hook, which the host also
 drives while a payload it took waits for a data-path permit.
 
-**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`).** For a broker entity that declares
+**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`, `SQS QUEUE`).** For a broker entity that declares
 `RateLimitReturn::Return`,
 the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
 window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
@@ -2932,7 +2932,7 @@ replayable transports) or invalidates the connector's pull so the loop resumes c
 on the declared retry cadence before reading again, still without rejecting or charging
 redeliveries.
 
-**Pre-read budget path (`PULSAR TOPIC`, `SQS QUEUE`, `RABBITMQ QUEUE`).** Entities
+**Pre-read budget path (`PULSAR TOPIC`, `RABBITMQ QUEUE`).** Entities
 that have not yet implemented `return_positions` continue to use `IngestorLoopServices::read_budget`
 before each broker read, lowering `IngestorBatchRequest::max_messages` to how many one-unit
 payloads counting `PAUSE` clauses admit now or returning `WaitUntil` while any counting `PAUSE`
@@ -2952,6 +2952,14 @@ read hands over first. It reads nothing further once that read-ahead is full. A 
 before a read follows the broker loop's [retry cadence](#retry-cadence). During intake the host
 reports and retries transport maintenance on the same cadence while admitted work continues to
 settlement.
+
+On SQS, `return_positions` makes every returned message visible again at once with one
+`ChangeMessageVisibilityBatch` request (`VisibilityTimeout = 0`) per ten positions, waiting until
+the queue service has answered. As with `reject`, failed entries marked as sender faults (messages
+already visible or deleted) are ignored, while service faults or failed requests return
+`IngestorError::Return`. Because an SQS ingestor only sends `ReceiveMessage` inside `next_batch`,
+no receive is outstanding while the host waits out a pause, and the connector needs no
+`IngestorReadHold`.
 
 Every Kafka consumer group and every WebSocket client offers `IngestorReadHold`. On Kafka,
 `return_positions` first finishes any pending consumer-group rebalance, computes the earliest
