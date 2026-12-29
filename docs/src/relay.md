@@ -639,8 +639,8 @@ Current semantics:
   [dependency policy](processors.md#materialized-relay-state) decides what happens then:
   `REQUIRED WAIT` holds the record until the entry is there, `REQUIRED SKIP` drops it, and `DEFAULT`
   binds its constants
-- materialized state is persisted to Fjall
-- persisted snapshots are replicated to scheduler-selected state replicas
+- the owner saves the entries to its disk and copies each save to the relay's state replicas, as
+  [Saving State](shutdown.md#saving-state) describes
 - when the parametrizer partition removes a branch, by its TTL or by the limit, Nervix deletes the
   branch's materialized entry and replicates that deletion
 - [`DELETE RELAY ... MATERIALIZED STATE record`](#delete-materialized-records) deletes entries while

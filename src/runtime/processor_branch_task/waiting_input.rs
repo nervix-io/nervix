@@ -33,7 +33,9 @@ use super::{
     reset_backlog::{InputFate, RESET_STOPPED, ResetBacklog, ResetCover},
     *,
 };
-use crate::runtime::processor_parts::BranchEntry;
+use crate::runtime::{
+    parametrizer_partition::PartBuildGuard, processor_parts::BeginProcessorBuild,
+};
 
 /// What a unit decides with about the batches that wait with it.
 #[cfg_attr(
@@ -63,8 +65,15 @@ pub(super) enum Attention {
     TaskEnded,
 }
 
-/// A new branch, built and not started yet, or why it could not be built.
-type NewBranchBuild = error_stack::Result<PreparedProcessorBranch, ProcessorBranchTaskError>;
+/// What a fresh-branch opening completed with: either this batch built the branch under its
+/// exclusive reservation, or it waited for the unit's concurrent branch creation to finish.
+pub(super) enum NewBranchBuild {
+    Built {
+        guard: PartBuildGuard,
+        result: error_stack::Result<Box<PreparedProcessorBranch>, ProcessorBranchTaskError>,
+    },
+    WaitedForCreation,
+}
 
 /// The opening of the branch of `found`, a batch the unit accepted at `accepted_at`.
 #[cfg_attr(
@@ -287,7 +296,14 @@ impl WaitingInput<'_> {
             OpeningProgress::Built {
                 incarnation,
                 built: Some(built),
-            } => self.install(parts, &found, incarnation, accepted_at, *built),
+            } => match *built {
+                NewBranchBuild::Built { guard, result } => {
+                    self.install(parts, &found, incarnation, accepted_at, guard, result);
+                }
+                NewBranchBuild::WaitedForCreation => {
+                    return self.enter(parts, found, incarnation, accepted_at).await;
+                }
+            },
             // The unit is ending with its runtime: the batch's source sends it again.
             OpeningProgress::Built { built: None, .. } => self.turn_away(
                 &found,
@@ -331,7 +347,8 @@ impl WaitingInput<'_> {
     }
 
     /// Builds the branch of `found` alone while the build makes progress. A build that waits for
-    /// capacity goes on on a task of its own.
+    /// capacity, or waits for a concurrent pass over the partition's decisions to finish building
+    /// the same branch, goes on on a task of its own.
     async fn build(
         &self,
         parts: &mut ProcessorParts,
@@ -339,6 +356,39 @@ impl WaitingInput<'_> {
         incarnation: u64,
         accepted_at: Timestamp,
     ) -> OpeningTurn {
+        let guard = match parts.begin_building(&found.key, incarnation) {
+            BeginProcessorBuild::Claimed(guard) => guard,
+            BeginProcessorBuild::InProgress(done) => {
+                let attempt = CapacityAttempt::start(CapacityWaits::new(), async move {
+                    done.cancelled().await;
+                    NewBranchBuild::WaitedForCreation
+                });
+                return OpeningTurn::GoesOn(BranchOpening {
+                    found,
+                    accepted_at,
+                    stage: OpeningStage::Building {
+                        incarnation,
+                        build: attempt.detach(),
+                    },
+                });
+            }
+            BeginProcessorBuild::AlreadyHeld => {
+                self.relays.let_read(parts, &found.key);
+                return OpeningTurn::Over(found);
+            }
+            // A key reaches only a unit that follows its parametrizer's partition, and an absent
+            // key only an unparametrized unit. A batch that breaks this finds no part to install
+            // into and is refused rather than run outside any branch.
+            BeginProcessorBuild::Unavailable => {
+                self.refuse(
+                    &found,
+                    &Report::new(ProcessorBranchTaskError::OwnerDecision {
+                        branch: BranchScope::from(&found.key),
+                    }),
+                );
+                return OpeningTurn::Over(found);
+            }
+        };
         let waits = CapacityWaits::new();
         let executor = self.context.runtime_handle.executor();
         let opening = RetainedStateOpening::ReportingWaits(executor.reporting_waits_to(&waits));
@@ -348,7 +398,7 @@ impl WaitingInput<'_> {
         let template = Arc::clone(self.template);
         let key = found.key.clone();
         let mut attempt = CapacityAttempt::start(waits, async move {
-            PreparedProcessorBranch::prepare(
+            let result = PreparedProcessorBranch::prepare(
                 context,
                 &template,
                 key,
@@ -358,13 +408,22 @@ impl WaitingInput<'_> {
                 &opening,
             )
             .await
+            .map(Box::new);
+            NewBranchBuild::Built { guard, result }
         });
         match attempt.run_until_waiting().await {
             AttemptProgress::Ended => {
                 let built = attempt
                     .into_outcome()
                     .verified("the attempt whose build just ended holds its outcome");
-                self.install(parts, &found, incarnation, accepted_at, built);
+                match built {
+                    NewBranchBuild::Built { guard, result } => {
+                        self.install(parts, &found, incarnation, accepted_at, guard, result);
+                    }
+                    NewBranchBuild::WaitedForCreation => {
+                        unreachable!("a claimed build completes with NewBranchBuild::Built");
+                    }
+                }
                 OpeningTurn::Over(found)
             }
             AttemptProgress::Waiting => OpeningTurn::GoesOn(BranchOpening {
@@ -386,7 +445,8 @@ impl WaitingInput<'_> {
         found: &FoundInput,
         incarnation: u64,
         accepted_at: Timestamp,
-        built: NewBranchBuild,
+        guard: PartBuildGuard,
+        built: error_stack::Result<Box<PreparedProcessorBranch>, ProcessorBranchTaskError>,
     ) {
         let ProcessorRuntimeContext {
             runtime_handle,
@@ -395,12 +455,22 @@ impl WaitingInput<'_> {
         } = self.context;
         let template = self.template;
         let prepared = match built {
-            Ok(prepared) => prepared,
+            Ok(prepared) => *prepared,
             Err(error) => {
+                drop(guard);
+                parts.release_unbuilt(&found.key);
+                parts.follow_again(&found.key);
                 self.refuse(found, &error);
                 return;
             }
         };
+        // The partition may have advanced to a newer lifetime while this build waited for
+        // capacity. Leave the batch to the present lifetime and drop the late-built part unstarted.
+        if parts.contains_key(&found.key) {
+            drop(guard);
+            self.relays.let_read(parts, &found.key);
+            return;
+        }
         // Nothing but the opening of its one branch changes which branches an unparametrized unit has
         // while that branch is away.
         if template.parametrizer.is_none() {
@@ -410,28 +480,13 @@ impl WaitingInput<'_> {
                 "the unit's branches changed while its one branch was built"
             );
         }
-        let entry = parts.install_appeared(&found.key, incarnation, accepted_at, || {
-            ProcessorBranchSlot::Live(prepared.start(VecDeque::new(), None))
-        });
-        match entry {
-            Some(BranchEntry::Entered) => {}
-            Some(BranchEntry::HeldAlready) => {
-                self.relays.let_read(parts, &found.key);
-                return;
-            }
-            // A key reaches only a unit that follows its parametrizer's partition, and an absent key
-            // only an unparametrized unit. A batch that breaks this finds no part to install into and
-            // is refused rather than run outside any branch.
-            None => {
-                self.refuse(
-                    found,
-                    &Report::new(ProcessorBranchTaskError::OwnerDecision {
-                        branch: BranchScope::from(&found.key),
-                    }),
-                );
-                return;
-            }
-        }
+        parts.finish_building(
+            guard,
+            &found.key,
+            incarnation,
+            accepted_at,
+            ProcessorBranchSlot::Live(prepared.start(VecDeque::new(), None)),
+        );
         // The branch creation transition registers its one metric identity.
         if template.parametrizer.is_none() {
             runtime_handle.observe_branch_created(domain, None, &found.key);

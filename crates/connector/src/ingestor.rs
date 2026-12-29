@@ -870,6 +870,20 @@ pub struct SplitAcknowledgedIntake {
     pub acknowledgement: Option<IngestorBatchAcknowledgement>,
 }
 
+/// What an individual acknowledged stop-and-return intake produced for one consumed message.
+pub enum IndividualIntakeOutcome {
+    Acknowledged(IngestorBatchAcknowledgement),
+    IntakeRefused,
+    Stopped,
+}
+
+/// What an individual acknowledged stop-and-return intake produced.
+pub struct SplitIndividualIntake {
+    pub split: IngestorRateLimitSplit,
+    /// One entry per consumed message in `0..split.consumed`, in read order.
+    pub outcomes: Vec<IndividualIntakeOutcome>,
+}
+
 /// Every runtime service the host's own loop drives one ingestor instance through.
 #[async_trait]
 #[cfg_attr(
@@ -952,6 +966,42 @@ pub trait IngestorLoopServices: Send + 'static {
                 pause_until: None,
             },
             acknowledgement: Some(acknowledgement),
+        })
+    }
+
+    /// Takes in an independently settled acknowledged batch on a returning transport, stopping at
+    /// the first `PAUSE` refusal so each message in `0..consumed` gets its own settlement outcome
+    /// while `consumed..` return to the transport.
+    async fn intake_acknowledged_individual_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<SplitIndividualIntake> {
+        let consumed = messages.len();
+        let mut outcomes = Vec::with_capacity(consumed);
+        for (index, message) in messages.into_iter().enumerate() {
+            nervix_primitives::task::consume_budget().await;
+            match self.intake_acknowledged(vec![message]).await {
+                Ok(acknowledgement) => {
+                    outcomes.push(IndividualIntakeOutcome::Acknowledged(acknowledgement));
+                }
+                Err(error) if error.current_context().stopped() => {
+                    for _ in index..consumed {
+                        outcomes.push(IndividualIntakeOutcome::Stopped);
+                    }
+                    break;
+                }
+                Err(error) => {
+                    self.report_error(format!("{error:#}"));
+                    outcomes.push(IndividualIntakeOutcome::IntakeRefused);
+                }
+            }
+        }
+        Ok(SplitIndividualIntake {
+            split: IngestorRateLimitSplit {
+                consumed,
+                pause_until: None,
+            },
+            outcomes,
         })
     }
 
@@ -1115,6 +1165,15 @@ impl IngestorLoopHost {
         messages: Vec<IngestorIntakeMessage<'_>>,
     ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
         self.services.intake_acknowledged_splitting(messages).await
+    }
+
+    pub async fn intake_acknowledged_individual_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<SplitIndividualIntake> {
+        self.services
+            .intake_acknowledged_individual_splitting(messages)
+            .await
     }
 
     pub async fn flush(&mut self) -> IngestorIntakeResult<()> {

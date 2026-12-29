@@ -540,6 +540,7 @@ impl ParametrizerPartitionService {
     )]
     pub(super) fn resume(&self, installed: Option<&Arc<Self>>) {
         let mut step = None;
+        self.superseded.store(false, Ordering::Release);
         {
             let mut used = self.view_updates.0.lock();
             *used = ViewUse::Followed;

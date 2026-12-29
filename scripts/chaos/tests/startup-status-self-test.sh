@@ -103,10 +103,12 @@ for parameter_topology in 1 3; do
     cluster_parameter_observation "${tmp_dir}/parameters-${parameter_topology}.txt" "${parameter_nodes[@]}" \
         >"${tmp_dir}/parameters-${parameter_topology}.json"
     jq -e --argjson nodes "${parameter_topology}" '
-        .revision == "17" and (.committed | length) == 22
+        .revision == "17" and (.committed | length) == 24
         and .committed["node-unavailability-timeout"] == "1m 30s"
+        and .committed["endpoint-websocket-max-message-bytes"] == "67108864B"
+        and .committed["endpoint-websocket-max-frame-bytes"] == "16777216B"
         and (.running | length) == $nodes
-        and all(.running[]; .revision == "17" and (.values | length) == 22)
+        and all(.running[]; .revision == "17" and (.values | length) == 24)
     ' "${tmp_dir}/parameters-${parameter_topology}.json" >/dev/null
 done
 sed 's/revision=17$/revision=18446744073709551615/' "${tmp_dir}/parameters-3.txt" \

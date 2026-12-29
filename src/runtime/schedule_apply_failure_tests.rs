@@ -31,8 +31,10 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
-    entity_swap::EntitySwapContext, entity_swap_restore::EntitySwapJournal,
-    relay_readers::KeptReaders, *,
+    entity_swap::{DeferredSwapWork, EntitySwapContext},
+    entity_swap_restore::EntitySwapJournal,
+    relay_readers::KeptReaders,
+    *,
 };
 
 /// One deduplicator between two unparametrized relays of one schema.
@@ -283,6 +285,7 @@ async fn a_reassignment_names_the_execution_or_the_node_it_cannot_find() {
             std::slice::from_ref(&absent),
             &std::collections::BTreeSet::new(),
             &mut EntitySwapJournal::new(None, KeptReaders::default()),
+            &mut DeferredSwapWork::default(),
         )
         .await
         .expect_err("a reassignment needs the installed execution");
@@ -306,6 +309,7 @@ async fn a_reassignment_names_the_execution_or_the_node_it_cannot_find() {
             std::slice::from_ref(&absent),
             &std::collections::BTreeSet::new(),
             &mut EntitySwapJournal::new(None, KeptReaders::default()),
+            &mut DeferredSwapWork::default(),
         )
         .await
         .expect_err("a reassigned node its revision does not plan cannot be placed");

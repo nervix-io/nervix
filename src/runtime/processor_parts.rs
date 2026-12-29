@@ -13,11 +13,26 @@
 )]
 
 use super::{
-    parametrizer_partition::{BranchParts, BranchTableView, FollowedPartition, NodePart},
+    parametrizer_partition::{
+        BeginPartBuild, BranchParts, BranchTableView, FollowedPartition, NodePart, PartBuildGuard,
+    },
     processor_branch_activity::{BranchActivity, LatestInput, LifecycleRevision},
     processor_partition_moves::{ProcessorBranchPart, ProcessorBranchSlot},
     *,
 };
+
+/// Outcome of reserving the exclusive right to build this processor unit's part of one branch.
+pub(super) enum BeginProcessorBuild {
+    /// This caller exclusively owns building the part; call [`ProcessorParts::finish_building`]
+    /// once built.
+    Claimed(PartBuildGuard),
+    /// Another task of this unit is already building the part; await the token for it to finish.
+    InProgress(Arc<CancellationToken>),
+    /// This unit already holds an installed part for the key.
+    AlreadyHeld,
+    /// No partition container can hold the key.
+    Unavailable,
+}
 
 /// How one processor unit reaches its parts. It keeps no branch: a branch's part is found through
 /// the partition's view, and unparametrized work has one part that belongs to no branch.
@@ -67,14 +82,6 @@ pub(super) struct ProcessorPart {
     pub(super) activity: Arc<BranchActivity>,
     /// Whether an earlier lifetime of the key still holds this unit's part, whose batches run first.
     pub(super) follows_earlier: bool,
-}
-
-/// What became of a branch that a waiting batch opened.
-pub(super) enum BranchEntry {
-    /// The branch entered the unit.
-    Entered,
-    /// The pass over the partition's decisions created it first.
-    HeldAlready,
 }
 
 impl HeldProcessorParts {
@@ -269,6 +276,68 @@ impl ProcessorParts {
         }
     }
 
+    /// Reserve the exclusive right to build this unit's part of `key` in `incarnation`, preventing
+    /// a concurrent pass over the partition's decisions and a branch's first batch from opening
+    /// the same retained state at once.
+    pub(super) fn begin_building(
+        &mut self,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+    ) -> BeginProcessorBuild {
+        let parts = match (&mut self.held, key) {
+            (HeldProcessorParts::Unparametrized(parts), None) => {
+                if parts.incarnation() != incarnation {
+                    *parts = BranchParts::new(incarnation, None);
+                }
+                parts.clone()
+            }
+            (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) => {
+                let Some(parts) = partition.hold(key, incarnation) else {
+                    return BeginProcessorBuild::Unavailable;
+                };
+                parts
+            }
+            (HeldProcessorParts::Unparametrized(_), Some(_))
+            | (HeldProcessorParts::Parametrized { .. }, None) => {
+                return BeginProcessorBuild::Unavailable;
+            }
+        };
+        match parts.begin_building(&self.node) {
+            BeginPartBuild::Claimed(guard) => BeginProcessorBuild::Claimed(guard),
+            BeginPartBuild::InProgress(done) => BeginProcessorBuild::InProgress(done),
+            BeginPartBuild::AlreadyHeld => BeginProcessorBuild::AlreadyHeld,
+        }
+    }
+
+    /// Install the branch built under `guard`, recording a lifecycle change that covers
+    /// `incarnation`.
+    pub(super) fn finish_building(
+        &mut self,
+        guard: PartBuildGuard,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+        last_activity: Timestamp,
+        slot: ProcessorBranchSlot,
+    ) -> Arc<ProcessorBranchSlot> {
+        let slot = Arc::new(slot);
+        let part = ProcessorBranchPart {
+            slot: slot.clone(),
+            activity: BranchActivity::begin(key.clone(), last_activity, &self.revision),
+            claimed_in: None,
+        };
+        guard.finish(NodePart::Processor(part));
+        self.count_appearance();
+        self.revision.advance_past(incarnation);
+        slot
+    }
+
+    /// Drop an empty undecided entry left behind when a build failed before installing a part.
+    pub(super) fn release_unbuilt(&self, key: &Option<BranchKey>) {
+        if let (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) = (&self.held, key) {
+            partition.release_removed(key);
+        }
+    }
+
     /// Put `slot` in place of the branch's slot. Its lifetime and activity are unchanged, so the
     /// unit's lifecycle revision is too.
     pub(super) fn replace_slot(&self, key: &Option<BranchKey>, slot: Arc<ProcessorBranchSlot>) {
@@ -412,47 +481,6 @@ impl ProcessorParts {
         let slot = self.install_claimed(key, incarnation, last_activity, claimed_in, slot)?;
         self.revision.advance_past(incarnation);
         Some(slot)
-    }
-
-    /// Install the part of a branch that a waiting batch opened at `at`, unless the pass over the
-    /// partition's decisions, which runs beside the opening, installed one first. `begin` starts the
-    /// branch, and runs only when its part enters the unit.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "starts the one task of the branch that enters, under the \
-                                   branch's bounded lock")
-    )]
-    pub(super) fn install_appeared(
-        &mut self,
-        key: &Option<BranchKey>,
-        incarnation: u64,
-        at: Timestamp,
-        begin: impl FnOnce() -> ProcessorBranchSlot,
-    ) -> Option<BranchEntry> {
-        // The pass can also have created a later lifetime of the key, which then takes the key's input.
-        if self.contains_key(key) {
-            return Some(BranchEntry::HeldAlready);
-        }
-        let parts = self.container(key, incarnation)?;
-        let activity = BranchActivity::begin(key.clone(), at, &self.revision);
-        let mut entry = BranchEntry::HeldAlready;
-        parts.with_part_or_install(
-            &self.node,
-            || {
-                entry = BranchEntry::Entered;
-                NodePart::Processor(ProcessorBranchPart {
-                    slot: Arc::new(begin()),
-                    activity,
-                    claimed_in: None,
-                })
-            },
-            |_| (),
-        );
-        if let BranchEntry::Entered = entry {
-            self.count_appearance();
-            self.revision.advance_past(incarnation);
-        }
-        Some(entry)
     }
 }
 

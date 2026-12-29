@@ -57,6 +57,8 @@ mod requests;
 mod service_restore;
 #[cfg(test)]
 mod service_restore_tests;
+#[cfg(test)]
+mod swap_rollback_tests;
 mod table;
 #[cfg(test)]
 mod table_tests;
@@ -118,7 +120,7 @@ use nervix_primitives::{
     time::Instant,
 };
 use nervix_recovery::Reported as _;
-pub(super) use parts::{BranchParts, BranchStanding, NodePart};
+pub(super) use parts::{BeginPartBuild, BranchParts, BranchStanding, NodePart, PartBuildGuard};
 use planned_move::{InstalledOwner, OwnerReadiness};
 use publication::OwnReading;
 pub(super) use relay_parts::Superseded;
@@ -214,6 +216,12 @@ pub(super) struct ParametrizerPartition {
     /// before a full TTL has elapsed from this floor, giving activity carried across a late node's
     /// swap a full window to refresh its branch.
     pub(super) activation_floor: Option<Timestamp>,
+    /// Whether this owner was staged by an entity swap that can still fail and roll back. While
+    /// set, this owner rests for placements, claims, and table questions, keeps its transition
+    /// unpublished so the previous epoch's holdings stay visible, and runs no maintenance.
+    pub(super) swap_pending: bool,
+    /// The transition to publish once the local swap passes its point of no return.
+    pending_transition: Option<transition::PendingOwnerTransition>,
     /// This owner's part in its parametrizer's partition transition, until the transition retires.
     transition: Option<OwnerTransition>,
     /// Retained memory of the partition's live branch registry and published table entries,
@@ -399,6 +407,8 @@ impl ParametrizerPartition {
             successor: None,
             awaiting_activation: false,
             activation_floor: None,
+            swap_pending: false,
+            pending_transition: None,
             transition: None,
             held_branches: None,
         }
@@ -761,6 +771,22 @@ impl ParametrizerPartition {
         incarnation: u64,
         at: Timestamp,
     ) -> (bool, Option<BranchTablePublication>) {
+        self.record_report(key, incarnation, at, true)
+    }
+
+    /// Mirrors an activity report received by a superseded previous-epoch owner into this
+    /// successor so branch activity stays fresh without confirming key placement in the new epoch.
+    pub(super) fn mirror_report(&mut self, key: &BranchKey, incarnation: u64, at: Timestamp) {
+        let _ = self.record_report(key, incarnation, at, false);
+    }
+
+    fn record_report(
+        &mut self,
+        key: &BranchKey,
+        incarnation: u64,
+        at: Timestamp,
+        confirm_transition: bool,
+    ) -> (bool, Option<BranchTablePublication>) {
         if !self.is_living(key) || self.registry.incarnation_of(key) != Some(incarnation) {
             return (false, None);
         }
@@ -784,7 +810,7 @@ impl ParametrizerPartition {
             self.table.replace_key(ordered);
         }
         self.refresh_activity(key, at);
-        if let Some(transition) = self.transition.as_mut() {
+        if confirm_transition && let Some(transition) = self.transition.as_mut() {
             // Existing keys use activity reports instead of Place.
             transition.confirm(key);
         }

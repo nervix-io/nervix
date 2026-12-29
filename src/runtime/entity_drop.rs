@@ -659,7 +659,7 @@ impl Runtime {
             // own.
             if self.inner.ingestors.contains_key(&key)
                 && let Err(error) = self
-                    .stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
+                    .stop_dropped_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
                     .await
             {
                 warn!(

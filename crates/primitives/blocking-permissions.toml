@@ -47,6 +47,13 @@ path = "crates/rate-limit/src/shuttle_tests.rs"
 reason = "The contenders run the production store inside Shuttle, not node work admitted to the executor."
 
 [[permission]]
+bound = "One modeled sender per Shuttle execution offers at most three documents. The test closes the upload and joins the sender before the execution ends."
+items = ["thread::spawn"]
+owner = "The Elasticsearch upload closure model."
+path = "crates/connectors/elasticsearch/src/upload.rs"
+reason = "The sender races the caller closing the production upload boundary under Shuttle's scheduler. It runs only inside the bounded model."
+
+[[permission]]
 bound = "Three diagnostic contenders per disposable test process, each completing two synchronous keyed transactions and joined before state restoration and test completion."
 items = ["thread::spawn"]
 owner = "The rate-limit keyed-store diagnostic workload."

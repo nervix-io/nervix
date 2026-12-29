@@ -33,6 +33,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Which memories a server has, how two equal GPUs are told apart, GPU partitions and GPUs that use the server's RAM | `Node Settings` → `Physical Memory` |
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
+| Cluster-wide WebSocket endpoint frame and message limits, startup checks and Data backpressure | `Node Settings` → `Listener Bounds`, then `Ingestors` → `WEBSOCKETS ENDPOINT` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Preparing or moving the secret used for private lookups, including HashiCorp Vault Transit and Azure Key Vault wrapping | `Storage Keys` → `Protecting The Metadata Secret` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |

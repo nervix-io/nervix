@@ -2317,6 +2317,33 @@ impl SessionServiceImpl {
         existing: Option<&ScheduledDomain>,
         live_node_ids: &[ClusterNodeName],
     ) {
+        Self::merge_existing_schedule_data_with_lost_owners(
+            scheduled,
+            existing,
+            live_node_ids,
+            LostOwnerPolicy::Relocate,
+        );
+    }
+
+    pub(in crate::application) fn merge_existing_schedule_data_leaving_lost_owners_to_failover(
+        scheduled: &mut ScheduledDomain,
+        existing: Option<&ScheduledDomain>,
+        live_node_ids: &[ClusterNodeName],
+    ) {
+        Self::merge_existing_schedule_data_with_lost_owners(
+            scheduled,
+            existing,
+            live_node_ids,
+            LostOwnerPolicy::LeaveToFailover,
+        );
+    }
+
+    fn merge_existing_schedule_data_with_lost_owners(
+        scheduled: &mut ScheduledDomain,
+        existing: Option<&ScheduledDomain>,
+        live_node_ids: &[ClusterNodeName],
+        lost_owners: LostOwnerPolicy,
+    ) {
         assign_server_listener_nodes(scheduled, live_node_ids);
         let Some(existing) = existing else {
             return;
@@ -2383,6 +2410,11 @@ impl SessionServiceImpl {
             };
             let existing_placement = existing.placement.of(identity);
             let desired_placement = node_placement.clone();
+            let leave_lost_owner = lost_owners == LostOwnerPolicy::LeaveToFailover
+                && desired_placement
+                    .units
+                    .keys()
+                    .eq(existing_placement.units.keys());
             for unit in desired_placement.units.keys() {
                 if grouped_members.contains(&NodeUnitRef::new(identity.clone(), *unit)) {
                     continue;
@@ -2399,6 +2431,7 @@ impl SessionServiceImpl {
                     desired_placement.unit(*unit),
                     existing_unit,
                     &live_node_ids,
+                    leave_lost_owner,
                 );
             }
         }
@@ -2453,12 +2486,14 @@ impl SessionServiceImpl {
     /// Keeps where `existing_unit`, the committed placement of `movable`, already placed it while
     /// every node it is assigned to is live, and only gives it the replicas it lacks on nodes
     /// where `desired_unit` is placed. Otherwise moves it off each unavailable node towards where
-    /// `desired_unit` is placed.
+    /// `desired_unit` is placed, unless `leave_lost_owner` reserves a lost owner's unit for
+    /// failover without starting a new guest-state lifetime.
     fn keep_existing_unit_assignment(
         movable: MovableUnit<'_>,
         desired_unit: Option<&ScheduledUnit>,
         existing_unit: &ScheduledUnit,
         live_node_ids: &BTreeSet<ClusterNodeName>,
+        leave_lost_owner: bool,
     ) {
         let MovableUnit {
             node,
@@ -2470,6 +2505,14 @@ impl SessionServiceImpl {
         }
         let existing_primary_node = existing_unit.primary_node.clone();
         let existing_assigned_nodes = existing_unit.assigned_nodes.clone();
+        if leave_lost_owner
+            && existing_primary_node
+                .as_ref()
+                .is_some_and(|owner| !live_node_ids.contains(owner))
+        {
+            placement.place_unit(unit, existing_primary_node, existing_assigned_nodes);
+            return;
+        }
         let every_assigned_node_is_live = existing_assigned_nodes
             .iter()
             .all(|node_id| live_node_ids.contains(node_id));
@@ -2536,6 +2579,17 @@ impl SessionServiceImpl {
     fn scheduled_node_should_follow_desired_assignment(node: &ScheduledNode) -> bool {
         node.executes_on_every_cluster_node()
     }
+}
+
+/// How [`SessionServiceImpl::merge_existing_schedule_data_with_lost_owners`] treats a retained
+/// unit whose committed owner is not live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LostOwnerPolicy {
+    /// Relocate the unit off the unavailable owner through forced recovery.
+    Relocate,
+    /// Keep the unit on its committed owner and replicas for failover to move later, without
+    /// advancing its guest-state generation.
+    LeaveToFailover,
 }
 
 /// The cluster nodes a unit may move to on a failover or a drain: every schedulable node, narrowed

@@ -221,12 +221,6 @@ impl Arbitrary<'_> {
             http_refusal_drain_timeout: std::time::Duration::from_secs(
                 self.entropy.between(1..=120),
             ),
-            websocket_message_bytes: std::num::NonZeroU64::new(
-                self.entropy.between(8192..=67108864),
-            )
-            .assured("the listener generator restricts this quantity to a positive range"),
-            websocket_frame_bytes: std::num::NonZeroU64::new(self.entropy.between(8192..=67108864))
-                .assured("the listener generator restricts this quantity to a positive range"),
             websocket_write_buffer_bytes: std::num::NonZeroU64::new(
                 self.entropy.between(1..=67108864),
             )

@@ -226,7 +226,7 @@ impl Runtime {
             .installed_partition_owner(&service)
             .await
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        if service.freeze.is_copied() {
+        if service.freeze.is_copied() || installed.swap_pending {
             return Err(service.resting_refusal());
         }
         let successor = if installed.has_successor {
@@ -258,7 +258,7 @@ impl Runtime {
         if let Some(successor) = successor
             && let Some(mut next_owner) = self.installed_partition_owner(&successor).await
         {
-            let _ = next_owner.report(&key, incarnation, accepted_at);
+            next_owner.mirror_report(&key, incarnation, accepted_at);
         }
         Ok(BranchOwnershipAnswer::Reported)
     }
@@ -436,6 +436,9 @@ impl Runtime {
             .installed_partition_owner(&service)
             .await
             .ok_or_else(rejected)?;
+        if installed.swap_pending {
+            return Err(service.resting_refusal());
+        }
         let owner = &mut *installed;
         if !self.serves_branch_partition(subject) || &owner.subject != subject {
             return Err(rejected());

@@ -414,9 +414,9 @@ impl UnreadBatches {
         ticket: Ticket,
         counters: &Arc<NodeQuiesceCounters>,
     ) -> Option<(RelayRecordBatch, NodeQuiesceWorkGuard)> {
-        let work = NodeQuiesceWorkGuard::begin(counters.clone());
-        let batch = self.0.withdraw(ticket)?.take();
-        Some((batch, work.for_taken_in_batch()))
+        let unread = self.0.withdraw(ticket)?;
+        let work = NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch();
+        Some((unread.take(), work))
     }
 
     pub(super) fn poll_take(
@@ -437,36 +437,40 @@ impl UnreadBatches {
     }
 
     /// Polls one batch while keeping quiesce accounting continuous across the take: the node counts
-    /// the batch as its work before the relay stops counting it as unread.
+    /// the batch as its work before the relay stops counting it as unread, without pulsing admitted
+    /// work when no batch is ready.
     pub(super) fn poll_take_with_quiesce(
         &self,
         cx: &std::task::Context<'_>,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> std::task::Poll<Option<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)>> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.poll_take(cx) {
-            std::task::Poll::Ready(Some(batch)) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                std::task::Poll::Ready(Some((batch, work)))
+        match self.0.poll_next(cx) {
+            std::task::Poll::Ready(Some(unread)) => {
+                let work = counters.map(|counters| {
+                    NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch()
+                });
+                std::task::Poll::Ready(Some((unread.take(), work)))
             }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
 
-    /// Tries one batch while keeping quiesce accounting continuous across the take.
+    /// Tries one batch while keeping quiesce accounting continuous across the take, without pulsing
+    /// admitted work when the queue is empty.
     pub(super) fn try_take_with_quiesce(
         &self,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> RelayTryRecv<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.try_take() {
-            RelayTryRecv::Batch(batch) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                RelayTryRecv::Batch((batch, work))
+        match self.0.try_next() {
+            Next::Item(unread) => {
+                let work = counters.map(|counters| {
+                    NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch()
+                });
+                RelayTryRecv::Batch((unread.take(), work))
             }
-            RelayTryRecv::Empty => RelayTryRecv::Empty,
-            RelayTryRecv::Closed => RelayTryRecv::Closed,
+            Next::Empty => RelayTryRecv::Empty,
+            Next::Ended => RelayTryRecv::Closed,
         }
     }
 

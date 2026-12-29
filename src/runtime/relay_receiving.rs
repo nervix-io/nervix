@@ -729,6 +729,7 @@ impl Runtime {
         let Some(target) = target else {
             return Ok(());
         };
+        let domain_clock = target.services.domain_clock.clone();
         let dispatcher = self.inner.remote_dispatcher.load_full();
         if let Some(dispatcher) = &dispatcher
             && ack_watches.is_some()
@@ -777,6 +778,7 @@ impl Runtime {
                     .assured("a grant charges the watches of every row its delivery registers");
                 self.spawn_remote_ack_watchers(
                     remote.domain.clone(),
+                    domain_clock,
                     dispatcher,
                     watches,
                     charge,
@@ -864,6 +866,7 @@ impl Runtime {
                 .assured("a grant charges the watches of every row its delivery registers");
             self.spawn_remote_ack_watchers(
                 remote.domain.clone(),
+                domain_clock,
                 dispatcher,
                 watches,
                 charge,

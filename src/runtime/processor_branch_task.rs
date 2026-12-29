@@ -1669,7 +1669,7 @@ async fn finish_processor_branch_stop(
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the removed branch and its guest have ended before its guest state ends",
-                    node.retire_removed_wasm_state(&branch)
+                    node.retire_removed_wasm_state(branch)
                 );
             }
         }

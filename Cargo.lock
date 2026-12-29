@@ -7463,6 +7463,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-elasticsearch"
+version = "0.1.0-dev"
+dependencies = [
+ "arch-into",
+ "arrow-array",
+ "arrow-schema",
+ "async-trait",
+ "base64 0.23.1",
+ "bolero",
+ "bytes",
+ "chrono",
+ "error-stack",
+ "futures-util",
+ "http",
+ "meticulous",
+ "nervix-connector",
+ "nervix-connector-elasticsearch-declarations",
+ "nervix-execution",
+ "nervix-model-harness",
+ "nervix-models",
+ "nervix-primitives",
+ "reqwest 0.13.5",
+ "serde",
+ "serde-jsonlines",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "url",
+]
+
+[[package]]
+name = "nervix-connector-elasticsearch-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-fake"
 version = "0.1.0-dev"
 dependencies = [
@@ -8542,6 +8580,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-connector-clickhouse-declarations",
  "nervix-connector-declarations",
+ "nervix-connector-elasticsearch-declarations",
  "nervix-connector-http-declarations",
  "nervix-connector-iceberg-declarations",
  "nervix-connector-kafka-declarations",
@@ -8951,6 +8990,7 @@ dependencies = [
  "nervix-columnar-json",
  "nervix-connector",
  "nervix-connector-clickhouse",
+ "nervix-connector-elasticsearch",
  "nervix-connector-fake",
  "nervix-connector-http",
  "nervix-connector-iceberg",
@@ -9141,6 +9181,7 @@ name = "nervix-test-environment"
 version = "0.1.0-dev"
 dependencies = [
  "arch-into",
+ "arrow-array",
  "base64 0.23.1",
  "blake3",
  "bolero",
@@ -9157,7 +9198,13 @@ dependencies = [
  "hyper-util",
  "memchr",
  "meticulous",
+ "nervix-connector",
+ "nervix-connector-elasticsearch",
+ "nervix-connector-fake",
  "nervix-crypto",
+ "nervix-dns",
+ "nervix-execution",
+ "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
  "prost 0.14.6",
@@ -10989,7 +11036,7 @@ dependencies = [
 [[package]]
 name = "pulsar"
 version = "6.9.0"
-source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=8e600fb8f26f7ea67d81107c3030a2871ddc1090#8e600fb8f26f7ea67d81107c3030a2871ddc1090"
+source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3#cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -12617,6 +12664,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11fc7cc2c76d73e0f27ee52abbd64eec84d46f370c88371120433196934e4b7f"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "serde-jsonlines"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "013e069239d98648ea43a9c01845b381445e88de08b5a895ef9302e3bffde03d"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -14591,8 +14648,7 @@ dependencies = [
 [[package]]
 name = "tungstenite"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5b8366ee7a95b16d32197d0b2604b43a0be89dc5fac9f8e96ccafbaedda8a"
+source = "git+https://github.com/nervix-io/tungstenite-rs.git?rev=5c1755437f07fd05aa0b3acce5d7f7a79d0e3085#5c1755437f07fd05aa0b3acce5d7f7a79d0e3085"
 dependencies = [
  "byteorder",
  "bytes",

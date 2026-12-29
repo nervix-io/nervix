@@ -383,9 +383,10 @@ held for a save and is not reported alive.
 
 ### Copies
 
-A snapshot task of the branch copies its newest save outward. It is the task a window, a
-deduplicator and a stateful inferencer have, with the same settings, and it runs under the runtime,
-so it still makes the last write of a branch whose own task is gone.
+A snapshot task of the branch copies its newest save outward. Every kind of branch state has this
+task, and [Saving State](./shutdown.md#saving-state) describes what it does for all of them. It runs
+under the runtime, so it still makes the last write of a branch whose own task is gone. For a guest
+it works like this:
 
 - **To the replicas.** The first save after an offer wakes the task, which offers the newest save to
   the replicas no sooner than `--runtime-state-publication-interval`, one second by default, after
@@ -415,7 +416,7 @@ at most 64 KiB and then selects it with its header, removes the revision-index e
 checkpoint it supersedes and adds its own in the same batch, so a branch's stored state stays one
 checkpoint and one index entry however often it is saved. A write that is cut short leaves the
 previous checkpoint selected. The writes are not synchronized to the disk one by one, as no periodic
-checkpoint is; see [What Survives](./shutdown.md#what-survives). [Generation
+checkpoint is; see [What Is Forced To Disk](./shutdown.md#what-is-forced-to-disk). [Generation
 Storage](./backup-and-restore-architecture.md#generation-storage) describes the index the store
 keeps.
 
@@ -989,7 +990,7 @@ Runtime teardown waits for each processor task, and each processor task for each
 tasks, until it has finished the work in its hands, with no limit of its own. A branch task never
 outlives its processor task: one still in its callback when an enforced stop or a forced exit ends
 its processor is ended with it, its unreleased acknowledgements are negatively acknowledged, and a
-restart finds the last periodic write. See [Saving What The Node
+restart finds the newest save that was written before that. See [Saving What The Node
 Holds](./shutdown.md#saving-what-the-node-holds).
 
 A restarted node reopens each branch at the newest checkpoint on its own storage under the identity
@@ -1232,7 +1233,7 @@ every write back and a replica that declines every offer are harness-only faults
 | No message waits for a copy | `wasm_checkpoint_durability.feature`: a replica and a disk that take no copies hold up no answer and catch up afterwards, and losing the only replica refuses no message of a source that cannot send again; `branch_replica_catch_up.feature`: a replica that declines a guest's saves; the [simulation](./interconnect-simulation.md#whole-node-scenarios) `whole_nodes_count_on_through_a_partition_of_a_guests_replica`: the only replica is partitioned while two branches count; the external chaos scenario [`wasm-replica-loss`](./cluster-chaos.md): the only replica's container is killed under load, with a strict verdict |
 | A failure undoes nothing answered | `wasm_state_qualification.feature`: a guest that traps continues from the state after its last successful callback; `wasm_processor.feature`: failed callbacks, failed saves, guest errors and refused output |
 | Planned operations lose nothing | `wasm_state_qualification.feature`: an orderly restart, `STOP` and `START`, a stopped cut taken while last writes are slow, and a planned move; `backup_guest_saves.feature`: a save the disk has not taken is in the archive; `full_queue_waits.feature`: a `STOP` waits for the memory its last write needs |
-| What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `wasm_state_reset.feature`: it continues a reset branch from the saves of its new lifetime, and a replica that installs a reset later than its owner still copies the new lifetime; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): the owner's container is killed after a reset under load, and no count goes back; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
+| What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `wasm_state_reset.feature`: it continues a reset branch from the saves of its new lifetime, and a replica that installs a reset later than its owner still copies the new lifetime; `forced_recovery_schedule.feature`: an unrelated change committed while the owner is lost and before failover publishes leaves the processor's guest-state generation untouched so the promoted replica continues each branch without resetting; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md#wasm-reset-owner-loss): the owner's container is killed after a reset under load, and no count goes back; the external chaos scenario [`wasm-change-before-failover`](./cluster-chaos.md#wasm-change-before-failover): the owner's container is killed while unrelated schema changes commit before failover, and no count goes back; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
 | Eviction deletes guest state | `wasm_state_qualification.feature`: two branches are evicted at the branch limit, and each key that returns starts empty; the Shuttle check `shuttle_an_evicted_branch_ends_its_save_and_returns_empty` |
 | Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, a `SYNC` leaves the save of every callback whose output had left on the disk, and a held input is answered once |
 | No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, rebinding, a reset that becomes ready while no copy can be made, an owner lost right after `READY`, and a reset branch that keeps running when another branch leaves its partition; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): no count of the ended lifetime comes back |

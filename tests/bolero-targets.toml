@@ -8753,3 +8753,33 @@ random_iterations = 256
 source = "crates/test-environment/src/snowflake/encoding.rs"
 test = "snowflake::encoding::tests::bolero_snowflake_timestamp_nanos_round_trip"
 test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/elasticsearch/src/__fuzz__/document__tests__bolero_create_size_equals_the_encoded_json_lines/corpus"
+domain_version = 1
+features = []
+id = "elasticsearch-create-json-lines-size"
+invariant = "The count includes both lines, all escaping and every newline. Independent JSON Lines decoding recovers exactly the mapped UTF-8 field and scoped create action."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-connector-elasticsearch"
+random_iterations = 128
+source = "crates/connectors/elasticsearch/src/document.rs"
+test = "document::tests::bolero_create_size_equals_the_encoded_json_lines"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/elasticsearch/src/__fuzz__/response__tests__bolero_only_the_matching_bulk_item_prefix_can_confirm_an_upload/corpus"
+domain_version = 1
+features = []
+id = "elasticsearch-bulk-verified-prefix"
+invariant = "A result can only confirm its own ordered create. A wrong item at any position leaves the proven earlier prefix intact."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-connector-elasticsearch"
+random_iterations = 128
+source = "crates/connectors/elasticsearch/src/response.rs"
+test = "response::tests::bolero_only_the_matching_bulk_item_prefix_can_confirm_an_upload"
+test_target = "lib"

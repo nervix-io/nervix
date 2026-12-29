@@ -115,6 +115,55 @@ where
         batch
     }
 
+    /// Builds an independently settled batch from already-admitted prefix positions and their
+    /// corresponding per-delivery intake outcomes (from a stop-and-return split).
+    pub(super) fn from_outcomes(
+        positions: Vec<P>,
+        outcomes: Vec<IndividualIntakeOutcome>,
+        timeout: Duration,
+    ) -> Self {
+        (positions.len() == outcomes.len())
+            .then_some(())
+            .assured("individual split intake returns one outcome per consumed position");
+        let batch = Self {
+            positions: positions.into_iter().map(Some).collect(),
+            waits: FuturesUnordered::new(),
+        };
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            match outcome {
+                IndividualIntakeOutcome::Acknowledged(mut acknowledgement) => {
+                    batch.waits.push(Box::pin(async move {
+                        let outcome = acknowledgement.wait(timeout).await;
+                        SettledDelivery {
+                            index,
+                            outcome: DeliveryOutcome::Graph {
+                                outcome,
+                                acknowledgement,
+                            },
+                        }
+                    }));
+                }
+                IndividualIntakeOutcome::IntakeRefused => {
+                    batch.waits.push(Box::pin(async move {
+                        SettledDelivery {
+                            index,
+                            outcome: DeliveryOutcome::IntakeRefused,
+                        }
+                    }));
+                }
+                IndividualIntakeOutcome::Stopped => {
+                    batch.waits.push(Box::pin(async move {
+                        SettledDelivery {
+                            index,
+                            outcome: DeliveryOutcome::Stopped,
+                        }
+                    }));
+                }
+            }
+        }
+        batch
+    }
+
     pub(super) async fn settle<C>(
         mut self,
         connector: &mut C,

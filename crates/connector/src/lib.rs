@@ -132,7 +132,7 @@ pub use ingest_metadata::{
     RetainedIngestMetadataValue,
 };
 pub use ingestor::{
-    ArrivingPollMessage, BrokerIngestorConnector, IngestorAckPolicy,
+    ArrivingPollMessage, BrokerIngestorConnector, IndividualIntakeOutcome, IngestorAckPolicy,
     IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
     IngestorBatchAcknowledgement, IngestorBatchAcknowledgementServices, IngestorBatchRequest,
     IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost, IngestorHostServices,
@@ -143,6 +143,7 @@ pub use ingestor::{
     IngestorResume, IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
     IngestorSettlementOutcome, IngestorSuspendCause, IngestorSuspendDrain,
     IngestorTransportReports, PacedIngestorConnector, RefusedPollAnswer, SplitAcknowledgedIntake,
+    SplitIndividualIntake,
 };
 pub use nervix_connector_declarations::{
     ClientConfigKey, ClientConfigReader, ClientConfigSchema, ConnectorDeclarations,

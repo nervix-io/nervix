@@ -330,6 +330,9 @@ async fn a_branch_built_too_late_leaves_its_batch_to_the_keys_present_lifetime()
     let acme = Some(tenant("acme"));
     let (found, source) = table.finds(&acme).await;
     let opening = table.unit.open(found);
+    let BeginProcessorBuild::Claimed(guard) = table.unit.parts.begin_building(&acme, 1) else {
+        panic!("the test unit has no branch for acme yet");
+    };
     let built = PreparedProcessorBranch::prepare(
         table.unit.context.clone(),
         &table.unit.template,
@@ -339,13 +342,17 @@ async fn a_branch_built_too_late_leaves_its_batch_to_the_keys_present_lifetime()
         BranchWasmGeneration::Recorded,
         &RetainedStateOpening::OnNodeExecutor,
     )
-    .await;
+    .await
+    .map(Box::new);
 
     table.partition.replace(2, [(tenant("acme"), 2)]);
     let mut present = TestTenant::enter(&mut table.unit, "acme", 2, long_ago());
     let built = OpeningProgress::Built {
         incarnation: 1,
-        built: Some(Box::new(built)),
+        built: Some(Box::new(NewBranchBuild::Built {
+            guard,
+            result: built,
+        })),
     };
     let turn = table.unit.go_on(opening, built).await;
 

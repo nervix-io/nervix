@@ -212,6 +212,9 @@ struct ConfirmingHost {
     /// Whether the graph acknowledges what the host takes in. Otherwise the host holds the roots
     /// unresolved, as a graph whose emitter has not answered would.
     resolve_trees: bool,
+    /// Whether the graph resolves what the host takes in with `AckOutcome::Stopped`, as a remote
+    /// node tearing down a stopped domain does before this node installs the stop.
+    stop_trees: bool,
     unresolved: Vec<AckSet>,
     /// Stops the ingestor as its first batch is taken in, after that batch's acknowledgement trees
     /// resolved or were left unresolved.
@@ -246,7 +249,9 @@ impl IngestorLoopServices for ConfirmingHost {
         let mut completions = Vec::with_capacity(messages.len());
         for _ in &messages {
             let (root, completion) = self.trackers.confirmed_root();
-            if self.resolve_trees {
+            if self.stop_trees {
+                root.stopped();
+            } else if self.resolve_trees {
                 root.ack_success();
             } else {
                 self.unresolved.push(root);
@@ -351,6 +356,7 @@ impl ConfirmationCheck {
                 trackers: trackers.clone(),
                 shutdown: loop_shutdown.clone(),
                 resolve_trees: true,
+                stop_trees: false,
                 unresolved: Vec::new(),
                 stop_after_first_intake: None,
                 record: record.clone(),
@@ -499,6 +505,24 @@ async fn a_stop_before_a_batch_resolved_reports_its_positions_unconfirmed() {
     );
     // The unresolved roots ended with the host, which releases what they counted.
     assert_eq!(trackers.domain_outstanding_for_ownership_handoff(), 0);
+}
+
+/// A remote node tearing down a stopped domain resolves the batch's root with
+/// `AckOutcome::Stopped` before this node signals shutdown; the loop treats it as a clean shutdown
+/// without rejecting the batch on the transport, reports the unconfirmed position, and closes.
+#[nervix_primitives::test]
+async fn a_remote_domain_stop_outcome_shuts_down_the_batch_without_rejecting() {
+    let mut check = ConfirmationCheck::reading([1]);
+    check.host.stop_trees = true;
+
+    let (trackers, record) = check.run().await;
+
+    assert_eq!(
+        record.lock().events,
+        vec![ConfirmationEvent::Unconfirmed(1), ConfirmationEvent::Closed]
+    );
+    assert_eq!(trackers.domain_outstanding_for_ownership_handoff(), 0);
+    assert_eq!(trackers.ingestor_outstanding_for_ownership_handoff(), 0);
 }
 
 #[nervix_primitives::test]

@@ -147,6 +147,38 @@ pub(super) enum RelayInteractionStop {
     TaskStopped,
 }
 
+/// One force-flush obligation delivered by [`RelayInteraction`], paired with the quiesce work
+/// guard that keeps the task counted as at work while it handles the flush.
+///
+/// The guard drops before the obligation completes, so a drain waiting on
+/// `force_flush_obligations == 0` never observes stale `NodeWork` from the flush that just woke
+/// it.
+pub(super) struct RelayForceFlush {
+    // Declared before `completion` so dropping an uncompleted flush also releases the work guard
+    // before releasing the force-flush claim.
+    work: Option<NodeQuiesceWorkGuard>,
+    completion: DomainForceFlushCompletion,
+}
+
+impl RelayForceFlush {
+    /// Releases this flush's quiesce work guard and then marks its force-flush obligation
+    /// complete.
+    pub(super) fn complete(self) -> bool {
+        drop(self.work);
+        self.completion.complete()
+    }
+}
+
+impl std::fmt::Debug for RelayForceFlush {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RelayForceFlush")
+            .field("completion", &self.completion)
+            .field("holds_work", &self.work.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum RelayInteractionEvent<C> {
     Batch {
@@ -154,7 +186,7 @@ pub(super) enum RelayInteractionEvent<C> {
         batch: RelayRecordBatch,
     },
     Wake,
-    ForceFlush(DomainForceFlushCompletion),
+    ForceFlush(RelayForceFlush),
     Command(C),
     Stopped(RelayInteractionStop),
 }
@@ -424,6 +456,20 @@ impl RelayCollect {
     }
 }
 
+/// One batch released from a source's input collection together with the quiesce guard acquired
+/// before the collection withdrew its own admitted count.
+struct TakenCollection {
+    batch: RelayRecordBatch,
+    work: Option<NodeQuiesceWorkGuard>,
+}
+
+/// One collected batch released by [`RelayInteractionInputs`] for a named relay.
+struct ReleasedCollection {
+    relay: RelayName,
+    batch: RelayRecordBatch,
+    work: Option<NodeQuiesceWorkGuard>,
+}
+
 impl RelayInputCollection {
     fn new(
         mode: RelayInputCollectionMode,
@@ -496,7 +542,7 @@ impl RelayInputCollection {
         Some((collect.domain_clock.clone(), deadline))
     }
 
-    fn take_due(&mut self) -> Result<Option<RelayRecordBatch>, RelayInputCollectionFailure> {
+    fn take_due(&mut self) -> Result<Option<TakenCollection>, RelayInputCollectionFailure> {
         let RelayInputGathering::Collect(collect) = &mut self.gathering else {
             return Ok(None);
         };
@@ -515,10 +561,10 @@ impl RelayInputCollection {
         let Some(group) = collect.next_released() else {
             return Ok(None);
         };
-        self.hand_on(group).map(Some)
+        self.hand_on_with_work(group).map(Some)
     }
 
-    fn take_any(&mut self) -> Result<Option<RelayRecordBatch>, RelayInputCollectionFailure> {
+    fn take_any(&mut self) -> Result<Option<TakenCollection>, RelayInputCollectionFailure> {
         let RelayInputGathering::Collect(collect) = &mut self.gathering else {
             return Ok(None);
         };
@@ -526,7 +572,21 @@ impl RelayInputCollection {
         let Some(group) = collect.next_released() else {
             return Ok(None);
         };
-        self.hand_on(group).map(Some)
+        self.hand_on_with_work(group).map(Some)
+    }
+
+    /// Hands on `group` while overlapping quiesce work accounting across withdrawal, without
+    /// pulsing admitted work when no batch is due.
+    fn hand_on_with_work(
+        &mut self,
+        group: Vec<RelayRecordBatch>,
+    ) -> Result<TakenCollection, RelayInputCollectionFailure> {
+        let work = self
+            .quiesce_counters
+            .as_ref()
+            .map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
+        let batch = self.hand_on(group)?;
+        Ok(TakenCollection { batch, work })
     }
 
     /// Hands on one released branch's batches as one batch.
@@ -840,19 +900,19 @@ impl RelayInteractionInputs {
         &mut self,
         mut take: impl FnMut(
             &mut RelayInputCollection,
-        ) -> Result<Option<RelayRecordBatch>, RelayInputCollectionFailure>,
-    ) -> Result<Option<(RelayName, RelayRecordBatch)>, RelayInteractionFailure> {
+        ) -> Result<Option<TakenCollection>, RelayInputCollectionFailure>,
+    ) -> Result<Option<ReleasedCollection>, RelayInteractionFailure> {
         let source_count = self.sources.len();
         for offset in 0..source_count {
             let index = (self.collection_cursor + offset) % source_count;
             let relay = self.sources[index].relay.clone();
-            let batch = match take(&mut self.sources[index].collection) {
-                Ok(batch) => batch,
+            let taken = match take(&mut self.sources[index].collection) {
+                Ok(taken) => taken,
                 Err(failure) => return Err(failure.into_interaction_failure(&relay)),
             };
-            if let Some(batch) = batch {
+            if let Some(TakenCollection { batch, work }) = taken {
                 self.collection_cursor = (index + 1) % source_count;
-                return Ok(Some((relay, batch)));
+                return Ok(Some(ReleasedCollection { relay, batch, work }));
             }
         }
         Ok(None)
@@ -1066,15 +1126,12 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                 Ok(false) => {}
                 Err(error) => return self.wake_work(Err(error)),
             }
-            if intake.releases_collections() {
-                let work = self.begin_work();
-                if let Some((relay, batch)) = self
+            if intake.releases_collections()
+                && let Some(ReleasedCollection { relay, batch, work }) = self
                     .inputs
                     .take_collection(RelayInputCollection::take_due)?
-                {
-                    return Ok(self.work_with(RelayInteractionEvent::Batch { relay, batch }, work));
-                }
-                drop(work);
+            {
+                return Ok(self.work_with(RelayInteractionEvent::Batch { relay, batch }, work));
             }
 
             let collection_deadlines = if intake.releases_collections() {
@@ -1250,26 +1307,29 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                 }
                 continue;
             }
-            let work = self.begin_work();
-            if let Some((relay, batch)) = self
+            if let Some(ReleasedCollection { relay, batch, work }) = self
                 .inputs
                 .take_collection(RelayInputCollection::take_any)?
             {
                 return Ok(self.work_with(RelayInteractionEvent::Batch { relay, batch }, work));
             }
-            drop(work);
             let drain = self
                 .drain
                 .take()
                 .verified("this path only runs while the interaction is draining");
-            let event = match drain.finish {
-                DrainFinish::ForceFlush(completion) => {
-                    RelayInteractionEvent::ForceFlush(completion)
+            return match drain.finish {
+                DrainFinish::ForceFlush(completion) => Ok(self.work_with(
+                    RelayInteractionEvent::ForceFlush(RelayForceFlush {
+                        work: self.begin_work(),
+                        completion,
+                    }),
+                    None,
+                )),
+                DrainFinish::Command(command) => {
+                    Ok(self.work(RelayInteractionEvent::Command(command)))
                 }
-                DrainFinish::Command(command) => RelayInteractionEvent::Command(command),
-                DrainFinish::Stop(reason) => RelayInteractionEvent::Stopped(reason),
+                DrainFinish::Stop(reason) => Ok(self.work(RelayInteractionEvent::Stopped(reason))),
             };
-            return Ok(self.work(event));
         }
     }
 }

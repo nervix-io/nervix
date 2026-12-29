@@ -239,6 +239,7 @@ mod listener_settings;
 mod local_database_testing;
 mod local_databases;
 mod partition_topology;
+mod websocket_input;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
 mod node_file_reload;
 mod node_rule_observation;
@@ -1297,14 +1298,14 @@ impl Application {
         };
         let http_server = serve_http(
             runtime.clone(),
-            service.inner.initialization.clone(),
+            service.clone(),
             service.inner.service_tasks.clone(),
             http_listener,
             listener_shutdown.clone(),
         );
         let https_server = serve_https(
             runtime.clone(),
-            service.inner.initialization.clone(),
+            service.clone(),
             service.inner.service_tasks.clone(),
             service.inner.https_certificates.clone(),
             https_listener,
@@ -2625,7 +2626,7 @@ impl Application {
                         let Some(message) = message else {
                             break;
                         };
-                        debug!(
+                        tracing::trace!(
                             peer_addr = %message.peer_addr,
                             peer_node_id = %message.peer_node_id,
                             "received interconnect envelope"

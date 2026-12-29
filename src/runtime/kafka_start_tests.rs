@@ -17,8 +17,10 @@ use nervix_models::{
 };
 
 use super::{
-    entity_swap::EntitySwapContext, entity_swap_restore::EntitySwapJournal,
-    relay_readers::KeptReaders, *,
+    entity_swap::{DeferredSwapWork, EntitySwapContext},
+    entity_swap_restore::EntitySwapJournal,
+    relay_readers::KeptReaders,
+    *,
 };
 use crate::runtime::state_replication::{
     OwnershipHandoffActivation, OwnershipHandoffActivationAuthorization,
@@ -350,6 +352,7 @@ async fn regroup_reinstalls_prepared_offsets(
             std::slice::from_ref(&unit_ref.entity.node),
             &BTreeSet::new(),
             &mut EntitySwapJournal::new(None, KeptReaders::default()),
+            &mut DeferredSwapWork::default(),
         )
         .await
         .assured("the remaining units can install the regrouped layout");
@@ -570,6 +573,7 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
             std::slice::from_ref(&unit_ref.entity.node),
             &BTreeSet::new(),
             &mut journal,
+            &mut DeferredSwapWork::default(),
         )
         .await;
     assert!(

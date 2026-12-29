@@ -101,6 +101,8 @@ pub enum TransferUnit {
     CoreNatsWriteRecords,
     /// The rows of one ClickHouse insert whose upload began before its connection or reply was lost.
     ClickHouseInsertRows,
+    /// Documents the HTTP upload took before the reply was lost or stopped naming its items.
+    ElasticsearchBulkDocuments,
     /// The messages written before the broker's round-trip answer, including a partly written
     /// message whose disposition remains unknown.
     RoundTripMessages,
@@ -121,6 +123,10 @@ impl TransferUnit {
             Self::ClickHouseInsertRows => {
                 "the rows of one insert whose upload began before its connection broke or its \
                  timeout_ms expired without an answer"
+            }
+            Self::ElasticsearchBulkDocuments => {
+                "Elasticsearch documents the HTTP client took for upload and the bulk reply did \
+                 not settle"
             }
             Self::RoundTripMessages => {
                 "the messages of one write whose channel was lost or whose round-trip answer \

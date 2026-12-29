@@ -26,8 +26,8 @@ use error_stack::ResultExt as _;
 
 use super::{
     entity_swap_restore::{
-        EntitySwapJournal, EntitySwapStep, GeneratorUnitSwap, IngestorSwap, PlacementSwap,
-        ReaderUnitStart, ReingestorSwap,
+        EntitySwapJournal, EntitySwapStep, EntitySwapStepIndex, GeneratorUnitSwap, IngestorSwap,
+        PlacementSwap, ReaderUnitStart, ReboundNodeSwap, ReingestorSwap,
     },
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
@@ -152,11 +152,34 @@ impl ProcessorChange {
 }
 
 /// What a swap finishes only once nothing else of it can fail: deleting state that only the
-/// previous execution reads, then starting the processor units whose state that was.
+/// previous execution reads, committing staged parametrizer partitions, then starting the
+/// replacements of the processor units and materialized relay state tasks it stopped.
 #[derive(Default)]
 pub(super) struct DeferredSwapWork {
     purges: Vec<SwapStatePurge>,
     processor_units: Vec<ProcessorUnitAttach>,
+    relay_state_tasks: Vec<DeferredRelayStateTask>,
+}
+
+/// Which journal step recorded a deferred materialized relay state task's placement swap.
+pub(super) enum DeferredRelayStateStep {
+    Rebound(EntitySwapStepIndex<ReboundNodeSwap>),
+    RelayTransition(EntitySwapStepIndex<PlacementSwap>),
+}
+
+/// A materialized relay unit's replacement state task, deferred until the local swap can no longer
+/// fail so it neither overwrites published holdings nor claims and forgets remote rows before
+/// commit.
+pub(super) struct DeferredRelayStateTask {
+    pub(super) relay: RelayName,
+    pub(super) unit: Unit,
+    pub(super) services: Arc<RelayBoundaryServices>,
+    pub(super) holding: bool,
+    pub(super) state: MaterializedRelayStateOriginator,
+    pub(super) parametrizer: Option<ParametrizerName>,
+    pub(super) transition: Option<UnitPartitionTransition>,
+    pub(super) inputs: UnitInputs,
+    pub(super) step: DeferredRelayStateStep,
 }
 
 /// State a swap deletes because only the previous execution reads it.
@@ -191,6 +214,10 @@ impl DeferredSwapWork {
 
     fn attach_later(&mut self, attach: ProcessorUnitAttach) {
         self.processor_units.push(attach);
+    }
+
+    pub(super) fn start_relay_state_later(&mut self, task: DeferredRelayStateTask) {
+        self.relay_state_tasks.push(task);
     }
 }
 
@@ -261,9 +288,10 @@ impl Runtime {
     }
 
     /// Finishes the deferred work of a swap once nothing else of it can fail. Every stored state
-    /// is deleted before any state held in memory is dropped, so a deletion that fails leaves each
-    /// deleted entity's state in memory, where its restored task reads it.
-    pub(super) fn complete_deferred_swap_work(
+    /// is deleted before any state held in memory is dropped, staged parametrizer partitions are
+    /// committed, and only then do deferred processor units and materialized relay state tasks
+    /// start their replacements.
+    pub(super) async fn complete_deferred_swap_work(
         &self,
         domain: &DomainName,
         deferred: DeferredSwapWork,
@@ -273,6 +301,7 @@ impl Runtime {
         let DeferredSwapWork {
             purges,
             processor_units,
+            relay_state_tasks,
         } = deferred;
         for purge in &purges {
             match purge {
@@ -294,10 +323,74 @@ impl Runtime {
                 }
             }
         }
+        // Every fallible step of the swap has succeeded; activate staged parametrizer partitions
+        // before starting deferred processor and materialized relay units that read them.
+        self.commit_swapped_parametrizer_partitions(domain).await;
         for attach in processor_units {
             self.attach_processor_unit(domain, attach, journal)?;
         }
+        for relay_state in relay_state_tasks {
+            self.start_deferred_relay_state_task(domain, relay_state, journal);
+        }
         Ok(())
+    }
+
+    /// Starts one deferred materialized relay state task after the swap passed its point of no
+    /// return, registering its local consumer when the unit is not holding-only.
+    fn start_deferred_relay_state_task(
+        &self,
+        domain: &DomainName,
+        deferred: DeferredRelayStateTask,
+        journal: &mut EntitySwapJournal,
+    ) {
+        let DeferredRelayStateTask {
+            relay,
+            unit,
+            services,
+            holding,
+            state,
+            parametrizer,
+            transition,
+            inputs,
+            step,
+        } = deferred;
+        let entity = NodeRef::new(ModelKind::Relay, ModelName::from(&relay));
+        let receiver = if holding {
+            services.fanout.dormant_fan_in()
+        } else {
+            services
+                .fanout
+                .register_unit_reader(&entity, AckMode::Detached, unit)
+        };
+        let task = self.spawn_relay_state_task(
+            domain,
+            RelayStateTaskSpec {
+                relay: relay.clone(),
+                unit,
+                partitioning: services.partitioning,
+                state,
+                parametrizer,
+                receiver,
+                transition,
+                parked_capacity: services.capacity().get(),
+            },
+        );
+        if let Some(mut execution) = self.inner.executions.get_mut(domain) {
+            execution
+                .relay_state_tasks
+                .insert(RelayUnitRef::new(relay, unit), task);
+        }
+        match step {
+            DeferredRelayStateStep::Rebound(step) => {
+                journal
+                    .step(step)
+                    .placement()
+                    .record_state_task_started(unit, inputs);
+            }
+            DeferredRelayStateStep::RelayTransition(step) => {
+                journal.step(step).record_state_task_started(unit, inputs);
+            }
+        }
     }
 
     /// Replaces the task that copies the branches of a unit to this node, for every unit of
@@ -577,30 +670,6 @@ impl Runtime {
                 .parametrization
                 .parametrizer()
                 .cloned();
-            let mut state_tasks = Vec::with_capacity(states.len());
-            for (unit, state) in states {
-                let receiver = if desired_node.is_holding_unit(unit) {
-                    services.fanout.dormant_fan_in()
-                } else {
-                    services
-                        .fanout
-                        .register_unit_reader(entity, AckMode::Detached, unit)
-                };
-                let task = self.spawn_relay_state_task(
-                    domain,
-                    RelayStateTaskSpec {
-                        relay: relay.clone(),
-                        unit,
-                        partitioning: services.partitioning,
-                        state,
-                        parametrizer: parametrizer.clone(),
-                        receiver,
-                        transition: UnitPartitionTransition::of(desired_node, unit),
-                        parked_capacity: services.capacity().get(),
-                    },
-                );
-                state_tasks.push((unit, task));
-            }
             if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                 for (unit, tasks) in placement.tasks {
                     execution
@@ -608,15 +677,20 @@ impl Runtime {
                         .insert(NodeUnitRef::new(entity.clone(), unit), tasks);
                     journal.step(step).record_installed(unit);
                 }
-                for (unit, task) in state_tasks {
-                    execution
-                        .relay_state_tasks
-                        .insert(RelayUnitRef::new(relay.clone(), unit), task);
-                    let owner = NodeUnitRef::new(entity.clone(), unit);
-                    journal
-                        .step(step)
-                        .record_state_task_started(unit, context.inputs_after(&owner));
-                }
+            }
+            for (unit, state) in states {
+                let owner = NodeUnitRef::new(entity.clone(), unit);
+                deferred.start_relay_state_later(DeferredRelayStateTask {
+                    relay: relay.clone(),
+                    unit,
+                    services: services.clone(),
+                    holding: desired_node.is_holding_unit(unit),
+                    state,
+                    parametrizer: parametrizer.clone(),
+                    transition: UnitPartitionTransition::of(desired_node, unit),
+                    inputs: context.inputs_after(&owner),
+                    step: DeferredRelayStateStep::RelayTransition(step),
+                });
             }
         }
         if was_materialized && !desired_materialized {

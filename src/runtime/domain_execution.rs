@@ -1216,7 +1216,11 @@ impl Runtime {
             .map(|(identifier, relay)| {
                 (
                     identifier,
-                    Arc::new(relay.build(None, self.domain_ack_root_tracker(domain))),
+                    Arc::new(
+                        relay
+                            .build(None, self.domain_ack_root_tracker(domain))
+                            .with_domain_clock(domain_clock.clone()),
+                    ),
                 )
             })
             .collect::<HashMap<_, _>>();

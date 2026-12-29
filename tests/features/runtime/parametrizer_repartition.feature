@@ -2936,3 +2936,122 @@ Feature: Changing a running parametrizer's partition count
       | cluster_size |
       | 1            |
       | 3            |
+
+  @failed_swap_keeps_moved_key
+  Scenario: A moved customer keeps its window when the claimant node's partition-count swap fails and retries
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-1;
+      CORDON NODE node-2;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, amount I64 );
+      CREATE SCHEMA summary ( tenant STRING, total I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, amount integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE WIRE JSON SCHEMA summary_wire MODE STRICT ( tenant string, total integer );
+      CREATE WIRE JSON CODEC summary_codec FROM WIRE SCHEMA summary_wire TO SCHEMA summary;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge failed-swap-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR readings_http FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR totals FROM readings
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.amount);
+      CREATE ZEROMQ CLIENT summary_zmq
+        CONFIG {
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
+        };
+      CREATE ZEROMQ PUSH EMITTER summary_out
+        FROM summaries TO summary_zmq MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING summary_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      UNCORDON NODE node-2;
+      CORDON NODE node-3;
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      UNCORDON NODE node-1;
+      UNCORDON NODE node-3;
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    Given client "reader" is connected to node "node-1"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION output TO summaries;
+      """
+    # Under 8 partitions, beta (partition 5) and xi (partition 4) live on node-2 and move to
+    # partitions 1 and 0 on node-3 when shrinking to 4; gamma (partition 1) stays on node-3.
+    And http payload is posted to node "node-2" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","amount":100}
+      """
+    And http payload is posted to node "node-2" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"xi","amount":100}
+      """
+    And http payload is posted to node "node-3" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","amount":100}
+      """
+    Then within "30s" client "reader" sees window "totals" hold 3 rows
+    Given every entity swap in domain "{{domain}}" on node "node-3" fails while replacing emitter "summary_out"
+    And the entity swap in domain "{{domain}}" on node "node-3" pauses while replacing emitter "summary_out"
+    When these Plexus commands begin executing in the background
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      """
+    Then the entity swap in domain "{{domain}}" on node "node-3" reaches its replacement pause
+    And within "15s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      partition epoch: 3
+      previous partitions: 8
+      """
+    When physical time passes for "1s"
+    And the entity swap in domain "{{domain}}" on node "node-3" is released from its replacement pause
+    Then the background Plexus execution fails with "injected entity-level schedule apply failure"
+    When entity swaps in domain "{{domain}}" on node "node-3" stop failing
+    Then within "60s" every node finishes the failed runtime installation reported by node "node-3"
+    When http payload is posted to node "node-3" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","amount":20}
+      """
+    And http payload is posted to node "node-3" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","amount":3}
+      """
+    And http payload is posted to node "node-3" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"xi","amount":20}
+      """
+    And http payload is posted to node "node-3" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"xi","amount":3}
+      """
+    And http payload is posted to node "node-3" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","amount":20}
+      """
+    And http payload is posted to node "node-3" with host "failed-swap-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","amount":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | payload={"tenant":"beta","total":123}
+      key={"tenant":"xi"} | payload={"tenant":"xi","total":123}
+      key={"tenant":"gamma"} | payload={"tenant":"gamma","total":123}
+      """
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition

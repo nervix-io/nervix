@@ -1040,7 +1040,8 @@ pub(super) async fn run_processor_unit_with_relays(
                     StepDone::Created(followed) => {
                         // A copy the unit continued from waits for its partition's list, and what
                         // the pass followed can be that list without naming the branch.
-                        owner_removal_due |= followed.ended || copies_await_list;
+                        owner_removal_due |=
+                            followed.ended || copies_await_list || parts.has_undecided();
                         if let Some(latest) = followed.created {
                             parts.branches_appeared(latest);
                             // A WASM branch acknowledges nothing before its replicas hold its

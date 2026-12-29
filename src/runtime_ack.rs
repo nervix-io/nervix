@@ -51,6 +51,9 @@ const ACK_ACTIVE_SHARES_FIT_IN_ENCODING: &str = "every active ACK share has an i
 pub enum AckOutcome {
     Ack,
     NoAck(String),
+    /// The domain generation ended on a node holding this record, so teardown cut the record
+    /// rather than a failure while the domain ran.
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1122,6 +1125,10 @@ impl AckHandle {
         self.complete(AckOutcome::NoAck(reason.into()));
     }
 
+    pub fn stopped(&self) {
+        self.complete(AckOutcome::Stopped);
+    }
+
     fn complete(&self, result: AckOutcome) {
         if self.root.counts.is_tracked() {
             self.complete_tracked(result);
@@ -1623,6 +1630,16 @@ impl AckSet {
         }
         for row in rows {
             row.no_ack();
+        }
+    }
+
+    pub fn stopped(&self) {
+        let (handles, rows) = self.parts();
+        for handle in handles {
+            handle.stopped();
+        }
+        for row in rows {
+            row.stopped();
         }
     }
 
@@ -2421,6 +2438,9 @@ mod shuttle_tests {
                 match observed.outcome() {
                     Some(AckOutcome::Ack) => {}
                     Some(AckOutcome::NoAck(reason)) => assert_eq!(reason, "test failure"),
+                    Some(AckOutcome::Stopped) => {
+                        panic!("neither ack_success nor no_ack produces Stopped")
+                    }
                     None => panic!("both terminal transitions ran, so the root must be resolved"),
                 }
             },

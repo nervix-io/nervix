@@ -373,6 +373,7 @@ impl CorrelationModel {
                 admission.update = Some(match outcome {
                     AckOutcome::Ack => AdmissionUpdate::Admitted,
                     AckOutcome::NoAck(reason) => AdmissionUpdate::Rejected(reason),
+                    AckOutcome::Stopped => AdmissionUpdate::Rejected("domain stopped".to_string()),
                 });
             }
             self.recycle(id, Kind::Admission);

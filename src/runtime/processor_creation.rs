@@ -20,7 +20,7 @@
 use imbl::ordmap::DiffItem;
 
 use super::{
-    parametrizer_partition::{BranchParts, BranchTableView, NodePart},
+    parametrizer_partition::{BeginPartBuild, BranchParts, BranchTableView, NodePart},
     processor_branch_activity::{BranchActivity, LifecycleRevision},
     processor_branch_task::{
         PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode, UnitRelays,
@@ -112,19 +112,25 @@ impl FollowedDecisions {
             };
             let parts = entry.parts();
             // A key whose state may still lie in another unit is claimed with that state by its
-            // first batch; an empty part would hide the state it has yet to receive. A part an
-            // earlier lifetime of the key still holds ends before the new lifetime begins.
+            // first batch; an empty part would hide the state it has yet to receive. A key that a
+            // partition count change moved elsewhere likewise belongs to its new unit, so a
+            // holding unit never creates a fresh empty part for it. A part an earlier lifetime of
+            // the key still holds ends before the new lifetime begins.
             let branch = Some(key.clone());
-            let claimed = match template.partition_transition.as_ref() {
-                Some(transition) => transition.may_lie_elsewhere(&branch),
+            let excluded_by_transition = match template.partition_transition.as_ref() {
+                Some(transition) => {
+                    transition.may_lie_elsewhere(&branch) || transition.misplaces(&branch)
+                }
                 None => false,
             };
             if decision.standing != nervix_interconnect::BranchTableStanding::Living
-                || claimed
-                || parts.holding(node).is_some()
+                || excluded_by_transition
             {
                 continue;
             }
+            let BeginPartBuild::Claimed(guard) = parts.begin_building(node) else {
+                continue;
+            };
             let prepared = PreparedProcessorBranch::prepare(
                 context.clone(),
                 &template,
@@ -138,7 +144,9 @@ impl FollowedDecisions {
             let prepared = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    // The branch's first batch opens the branch again and answers for a failure.
+                    drop(guard);
+                    followed.ended = true;
+                    // The branch's first batch builds the part again and answers for a failure.
                     warn!(
                         domain = context.domain.as_str(),
                         processor = node.identifier.as_str(),
@@ -149,36 +157,18 @@ impl FollowedDecisions {
                     continue;
                 }
             };
-            let mut prepared = Some(prepared);
-            parts.with_part_or_install(
-                node,
-                || {
-                    let prepared = prepared
-                        .take()
-                        .verified("the container asks for a part at most once");
-                    NodePart::Processor(ProcessorBranchPart {
-                        slot: Arc::new(ProcessorBranchSlot::Live(
-                            prepared.start(std::collections::VecDeque::new(), None),
-                        )),
-                        activity: BranchActivity::begin(branch.clone(), created_at, &revision),
-                        claimed_in: None,
-                    })
-                },
-                |_| (),
-            );
-            if prepared.is_some() {
-                continue;
-            }
+            let task = prepared.start(std::collections::VecDeque::new(), None);
+            let activity = BranchActivity::begin(branch.clone(), created_at, &revision);
+            let installed_slot = Arc::new(ProcessorBranchSlot::Live(task));
+            guard.finish(NodePart::Processor(ProcessorBranchPart {
+                slot: installed_slot.clone(),
+                activity: activity.clone(),
+                claimed_in: None,
+            }));
             followed.created = followed.created.max(Some(decision.incarnation));
             // What the relays already hold of the branch waits with the unit. The branch takes it
             // over, outside the container's lock.
-            let installed = parts.with_part(node, |part| {
-                let part = part?.processor();
-                Some((part.slot.clone(), part.activity.clone()))
-            });
-            if let Some((slot, activity)) = installed
-                && let Some(task) = slot.live()
-            {
+            if let Some(task) = installed_slot.live() {
                 relays.begin_reading(&branch, decision.incarnation, activity, task);
             }
         }

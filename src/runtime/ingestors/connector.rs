@@ -35,15 +35,16 @@ use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use nervix_connector::{
     BackoffHint, BrokerIngestorConnector, ClientConfigError, ClientResourceMounts,
-    EntityVerificationError, HostAnnouncement, IngestMetadataRow, IngestorAckPolicy,
-    IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
-    IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities, IngestorConnector,
-    IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult,
-    IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPoll, IngestorRateLimitSplit,
-    IngestorReadBudget, IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome,
-    IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
-    IngestorSuspendCause, IngestorTransportReports, PacedIngestorConnector, ParsedRetryPolicy,
-    SplitAcknowledgedIntake, physical_time::actual_utc_now,
+    EntityVerificationError, HostAnnouncement, IndividualIntakeOutcome, IngestMetadataRow,
+    IngestorAckPolicy, IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport,
+    IngestorBatch, IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities,
+    IngestorConnector, IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage,
+    IngestorIntakeResult, IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPoll,
+    IngestorRateLimitSplit, IngestorReadBudget, IngestorReadOutcome, IngestorResult,
+    IngestorResume, IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
+    IngestorSettlementOutcome, IngestorSuspendCause, IngestorTransportReports,
+    PacedIngestorConnector, ParsedRetryPolicy, SplitAcknowledgedIntake, SplitIndividualIntake,
+    physical_time::actual_utc_now,
 };
 use nervix_models::{
     ConnectorOutcome, IngestorEntityCapabilities, MessageErrorClass, PositionClass, QuiescedIntake,
@@ -1690,6 +1691,15 @@ impl IngestorLoopServices for RuntimeIngestorHost {
     ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
         let cut = self.cut.clone();
         let intake = self.admit_and_take_in_acknowledged_splitting(messages);
+        unless_cut(cut, pin!(intake)).await
+    }
+
+    async fn intake_acknowledged_individual_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<SplitIndividualIntake> {
+        let cut = self.cut.clone();
+        let intake = self.admit_and_take_in_individual_splitting(messages);
         unless_cut(cut, pin!(intake)).await
     }
 

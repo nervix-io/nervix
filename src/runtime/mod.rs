@@ -661,11 +661,12 @@ pub(in crate::runtime) use ingestor_quiesce::{
 use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
 };
-use ingestor_start::IngestorRuntime;
+use ingestor_start::{IngestorRuntime, IngestorUnitStop};
 use internal_batch_payloads::{PreparedPayload, PreparedWrite};
 use kafka_offset_state::{
     KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment, KafkaOffsetStateOriginator,
-    KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState, UnitOffsetOriginator,
+    KafkaOffsetStatePersistence, OffsetReplicaWaitEnd, ReplicatedKafkaOffsetState,
+    UnitOffsetOriginator,
 };
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
@@ -925,7 +926,7 @@ pub(crate) use window_archive::{
     WindowArgumentsBuilder, WindowCheckpointBuilder, WindowConversion, WindowDelayedRemoval,
 };
 use window_processor::{
-    WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
+    LastWindowCopy, WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
     WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor, message_timestamp,
     publish_window_processor_live_state, window_next_deadline,
 };

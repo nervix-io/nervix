@@ -1118,6 +1118,9 @@ pub(super) struct RelayBoundaryServices {
     pub(super) partitioning: RelayPartitioning,
     /// Roots the acknowledgements of batches this relay admits from other nodes.
     pub(super) domain_ack_tracker: Arc<AckRootTracker>,
+    /// The bound clock of the domain execution generation that instantiated this relay, so remote
+    /// acknowledgement watchers know when that generation has stopped on this node.
+    pub(super) domain_clock: Option<DomainClock>,
     /// Coordinates batches deferred during forced-recovery or planned-move swaps.
     pub(super) deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
     /// Epoch of this `RelayBoundaryServices` instance within `deferred_owner_deliveries`.
@@ -1174,23 +1177,33 @@ impl RelayBoundaryServices {
             remote_ack_timing,
             partitioning,
             domain_ack_tracker,
+            domain_clock: None,
             deferred_owner_deliveries,
             deferred_services_epoch,
         }
+    }
+
+    pub(super) fn with_domain_clock(mut self, domain_clock: DomainClock) -> Self {
+        self.domain_clock = Some(domain_clock);
+        self
     }
 
     /// Services of the same relay for the partition count `partitioning` places keys by. The units
     /// both counts share keep their routes, their readers and what they hold.
     pub(super) fn repartitioned(&self, partitioning: RelayPartitioning) -> Self {
         let epoch = self.deferred_owner_deliveries.allocate_repartition_epoch();
-        Self::on(
+        let mut services = Self::on(
             self.fanout.clone(),
             self.remote_dispatcher.clone(),
             partitioning,
             self.domain_ack_tracker.clone(),
             self.deferred_owner_deliveries.clone(),
             epoch,
-        )
+        );
+        if let Some(domain_clock) = self.domain_clock.clone() {
+            services = services.with_domain_clock(domain_clock);
+        }
+        services
     }
 
     /// Records that a drop removed the relay, before the drop ends the parts of its branches.

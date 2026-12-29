@@ -734,3 +734,17 @@ invariant = "interconnect.relay.irreversible-admission"
 original = ".compare_exchange(PENDING, choice, Ordering::AcqRel, Ordering::Acquire)\n            .is_ok()"
 path = "crates/interconnect/src/connection/relay_admission_choice.rs"
 weakened = ".swap(choice, Ordering::AcqRel) == PENDING"
+
+[[invariant]]
+claim = "Closing an Elasticsearch upload freezes exactly the offered document prefix. A racing body poll either adds one position to that prefix or cannot hand the document to HTTP."
+id = "elasticsearch.upload.close-prefix"
+package = "nervix-connector-elasticsearch"
+test = "upload::loom_models::loom_closing_an_upload_freezes_the_offered_document_prefix"
+
+[[qualification]]
+failure = "the closed prefix missed an offered document"
+id = "elasticsearch.upload.unfenced-close"
+invariant = "elasticsearch.upload.close-prefix"
+original = "self.0.fetch_or(CLOSED, Ordering::Relaxed) & !CLOSED"
+path = "crates/connectors/elasticsearch/src/upload.rs"
+weakened = "self.0.load(Ordering::Relaxed) & !CLOSED"

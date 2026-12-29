@@ -558,7 +558,7 @@ impl Runtime {
             reason = "one round for each time membership lists a node again"
         )
     )]
-    async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
+    pub(super) async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
         // The table stays as it is while its followers learn it. An owner that rests tells them as
         // well, because it decides nothing here.
         let Some(mut installed) = self.installed_partition_owner(service).await else {
@@ -773,7 +773,9 @@ impl Runtime {
                 if scan_due && removes_branches {
                     next_expiration_scan = Instant::now() + scan_interval;
                 }
-                if let Err(error) = runtime.persist_partition_registry(owner) {
+                if owner.transition.is_some()
+                    && let Err(error) = runtime.persist_partition_registry(owner)
+                {
                     runtime.events().report_error(format!(
                         "failed to persist parametrizer partition before handoff: {error:#}"
                     ));

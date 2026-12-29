@@ -285,8 +285,8 @@ async fn a_key_whose_state_may_lie_in_another_unit_is_left_to_its_claim() {
     let transition = UnitPartitionTransition {
         parametrizer: named("by_tenant"),
         epoch: PartitionEpochNumber::FIRST.next(),
-        current: partitions(1),
-        previous: partitions(2),
+        current: partitions(2),
+        previous: partitions(4),
         holding: std::collections::BTreeSet::new(),
         unit: Unit::partition(0),
     };
@@ -294,14 +294,17 @@ async fn a_key_whose_state_may_lie_in_another_unit_is_left_to_its_claim() {
     let mut elsewhere = None;
     for number in 0..64 {
         let key = tenant(&format!("tenant-{number}"));
+        if transition.misplaces(&Some(key.clone())) {
+            continue;
+        }
         if transition.may_lie_elsewhere(&Some(key.clone())) {
             elsewhere = Some(key);
         } else {
             served = Some(key);
         }
     }
-    let served = served.assured("one of 64 keys lies in the first of two partitions");
-    let elsewhere = elsewhere.assured("one of 64 keys lies in the second of two partitions");
+    let served = served.assured("one of 64 keys stays on partition 0");
+    let elsewhere = elsewhere.assured("one of 64 keys moves from partition 2 to partition 0");
     let mut unit = CreatingUnit::new(
         Some(transition),
         [(served.clone(), 1), (elsewhere.clone(), 2)],
@@ -309,4 +312,67 @@ async fn a_key_whose_state_may_lie_in_another_unit_is_left_to_its_claim() {
     unit.follow().await.assured("two branches were created");
     assert_eq!(unit.lifetime_of(&served), Some(1));
     assert_eq!(unit.lifetime_of(&elsewhere), None);
+}
+
+/// A holding unit never builds a fresh empty part for a key the new partition count moved to
+/// another unit, and a pass skips any key whose part a concurrent first batch is already building.
+#[nervix_primitives::test]
+async fn misplaced_keys_and_in_progress_builds_are_skipped_by_creation_pass() {
+    let partitions = |count: u16| {
+        RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
+            std::num::NonZeroU16::new(count).assured("the test counts are positive"),
+        ))
+    };
+    let transition = UnitPartitionTransition {
+        parametrizer: named("by_tenant"),
+        epoch: PartitionEpochNumber::FIRST.next(),
+        current: partitions(4),
+        previous: partitions(2),
+        holding: std::collections::BTreeSet::new(),
+        unit: Unit::partition(0),
+    };
+    let mut kept = None;
+    let mut misplaced = None;
+    for number in 0..64 {
+        let key = tenant(&format!("tenant-{number}"));
+        if transition.may_lie_elsewhere(&Some(key.clone())) {
+            continue;
+        }
+        if transition.misplaces(&Some(key.clone())) {
+            misplaced = Some(key);
+        } else {
+            kept = Some(key);
+        }
+    }
+    let kept = kept.assured("one of 64 keys stays on partition 0");
+    let misplaced = misplaced.assured("one of 64 keys moves from partition 0 to partition 2");
+    let mut unit = CreatingUnit::new(
+        Some(transition),
+        [(kept.clone(), 1), (misplaced.clone(), 2)],
+    );
+    // Reserve `kept` as if a first batch is concurrently building it.
+    let processor_parts = unit.parts.begin_building(&Some(kept.clone()), 1);
+    let crate::runtime::processor_parts::BeginProcessorBuild::Claimed(guard) = processor_parts
+    else {
+        panic!("expected exclusive build reservation for kept key");
+    };
+
+    let followed = unit.follow().await.assured("two branches were created");
+    assert_eq!(followed.created, None);
+    assert_eq!(
+        unit.lifetime_of(&kept),
+        None,
+        "creation pass must not race with an in-progress first-batch build"
+    );
+    assert_eq!(
+        unit.lifetime_of(&misplaced),
+        None,
+        "holding unit must not create fresh empty parts for misplaced keys"
+    );
+
+    drop(guard);
+    unit.parts.follow_again(&Some(kept.clone()));
+    let followed = unit.follow().await.assured("kept key is revisited");
+    assert_eq!(followed.created, Some(1));
+    assert_eq!(unit.lifetime_of(&kept), Some(1));
 }
