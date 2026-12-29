@@ -1345,8 +1345,9 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
@@ -1409,8 +1410,9 @@ async fn deduplicator_snapshot_task_persists_published_keys_after_the_branch_tas
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);

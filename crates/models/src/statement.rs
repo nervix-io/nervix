@@ -82,6 +82,7 @@ pub enum Statement {
     Restore(Restore),
     StartDomain(StartDomain),
     StopDomain(StopDomain),
+    SyncDomain(crate::SyncDomain),
     ResolveOperation(crate::ResolveOperation),
     ShowOperations(crate::ShowOperations),
     Create(CreateStatement<Box<Model<RequestedResourceVersion>>>),
@@ -218,6 +219,7 @@ impl Statement {
             | Self::Restore(_)
             | Self::StartDomain(_)
             | Self::StopDomain(_)
+            | Self::SyncDomain(_)
             | Self::ResolveOperation(_)
             | Self::ShowOperations(_)
             | Self::DropNode(_)

@@ -18,10 +18,10 @@ check_materialized_profile_reader() {
     fi
 
     # The reader keeps the CLI's stderr apart, where Compose reports its own container progress.
-    domain_cli_command() {
-        printf '%s\n%s\n%s\n' "${cli_host}" "$1" "${2:-}" >"${tmp_dir}/profile-command.txt"
-        if [[ -n "${2:-}" ]]; then
-            printf 'Container chaos-admin Starting\nContainer chaos-admin Started\n' >"$2"
+    run_cli() {
+        printf '%s\n%s\n%s\n%s\n' "${cli_host}" "$1" "$2" "${3:-}" >"${tmp_dir}/profile-command.txt"
+        if [[ -n "${3:-}" ]]; then
+            printf 'Container chaos-admin Starting\nContainer chaos-admin Started\n' >"$3"
         fi
         cat "${profile_reply_file}"
         return "${profile_cli_status}"
@@ -43,8 +43,8 @@ check_materialized_profile_reader() {
         cli_host=nervix-1
         profile_read || fail "${profile_reader} refused a complete ${partitions}-unit profile inspection"
         [[ "${cli_host}" == nervix-1 ]] || fail 'the profile reader did not restore the selected CLI host'
-        [[ "$(cat "${tmp_dir}/profile-command.txt")" == "$(printf 'nervix-2\nSHOW RELAY %s MATERIALIZED STATE record FORMAT JSON;\n%s' "${relay}" "${tmp_dir}/profile-read.stderr")" ]] \
-            || fail 'the profile reader did not request the selected relay and host as JSON with its stderr kept apart'
+        [[ "$(cat "${tmp_dir}/profile-command.txt")" == "$(printf 'nervix-2\nchaos_baseline\nSHOW RELAY %s MATERIALIZED STATE record FORMAT JSON;\n%s' "${relay}" "${tmp_dir}/profile-read.stderr")" ]] \
+            || fail 'the profile reader did not request the selected domain, relay and host as JSON with its stderr kept apart'
         jq -e --argjson branches "${branches}" --argjson lifetime "${lifetime}" '
             (map(.key.branch_name) | sort) == $branches
             and all(.[]; .key == {branch_name: .payload.branch_name} and .payload.profile_version == 1
@@ -78,6 +78,7 @@ check_materialized_profile_reader() {
         '.columns[3].name = "branch_name" | .columns[3].display_name = "state.branch_name"' \
         '.columns[3].name = "unexpected_version" | .columns[3].display_name = "state.unexpected_version"' \
         '.entity.name = "another_relay"' \
+        '.entity.domain = "another_domain"' \
         '{entity, outcome:"rejected", rejection:"not_ready"}'; do
         jq "${mutation}" "${tmp_dir}/profile-complete.json" >"${profile_reply_file}"
         # A previous good result must not survive an unreadable observation at the same path.

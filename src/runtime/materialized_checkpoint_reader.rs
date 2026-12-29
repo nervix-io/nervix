@@ -93,7 +93,6 @@ impl MaterializedCheckpointReader {
     pub(crate) fn summary(&self) -> SealedSnapshotSummary {
         SealedSnapshotSummary {
             revision: self.header.revision,
-            fence: self.header.fence,
             branch_generation: self.header.branch_generation,
             records: self.header.records,
             groups: self.header.groups,
@@ -205,7 +204,7 @@ mod tests {
     };
 
     fn container(groups: u32) -> Vec<u8> {
-        let mut bytes = materialized_container_header(123, 7, u64::MAX, u64::from(groups), groups)
+        let mut bytes = materialized_container_header(123, u64::MAX, u64::from(groups), groups)
             .assured("the current native header encodes");
         for group in 0..groups {
             let branch = crate::runtime::string_branch_key("tenant", &format!("tenant-{group}"));
@@ -308,7 +307,6 @@ mod tests {
                 reader.summary(),
                 SealedSnapshotSummary {
                     revision: 123,
-                    fence: 7,
                     branch_generation: u64::MAX,
                     records: u64::from(groups),
                     groups,
@@ -384,9 +382,9 @@ mod tests {
                 .is_err()
         );
         let mut bytes =
-            materialized_container_header(1, 2, 3, 2, 1).assured("a current header encodes");
+            materialized_container_header(1, 3, 2, 1).assured("a current header encodes");
         let group = container(1);
-        let header = materialized_container_header(123, 7, u64::MAX, 1, 1)
+        let header = materialized_container_header(123, u64::MAX, 1, 1)
             .assured("the current header encodes");
         bytes.extend_from_slice(&group[header.len()..]);
         let mut reader = open(&executor, bytes)

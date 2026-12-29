@@ -174,6 +174,7 @@ impl DeduplicatorUnit {
             template: &self.template,
             domain_clock: &self.domain_clock,
             course: &self.context.course,
+            saves: &self.context.saves,
             stop: &stop,
             tenure: &staying_unit(),
         };

@@ -129,16 +129,35 @@ pub(super) enum ProcessorBranchStopMode {
     Discard(oneshot::Sender<entity_drop::DiscardedWorkCounts>),
 }
 
+/// Who asks a processor's unit to checkpoint its branches.
+#[derive(Debug)]
+pub(super) enum UnitCheckpointPurpose {
+    /// A backup capture reads the state of the branches next.
+    BackupCut,
+    /// The planned move `coordination` froze the unit and moves it next. The unit refuses once that
+    /// move is over, also when it was asked before.
+    OwnershipHandoff { coordination: CoordinationIdentity },
+}
 /// What a processor's branches publish when they are asked to checkpoint, decided by who asks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum ProcessorCheckpointPurpose {
     /// A backup capture reads the branch's state next. A branch publishes the state its periodic
     /// snapshot may not hold yet. A WASM branch publishes nothing: its guest saved after its last
     /// callback, and the capture reads that save from memory while the disk does not hold it.
     BackupCut,
     /// An ownership handoff moves the processor next, so every branch checkpoints its live state,
-    /// a WASM guest included.
-    OwnershipHandoff,
+    /// a WASM guest included. The unit stays frozen for as long as a branch holds this.
+    OwnershipHandoff(HandOver),
+}
+
+impl ProcessorCheckpointPurpose {
+    /// Whether whoever asked can still use the checkpoint.
+    pub(super) fn is_wanted(&self) -> bool {
+        match self {
+            Self::BackupCut => true,
+            Self::OwnershipHandoff(hand_over) => hand_over.is_wanted(),
+        }
+    }
 }
 
 pub(super) enum ProcessorBranchCommand {
@@ -242,7 +261,7 @@ pub(super) struct ProcessorSnapshotTask {
 
 /// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators, window
 /// processors, reorderers and correlators answer snapshot requests; other processors still report
-/// their spawned task.
+/// their spawned task, or neither where the branch keeps no state or the node no store.
 pub(super) struct SpawnedSnapshotTask {
     pub(super) task: Option<JoinHandle<()>>,
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
@@ -263,7 +282,7 @@ pub(super) struct ProcessorBranchHandoff {
 
 pub(super) enum ProcessorNodeCommand {
     Checkpoint {
-        purpose: ProcessorCheckpointPurpose,
+        purpose: UnitCheckpointPurpose,
         response: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
     },
     Handoff {
@@ -300,7 +319,15 @@ pub(super) enum ProcessorNodeCommand {
     /// The partition transition of the unit's parametrizer retired: every key lies in its
     /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
+    /// A sync wants what the unit's branches keep saved now. The unit saves its branch list, asks
+    /// the writers of every branch it runs and answers with their save, which the sync waits for.
+    SaveBranches { response: BranchSavesResponse },
 }
+
+/// Where a unit that saved its branch list for a sync answers with the save it asked of every
+/// branch it runs. A unit that ends first drops it.
+pub(in crate::runtime) type BranchSavesResponse =
+    oneshot::Sender<error_stack::Result<AskedUnitSave, BranchLruSnapshotError>>;
 
 /// A read of a processor unit, answered from the unit's own state at once, beside whatever its
 /// lifecycle commands and its data work wait for.
@@ -388,6 +415,9 @@ pub(in crate::runtime) struct ProcessorRuntimeContext {
     /// What becomes of the unit, which its branches read as a timer falls due, as they flush and as
     /// they stop.
     pub(super) course: watch::Receiver<UnitCourse>,
+    /// Where a sync asks the writers of the unit's branches for a save, which every branch the
+    /// unit starts joins.
+    pub(super) saves: UnitSaves,
     /// What the unit's handle told it of its end and of its state. The unit reads it where it
     /// cannot take a command, while a batch in its hands waits for the owner of its partition, while
     /// input waits for a WASM state reset, and before each batch. A branch reads it before each save
@@ -416,6 +446,7 @@ impl ProcessorRuntimeContext {
             runtime_handle,
             domain,
             course,
+            saves: UnitSaves::default(),
             tenure,
         }
     }
@@ -651,6 +682,9 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     /// The unit's publication of its course, which every branch the unit builds for a key's first
     /// batch follows, as its restored branches do.
     pub(super) course: &'a watch::Receiver<UnitCourse>,
+    /// Where a sync asks the unit's branches for a save, which a branch built for a key's first
+    /// batch joins as the unit's restored branches do.
+    pub(super) saves: &'a UnitSaves,
     /// The domain's shutdown, which is what tells the unit to stop.
     pub(super) stop: &'a watch::Receiver<bool>,
     /// What the unit's handle told it of its end and of its state.
@@ -1126,6 +1160,7 @@ impl FirstBatch {
             runtime_handle: unit.runtime_handle.clone(),
             domain: unit.domain.clone(),
             course: unit.course.clone(),
+            saves: unit.saves.clone(),
             tenure: unit.tenure.clone(),
         };
         let template = Arc::clone(unit.template);
@@ -1380,7 +1415,7 @@ pub(super) async fn stop_processor_snapshot_task(
         reason = "the retained processor branch handles every batch and terminal flush"
     )
 )]
-async fn run_processor_branch_task(
+pub(super) async fn run_processor_branch_task(
     context: ProcessorRuntimeContext,
     identity: ProcessorBranchRunIdentity,
     mut branch: BranchRuntime,
@@ -1399,6 +1434,7 @@ async fn run_processor_branch_task(
         domain,
         course,
         tenure,
+        ..
     } = context;
     branch.unit_tenure = Some(tenure);
     let _held_task = branch.hold_processor_branch_task(
@@ -1613,7 +1649,9 @@ async fn run_processor_branch_task(
             }, if snapshot.requests.is_some() => {
                 match snapshot_request {
                     Some(response) => {
-                        if !ownership_frozen {
+                        // The freeze may have ended since this turn read it, and whoever asks may
+                        // have waited for that.
+                        if !ownership_freeze.observe().is_frozen() {
                             branch.take_back_held_rows(&processor);
                         }
                         let result = branch.snapshot_processor_live_state(&processor);
