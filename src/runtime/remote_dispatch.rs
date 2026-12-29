@@ -425,13 +425,15 @@ impl RemoteAckWatch {
     }
 
     /// What the watch sends after its root reported `progress` since the last look, when the
-    /// live view shows `live` for the registrar's node and membership `keeps_node` or no longer
-    /// lists it, at `now`.
+    /// live view shows `live` for the registrar's node, membership `keeps_node` or no longer
+    /// lists it, and `domain_stopped` says whether the delivery's domain generation has stopped on
+    /// this node, at `now`.
     pub(super) fn next_report(
         &mut self,
         progress: Option<AckProgress>,
         live: Option<ClusterNodeIncarnation>,
         keeps_node: bool,
+        domain_stopped: bool,
         now: Instant,
     ) -> RemoteAckWatchReport {
         let look = self.registrar.look(
@@ -445,6 +447,10 @@ impl RemoteAckWatch {
         }
         let outcome = match progress {
             Some(AckProgress::Complete(AckOutcome::Ack)) => RemoteAckOutcome::Ack,
+            Some(AckProgress::Complete(AckOutcome::Stopped)) => RemoteAckOutcome::Stopped,
+            Some(AckProgress::Complete(AckOutcome::NoAck(_))) if domain_stopped => {
+                RemoteAckOutcome::Stopped
+            }
             Some(AckProgress::Complete(AckOutcome::NoAck(error))) => RemoteAckOutcome::NoAck(error),
             Some(AckProgress::Alive) | None => remote_ack_progress(&self.completion),
         };
@@ -2586,6 +2592,7 @@ impl Runtime {
                 .assured("a grant charges the watches of every row its delivery registers");
             self.spawn_remote_ack_watchers(
                 remote.domain.clone(),
+                services.domain_clock.clone(),
                 dispatcher,
                 watches,
                 charge,
@@ -2796,6 +2803,10 @@ impl Runtime {
                 .inner
                 .remote_dispatch
                 .resolve_ack(ack_id, AckOutcome::NoAck(error)),
+            RemoteAckOutcome::Stopped => self
+                .inner
+                .remote_dispatch
+                .resolve_ack(ack_id, AckOutcome::Stopped),
         };
         if !found {
             debug!(
@@ -2810,6 +2821,7 @@ impl Runtime {
     pub(super) fn spawn_remote_ack_watchers(
         &self,
         domain: DomainName,
+        domain_clock: Option<DomainClock>,
         dispatcher: StdArc<RemoteDispatcher>,
         watches: Vec<RemoteAckWatch>,
         charge: RemoteAckWatchCharge,
@@ -2817,6 +2829,7 @@ impl Runtime {
     ) {
         let watcher = RemoteAckWatcher {
             domain,
+            domain_clock,
             dispatcher,
             timing,
         };

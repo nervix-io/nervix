@@ -128,6 +128,8 @@ pub enum BufferCapacity {
     /// command-line flag without the leading dashes. An operator chooses it when the node starts,
     /// and no statement or client key changes it.
     NodeSetting(&'static str),
+    /// The byte limit committed by the cluster for every node.
+    ClusterParameter(crate::ClusterParameterKey),
     /// The driver's own default, which no Nervix key sets, as the matrix states it.
     Driver(&'static str),
 }
@@ -137,7 +139,11 @@ impl BufferCapacity {
     pub fn node_setting(&self) -> Option<&'static str> {
         match self {
             Self::NodeSetting(setting) => Some(*setting),
-            Self::Items { .. } | Self::Bytes(_) | Self::Setting(_) | Self::Driver(_) => None,
+            Self::Items { .. }
+            | Self::Bytes(_)
+            | Self::Setting(_)
+            | Self::ClusterParameter(_)
+            | Self::Driver(_) => None,
         }
     }
 }

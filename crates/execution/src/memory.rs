@@ -1385,6 +1385,25 @@ impl BudgetedBuffer {
         self.bytes.is_empty()
     }
 
+    /// The written portion of this charged buffer.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Return the buffer to empty so a sequential exchange can reuse its admitted allocation.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.shortfall = None;
+        self.limit_exceeded = None;
+    }
+
+    /// Bytes the operation's own limit still allows, independently of current admission.
+    pub fn remaining_at_limit(&self) -> u64 {
+        self.limit
+            .checked_sub(self.bytes.len().arch_into())
+            .verified("the buffer always stays inside its own limit")
+    }
+
     /// The written bytes and the charge that backs them, narrowed to each other.
     ///
     /// A writer reserves room to grow into and usually stops short of it. Both halves of that room

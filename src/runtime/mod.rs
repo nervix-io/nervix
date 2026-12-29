@@ -648,11 +648,12 @@ pub(in crate::runtime) use ingestor_quiesce::{
 use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
 };
-use ingestor_start::IngestorRuntime;
+use ingestor_start::{IngestorRuntime, IngestorUnitStop};
 use internal_batch_payloads::{PreparedPayload, PreparedWrite};
 use kafka_offset_state::{
     KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment, KafkaOffsetStateOriginator,
-    KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState, UnitOffsetOriginator,
+    KafkaOffsetStatePersistence, OffsetReplicaWaitEnd, ReplicatedKafkaOffsetState,
+    UnitOffsetOriginator,
 };
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;

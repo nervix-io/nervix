@@ -54,6 +54,7 @@ fips = ["nervix-crypto/fips", "nervix-connector-kafka/fips"]
 loom = [
   "nervix-tls/loom",
   "nervix-storage-keys/loom",
+  "nervix-connector-elasticsearch/loom",
   "nervix-connector-fake?/loom",
   "nervix-interconnect/loom",
   "nervix-consensus/loom",
@@ -72,6 +73,7 @@ shuttle = [
   "nervix-client-core/shuttle",
   "nervix-connector/shuttle",
   "nervix-connector-clickhouse/shuttle",
+  "nervix-connector-elasticsearch/shuttle",
   "nervix-connector-http/shuttle",
   "nervix-connector-iceberg/shuttle",
   "nervix-connector-kafka/shuttle",
@@ -194,6 +196,7 @@ nervix-client-wire = { workspace = true, features = ["grpc"] }
 nervix-columnar-json = { workspace = true }
 nervix-connector = { workspace = true }
 nervix-connector-clickhouse = { workspace = true }
+nervix-connector-elasticsearch = { workspace = true }
 nervix-connector-fake = { workspace = true, optional = true }
 nervix-connector-http = { workspace = true }
 nervix-connector-iceberg = { workspace = true }
@@ -438,6 +441,8 @@ members = [
   "crates/connector-fake",
   "crates/connectors/clickhouse",
   "crates/connectors/clickhouse/declarations",
+  "crates/connectors/elasticsearch",
+  "crates/connectors/elasticsearch/declarations",
   "crates/connectors/http",
   "crates/connectors/http/declarations",
   "crates/connectors/iceberg",
@@ -775,6 +780,8 @@ nervix-connector = { package = "nervix-connector", path = "crates/connector" }
 nervix-connector-clickhouse = { package = "nervix-connector-clickhouse", path = "crates/connectors/clickhouse" }
 nervix-connector-clickhouse-declarations = { package = "nervix-connector-clickhouse-declarations", path = "crates/connectors/clickhouse/declarations" }
 nervix-connector-declarations = { package = "nervix-connector-declarations", path = "crates/connector/declarations" }
+nervix-connector-elasticsearch = { package = "nervix-connector-elasticsearch", path = "crates/connectors/elasticsearch" }
+nervix-connector-elasticsearch-declarations = { package = "nervix-connector-elasticsearch-declarations", path = "crates/connectors/elasticsearch/declarations" }
 nervix-connector-fake = { package = "nervix-connector-fake", path = "crates/connector-fake" }
 nervix-connector-http = { package = "nervix-connector-http", path = "crates/connectors/http" }
 nervix-connector-http-declarations = { package = "nervix-connector-http-declarations", path = "crates/connectors/http/declarations" }
@@ -904,9 +911,12 @@ pyo3-build-config = "0.30"
 # announcing a larger maxMessageSize and reads no frame above that limit and 10 KiB of room for its
 # command and metadata, reporting each refusal to its observer, a refused frame that stays the
 # connection's failure and the failure of every request after it, a consumer that ends with a
-# refusal instead of connecting again, and a request that consumer's ended engine never took
-# answered as closed.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "8e600fb8f26f7ea67d81107c3030a2871ddc1090", default-features = false, features = [
+# refusal instead of connecting again, a request that consumer's ended engine never took answered
+# as closed, prioritized consumer control handling so control requests do not stall behind a full
+# receive queue, consumer pause()/resume() flow-permit control across reconnects, batched
+# nack_with_ids() redelivery requests, and PIP-84 consumer_epoch rewind filtering on Exclusive and
+# Failover subscriptions.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }
@@ -987,6 +997,7 @@ rustyline = "19.0.0"
 ryu = "1"
 sentry-types = "0.49.6"
 serde = { version = "1", features = ["derive"] }
+serde-jsonlines = "0.7"
 # `float_roundtrip` reads a decimal as the float nearest to it. serde_json's default reader is
 # best-effort and names a neighbouring float for 10 to 25 percent of the sixteen- and
 # seventeen-digit decimals that computed floats print as, which changed an F64 on its way through
@@ -1127,6 +1138,8 @@ h2 = { git = "https://github.com/nervix-io/h2.git", rev = "36781ab409b9e7f097b24
 # hyper 1.13.1 exposes neither h2's small DATA frame budget nor its empty DATA frame limit, nor the
 # server's reset stream memory; take them as client and server builder settings.
 hyper = { git = "https://github.com/nervix-io/hyper.git", rev = "961ed5ac5157371b00cc9925791b0a5cf4f833c3" }
+# Tungstenite 0.24 asks Nervix for Data before reading or assembling an endpoint message.
+tungstenite = { git = "https://github.com/nervix-io/tungstenite-rs.git", rev = "5c1755437f07fd05aa0b3acce5d7f7a79d0e3085" }
 # The auto server builder tonic serves through forwards hyper's new HTTP/2 settings and the header
 # table size.
 hyper-util = { git = "https://github.com/nervix-io/hyper-util.git", rev = "f9360849ca6519acd2592caabf7711d46eab210c" }

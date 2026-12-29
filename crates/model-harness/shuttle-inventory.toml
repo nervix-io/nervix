@@ -241,6 +241,7 @@ checks = [
   "application::session::refused_opens::shuttle_tests::shuttle_registrations_racing_for_the_last_place_of_the_bound_take_exactly_one",
   "application::session::admission::shuttle_tests::shuttle_a_request_is_called_off_exactly_when_it_was_admitted_before_its_cancellation",
   "application::listener_input::shuttle_checks::shuttle_read_allocation_racing_input_cancellation_returns_its_entire_charge",
+  "application::websocket_input::tests::shuttle_a_websocket_wait_with_a_close_shutdown_or_quiesce_returns_its_charge_once",
   "application::observation::inspection_pages::tests::shuttle_checks::shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end",
   "application::licensing::request_turn::shuttle_tests::shuttle_a_release_holding_the_turn_always_gives_it_back_to_a_waiting_operator",
   "application::licensing::request_turn::shuttle_tests::shuttle_a_refresh_retry_holding_the_turn_is_always_hurried_for_a_waiting_operator",
@@ -536,7 +537,9 @@ checks = [
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_payload_a_composed_unit_read_stays_in_hand_until_its_route_holds_it",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_stops_drain_finds_a_replayed_payload_or_leaves_it_retained",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_composed_unit_commits_its_domain_offsets_through_every_rebind",
+  "runtime::ingestors::composition_shuttle_tests::shuttle_a_drop_ends_a_composed_unit_waiting_for_its_replica",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_stop_ends_a_composed_unit_another_node_took_over",
+  "runtime::ingestors::composition_shuttle_tests::shuttle_an_enforced_stop_ends_a_composed_unit_waiting_for_its_replica",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_unit_waiting_for_its_partitions_is_told_of_the_installation_that_commits_them",
   "runtime::ingestors::composition_shuttle_tests::shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake",
   "runtime::ingestors::enforced_stop_shuttle_tests::shuttle_an_enforced_stop_ends_a_composed_unit_with_a_payload_a_pause_retained",
@@ -578,6 +581,7 @@ checks = [
   "runtime::kafka_offset_state::unit_originator::tests::shuttle_checks::shuttle_a_kept_unit_commits_through_every_rebind_of_its_offsets",
   "runtime::kafka_offset_state::unit_originator::tests::shuttle_checks::shuttle_a_stopped_unit_never_replaces_what_its_successor_committed",
   "runtime::kafka_offset_state::unit_originator::tests::shuttle_checks::shuttle_a_stop_ends_every_wait_of_a_unit_another_node_took_over",
+  "runtime::kafka_offset_state::unit_originator::tests::shuttle_checks::shuttle_a_drop_or_enforced_stop_ends_every_wait_of_a_unit",
   "runtime::kafka_offset_state::tests::shuttle_checks::shuttle_instances_apply_a_generation_start_once_without_rewinding_commits",
   "runtime::kafka_offset_state::tests::shuttle_checks::shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates",
   "runtime::kafka_start::shuttle_checks::shuttle_a_start_racing_ownership_capture_finishes_before_the_cut_or_is_refused",
@@ -689,6 +693,7 @@ checks = [
   "runtime::remote_dispatch::shuttle_tests::shuttle_registration_deadlines_survive_a_racing_sweep",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_report_racing_the_sweep_of_an_ended_run_never_keeps_its_share",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_new_registrar_keeps_its_terminal_ack_while_its_live_view_publication_catches_up",
+  "runtime::remote_dispatch::shuttle_tests::shuttle_a_stopped_domain_teardown_reports_stopped_never_no_ack",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends",
   "runtime::remote_dispatch::shuttle_tests::shuttle_delayed_events_cannot_resolve_a_reused_delivery_position",
   "runtime::remote_dispatch::shuttle_tests::shuttle_registration_racing_shutdown_leaves_no_unresolved_accepted_share",
@@ -905,3 +910,9 @@ checks = [
   "exposition::shuttle_tests::shuttle_unregistration_racing_scrape_never_exposes_ended_emitter_family",
 ]
 name = "nervix-connector-prometheus"
+
+[[package]]
+checks = [
+  "upload::shuttle_checks::shuttle_finishing_an_attempt_during_an_upload_preserves_the_boundary",
+]
+name = "nervix-connector-elasticsearch"

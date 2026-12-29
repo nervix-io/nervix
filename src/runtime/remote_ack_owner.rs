@@ -1038,11 +1038,15 @@ impl RemoteDispatchRegistry {
             RetiredCorrelation::Record(pending) => match outcome {
                 AckOutcome::Ack => pending.acknowledge(),
                 AckOutcome::NoAck(error) => pending.acks.no_ack(error),
+                AckOutcome::Stopped => pending.acks.stopped(),
             },
             RetiredCorrelation::Admission(admission) => {
                 admission.send_replace(match outcome {
                     AckOutcome::Ack => RelayAdmissionUpdate::Admitted,
                     AckOutcome::NoAck(error) => RelayAdmissionUpdate::Rejected(error),
+                    AckOutcome::Stopped => {
+                        RelayAdmissionUpdate::Rejected("domain stopped".to_string())
+                    }
                 });
             }
         }

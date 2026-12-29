@@ -746,6 +746,7 @@ impl RelayPeerOwner {
         record.report_progress();
         match outcome {
             RemoteAckOutcome::NoAck(reason) => record.reject(reason.clone()),
+            RemoteAckOutcome::Stopped => record.reject("domain stopped".to_string()),
             RemoteAckOutcome::Ack => record.mark_admitted(),
             RemoteAckOutcome::Alive
             | RemoteAckOutcome::Progress { .. }

@@ -19,20 +19,21 @@ use nervix_models::{
     AckWindow, AlterEmitter, AlterEmitterError, AlterEmitterOperation, BatchMessageLimit,
     BatchUnavailability, ClickHouseEmitter, ClickHouseEmitterEntity, ClickHouseTableEmitter,
     ClientConsumerEmitter, ClientEmitterEntity, ClientIngestMode, ClientIngestorEntity, ClientName,
-    ConnectorKind, DeclaredIntakeBatch, DeclaredPolls, EmitterBatchLegality, EmitterBatchPolicy,
-    EmitterBodyForm, EmitterClientReference, EmitterEntity, EmitterEntityCapabilities,
-    EmitterEntityKind, EmitterReference, EmitterValueMapping, EndpointIngestMode, EndpointType,
-    Expression, FirstPoll, HeaderLayout, HeaderModel, HttpEmitterEntity, HttpEndpointIngestor,
-    HttpIngestor, HttpIngestorEntity, IcebergCatalog, IcebergEmitter, IcebergEmitterEntity,
-    IcebergTableEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestorDrive, IngestorEntity, IngestorEntityCapabilities, IngestorEntityKind,
-    IngestorExecution, IngestorHostPolicy, IngestorMetadataType, IngestorReferenceKind,
-    IntakeFlush, KafkaEmitterEntity, KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode,
-    KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, ModelKind, MongoDbCollectionEmitter,
-    MongoDbConflictAction, MongoDbEmitter, MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode,
-    MqttIngestorEntity, MqttQos, MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter,
-    MySqlEmitterEntity, MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse,
-    OtelEmitter, OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
+    ConnectorKind, DeclaredIntakeBatch, DeclaredPolls, ElasticsearchEmitterEntity,
+    EmitterBatchLegality, EmitterBatchPolicy, EmitterBodyForm, EmitterClientReference,
+    EmitterEntity, EmitterEntityCapabilities, EmitterEntityKind, EmitterReference,
+    EmitterValueMapping, EndpointIngestMode, EndpointType, Expression, FirstPoll, HeaderLayout,
+    HeaderModel, HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpIngestorEntity,
+    IcebergCatalog, IcebergEmitter, IcebergEmitterEntity, IcebergTableEmitter,
+    IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow, IngestorDrive, IngestorEntity,
+    IngestorEntityCapabilities, IngestorEntityKind, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataType, IngestorReferenceKind, IntakeFlush, KafkaEmitterEntity, KafkaIngestMode,
+    KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model,
+    ModelKind, MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter,
+    MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode, MqttIngestorEntity, MqttQos,
+    MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter, MySqlEmitterEntity,
+    MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse, OtelEmitter,
+    OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
     OtelMetricsEmitter, OtelTracesEmitter, PollIntakeBatch, PostgresConflictAction,
     PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitter, PrometheusEmitterEntity,
     PrometheusIngestorEntity, PulsarEmitterEntity, PulsarIngestorEntity, PulsarTopicEmitter,
@@ -129,6 +130,7 @@ fn every_connector_kind_is_spelled_as_plexus_spells_it() {
             "GCS",
             "AZURE_BLOB",
             "ICEBERG_REST",
+            "ELASTICSEARCH",
         ]
     );
     for kind in ConnectorKind::iter() {
@@ -196,6 +198,7 @@ fn the_emitter_kinds_name_every_pair_once_with_its_phrase() {
             "MYSQL TABLE",
             "MONGODB COLLECTION",
             "ICEBERG TABLE",
+            "ELASTICSEARCH INDEX",
         ]
     );
     assert_names_each_once(&phrases);
@@ -805,17 +808,17 @@ fn endpoints_declare_the_node_settings_that_bound_their_input() {
             }
         )));
     }
-    for setting in [
-        "endpoint-websocket-max-message-bytes",
-        "endpoint-websocket-max-frame-bytes",
+    for parameter in [
+        nervix_models::ClusterParameterKey::EndpointWebsocketMaxMessageBytes,
+        nervix_models::ClusterParameterKey::EndpointWebsocketMaxFrameBytes,
     ] {
         let limit = BufferBound::Bounded {
-            capacity: BufferCapacity::NodeSetting(setting),
+            capacity: BufferCapacity::ClusterParameter(parameter),
             overflow: BufferOverflow::CloseSession,
         };
         assert!(
             websocket.buffers.iter().any(|buffer| buffer.bound == limit),
-            "{setting} must close only the session that sent the oversized input"
+            "{parameter} must close only the session that sent the oversized input"
         );
     }
     let write_buffer = BufferBound::Bounded {
@@ -965,7 +968,8 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
         )
         | EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
-        | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection) => request(required),
+        | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection)
+        | EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => request(required),
         EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => EmitterDeclaration {
             headers: None,
             body: EmitterBodyForm::Values,
@@ -1120,6 +1124,7 @@ fn every_client_model_names_the_connector_it_configures_and_no_other_model_does(
             ConnectorKind::Gcs,
             ConnectorKind::AzureBlob,
             ConnectorKind::IcebergRest,
+            ConnectorKind::Elasticsearch,
         ]
     );
 }

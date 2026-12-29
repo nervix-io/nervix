@@ -15,12 +15,11 @@ declaration, and what each kind of failure leaves behind.
 
 Two rules shape the design. First, compute and memory are separate, as in the WASM host. The ONNX
 session is compute: it holds no state between runs. The carried tensors are memory: a typed value
-the branch owns, that a run takes as input values and returns as output values. Second, durability
-is the periodic snapshot path that window and deduplicator branches use, not the per-callback
-checkpoint with acknowledgement holds of [WASM State And Recovery](./wasm-state.md). Inference
-releases its input acknowledgements once its output is dispatched. The state therefore reflects
-every input admitted before its last durable copy, and recovery can skip inputs admitted after it.
-A path through an inferencer is at least once.
+the branch owns, that a run takes as input values and returns as output values. Second, the state is
+[saved and copied like that of every other branch](./shutdown.md#saving-state), and nothing waits
+for a save. Inference releases its input acknowledgements once its output is dispatched. The state
+therefore reflects every input admitted before its last saved copy, and recovery can skip inputs
+admitted after it. A path through an inferencer is at least once.
 
 There is one inferencer implementation, and carried state is a variation of it, not a second path.
 Every inferencer runs its model once for each batch it admits, before any route, and a
@@ -94,7 +93,7 @@ The carried tensors are the only inferencer state Nervix makes durable.
 | State | Where it lives | Survives |
 | --- | --- | --- |
 | The newest published generation of a branch's tensors | The owner's memory | Nothing by itself: the snapshot task persists it, a replica fetches it and a planned handoff captures it |
-| Durable copies: the owner's persisted snapshots and the generations each replica fetched | The stable storage of the owner and of each replica | A restart, and an owner loss when a surviving node holds one |
+| Saved copies: the owner's persisted snapshots and the generations each replica fetched | The state stores of the owner and of each replica | A restart, and an owner loss when a surviving node holds one. A power failure can take [the owner's newest ones](./shutdown.md#what-is-forced-to-disk) |
 | The branch incarnation | The branch lifecycle, which the unit checkpoints separately | With the lifecycle; see [Shutdown And Recovery](./shutdown.md#what-survives) |
 | The ONNX session and its allocations | The branch task | Nothing; reloaded from the pinned version |
 | Input a route buffers, output a route has not dispatched, and their acknowledgements | The branch task | Nothing |

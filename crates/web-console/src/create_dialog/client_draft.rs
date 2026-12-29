@@ -19,9 +19,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConfigSchema, ClientDeclaration,
     ClientName, ClientPoolBounds, ClientPoolBoundsError, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientAzureBlob, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, Model, ModelKind, NodeRef,
@@ -47,6 +47,7 @@ macro_rules! declare_transports {
             $($pooled,)+
             $($limited,)+
             Websockets,
+            Elasticsearch,
         }
 
         impl ClientTransport {
@@ -59,6 +60,7 @@ macro_rules! declare_transports {
                         $(ConnectorKind::$pooled => Self::$pooled,)+
                         $(ConnectorKind::$limited => Self::$limited,)+
                         ConnectorKind::Websockets => Self::Websockets,
+                        ConnectorKind::Elasticsearch => Self::Elasticsearch,
                         ConnectorKind::Client | ConnectorKind::Iceberg => return None,
                     })
                 })
@@ -75,6 +77,7 @@ macro_rules! declare_transports {
                     $(Self::$pooled => ConnectorKind::$pooled,)+
                     $(Self::$limited => ConnectorKind::$limited,)+
                     Self::Websockets => ConnectorKind::Websockets,
+                    Self::Elasticsearch => ConnectorKind::Elasticsearch,
                 }
             }
 
@@ -100,6 +103,16 @@ macro_rules! declare_transports {
                     .supports_request_limit()
             }
 
+            pub(super) fn requires_request_limit(self) -> bool {
+                ClientDeclaration::of(self.connector())
+                    .assured("a client transport has a declaration")
+                    .request_limit() == Some(nervix_models::OptionPresence::Required)
+            }
+
+            pub(super) fn requires_mount(self) -> bool {
+                self == Self::Elasticsearch
+            }
+
             fn model(
                 self,
                 name: ClientName,
@@ -120,6 +133,10 @@ macro_rules! declare_transports {
                     $(Self::$limited => Model::$limited_model($limited_ty { labels: Default::default(),
                         name, max_requests, mount, config,
                     }),)+
+                    Self::Elasticsearch => Model::ClientElasticsearch(CreateClientElasticsearch {
+                        labels: Default::default(), name, mount, config,
+                        max_requests: max_requests.verified("the draft validated its required request limit"),
+                    }),
                     Self::Websockets => Model::ClientWebsockets(CreateClientWebsockets { labels: Default::default(),
                         name, mount, signaling_protocol, config,
                     }),
@@ -231,6 +248,9 @@ impl ClientDraft {
             return;
         }
         self.transport = Some(transport);
+        if transport.requires_mount() {
+            self.mount_enabled = true;
+        }
         self.config.clear();
         self.signaling_protocol = None;
         self.minimum.clear();
@@ -295,7 +315,9 @@ impl ClientDraft {
             None
         };
         let max_requests = self.max_requests.trim();
-        let max_requests = if transport.supports_request_limit() && !max_requests.is_empty() {
+        let max_requests = if transport.requires_request_limit()
+            || (transport.supports_request_limit() && !max_requests.is_empty())
+        {
             let count = max_requests.parse::<NonZeroU32>().map_err(|cause| {
                 Report::new(cause).change_context(ClientDraftError::MaxRequests)
             })?;
@@ -303,7 +325,7 @@ impl ClientDraft {
         } else {
             None
         };
-        let mount = if self.mount_enabled {
+        let mount = if self.mount_enabled || transport.requires_mount() {
             let pin = {
                 let mapping_input = self.mount.build();
                 match mapping_input {
@@ -438,6 +460,17 @@ mod tests {
         if transport.pooled() {
             draft.minimum = "1".to_string();
             draft.maximum = "4".to_string();
+        }
+        if transport.requires_request_limit() {
+            draft.max_requests = "4".to_string();
+        }
+        if transport.requires_mount() {
+            draft
+                .mount
+                .select_resource(ResourceName::parse("identity").assured("valid resource"));
+            draft
+                .mount
+                .select_version(RequestedResourceVersion::Number(1));
         }
         let schema = draft
             .config_schema()

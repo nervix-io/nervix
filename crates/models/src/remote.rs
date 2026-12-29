@@ -66,6 +66,9 @@ pub enum RemoteAckOutcome {
     DeliveryAlive,
     Ack,
     NoAck(String),
+    /// The delivery's domain generation stopped or was removed on the receiver before this
+    /// forwarded record resolved, so domain teardown cut it rather than an in-flight failure.
+    Stopped,
 }
 
 impl RemoteAckOutcome {

@@ -54,6 +54,9 @@ use super::{
 pub(super) struct RemoteAckWatcher {
     /// The domain the delivery's rows belong to, which the watcher's log lines name.
     pub(super) domain: DomainName,
+    /// The bound clock of the domain execution generation that admitted the delivery, so tearing
+    /// down a stopped domain reports [`RemoteAckOutcome::Stopped`] instead of an in-flight failure.
+    pub(super) domain_clock: Option<DomainClock>,
     pub(super) dispatcher: StdArc<RemoteDispatcher>,
     /// The acknowledgement timing the delivery captured.
     pub(super) timing: nervix_models::RemoteAckTiming,
@@ -423,7 +426,11 @@ impl RemoteAckWatcher {
             .registrar_live_view_override(self.dispatcher.local_node_id(), registrar)
             .unwrap_or_else(|| self.dispatcher.cluster.live_node_incarnation(registrar));
         let keeps_node = self.dispatcher.interconnect.target_is_live(registrar);
-        let report = watch.next_report(progress, live, keeps_node, Instant::now());
+        let domain_stopped = self
+            .domain_clock
+            .as_ref()
+            .is_some_and(DomainClock::generation_stopped);
+        let report = watch.next_report(progress, live, keeps_node, domain_stopped, Instant::now());
         if let RemoteAckWatchReport::Release = report {
             debug!(domain = self.domain.as_str(), ack_id = watch.registration.ack_id,
                 target_node = %watch.registration.registrar,

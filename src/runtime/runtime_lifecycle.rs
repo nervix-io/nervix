@@ -1390,6 +1390,19 @@ impl Runtime {
         route_stop: RouteStop,
         source_wait: TaskStopWait,
     ) {
+        self.stop_domain_ingestors_for(domain, route_stop, source_wait, IngestorUnitStop::Retained)
+            .await;
+    }
+
+    /// Stops every unit of `domain`'s ingestors on this node with an explicit [`IngestorUnitStop`]
+    /// disposition for domain-offset replica waits.
+    pub(in crate::runtime) async fn stop_domain_ingestors_for(
+        &self,
+        domain: &DomainName,
+        route_stop: RouteStop,
+        source_wait: TaskStopWait,
+        unit_stop: IngestorUnitStop,
+    ) {
         let ingestors = self
             .inner
             .ingestors
@@ -1404,7 +1417,14 @@ impl Runtime {
         let stops = ingestors.into_iter().map(|key| async move {
             let ingestor = IngestorName::from(key.entity.identifier());
             if let Err(error) = self
-                .stop_ingestor_unit_waiting(domain, &ingestor, key.unit, route_stop, source_wait)
+                .stop_ingestor_unit_waiting(
+                    domain,
+                    &ingestor,
+                    key.unit,
+                    route_stop,
+                    source_wait,
+                    unit_stop,
+                )
                 .await
             {
                 warn!(

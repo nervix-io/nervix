@@ -200,6 +200,7 @@ fn watch(
     let WatchedRows { shares, watches } = WatchedRows::registered_by(registrar, count, timing);
     runtime.spawn_remote_ack_watchers(
         named::<DomainName>("default"),
+        None,
         attached_dispatcher(runtime),
         watches,
         runtime.charged_ack_watches(rows(count)),
@@ -396,6 +397,7 @@ async fn a_parked_transition_reports_immediately_without_waiting_for_the_alive_i
     };
     node.runtime.spawn_remote_ack_watchers(
         named::<DomainName>("default"),
+        None,
         attached_dispatcher(&node.runtime),
         vec![RemoteAckWatch::new(completion, registration, timing)],
         node.runtime.charged_ack_watches(rows(1)),
@@ -537,6 +539,7 @@ async fn a_wide_delivery_holds_no_more_memory_than_its_watches_are_charged() {
     let timing = RemoteAckTiming::default();
     let watcher = RemoteAckWatcher {
         domain: named("default"),
+        domain_clock: None,
         dispatcher: attached_dispatcher(&runtime),
         timing,
     };
@@ -617,7 +620,14 @@ async fn the_task_of_a_delivery_fits_the_share_charged_for_it() {
     let dispatcher = attached_dispatcher(&runtime);
     let charge = runtime.charged_ack_watches(rows(1));
     let (task, ()) = peak_of(|| {
-        runtime.spawn_remote_ack_watchers(named("default"), dispatcher, watches, charge, timing);
+        runtime.spawn_remote_ack_watchers(
+            named("default"),
+            None,
+            dispatcher,
+            watches,
+            charge,
+            timing,
+        );
     });
     let share = task_share();
     assert!(
@@ -626,4 +636,78 @@ async fn the_task_of_a_delivery_fits_the_share_charged_for_it() {
     );
     drop(shares);
     runtime.shutdown().await;
+}
+
+/// Tearing down a domain whose committed status is `Stopped` turns both an explicit teardown
+/// refusal and a dropped share into `RemoteAckOutcome::Stopped`, while a record that still
+/// acknowledged reports `Ack` and a failure while the domain stays `Running` or `Stopping` keeps
+/// `NoAck`.
+#[nervix_primitives::test]
+async fn a_stopped_domain_generation_reports_stopped_for_teardown_no_ack_and_drop_and_keeps_ack() {
+    use nervix_models::DomainStatus;
+
+    use crate::runtime::test_fixtures::unpaced_domain_state;
+
+    let mut node =
+        WatchingNode::beside_a_registrar(TransportOptions::default().incoming_queue_capacity).await;
+    let domain = named::<DomainName>("default");
+    let mut state = unpaced_domain_state(domain.as_str());
+    state.status = DomainStatus::Running;
+    node.runtime
+        .sync_domains(&BTreeMap::from([(domain.clone(), state.clone())]));
+    let clock = node
+        .runtime
+        .bind_domain_clock(&domain)
+        .assured("running domain binds its clock");
+    assert!(!clock.generation_stopped());
+
+    // While Running or Stopping, a NoAck remains a real NoAck.
+    let timing = RemoteAckTiming::default();
+    let WatchedRows { shares, watches } =
+        WatchedRows::registered_by(&node.registrar_run(), 4, timing);
+    node.runtime.spawn_remote_ack_watchers(
+        domain.clone(),
+        Some(clock.clone()),
+        attached_dispatcher(&node.runtime),
+        watches,
+        node.runtime.charged_ack_watches(rows(4)),
+        timing,
+    );
+    state.status = DomainStatus::Stopping;
+    node.runtime
+        .sync_domains(&BTreeMap::from([(domain.clone(), state.clone())]));
+    assert!(!clock.generation_stopped());
+    shares[0].no_ack("downstream refused while stopping");
+    let while_stopping = node.next_outcome().await;
+    assert_eq!(while_stopping.registration.ack_id, 0);
+    assert_eq!(
+        while_stopping.outcome,
+        RemoteAckOutcome::NoAck("downstream refused while stopping".to_string())
+    );
+
+    // Once Stopped is installed, teardown NoAck and dropped shares report Stopped, while Ack stays Ack.
+    state.status = DomainStatus::Stopped;
+    node.runtime
+        .sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+    assert!(clock.generation_stopped());
+
+    let mut iter = shares.into_iter().skip(1);
+    let share_1 = iter.next().assured("row 1");
+    let share_2 = iter.next().assured("row 2");
+    let share_3 = iter.next().assured("row 3");
+    share_1.no_ack("emitter dropped buffered batch");
+    drop(share_2);
+    share_3.ack_success();
+
+    let mut outcomes = BTreeMap::new();
+    for _ in 0..3 {
+        let report = node.next_outcome().await;
+        outcomes.insert(report.registration.ack_id, report.outcome);
+    }
+    assert_eq!(outcomes.get(&1), Some(&RemoteAckOutcome::Stopped));
+    assert_eq!(outcomes.get(&2), Some(&RemoteAckOutcome::Stopped));
+    assert_eq!(outcomes.get(&3), Some(&RemoteAckOutcome::Ack));
+
+    until_watches_hold(&node.runtime, |held| held == 0, "the watcher ends").await;
+    node.stop().await;
 }

@@ -1645,10 +1645,10 @@ is answered, the leader waits for the unit again and an owner no longer counts t
 The registered `unit-sync-wire` property sends both questions of a `SYNC`, with every reading and
 answer, through the exchange's production codec and requires each to arrive complete. It covers the
 only unit of an entity, a partition and an instance, owned by one node under a history or run by
-every server, copies on disk and in memory for any count of replicas, revisions of any of the nine
-replicated states with and without a cursor into the branch catalog, every wait at zero, generated
-and full-width counts of confirmed replicas, and the refusals a node can answer with.
-`unit-sync-wire-malformed` damages the same messages and requires a typed decode refusal or a
+every server, copies on disk and in memory for any count of replicas, revisions of every replicated
+state except a correlator's records, with and without a cursor into the branch catalog, every wait
+at zero, generated and full-width counts of confirmed replicas, and the refusals a node can answer
+with. `unit-sync-wire-malformed` damages the same messages and requires a typed decode refusal or a
 complete stable re-encoding, with every memory reservation released. See [Property Testing And
 Fuzzing](./property-testing-and-fuzzing.md) for their domains.
 
@@ -3585,20 +3585,20 @@ request, transaction effect, and rejected-snapshot recovery keep their provenanc
 branch, and [WASM Processor Description Operation](#wasm-processor-description-operation) counts
 them. Neither makes a save, has one offered or written, or takes ownership.
 
-A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator, window and
-correlator state, and the branch lifecycle that names the branches — only after it has written the checkpoint to its
-own stable storage and synchronized it, never on receipt. A replica that already holds the announced
-revision of that state, or a newer one, synchronizes and acknowledges what it holds again. An
-acknowledgement that ended because the owner left sets out again once the owner is back, so the
-owner learns of the copy without another announcement. A node without stable storage acknowledges
-nothing. No processor waits for these acknowledgements before it answers a source or takes its next
-input: a replica that is unreachable, lagging, or failing to install only keeps an older copy until
-it takes the newest one. The owner announces the branch of an unparametrized processor to its
-replicas as soon as it appears, and, at most once every `--runtime-state-publication-interval`, the
-new branches of every other processor whose branches publish state and the branches a parametrizer
-partition creates, storing each lifecycle before it offers it. A processor unit that restores its
-branches announces the lifecycle it restored the same way, at once unless it may have given keys
-away ([Naming a new branch to its
+A replica acknowledges a checkpoint of what a processor keeps for its branches, of the branch
+lifecycle that names the branches, and of a graph node's metric totals only after it has written the
+checkpoint to its own stable storage and synchronized it, never on receipt. A replica that already
+holds the announced revision of that state, or a newer one, synchronizes and acknowledges what it
+holds again. An acknowledgement that ended because the owner left sets out again once the owner is
+back, so the owner learns of the copy without another announcement. A node without stable storage
+acknowledges nothing. No processor waits for these acknowledgements before it answers a source or
+takes its next input: a replica that is unreachable, lagging, or failing to install only keeps an
+older copy until it takes the newest one. The owner announces the branch of an unparametrized
+processor to its replicas as soon as it appears, and, at most once every
+`--runtime-state-publication-interval`, the new branches of every other processor whose branches
+publish state and the branches a parametrizer partition creates, storing each lifecycle before it
+offers it. A processor unit that restores its branches announces the lifecycle it restored the same
+way, at once unless it may have given keys away ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 
 Before a forced takeover reads its first copy, its coordinator closes the confirmation gate on the
@@ -3630,21 +3630,20 @@ checkpoint of a branch that lifecycle does not name, as for a branch the owner h
 [WASM State And Recovery](./wasm-state.md#copies) describes how a guest's saves reach the replicas.
 
 A replica takes Kafka offsets and a relay's materialized rows into memory, acknowledges them then,
-and stores them on its own snapshot schedule. A
-[`SYNC`](./domains-and-time.md#saving-a-domain-on-request) counts none of these acknowledgements,
-because a failover starts from what a replica stored. It asks each replica for its
-[copy](#drain-exchange) of a whole unit instead, and the replica has its own writers store at once
-what it holds only in memory before it confirms. A level that is `DURABLE` adds the synchronization
-of the replica's store. The ordinary acknowledgements, and the commits that wait for them, are the
-same with and without a `SYNC`.
+and stores them on its own snapshot schedule. [How Copies Reach The
+Replicas](./shutdown.md#how-copies-reach-the-replicas) compares all kinds of state. A
+[`SYNC`](./domains-and-time.md#saving-a-domain-on-request) counts none of these acknowledgements. It
+asks each replica for its [copy](#drain-exchange) of a whole unit instead, and [the replica stores
+its copy](./data-plane-concurrency.md#copies-a-sync-follows) before it answers. The ordinary
+acknowledgements, and the commits that wait for them, are the same with and without a `SYNC`.
 
 A replica catches the branch-keyed entities it replicates up in rounds, one replica task for each
 entity, through two replication-class request kinds and, when a checkpoint advanced, a bulk stream.
 A state synchronization request names one placement and the revision the replica holds of it. The
 owner answers through the actual state handle published when that placement was installed: with
 the revision, length and BLAKE3 digest of the newer checkpoint its state store holds, or with
-nothing when the replica is current. An owner stores a revision before it announces or offers it,
-so the description never needs the checkpoint's bytes in memory: a checkpoint stored in pieces
+nothing when the replica is current. An owner stores a revision before it describes it, so the
+description never needs the checkpoint's bytes in memory: a checkpoint stored in pieces
 carries its length and digest in its header, and one stored whole is at most one chunk. A unit's
 branch lifecycle can be the exception. While the store already keeps a later one, which the unit
 saved for its own node to [confirm a forget](./data-plane-concurrency.md#confirming-a-forget), the
@@ -3652,32 +3651,32 @@ owner describes and streams the one its replicas are told of from memory, where 
 until the unit's next regular snapshot.
 
 Branch-aggregate metrics retain the exact encoded bytes first selected for each dirty revision;
-elapsed times are captured once. Describing, streaming and persisting that revision therefore
-agree byte for byte, and restoration retains the incoming bytes until the next metric update.
-The replica opens a Snapshot-subquota bulk stream for the described revision; the owner refuses a revision it no longer
-holds. A stateful inferencer publishes after every batch that advanced its tensors, so the owner of
-one keeps the checkpoint it described to a replica until that replica has opened it, also when a newer
-one replaced it in the store ([Publication, Persistence And
-Replicas](./inferencer-state.md#publication-persistence-and-replicas)). Chunks are at most the configured bulk chunk size (64 KiB by default). The stream's bulk
-receive window lets the owner keep sixteen default chunks in flight. Bandwidth, not round trips,
-therefore paces a large checkpoint, and a loaded replica fetches a 40 MiB guest save in 40 window
-round trips rather than 640. Neither side holds the whole checkpoint, and no size bound applies to
-the transfer. The owner reads the described revision from its state store one chunk at a time, or
-slices a branch lifecycle it already holds, and charges each chunk to `bulk` while the chunk is in
-flight. The replica writes each chunk to its own store as it arrives, holding about one chunk, and
-waits for room in `bulk` when memory is short. The written chunks become the replica's checkpoint
-only once the last one has arrived and the stream's declared length, received length and digest all
-match, in one assignment-fenced installation that is durable before its acknowledgement; a cut or
-corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
-Only a node that decodes a copy, to run its unit after a takeover or to project or apply it,
-reserves the copy's exact size from Data, once, before it reads the copy, and holds
-nothing of the class while it waits. A destination whose whole Data pool is smaller
-than a checkpoint it would have to decode refuses to prepare the move, naming itself and both sizes,
-before anything commits. An ingestor layout handoff captures each preceding unit once. Later
-projection requests carry that frozen cut's descriptors; the source verifies their scope, revision,
-length and digest before describing the target slice. It stores each projected slice once, before
-describing it, and serves every fetch of that slice from its store. Receivers fetch the slice
-through the same bulk path.
+elapsed times are captured once. Describing, streaming and persisting that revision therefore agree
+byte for byte, and restoration retains the incoming bytes until the next metric update. The replica
+opens a Snapshot-subquota bulk stream for the described revision; the owner refuses a revision it no
+longer holds. A stateful inferencer publishes after every batch that advanced its tensors, so the
+owner of one keeps the checkpoint it described to a replica until that replica has opened it, also
+when a newer one replaced it in the store ([Publication, Persistence And
+Replicas](./inferencer-state.md#publication-persistence-and-replicas)). Chunks are at most the
+configured bulk chunk size (64 KiB by default). The stream's bulk receive window lets the owner keep
+sixteen default chunks in flight. Bandwidth, not round trips, therefore paces a large checkpoint,
+and a loaded replica fetches a 40 MiB guest save in 40 window round trips rather than 640. Neither
+side holds the whole checkpoint, and no size bound applies to the transfer. The owner reads the
+described revision from its state store one chunk at a time, or slices a branch lifecycle it already
+holds, and reserves Transfer memory for each chunk while the chunk is in flight. The replica writes
+each chunk to its own store as it arrives, holding about one chunk, and waits for Transfer memory
+when the node is short of it. The written chunks become the replica's checkpoint only once the last
+one has arrived and the stream's declared length, received length and digest all match, in one
+assignment-fenced installation that is durable before its acknowledgement; a cut or corrupted stream
+leaves the previous checkpoint in place, and the unselected chunks are deleted. Only a node that
+decodes a copy, to run its unit after a takeover or to project or apply it, reserves the copy's
+exact size from Data, once, before it reads the copy, and holds nothing of the class while it waits.
+A destination whose whole Data pool is smaller than a checkpoint it would have to decode refuses to
+prepare the move, naming itself and both sizes, before anything commits. An ingestor layout handoff
+captures each preceding unit once. Later projection requests carry that frozen cut's descriptors;
+the source verifies their scope, revision, length and digest before describing the target slice. It
+stores each projected slice once, before describing it, and serves every fetch of that slice from
+its store. Receivers fetch the slice through the same bulk path.
 
 Kafka start coordination uses a Commands request that waits for the coordinator's answer for as
 long as the coordinator lives. It carries the
