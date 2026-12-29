@@ -34,6 +34,7 @@ use crate::runtime::{
     BranchKey,
     branch_key_order::{BranchKeyOrder, OrderedBranchKey},
     branch_work::BranchWork,
+    partition_claims::GivenKey,
 };
 
 /// What the owner decided for one branch.
@@ -45,6 +46,9 @@ pub(in crate::runtime) struct BranchTableEntry {
     /// that they forgot the branch. The branch stays here at least until then. Only an owner in a
     /// partition transition reads it.
     pub(super) pending_forget: Option<Arc<OwedForget>>,
+    /// The claimant a partition already gave this branch to, kept on the table entry while a
+    /// restored or staged swap transition waits to publish its holdings.
+    pub(super) staged_given: Option<GivenKey>,
     /// Whether this node owned or followed the table as the branch came into it. One that came with a
     /// stored registry or a complete table may have been in it for long, and what happened to it
     /// before is unknown.
@@ -58,6 +62,7 @@ impl BranchTableEntry {
             incarnation,
             standing: BranchTableStanding::Living,
             pending_forget: None,
+            staged_given: None,
             witnessed: false,
         }
     }
@@ -141,6 +146,23 @@ impl BranchTable {
             .get_mut(key)
             .verified("whoever changes what is owed for a branch found it in this table")
             .pending_forget = owed;
+    }
+
+    /// Remembers a key's handed-over claimant on its table entry while a restored or staged
+    /// transition waits to publish its holdings.
+    pub(super) fn stage_given(&mut self, key: &BranchKey, given: GivenKey) {
+        self.branches
+            .get_mut(key)
+            .verified("whoever stages a given branch found it in this table")
+            .staged_given = Some(given);
+    }
+
+    /// Yields every `(key, given)` pair staged on this table's entries, clearing the staged mark
+    /// as each entry is consumed.
+    pub(super) fn take_staged_given(&mut self) -> impl Iterator<Item = (BranchKey, GivenKey)> + '_ {
+        self.branches
+            .iter_mut()
+            .filter_map(|(key, entry)| entry.staged_given.take().map(|given| (key.clone(), given)))
     }
 
     /// Withdraws the mark that the partitions `owed` names have yet to forget the branch of `key`,

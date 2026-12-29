@@ -308,6 +308,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/paused-subscriber.plexus`, `fixtures/generate-paused-subscriber.jq` | The [paused-subscriber](#paused-subscriber) domain's graph, a Kafka reader, the relay a client follows and an emitter of the same records, and its numbered records |
 | `fixtures/traded-keys.plexus`, `fixtures/generate-traded-keys.jq` | The graph and the burst readings of [traded-keys](#traded-keys) and [new-keys](#new-keys): a window over two readings of each customer under a parametrizer of four partitions, an emitter that delivers each reading to the topic partition numbered like the parametrizer partition its key lies in, and 192 customers for each source whose keys take every way between four and six partitions and lie evenly in twelve, a quarter of them early and the others late |
 | `fixtures/late-switch.plexus`, `fixtures/generate-late-switch.jq` | The graph and payments of [late-switch](#late-switch): an HTTP endpoint ingestor (`MODE NO ACK`, `ON QUIESCE BUFFER`) feeding a deduplicator under a parametrizer of four partitions and a Kafka emitter, with unique 1-based payment sequences per customer sent during the late switch and then repeated to verify that no branch was forgotten |
+| `fixtures/failed-swap.plexus`, `verify-failed-swap.jq` | The graph and verdict of [failed-swap](#failed-swap): an HTTP endpoint ingestor (`MODE NO ACK`, `ON QUIESCE BUFFER`) feeding a 3-message window processor under a parametrizer shrunk from eight partitions to four and a `DETACHED` Kafka emitter, verifying that every moving branch completes its window after the claimant server's first swap fails and retries |
 | `fixtures/grown-topic.plexus`, `fixtures/generate-grown-topic.jq`, `fixtures/generate-twice-grown-topic.jq` | The [grown-topic](#grown-topic) and [twice-grown-topic](#twice-grown-topic) domains' graph and orders: a parametrizer whose partitions follow a Kafka topic, a junction where a short order waits and a long one passes, a deduplicator that remembers every order of each customer, a row for each customer, and placed rounds of orders from 64 customers across one or two topic growths |
 | `fixtures/grown-timers.plexus`, `fixtures/generate-grown-timers.jq` | The [grown-timers](#grown-timers) domain's graph and its orders: a parametrizer whose partitions follow a Kafka topic, a first deduplicator and a 40-second time window whose closing total passes a second deduplicator and writes a materialized row, and two rounds of orders from 64 customers (one before growth and one after the windows close) |
 | `fixtures/generate-restarted-partition.jq`, `verify-restarted-partition.jq`, `restarted-partition-scenario.sh` | The [restarted-partition](#restarted-partition) scenario: reuses `fixtures/grown-topic.plexus` on domain `chaos_restarted_partition` with 64 customers and 4 quiet anchors across a topic growth, a rolling restart of every node, older orders in the former partitions, repeated orders in the new partitions, and transition retirement |
@@ -640,7 +641,7 @@ with the symptoms their verdicts name.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `rate-limit-skip`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `correlator-takeover`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `full-staging`, `replaced-owner`, `returned-replica`, `missed-move`, `missed-inherited-move`, `missed-rows`, `lost-list-owner`, `surviving-copy`, `missing-copy`, `equal-copies`, `replaced-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `long-catalog`, `traded-keys`, `new-keys`, `late-switch`, `grown-topic`, `twice-grown-topic`, `grown-timers`, `restarted-partition`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `rate-limit-skip`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `correlator-takeover`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `full-staging`, `replaced-owner`, `returned-replica`, `missed-move`, `missed-inherited-move`, `missed-rows`, `lost-list-owner`, `surviving-copy`, `missing-copy`, `equal-copies`, `replaced-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `long-catalog`, `traded-keys`, `new-keys`, `late-switch`, `failed-swap`, `grown-topic`, `twice-grown-topic`, `grown-timers`, `restarted-partition`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 `hostname-handover`, `restarted-replica`, `blocked-replica`, `stopped-owner`, `moved-timers`,
 `stopped-timers`, `unplaced-reader`, `prometheus-exposition`, `moved-relay-order` and
@@ -730,6 +731,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-traded-keys` | The option rules of [traded-keys](#traded-keys), its record generator and the keys two partitions trade, the pairs it expects from accepted readings, when a described change counts as ended, the placement the run relies on, and its verdict on exact ledgers, partitions that wait for each other, a change that never ends, a reading delivered twice, a reading that left its former partition, and a window that lost its row |
 | `just test-chaos-new-keys` | The option rules of [new-keys](#new-keys), the partitions its late customers lie in, how it reads from the cluster status which partitions a drain moved, the order of its steps and where they end, and its verdict on new customers who wait for good |
 | `just test-chaos-late-switch` | The option rules of [late-switch](#late-switch), its record generator, its verdict on clean deduplication, forgotten branches, missing records, and failed or incomplete count changes without Docker |
+| `just test-chaos-failed-swap` | The option rules of [failed-swap](#failed-swap) and its verdict on complete window summaries, missing moving branches, and unretired transitions without Docker |
 | `just test-chaos-grown-topic` | The option rules of [grown-topic](#grown-topic), its deployment overlay, its record generator, how a [placed burst](#burst-loads) reaches the partitions its lines name, when a description of the parametrizer shows that it follows the topic, that the first orders wait and that the change ended, and its verdict on an exact ledger, customers who were forgotten one way round or both, customers whose row is lost or replaced, an order delivered twice, an order that left another partition, orders that never arrive and a change that never ends |
 | `just test-chaos-twice-grown-topic` | The option rules of [twice-grown-topic](#twice-grown-topic), its record generator across three partitions, how it reads a parametrizer description across two growths (4 -> 8 -> 16), and its verdict on an exact ledger, stolen deduplicator state and rows, missing rows, misplaced records and a change that never ends |
 | `just test-chaos-grown-timers` | The option rules of [grown-timers](#grown-timers), its record generator, and its verdict (`verify-grown-timers.jq`) on an exact ledger, moving customers whose repeated order passed the deduplicator (`forgotten-orders`), customers whose timer total row was lost (`forgotten-rows`), orders delivered from the wrong partition (`misplaced-records`), stalled orders (`records-stalled`), an unfinished partition change (`change-not-ended`), and duplicate or unexpected records |
@@ -862,7 +864,7 @@ touches only its own domain, so its baseline path keeps the baseline's strict le
 its own sources, whose loads are [bursts](#burst-loads), with the [strict
 verdict](#the-strict-verdict). A [stopped intake](#stopped-intake), a [stopped poll](#stopped-poll),
 an [observed handoff](#observed-handoff), a [moved partition](#moved-partition), [moved
-rows](#moved-rows), [traded keys](#traded-keys), [new keys](#new-keys), [late switch](#late-switch),
+rows](#moved-rows), [traded keys](#traded-keys), [new keys](#new-keys), [late switch](#late-switch), [failed swap](#failed-swap),
 a [grown topic](#grown-topic), a [twice-grown topic](#twice-grown-topic), [grown timers](#grown-timers), a [reset of moving keys](#reset-moving-keys), a [backup of moving
 keys](#backup-moving-keys), the [kept connections](#kept-connections), the [kept
 records](#kept-records), the [crowded relays](#crowded-relays), the [many rows](#many-rows) and the
@@ -1406,6 +1408,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `traded-keys` | 1 or 3 | None; a declared parametrizer goes from four to six partitions and back, so that two pairs of partitions take keys over from each other | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source before and after each change | 180, 1,200 s |
 | `new-keys` | 3 | None; a declared parametrizer goes from four to twelve partitions, and once the change ended `DRAIN NODE` empties the node with most of the first four | 1 s, and bursts from the same two sources: readings of 96 customers before the change, after it and after the drain, and then of 288 customers no partition knows | 180, 1,200 s |
 | `late-switch` | 3 | 100% loss on `broker -> fast` during emitter drain, plus 7 s `netem` delay on `leader -> late` after entity hold engages so `late`'s 16 s hold expires before `late` installs `SET PARTITIONS 8` | 1 s baseline, plus new HTTP customers posted to `late` across the switch window, then every accepted customer posted a second time | 180, 1,200 s |
+| `failed-swap` | 3 | 100% loss on `broker -> claimant` re-armed after the entity gate completes, while 11 s `netem` delay on `leader -> claimant` lets `claimant`'s entity hold expire so `swap_out` stalls and times out `DOMAIN_DRAIN_TIMEOUT` during the 8 → 4 shrink | 1 s baseline, plus 3-reading windows opened for 4 moving branches on `holder` before the shrink and completed after `claimant`'s retry commits | 180, 1,200 s |
 | `grown-topic` | 1 or 3 | None; a Kafka topic goes from four to eight partitions, and an inherited parametrizer follows it while the orders of every customer arrive from two partitions | 1 s, and five bursts of an order for each of 64 customers, one before the topic grew and four after it | 180, 1,200 s |
 | `twice-grown-topic` | 1 or 3 | None; a Kafka topic goes from four to eight and then to sixteen partitions, and an inherited parametrizer follows both growths while each customer's orders span three partitions | 1 s, and six bursts of an order for each of 64 customers, one before the growths and five after them | 180, 1,200 s |
 | `grown-timers` | 1 or 3 | None; a Kafka topic goes from four to eight partitions, 40-second time windows close in the former partitions before any new order arrives, and half the customers then send a repeated and a new order in their new partitions | 1 s, and two bursts of orders for 64 customers, one before the topic grew and one after the windows close | 180, 1,200 s |
@@ -7179,6 +7182,56 @@ customers whose keys move to partitions 4–7 are rejected by `fast`'s epoch-2 e
 `delivered.ndjson`, `delivery.json`, and `verdict.json`. `just test-chaos-late-switch` checks the
 option rules, generator, and verdict without Docker.
 
+### Failed Swap
+
+```bash
+just chaos run failed-swap --image nervix:al2023
+just chaos run failed-swap --image <image of the base revision> \
+    --expect-failure window-results
+```
+
+This is the chaos reproduction of [Branch Ownership 33](https://app.clickup.com/t/1k5v1m79cz1): a
+moving branch whose claimant server fails a later step of its partition-count swap, rolls back, and
+retries.
+
+**The run.** On a three-node cluster, `by_swap_customer` starts with 4 partitions on `claimant`
+(`node-3`) together with the `DETACHED` Kafka emitter `swap_out`, and grows to 8 partitions with
+partitions 4–7 placed on `holder` (`node-2`). After reading 1 (`amount: 100`) opens 3-message
+windows on `holder` for four moving branches (`xi`, `beta`, `lambda`, `kappa`),
+`NODE_UNAVAILABILITY_TIMEOUT` is set to 60 s, `ENTITY_GATE_DEADLINE` to 20 s, `DOMAIN_DRAIN_TIMEOUT`
+to 10 s, and `RUNTIME_STATE_SNAPSHOT_INTERVAL` to 1 s:
+
+1. A warmup summary (`eta`, partition 0 on `claimant`) is held at `broker -> claimant` (`loss 100%`)
+   so `ALTER PARAMETRIZER by_swap_customer SET PARTITIONS 4` engages the 20 s entity hold on all
+   three nodes at 0 ms delay.
+2. Once `claimant` enters the hold, an 11 s `netem` delay is installed on `leader -> claimant` and
+   the broker link heals 3 s into the hold, so `eta` finishes, the entity gate completes, and
+   `leader` + `holder` commit and install epoch 3 while the commit is still delayed toward
+   `claimant`. `broker -> claimant` is immediately blocked again.
+3. `claimant`'s 20 s entity hold expires before epoch 3 arrives. A second local summary (`gamma`,
+   partition 1 on `claimant`) stalls `swap_out` against the blocked broker link, and `leader ->
+   claimant` heals so epoch 3 reaches `claimant`. `claimant` enters its swap, installs epoch-3
+   partitions first, and then blocks for `DOMAIN_DRAIN_TIMEOUT` (10 s) trying to stop `swap_out`
+   before failing and rolling back.
+4. Once `claimant` logs the failed swap on `swap_out`, `broker -> claimant` heals, `claimant`
+   retries and commits epoch 3, and readings 2 (`amount: 20`) and 3 (`amount: 3`) are posted for all
+   four moving branches.
+
+**The verdict.** Every moving branch (`xi`, `beta`, `lambda`, `kappa`) must emit exactly one window
+summary `{count: 3, total: 123}` alongside staying `eta` (`{count: 3, total: 3}`) and `gamma`
+(`{count: 3, total: 30}`), the transition must retire cleanly (`partitions: 4`, no previous
+partitions), and `swap_http` must record zero negative outcomes.
+
+**On the base revision.** During `claimant`'s 10 s `stop_swapped_emitter` stall, its prematurely
+live epoch-3 partition maintenance ticks after 1 s, claims the moving branches from `holder`, and
+has `holder` forget them; when `swap_out` fails its stop, `claimant` rolls back to epoch 2 and
+drops those branches, so on retry no partition names them and their open windows are deleted
+(`window-results`).
+
+`failed-swap/` holds `window-wave1.txt`, `claimant-swap-fail.log`, `delivered.ndjson`,
+`describe-final.txt`, and `verdict.json`. `just test-chaos-failed-swap` checks the option rules and
+verdict without Docker.
+
 ### Grown Topic
 
 ```bash
@@ -9745,6 +9798,10 @@ A few soak entries need explanation:
   32](https://app.clickup.com/t/1k5v1m79cyn), ensuring that a server switching late to a new
   partition count neither drops first-wave records nor forgets branches created during the switch.
   It joins soak shard 7 with a 12-minute budget.
+- **`failed-swap`.** The chaos reproduction of [Branch Ownership
+  33](https://app.clickup.com/t/1k5v1m79cz1), ensuring that a moving branch keeps its window when
+  its claimant server fails a later step of a partition-count swap, rolls back, and retries. It
+  joins soak shard 7 with a 12-minute budget.
 - **`grown-topic`.** The chaos reproduction of [Branch Ownership
   24](https://app.clickup.com/t/1k5v1m79ah9), so customers who are forgotten while a Kafka topic grows
   cannot return unnoticed. It joins shard 2 with 12 minutes. The first runs on the CI worker against

@@ -31,6 +31,16 @@ use nervix_models::InheritedCopyStanding;
 use super::{confirmation::OwnersWord, copy_home::KeyInUse, *};
 use crate::runtime::partition_claims::{GivenKey, KeyPartitionTarget};
 
+/// A partition transition held aside until a local entity swap passes its point of no return,
+/// together with whether an inherited transition carried `catalog_done` from the previous epoch.
+/// Per-branch `pending_forget` and `staged_given` state lives on the owner's [`BranchTable`].
+pub(super) struct PendingOwnerTransition {
+    pub(super) unit: UnitPartitionTransition,
+    pub(super) keepers: Arc<BranchStateKeepers>,
+    pub(super) resumed: bool,
+    pub(super) carried_catalog_done: bool,
+}
+
 /// The nodes that may keep state of a parametrizer's branches while its partition count changes, by
 /// the unit they run. The owners of its partitions on one node share one value.
 ///
@@ -337,7 +347,7 @@ impl OwnerTransition {
         self.inherited_catalog.complete(pass);
     }
 
-    fn mark_inherited_catalogs_finished(&mut self) {
+    pub(super) fn mark_inherited_catalogs_finished(&mut self) {
         self.inherited_catalog.mark_finished();
     }
 
@@ -405,12 +415,16 @@ impl OwnerTransition {
         self.catalogs.get(&former) == Some(&ClaimCatalog::Unread)
     }
 
-    /// Input of the current epoch reached this partition with `key`. A key held since before the
-    /// change therefore stays here, and is no longer pending. Under inherited partitioning, a
-    /// report carrying an earlier epoch's origin (such as timer output from a branch that has not
-    /// seen new input yet) leaves the key pending for claimants.
+    /// Input of the current epoch reached this partition with `key`. Under inherited partitioning,
+    /// a key held since before the change in a surviving partition therefore stays here and is no
+    /// longer pending, while a report carrying an earlier epoch's origin (such as timer output from
+    /// a branch that has not seen new input yet) leaves the key pending for claimants. Under direct
+    /// partitioning, the count itself places every key and a misplaced key is never confirmed here.
     pub(super) fn confirm(&mut self, key: &BranchKey) {
-        if self.unit.needs_key_lookup() && !key.is_of_epoch(self.unit.epoch) {
+        if !self.unit.is_current_unit()
+            || !self.unit.needs_key_lookup()
+            || !key.is_of_epoch(self.unit.epoch)
+        {
             return;
         }
         let key = Some(key.clone());
@@ -527,6 +541,11 @@ impl OwnerTransition {
         if self.holdings.withdraw(keys) {
             self.holdings.publish(0, 0);
         }
+    }
+
+    /// Re-registers this transition's holdings publication after a failed later epoch rolled back.
+    pub(super) fn restore_holdings(&self) {
+        self.holdings.restore_registration();
     }
 }
 
@@ -676,6 +695,43 @@ impl ParametrizerPartition {
             transition.holdings.publish(0, 0);
         }
     }
+
+    /// Stages in-flight inherited claims from `former` directly onto this owner's [`BranchTable`]
+    /// so [`Runtime::commit_swapped_parametrizer_partitions`] can begin the transition with them
+    /// once the swap commits. Returns whether `catalog_done` carries over.
+    pub(super) fn stage_claims_from(
+        &mut self,
+        former: &Self,
+        unit: &UnitPartitionTransition,
+    ) -> bool {
+        if !unit.needs_key_lookup() {
+            return false;
+        }
+        let Some(former_transition) = &former.transition else {
+            return true;
+        };
+        let current_units = unit.current.units();
+        for key in former.table.branches.keys() {
+            let Some(entry) = former.table.branches.get(key) else {
+                continue;
+            };
+            let given = former
+                .given(key)
+                .filter(|given| current_units.contains(&given.claimant));
+            if given.is_none() && entry.pending_forget.is_none() {
+                continue;
+            }
+            if self.table.entry(key).is_none() {
+                continue;
+            }
+            self.table.owe_forget(key, entry.pending_forget.clone());
+            if let Some(given) = given {
+                self.table.release(key);
+                self.table.stage_given(key, given);
+            }
+        }
+        former_transition.inherited_catalogs_finished()
+    }
 }
 
 impl UnitPartitionTransition {
@@ -717,9 +773,10 @@ impl Runtime {
         let service = self.branch_partition_service(&transition.partition_of(domain, unit))?;
         let table = service.view.load_full();
         if service.decides_here {
-            // A round keeps the owner locked until it ends.
+            // A round keeps the owner locked until it ends. An owner staged for an uncommitted
+            // local swap has not announced a table yet.
             let owner = self.installed_partition_owner(&service).await;
-            if owner.is_none() {
+            if owner.as_ref().is_none_or(|owner| owner.swap_pending) {
                 return Err(Report::new(BranchOwnershipError::Unavailable));
             }
         } else {
