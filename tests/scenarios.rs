@@ -42154,13 +42154,17 @@ async fn receive_expected_fragment_sets(
     unmatched: UnmatchedPayloads,
     lower_bound: Option<delivery_lower_bounds::DeliveryLowerBound>,
 ) -> Vec<String> {
+    let mut remaining =
+        match common::fragment_sets::ExpectedFragmentSets::new(expected_fragment_sets) {
+            Ok(remaining) => remaining,
+            Err(error) => panic!("{error}"),
+        };
     let duration = parse_duration_text(duration).expect("step duration must be a valid duration");
     let session = world
         .active_session
         .as_mut()
         .expect("an active session with subscription must exist");
     let deadline = Instant::now() + duration;
-    let mut remaining = expected_fragment_sets;
     let mut observed = Vec::new();
     let mut matched = Vec::new();
     let mut early_deliveries = lower_bound.map(delivery_lower_bounds::EarlyDeliveries::new);
@@ -42171,7 +42175,7 @@ async fn receive_expected_fragment_sets(
             now < deadline,
             "timed out waiting for subscription payload fragment sets. expected remaining {:?}, \
              observed {:?}",
-            remaining,
+            remaining.remaining(),
             observed
         );
         let wait = deadline.saturating_duration_since(now);
@@ -42183,28 +42187,27 @@ async fn receive_expected_fragment_sets(
                 panic!(
                     "timed out waiting for subscription payload fragment sets. expected remaining \
                      {:?}, observed {:?}",
-                    remaining, observed
+                    remaining.remaining(),
+                    observed
                 )
             });
         let payload = event.payload;
         observed.push(payload.clone());
         world.last_subscription_payload = Some(payload.clone());
 
-        let position = remaining
-            .iter()
-            .position(|fragments| fragments.iter().all(|fragment| payload.contains(fragment)));
-        match (position, unmatched) {
-            (Some(index), _) => {
+        let outcome = remaining.take_match(&payload);
+        match (outcome, unmatched) {
+            (common::fragment_sets::MatchResult::Matched, _) => {
                 if let Some(early_deliveries) = early_deliveries.as_mut() {
                     early_deliveries.check(&payload);
                 }
-                remaining.remove(index);
                 matched.push(payload);
             }
-            (None, UnmatchedPayloads::Skip) => {}
-            (None, UnmatchedPayloads::Fail) => panic!(
+            (common::fragment_sets::MatchResult::Unmatched, UnmatchedPayloads::Skip) => {}
+            (common::fragment_sets::MatchResult::Unmatched, UnmatchedPayloads::Fail) => panic!(
                 "subscription payload {payload:?} matches no expected fragment set. expected \
-                 remaining {remaining:?}, observed {observed:?}"
+                 remaining {:?}, observed {observed:?}",
+                remaining.remaining()
             ),
         }
     }
