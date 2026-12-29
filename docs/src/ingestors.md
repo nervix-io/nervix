@@ -325,16 +325,19 @@ node's physical clock, not the domain clock, so a paced or stopped domain clock 
 
 Entities that declare `PAUSE` handle it in one of three ways:
 
-- **Stop and return (`KAFKA TOPIC`):** The ingestor reads its delivery mode's full window without a
-  pre-read budget, judges each payload in read order against the clauses in written order, accepts
-  or skips leading payloads, and stops at the first payload a `PAUSE` clause refuses. That payload
-  and every payload read after it return to the transport unconsumed, their held bytes are released
-  immediately, and the ingestor waits for the refusing clause's allowance before reading again.
-  Both counting and measured (`OF …`) `PAUSE` clauses work in every delivery mode (`NO ACK`,
-  `ACK SEQUENTIAL`, `ACK PARALLEL`) and offset mode (`OFFSET BY DOMAIN`,
-  `OFFSET BY CONSUMER GROUP`). Under `ACK PARALLEL MAX n`, returning the suffix after a pause
-  sends back at most `n - 1` records behind an accepted prefix, costing only repeated fetches when
-  the pause ends.
+- **Stop and return (`KAFKA TOPIC`, `SQS QUEUE`):** The ingestor reads its delivery mode's full
+  window without a pre-read budget, judges each payload in read order against the clauses in
+  written order, accepts or skips leading payloads, and stops at the first payload a `PAUSE` clause
+  refuses. That payload and every payload read after it return to the transport unconsumed, their
+  held bytes are released immediately, and the ingestor waits for the refusing clause's allowance
+  before reading again. Both counting and measured (`OF …`) `PAUSE` clauses work in every declared
+  delivery mode (`NO ACK`, `ACK SEQUENTIAL`, and `ACK PARALLEL` on `KAFKA TOPIC`, under both
+  `OFFSET BY DOMAIN` and `OFFSET BY CONSUMER GROUP`; `ACK SEQUENTIAL` and `ACK PARALLEL` on
+  `SQS QUEUE`). Under `ACK PARALLEL MAX n`, returning the suffix after a pause sends back at most
+  `n - 1` messages behind an accepted prefix. On Kafka, returning costs only repeated fetches when
+  the pause ends; on SQS, returning makes those messages visible again immediately via
+  `ChangeMessageVisibilityBatch`, which counts as one receive toward any dead-letter rule on the
+  queue.
 - **Per-row judgement and "not taken" return (`CLIENT PRODUCER`):** Rows are the messages and are
   judged in submission order against the clauses in written order:
   - Under `SKIP`, each row a clause refuses is consumed as a `THROTTLED` error (offered to the
@@ -354,7 +357,7 @@ Entities that declare `PAUSE` handle it in one of three ways:
     `NotTaken`.
   - A row over a clause's `BURST` or whose measure fails keeps its `LIMIT` or `EVALUATION` error and
     receives the `Rejected` row result.
-- **Pre-read budget (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in
+- **Pre-read budget (`PULSAR TOPIC`, `NATS STREAM`, and `RABBITMQ QUEUE` in
   `ACK SEQUENTIAL` or `ACK PARALLEL`):** Counting `PAUSE` clauses budget each read before reading
   so the ingestor reads no more messages than its `PAUSE` clauses admit now, and pauses before
   reading while any `PAUSE` clause has no room. Measured clauses (`OF …`) with `PAUSE` remain
@@ -421,7 +424,7 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 | `REDIS PUBSUB` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
 | `PROMETHEUS QUERY` | Refused | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
 | `ZEROMQ PULL` | Refused | `NO ACK` | None | A message that was read cannot go back to its sender |
-| `SQS QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `SQS QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `WEBSOCKETS CONNECTION` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
 | `WEBSOCKETS ENDPOINT` | Refused | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
 | `SYSLOG LISTENER` | Refused | `NO ACK` | None | A message that was read cannot go back to its sender |
@@ -2712,7 +2715,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Acknowledgement confirmation | written |
 | External outcomes | `403`: misconfigured<br>`404`: misconfigured |
 | Buffers | Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>the body of one delivery Lapin assembles frame by frame; a delivery whose content header announces a larger body is read past without being held, one frame at a time, then rejected without requeue in an acknowledged mode and reported as a LIMIT failure: set by max_message_size; when full, drops and counts what does not fit<br>deliveries the broker sent that the host has not taken, in Lapin's consumer queue; broker prefetch bounds it in acknowledged modes, and under NO ACK Lapin stops reading the connection once the queue is full and reads again once half of it is taken: set by no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise; when full, holds back what fills it<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
-| Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
+| Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>closing or suspending the consumer: awaiting AMQP Connection.Close-Ok before shutting down the socket: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
 | Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch window: while the deliveries Lapin holds wait for the host, Lapin reads nothing more from the connection, so TCP holds the broker back and what the broker has not sent stays in the queue. Heartbeats continue, and the unread connection does not count as a silent broker. What TCP and the broker's flow control hold in flight is lost with the connection, as every NO ACK delivery is.<br>A frame above the negotiated frame_max ends the connection.<br>AMQP lets a client decline no message body, so the body of a delivery above max_message_size still crosses the network: Lapin reads it, one frame at a time, before the next delivery. The broker drops a rejected delivery, or routes it to the queue's dead-letter exchange where one is configured. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms` |
 
@@ -2834,7 +2837,10 @@ and uses the same cadence.
 
 #### Suspension and reconnects
 
-Suspension cancels the consumer and RabbitMQ requeues unacknowledged in-flight deliveries. Other
+Suspending or closing a consumer sends AMQP `Connection.Close` and waits for `Connection.Close-Ok`
+within the client's `connect_timeout_ms` (falling back to shutting down the socket if the broker
+does not confirm the close in time). That removes the consumer and makes RabbitMQ requeue
+unacknowledged in-flight deliveries before the ingestor finishes stopping or suspending. Other
 consumers on the same queue continue. Queue length, message TTL, overflow, and auto-expiry policies
 remain in force.
 
@@ -3939,7 +3945,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: every returned message has been made visible again at once via ChangeMessageVisibilityBatch (up to ten per request) once the queue service answered, with no receive outstanding during the pause. |
 | Metadata | metadata.message_id: STRING OPTIONAL<br>metadata.sent_at: DATETIME OPTIONAL<br>metadata.receive_count: U32 OPTIONAL<br>metadata.first_received_at: DATETIME OPTIONAL<br>metadata.group_id: STRING OPTIONAL<br>metadata.deduplication_id: STRING OPTIONAL<br>metadata.sequence_number: STRING OPTIONAL<br>metadata.sender_id: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -4056,6 +4062,21 @@ one `ChangeMessageVisibilityBatch` request for each ten of its messages makes th
 once, and the ingestor polls again after its `RETRY POLICY` delay, so it receives them again then
 instead of after the queue's visibility timeout. Under `INSTANCES` greater than one, another
 instance can receive them sooner.
+
+When a `RATE LIMIT … PAUSE` clause stops a batch, the ingestor always receives what its delivery
+mode asks for, sends the messages before the first refused message into the graph, and makes the
+refused message and every message read after it visible in the queue again at once with one
+`ChangeMessageVisibilityBatch` request for each ten of them, waiting until the queue service has
+answered. Returning messages reports no failure and is not paced by `RETRY POLICY`, and while the
+ingestor waits out the limiter's pause no `ReceiveMessage` request is outstanding, so no message
+stays hidden on the ingestor's account. Both counting and measured (`OF …`) `PAUSE` clauses are
+accepted in `ACK SEQUENTIAL` and `ACK PARALLEL`. With `ACK PARALLEL MAX n`, a pause can return up
+to `n - 1` messages behind an accepted prefix. Each return counts as one receive toward the
+queue's dead-letter rule (`maxReceiveCount`), where the queue has one, which moves a message away
+once its receive count reaches that limit; operators with a dead-letter rule therefore choose
+`ACK SEQUENTIAL` or a small `MAX`. In a FIFO queue, a returned message keeps its place in its
+message group. Under `INSTANCES` greater than one, another instance can receive a returned message,
+each instance judging by its own allowance. Returning needs `sqs:ChangeMessageVisibility`.
 
 A successful `DeleteMessageBatch` request can still report individual deletes that failed. The
 acknowledgement then fails with a typed error that reports how many deletes failed and the first
@@ -4357,12 +4378,17 @@ and inherits its [transport contract](connector-contract.md#http-client-transpor
 ### `HTTP ENDPOINT` And `WEBSOCKETS ENDPOINT`
 
 Both endpoints use the node's [Listener Bounds](node-settings.md#listener-bounds) for connection
-admission, HTTP parsing, and TLS. The tables below give each endpoint's input bounds. If a
-WebSocket frame or assembled message is too large, or the socket runs out of idle time while
-waiting for input, Nervix ends that session without sending a WebSocket Close frame. Other
-sessions keep running. An HTTP request never runs out of idle time while its endpoint prepares
-the answer, from its complete body until the graph's outcome or the end of a pause: its client is
-waiting for Nervix, and that wait ends only as the table's network waits declare.
+admission, HTTP parsing and TLS. They wait for Data memory before taking more request or message
+bytes. Time spent waiting for memory does not use the HTTP body, WebSocket signaling or
+connection idle deadlines. The WebSocket frame and message limits are shared by every node in
+the cluster.
+
+If a WebSocket frame or assembled message exceeds its limit, or its peer is idle for too long
+while Nervix is ready to read, Nervix ends that session without sending a WebSocket Close frame.
+Other sessions keep running. A ping cannot pass an unread data frame, so a client's own ping
+deadline can end its connection while Nervix waits for room. After an HTTP endpoint receives
+the complete body, the request can wait for the graph's outcome or the end of a pause without
+using its connection idle time.
 
 #### HTTP ENDPOINT
 
@@ -4397,7 +4423,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | a request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--endpoint-http-max-request-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-data-memory-bytes`; when full, immediately refuses the request for its sender to retry<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
+| Buffers | a request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--endpoint-http-max-request-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-data-memory-bytes`; when full, holds back what fills it<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
 | Network waits | a client's request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>a client's request body: node setting `--endpoint-http-request-body-timeout`; at the bound, refuses the request as timed out<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete body arrival, client disconnect, or intake ending`<br>HTTP MODE NO ACK response under RESPOND AFTER RESUME, or for a restarting ingestor: `resume, the ingestor's next run, client disconnect, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
@@ -4438,7 +4464,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | the upgrade request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of the upgrade request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>an incoming frame payload, per session: set by node setting `--endpoint-websocket-max-frame-bytes`; when exceeded, closes only that peer's session<br>an incoming message assembled from frames, per session: set by node setting `--endpoint-websocket-max-message-bytes`; when exceeded, closes only that peer's session<br>outgoing frames collected before a write, per session: set by node setting `--public-listener-websocket-write-buffer-bytes`; when full, holds back what fills it<br>unresolved data frames under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>data frames and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when exceeded, closes only that peer's session<br>a data frame under MODE ACK waiting for its paused or restarting ingestor: at most 1 frame per connection; when exceeded, closes only that peer's session<br>a data frame under MODE NO ACK waiting for its restarting ingestor: at most 1 frame per connection; when full, holds back what fills it<br>a message read as the previous frame enters the graph: at most 1 message per connection; when full, holds back what fills it |
+| Buffers | the upgrade request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of the upgrade request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>an incoming frame payload, per session: set by cluster parameter `ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES`; when exceeded, closes only that peer's session<br>an incoming message assembled from frames, per session: set by cluster parameter `ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES`; when exceeded, closes only that peer's session<br>incoming endpoint WebSocket data, including frame and assembly buffers, across all connections on the node: set by node setting `--execution-data-memory-bytes`; when full, holds back what fills it<br>outgoing frames collected before a write, per session: set by node setting `--public-listener-websocket-write-buffer-bytes`; when full, holds back what fills it<br>unresolved data frames under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>data frames and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when exceeded, closes only that peer's session<br>a data frame under MODE ACK waiting for its paused or restarting ingestor: at most 1 frame per connection; when exceeded, closes only that peer's session<br>a data frame under MODE NO ACK waiting for its restarting ingestor: at most 1 frame per connection; when full, holds back what fills it<br>a message read as the previous frame enters the graph: at most 1 message per connection; when full, holds back what fills it |
 | Network waits | the upgrade request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>the signaling handshake: `the signaling protocol's TIMEOUT`<br>reading the next frame: node setting `--public-listener-io-idle-timeout`; at the bound, closes that session after no read or write byte progress<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete frame arrival, client disconnect, or intake ending`<br>a data frame under MODE NO ACK for its restarting ingestor: `the ingestor's next run, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |

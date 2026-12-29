@@ -2004,7 +2004,9 @@ async fn await_client_acknowledgement(
         };
         match progress {
             Ok(AckProgress::Alive) => {}
-            Ok(AckProgress::Complete(AckOutcome::Ack | AckOutcome::NoAck(_))) => {
+            Ok(AckProgress::Complete(
+                AckOutcome::Ack | AckOutcome::NoAck(_) | AckOutcome::Stopped,
+            )) => {
                 return ClientAcknowledgement::Complete;
             }
             Err(_) => return ClientAcknowledgement::Unresolved(UnresolvedClientRow::TimedOut),

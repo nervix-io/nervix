@@ -24,8 +24,10 @@
 
 use std::time::SystemTime;
 
+mod pausable_deadline;
 #[cfg(feature = "turmoil")]
 use meticulous::{OptionExt as _, ResultExt as _};
+pub use pausable_deadline::{DeadlinePause, PausableDeadline};
 use uuid::Uuid;
 
 #[cfg(feature = "turmoil")]

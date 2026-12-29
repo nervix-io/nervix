@@ -47,6 +47,10 @@ fn parameters(input: &[u8; 384]) -> ClusterParameterValues {
         entity_labels_max_bytes: Some(generated.entity_labels_max_bytes()),
         http_header_bytes: Some(generated.http_header_bytes()),
         http_header_fields: Some(generated.http_header_fields()),
+        endpoint_websocket_max_message_bytes: Some(
+            generated.endpoint_websocket_max_message_bytes(),
+        ),
+        endpoint_websocket_max_frame_bytes: Some(generated.endpoint_websocket_max_frame_bytes()),
         client_batch_rows: Some(generated.client_batch_rows()),
         tls_cipher_suites: Some(generated.tls_cipher_suites()),
         tls_key_exchange_groups: Some(generated.tls_key_exchange_groups()),
@@ -319,6 +323,33 @@ fn remote_ack_timing_changes_are_one_coherent_atomic_group() {
             Duration::from_millis(50)
         );
     }
+}
+
+#[test]
+fn websocket_receive_assembly_must_fit_each_node() {
+    let values = ClusterParameterValues::resolve(ClusterParameterSeedValues {
+        endpoint_websocket_max_message_bytes: Some(64 * 1024),
+        endpoint_websocket_max_frame_bytes: Some(16 * 1024),
+        ..Default::default()
+    })
+    .assured("these limits describe a bounded receive");
+    let node = crate::ClusterNodeName::parse("node-2").assured("fixture name");
+    let peak = 144 * 1024;
+    assert_eq!(values.endpoint_websocket_receive_bytes(), peak);
+    values
+        .validate_endpoint_websocket_data(&node, peak)
+        .assured("Data can hold a complete receive at the exact bound");
+    let refusal = values
+        .validate_endpoint_websocket_data(&node, peak - 1)
+        .expect_err("the whole receive cannot fit");
+    assert_eq!(
+        refusal.current_context(),
+        &ClusterParameterError::EndpointWebsocketReceiveCapacity {
+            node,
+            required: peak,
+            available: peak - 1,
+        }
+    );
 }
 
 #[test]

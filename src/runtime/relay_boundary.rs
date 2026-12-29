@@ -171,6 +171,9 @@ pub(super) struct RelayBoundaryServices {
     pub(super) owners: ArcSwap<RelayOwnerRoutes>,
     /// Record ACK roots retain this domain drain tracker after the relay service's borrow ends.
     pub(super) domain_ack_tracker: Arc<AckRootTracker>,
+    /// The bound clock of the domain execution generation that instantiated this relay, so remote
+    /// acknowledgement watchers know when that generation has stopped on this node.
+    pub(super) domain_clock: Option<DomainClock>,
     channels: RelayChannels,
     /// Deferred owner deliveries shared across repartitions of this relay on this node.
     pub(super) deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
@@ -1589,7 +1592,7 @@ impl RelayBoundaryServices {
     )]
     pub(super) fn repartitioned(&self, partitioning: RelayPartitioning) -> Self {
         let epoch = self.deferred_owner_deliveries.allocate_repartition_epoch();
-        let services = Self::with_deferred_handoff(
+        let mut services = Self::with_deferred_handoff(
             self.fanout.clone(),
             0,
             0,
@@ -1600,6 +1603,9 @@ impl RelayBoundaryServices {
             self.deferred_owner_deliveries.clone(),
             epoch,
         );
+        if let Some(domain_clock) = self.domain_clock.clone() {
+            services = services.with_domain_clock(domain_clock);
+        }
         services
             .owners
             .store(StdArc::new(self.owners.load().as_ref().clone()));
@@ -2180,6 +2186,11 @@ impl RelayBoundaryServices {
             consumers.attached.store(attached, Ordering::Release);
             consumers.detached.store(detached, Ordering::Release);
         }
+        self
+    }
+
+    pub(super) fn with_domain_clock(mut self, domain_clock: DomainClock) -> Self {
+        self.domain_clock = Some(domain_clock);
         self
     }
 

@@ -116,6 +116,8 @@ pub enum Identifier {
     EntityLabelsMaxBytes,
     ConnectorHttpRequestMaxHeaderBytes,
     ConnectorHttpRequestMaxHeaderFields,
+    EndpointWebsocketMaxMessageBytes,
+    EndpointWebsocketMaxFrameBytes,
     ClientBatchRows,
     OutwardTlsCipherSuites,
     OutwardTlsKeyExchangeGroups,

@@ -1127,6 +1127,8 @@ h2 = { git = "https://github.com/nervix-io/h2.git", rev = "36781ab409b9e7f097b24
 # hyper 1.13.1 exposes neither h2's small DATA frame budget nor its empty DATA frame limit, nor the
 # server's reset stream memory; take them as client and server builder settings.
 hyper = { git = "https://github.com/nervix-io/hyper.git", rev = "961ed5ac5157371b00cc9925791b0a5cf4f833c3" }
+# Tungstenite 0.24 asks Nervix for Data before reading or assembling an endpoint message.
+tungstenite = { git = "https://github.com/nervix-io/tungstenite-rs.git", rev = "5c1755437f07fd05aa0b3acce5d7f7a79d0e3085" }
 # The auto server builder tonic serves through forwards hyper's new HTTP/2 settings and the header
 # table size.
 hyper-util = { git = "https://github.com/nervix-io/hyper-util.git", rev = "f9360849ca6519acd2592caabf7711d46eab210c" }
