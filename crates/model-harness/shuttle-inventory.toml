@@ -362,6 +362,7 @@ checks = [
   "runtime::parametrizer_partition::shuttle_tests::shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it",
   "runtime::parametrizer_partition::shuttle_tests::shuttle_a_record_that_waits_for_a_draining_branch_hears_what_ends_its_wait",
   "runtime::parametrizer_partition::takeover_questions::shuttle_tests::shuttle_a_branch_goes_on_in_one_partition_although_two_ask_for_it",
+  "runtime::parametrizer_partition::takeover_questions::shuttle_tests::shuttle_a_statement_recovers_a_released_branch_racing_takeover_passes_and_claims",
   "runtime::parametrizer_partition::takeover_questions::shuttle_tests::shuttle_an_older_record_gets_its_branch_whatever_becomes_of_the_claim_of_its_key",
   "runtime::parametrizer_partition::expiry::shuttle_tests::shuttle_a_draining_branch_delivers_the_output_it_made_and_makes_no_more",
   "runtime::parametrizer_partition::expiry::shuttle_tests::shuttle_an_expiry_scan_racing_a_late_answer_counts_the_ttl_from_the_answer",
