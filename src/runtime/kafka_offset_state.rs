@@ -38,7 +38,7 @@ use super::{
 };
 
 mod unit_originator;
-pub(super) use unit_originator::UnitOffsetOriginator;
+pub(super) use unit_originator::{OffsetReplicaWaitEnd, UnitOffsetOriginator};
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct KafkaOffsetEntrySnapshot {
