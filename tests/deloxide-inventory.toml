@@ -2828,6 +2828,16 @@ scenario = "A prepared takeover does not confirm newer guest saves to the former
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
+coverage = "Three in-process nodes pause forced-recovery publication while an unrelated schema transaction commits before failover publishes. Blocking store, consensus and interconnect locks are tracked; async publication gates are untracked."
+examples = 1
+feature = "tests/features/cluster/forced_recovery_schedule.feature"
+id = "scenario.forced-recovery-change-before-failover"
+invariant = "An unrelated change committed after owner loss and before failover preserves the lost WASM processor's committed guest-state generation so the promoted replica continues each branch without resetting."
+invocation = "scenarios"
+scenario = "An unrelated change committed before failover keeps a WASM processor's replicated guest state"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
 coverage = "Under scheduling stress: replica store reopening, forced-recovery checkpoint selection and guest restoration during destination installation. Async application mutexes and installation watches are untracked."
 examples = 1
 feature = "tests/features/cluster/forced_recovery_schedule.feature"
@@ -2845,6 +2855,16 @@ id = "stress.forced-recovery-confirmation-hold"
 invariant = "A prepared takeover does not let a newer replica save be confirmed to the former owner before the takeover can preserve it."
 invocation = "stress-restore-scenarios"
 scenario = "A prepared takeover does not confirm newer guest saves to the former owner"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: three in-process nodes pause forced-recovery publication while an unrelated schema transaction commits before failover publishes. Blocking store, consensus and interconnect locks are tracked; async publication gates are untracked."
+examples = 1
+feature = "tests/features/cluster/forced_recovery_schedule.feature"
+id = "stress.forced-recovery-change-before-failover"
+invariant = "An unrelated change committed after owner loss and before failover preserves the lost WASM processor's committed guest-state generation so the promoted replica continues each branch without resetting."
+invocation = "stress-restore-scenarios"
+scenario = "An unrelated change committed before failover keeps a WASM processor's replicated guest state"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]

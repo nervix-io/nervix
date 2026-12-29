@@ -22,21 +22,22 @@ use super::{
     ingest_quiesce_to_plexus, retry_policy_to_plexus, string_literal, value_mapping_items,
 };
 use crate::{
-    ClickHouseEmitter, ClientProducerIngestor, EmitterEntity, EmitterEntityKind, EmitterReference,
-    HttpEmitter, HttpEndpointIngestor, HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue,
-    HttpRequestIngestor, IcebergCatalog, IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntity, IngestorEntityBody, IngestorEntityKind,
-    IngestorEntityModel, IngestorInput, KafkaEmitter, KafkaIngestor, KafkaOffsetMode,
-    KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter, MqttEmitter, MqttIngestor,
-    MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor, NatsStreamIngestor,
-    NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter, OtelMetric,
-    OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter, PrometheusExpositionEmitter,
-    PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestor, PulsarSubscription,
-    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqEmitter,
-    RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter, RedisIngestor, RedisPubSubIngestor,
-    SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
-    SyslogListenerIngestor, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
-    WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor, ZeroMqPullIngestor,
+    ClickHouseEmitter, ClientProducerIngestor, ElasticsearchEmitter, EmitterEntity,
+    EmitterEntityKind, EmitterReference, HttpEmitter, HttpEndpointIngestor, HttpIngestor,
+    HttpRequestHeader, HttpRequestHeaderValue, HttpRequestIngestor, IcebergCatalog, IcebergEmitter,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntity,
+    IngestorEntityBody, IngestorEntityKind, IngestorEntityModel, IngestorInput, KafkaEmitter,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter,
+    MqttEmitter, MqttIngestor, MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor,
+    NatsStreamIngestor, NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter,
+    OtelMetric, OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter,
+    PrometheusExpositionEmitter, PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter,
+    PulsarIngestor, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
+    PulsarTopicIngestor, RabbitMqEmitter, RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter,
+    RedisIngestor, RedisPubSubIngestor, SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor,
+    SyslogIngestor, SyslogListenerIngestor, WebsocketsConnectionIngestor,
+    WebsocketsEndpointIngestor, WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor,
+    ZeroMqPullIngestor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -745,6 +746,19 @@ impl EmitterEntity {
             }
             Self::ClickHouse(ClickHouseEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str())
+            }
+            Self::Elasticsearch(ElasticsearchEmitter::Index(entity)) => {
+                presentation.external_locator(entity.index.as_str());
+                let provisioned = presentation.declaration("PROVISIONED");
+                presentation.options.insert(
+                    provisioned.keywords,
+                    PresentedOption::WrittenInFull(provisioned.keywords.to_owned()),
+                );
+                let document_id = match &entity.document_id {
+                    Some(id) => Some(expression_to_plexus(id.expression())?),
+                    None => None,
+                };
+                presentation.optional_option("DOCUMENT ID", document_id);
             }
             Self::Postgres(PostgresEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());

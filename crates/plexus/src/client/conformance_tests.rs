@@ -18,7 +18,8 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 
 use nervix_models::{
     AlterClientOperation, ClientConfigBlock, ClientConfigKey, ClientConfigKeyWrittenForm,
-    ClientConfigNamespace, ClientDeclaration, ClientPooling, ConnectorKind, Statement,
+    ClientConfigNamespace, ClientDeclaration, ClientPooling, ConnectorKind, OptionPresence,
+    Statement,
 };
 use strum::IntoEnumIterator as _;
 
@@ -96,10 +97,26 @@ fn pool_bounds(pooling: ClientPooling) -> Vec<&'static str> {
     }
 }
 
+fn required_client_options(declaration: ClientDeclaration) -> Vec<&'static str> {
+    let mut options = pool_bounds(declaration.pooling);
+    for option in declaration
+        .options
+        .iter()
+        .filter(|option| option.is_required())
+    {
+        options.push(option.examples()[0]);
+    }
+    options
+}
+
 #[test]
 fn every_client_parses_into_the_connector_it_configures_and_round_trips() {
     for (connector, declaration) in every_client() {
-        let text = statement(connector, declaration, &pool_bounds(declaration.pooling));
+        let text = statement(
+            connector,
+            declaration,
+            &required_client_options(declaration),
+        );
         let Some(model) = created_model(&text) else {
             panic!("the grammar refuses what {connector} declares: {text}");
         };
@@ -114,7 +131,11 @@ fn every_client_parses_into_the_connector_it_configures_and_round_trips() {
 #[test]
 fn client_usage_blocks_round_trip_as_sibling_clauses() {
     for (connector, declaration) in every_client() {
-        let base = statement(connector, declaration, &pool_bounds(declaration.pooling));
+        let base = statement(
+            connector,
+            declaration,
+            &required_client_options(declaration),
+        );
         let base = base.trim_end_matches(';');
         let mut text = base.to_owned();
         let mut expected_entries = Vec::new();
@@ -195,7 +216,11 @@ fn kafka_completion_keeps_shared_receive_and_send_keys_in_their_blocks() {
 #[test]
 fn every_declared_client_accepts_the_common_metadata_tail() {
     for (connector, declaration) in every_client() {
-        let text = statement(connector, declaration, &pool_bounds(declaration.pooling));
+        let text = statement(
+            connector,
+            declaration,
+            &required_client_options(declaration),
+        );
         crate::conformance_support::assert_entity_labels_tail(&text);
     }
 }
@@ -217,7 +242,7 @@ fn every_client_head_is_offered_as_one_composed_phrase() {
 #[test]
 fn config_completion_offers_exactly_the_selected_clients_declared_keys() {
     for (connector, declaration) in every_client() {
-        let pool = pool_bounds(declaration.pooling).join(" ");
+        let pool = required_client_options(declaration).join(" ");
         let prefix = format!("CREATE {connector} CLIENT generated {pool} CONFIG {{");
         let suggestions = crate::statement::suggest_statement(&prefix, prefix.len());
         let mut expected: Vec<String> = declaration
@@ -262,7 +287,11 @@ fn config_completion_offers_exactly_the_selected_clients_declared_keys() {
 #[test]
 fn every_client_head_is_case_insensitive_and_keeps_the_create_guard() {
     for (connector, declaration) in every_client() {
-        let text = statement(connector, declaration, &pool_bounds(declaration.pooling));
+        let text = statement(
+            connector,
+            declaration,
+            &required_client_options(declaration),
+        );
         let guarded = text
             .to_ascii_lowercase()
             .replacen("create ", "cReAtE iF NoT eXiStS ", 1);
@@ -333,10 +362,12 @@ fn completion_after_the_client_name_offers_exactly_its_declared_clauses() {
                 for option in declaration.options {
                     continuations.extend(option.examples().iter().map(|s| (*s).to_owned()));
                 }
-                continuations.push("MOUNT certificates".to_owned());
-                let entry = sample_entry(declaration, ClientConfigBlock::Global)
-                    .expect("every client declares at least one CONFIG key");
-                continuations.push(format!("CONFIG {{{entry}}}"));
+                if declaration.request_limit() != Some(OptionPresence::Required) {
+                    continuations.push("MOUNT certificates".to_owned());
+                    let entry = sample_entry(declaration, ClientConfigBlock::Global)
+                        .expect("every client declares at least one CONFIG key");
+                    continuations.push(format!("CONFIG {{{entry}}}"));
+                }
             }
         }
         let refs: Vec<&str> = continuations.iter().map(String::as_str).collect();
@@ -346,7 +377,11 @@ fn completion_after_the_client_name_offers_exactly_its_declared_clauses() {
 
 #[test]
 fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
-    for connector in [ConnectorKind::Http, ConnectorKind::ClickHouse] {
+    for connector in [
+        ConnectorKind::Http,
+        ConnectorKind::ClickHouse,
+        ConnectorKind::Elasticsearch,
+    ] {
         let declaration = ClientDeclaration::of(connector).expect("client declaration");
         let text = statement(connector, declaration, &["MAX REQUESTS 4294967295"]);
         let model = created_model(&text).expect("the maximum count is valid");
@@ -356,6 +391,11 @@ fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
             .expect("the client has canonical text");
         assert_eq!(created_model(&canonical), Some(model));
 
+        let omitted = statement(connector, declaration, &[]);
+        assert_eq!(
+            refused(&omitted),
+            declaration.request_limit() == Some(OptionPresence::Required)
+        );
         for invalid in ["MAX REQUESTS 0", "MAX REQUESTS 4294967296"] {
             assert!(
                 refused(&statement(connector, declaration, &[invalid])),

@@ -107,6 +107,8 @@ fn EmitterOption(
             "METRIC" => view! { <MetricEditor signals=signals /> }.into_any(),
             "SCOPE" => view! { <ScopeEditor signals=signals /> }.into_any(),
             "ON CONFLICT" => view! { <ConflictEditor option=option signals=signals /> }.into_any(),
+            "PROVISIONED" => view! { <p>"Use an existing Elasticsearch index."</p> }.into_any(),
+            "DOCUMENT ID" => view! { <EmitterText label="Document ID expression · optional" class_name="create-emitter-document-id" signals=signals multiline=true read=|draft| draft.destination.document_id.clone() write=|draft, value| draft.destination.document_id = value /> }.into_any(),
             "NAMESPACE" => view! { <EmitterText label=keyword class_name="create-emitter-namespace" signals=signals read=|draft| draft.destination.namespace.clone() write=|draft, value| draft.destination.namespace = value /> }.into_any(),
             "LOCATION" => view! { <EmitterText label=keyword class_name="create-emitter-location" signals=signals read=|draft| draft.destination.location.clone() write=|draft, value| draft.destination.location = value /> }.into_any(),
             "CATALOG" => view! { <ChoiceGroup class_name="create-emitter-catalog" label="Catalog client" control=ChoiceControl::EmitterCatalog signals=signals request_tx=request_tx session_generation=session_generation show_detail=true /> }.into_any(),

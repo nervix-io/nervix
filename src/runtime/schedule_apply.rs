@@ -691,13 +691,14 @@ impl Runtime {
     /// the schedule did not reassign are never touched.
     pub(super) async fn rebind_reassigned_nodes(
         &self,
-        domain: &DomainName,
         revision: &ExecutionRevision,
         reassignments: &[NodeRef],
         local_node_id: Option<&ClusterNodeName>,
         repartitioned: &BTreeSet<RelayName>,
         journal: &mut EntitySwapJournal,
+        deferred: &mut DeferredSwapWork,
     ) -> error_stack::Result<bool, RuntimeError> {
+        let domain = &revision.domain;
         let Some(local_node_id) = local_node_id else {
             return Ok(false);
         };
@@ -1065,42 +1066,23 @@ impl Runtime {
                         })
                         .change_context(build()));
                     };
-                    let (receiver, registered) = if desired_node.is_holding_unit(*unit) {
-                        (services.dormant_unit_fan_in(AckMode::Detached, *unit), None)
-                    } else {
-                        (
-                            services.add_local_unit_runtime_consumer(AckMode::Detached, *unit),
-                            Some(services.clone()),
-                        )
-                    };
-                    let task = self.spawn_relay_state_task(
-                        domain,
-                        RelayStateTaskSpec {
-                            relay: relay.clone(),
-                            unit: *unit,
-                            partitioning: services.partitioning,
-                            state,
-                            parametrizer: activation_plan
-                                .relays
-                                .get(&relay)
-                                .verified("the domain plan covers every scheduled relay")
-                                .parametrization
-                                .parametrizer()
-                                .cloned(),
-                            receiver,
-                            transition: UnitPartitionTransition::of(desired_node, *unit),
-                            parked_capacity: services.owner_capacity(),
-                        },
-                    );
-                    if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-                        execution
-                            .relay_state_tasks
-                            .insert(RelayUnitRef::new(relay.clone(), *unit), task);
-                    }
-                    journal
-                        .step(step)
-                        .placement()
-                        .record_state_task_started(*unit, registered);
+                    let parametrizer = activation_plan
+                        .relays
+                        .get(&relay)
+                        .verified("the domain plan covers every scheduled relay")
+                        .parametrization
+                        .parametrizer()
+                        .cloned();
+                    deferred.start_relay_state_later(super::entity_swap::DeferredRelayStateTask {
+                        relay: relay.clone(),
+                        unit: *unit,
+                        services,
+                        holding: desired_node.is_holding_unit(*unit),
+                        state,
+                        parametrizer,
+                        transition: UnitPartitionTransition::of(desired_node, *unit),
+                        step: super::entity_swap::DeferredRelayStateStep::Rebound(step),
+                    });
                 }
                 if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                     execution.materialized_stream_owner_nodes.insert(
@@ -1327,21 +1309,6 @@ impl Runtime {
                 .await);
             }
         };
-        if let Err(error) = self
-            .resolve_installed_forced_recovery_holds(&revision)
-            .change_context_lazy(build)
-        {
-            return Err(Box::pin(self.fail_swap(
-                domain,
-                journal,
-                told,
-                swap_handoffs,
-                fenced_routes,
-                holds,
-                error,
-            ))
-            .await);
-        }
         // Nothing of the swap can fail any more, so what this node holds for the units the revision
         // no longer names ends, and a unit whose identity the swap replaced is copied anew.
         self.withdraw_unscheduled_state_identities(&revision);
@@ -1456,7 +1423,7 @@ impl Runtime {
         })
     }
 
-    async fn install_parametrizer_partitions_for_swap(
+    pub(in crate::runtime) async fn install_parametrizer_partitions_for_swap(
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
@@ -1490,7 +1457,7 @@ impl Runtime {
                 })
                 .change_context_lazy(build)?;
         }
-        self.install_parametrizer_partitions(domain, revision, local_node_id)
+        self.install_parametrizer_partitions_staged(domain, revision, local_node_id)
             .await
             .change_context_lazy(build)
     }
@@ -1547,13 +1514,14 @@ impl Runtime {
         let repartitioned =
             Box::pin(self.repartition_relays(domain, revision, local_node_id, journal)).await?;
         let registrations = InstalledRegistrations::new(installed, &repartitioned);
+        let mut deferred = DeferredSwapWork::default();
         let mut materialized_routing_changed = Box::pin(self.rebind_reassigned_nodes(
-            domain,
             revision,
             &placement_changes,
             local_node_id,
             &repartitioned,
             journal,
+            &mut deferred,
         ))
         .await?;
 
@@ -1563,7 +1531,6 @@ impl Runtime {
             registrations: &registrations,
             local_node_id,
         };
-        let mut deferred = DeferredSwapWork::default();
         for entity in entities {
             nervix_primitives::task::consume_budget().await;
             let replace_all = explicitly_replaced.contains(entity);
@@ -1672,9 +1639,16 @@ impl Runtime {
                 .change_context_lazy(build)?,
             )
         };
+        // Clear obsolete forced-recovery holds before committing deferred work: any failure here
+        // rolls back cleanly without having purged state, committed staged partition owners, or
+        // started replacement processor and materialized relay tasks.
+        self.resolve_installed_forced_recovery_holds(revision)
+            .change_context_lazy(build)?;
         // Last: the state only the previous execution reads is deleted once nothing else can fail,
-        // and the processor units the swap stopped start their replacements after it.
-        self.complete_deferred_swap_work(domain, &registrations, deferred, journal)?;
+        // staged parametrizer partitions commit, and deferred processor and materialized relay
+        // replacements start after them.
+        self.complete_deferred_swap_work(domain, &registrations, deferred, journal)
+            .await?;
         Ok(SwapPublication {
             processor_plans,
             error_arms,

@@ -101,10 +101,7 @@ pub enum AlterClientError {
         connector: ConnectorKind,
         key: String,
     },
-    #[error(
-        "MAX REQUESTS is only available on HTTP and ClickHouse clients, but '{client}' is \
-         {connector}"
-    )]
+    #[error("{connector} client '{client}' does not declare MAX REQUESTS")]
     RequestLimitUnsupported {
         client: ClientName,
         connector: ConnectorKind,
@@ -146,6 +143,7 @@ impl<Version> Model<Version> {
                 match self {
                     Self::ClientHttp(client) => client.max_requests = Some(*maximum),
                     Self::ClientClickHouse(client) => client.max_requests = Some(*maximum),
+                    Self::ClientElasticsearch(client) => client.max_requests = *maximum,
                     _ => {
                         return Err(Report::new(AlterClientError::RequestLimitUnsupported {
                             client: alter.client.clone(),
@@ -163,6 +161,7 @@ impl<Version> Model<Version> {
         match self {
             Self::ClientHttp(client) => client.max_requests,
             Self::ClientClickHouse(client) => client.max_requests,
+            Self::ClientElasticsearch(client) => Some(client.max_requests),
             _ => None,
         }
     }
@@ -365,6 +364,7 @@ impl ClientDeclaration {
             ConnectorKind::Sentry => Some(<crate::CreateClientSentry>::DECLARATION),
             ConnectorKind::Otel => Some(<crate::CreateClientOtel>::DECLARATION),
             ConnectorKind::ClickHouse => Some(<crate::CreateClientClickHouse>::DECLARATION),
+            ConnectorKind::Elasticsearch => Some(<crate::CreateClientElasticsearch>::DECLARATION),
             ConnectorKind::Postgres => Some(<crate::CreateClientPostgres>::DECLARATION),
             ConnectorKind::MySql => Some(<crate::CreateClientMySql>::DECLARATION),
             ConnectorKind::MongoDb => Some(<crate::CreateClientMongoDb>::DECLARATION),
@@ -376,7 +376,14 @@ impl ClientDeclaration {
     }
 
     pub fn supports_request_limit(self) -> bool {
-        self.options.contains(&MAX_REQUESTS_OPTION)
+        self.request_limit().is_some()
+    }
+
+    pub fn request_limit(self) -> Option<OptionPresence> {
+        self.options
+            .iter()
+            .find(|option| option.keywords == MAX_REQUESTS_OPTION.keywords)
+            .map(|option| option.presence)
     }
 }
 
@@ -387,6 +394,11 @@ pub(crate) const MAX_REQUESTS_OPTION: OptionDeclaration = OptionDeclaration {
         value: OptionValue::Count,
         example: "MAX REQUESTS 16",
     },
+};
+
+pub(crate) const REQUIRED_MAX_REQUESTS_OPTION: OptionDeclaration = OptionDeclaration {
+    presence: OptionPresence::Required,
+    ..MAX_REQUESTS_OPTION
 };
 
 /// A borrowed view of the client fields shared by every configured connector kind.
@@ -421,6 +433,16 @@ macro_rules! configured_client {
         $crate::connector::configured_client::configured_client!(
             @unpooled $(#[$meta])* $Connector, $Client => $Config,
             [], &[]
+        );
+    };
+    (
+        $(#[$meta:meta])*
+        $Connector:ident: required_request_limit, $Client:ident => $Config:ident
+    ) => {
+        $crate::connector::configured_client::configured_client!(
+            @unpooled $(#[$meta])* $Connector, $Client => $Config,
+            [max_requests: ::std::num::NonZeroU32],
+            &[$crate::connector::configured_client::REQUIRED_MAX_REQUESTS_OPTION]
         );
     };
     (

@@ -498,6 +498,7 @@ impl EmitterEntityBody for PrometheusExpositionEmitter {
             attributes: &[],
             resource: &[],
             labels: &self.labels,
+            document_id: None,
         }
     }
 

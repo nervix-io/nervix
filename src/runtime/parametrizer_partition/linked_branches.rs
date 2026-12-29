@@ -96,8 +96,8 @@ impl<E: Clone> LinkedBranches<E> {
         self.entries.iter()
     }
 
-    /// Mutable access to every entry in `entries` for metadata updates that do not change key
-    /// membership or sort order (such as WASM records).
+    /// Every entry in `entries` mutably, in no order a caller may rely on, for metadata updates
+    /// that do not change key membership or sort order (such as WASM records or staged claims).
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&BranchKey, &mut E)> {
         self.entries.iter_mut()
     }

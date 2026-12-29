@@ -558,7 +558,7 @@ impl Runtime {
             reason = "one round for each time membership lists a node again"
         )
     )]
-    async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
+    pub(super) async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
         // The table stays as it is while its followers learn it. An owner that rests tells them as
         // well, because it decides nothing here.
         let Some(mut installed) = self.installed_partition_owner(service).await else {

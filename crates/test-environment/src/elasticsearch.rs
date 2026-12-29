@@ -20,11 +20,11 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use meticulous::ResultExt as _;
 use nervix_primitives::{
-    sync::{Arc, CancellationToken, Mutex, StdArc, oneshot},
-    task::{TaskTracker, consume_budget, spawn},
+    sync::{Arc, CancellationToken, DropGuard, Mutex, StdArc},
+    task::{JoinHandle, TaskTracker, consume_budget, spawn},
     time::{sleep, timeout},
 };
-use nervix_recovery::{Discarded as _, NoReceiver as _};
+use nervix_recovery::Discarded as _;
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -113,6 +113,11 @@ impl ApiKey {
 
     pub fn to_auth(&self) -> Auth {
         Auth::ApiKey(self.encoded.clone())
+    }
+
+    /// Writes the encoded key to a destination owned by the test, such as a mounted file.
+    pub fn write_encoded(&self, mut destination: impl io::Write) -> io::Result<()> {
+        destination.write_all(self.encoded.as_str().as_bytes())
     }
 
     pub(crate) fn encoded(&self) -> &SecretValue {
@@ -348,7 +353,7 @@ fn reusable_password_dir(config_hash: &str) -> PathBuf {
 
 /// The local Elasticsearch fixture published by the dependency environment. Every scope provisions
 /// its own isolated resources and removes them on normal exit, error, or cancellation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Fixture {
     origin: Url,
     port: u16,
@@ -460,14 +465,9 @@ impl Fixture {
         verify_readiness(&root, &health, &license)
     }
 
-    /// Runs a test closure inside an isolated resource scope. Every index, data stream, template
-    /// and API key provisioned through the [`Scope`] is removed when the scope finishes, fails, or
-    /// is cancelled.
-    pub async fn with_scope<T, Run, Work>(&self, run: Run) -> io::Result<T>
-    where
-        Run: FnOnce(Scope) -> Work,
-        Work: Future<Output = io::Result<T>>,
-    {
+    /// Opens an isolated scope that can live across scenario steps. Dropping it starts cleanup,
+    /// and closing it waits for cleanup and returns its result.
+    pub fn open_scope(&self) -> OpenScope {
         let prefix = format!("scope_{}", uuid::Uuid::now_v7().simple());
         let resources = Arc::new(Mutex::new(ScopeResources::default()));
         let scope = Scope {
@@ -478,9 +478,8 @@ impl Fixture {
         let cleanup_admin = self.admin.clone();
         let cleanup_resources = resources;
         let released = CancellationToken::new();
-        let guard = released.clone().drop_guard();
+        let release = released.clone().drop_guard();
         let cleanup_error = self.cleanup_error.clone();
-        let (cleaned, completion) = oneshot::channel();
         let cleanup = spawn(self.cleanups.track_future(async move {
             released.cancelled().await;
             let removed = cleanup_scope(&cleanup_admin, &cleanup_resources)
@@ -492,20 +491,26 @@ impl Fixture {
                     *first_error = Some(error.clone());
                 }
             }
-            cleaned
-                .send(removed)
-                .means_peer_left("Elasticsearch scope ended during cleanup");
+            removed
         }));
+        OpenScope {
+            scope,
+            release,
+            cleanup,
+        }
+    }
 
-        let result = run(scope).await;
-        drop(guard);
-        let removed = completion
-            .await
-            .assured("the fixture lifecycle task always reports scope cleanup")
-            .map_err(io::Error::other);
-        cleanup
-            .await
-            .assured("the fixture lifecycle task owns scope cleanup until it completes");
+    /// Runs a test closure inside an isolated resource scope. Every index, data stream, template
+    /// and API key provisioned through the [`Scope`] is removed when the scope finishes, fails, or
+    /// is cancelled.
+    pub async fn with_scope<T, Run, Work>(&self, run: Run) -> io::Result<T>
+    where
+        Run: FnOnce(Scope) -> Work,
+        Work: Future<Output = io::Result<T>>,
+    {
+        let opened = self.open_scope();
+        let result = run(opened.scope().clone()).await;
+        let removed = opened.close().await;
         match (result, removed) {
             (Ok(value), Ok(())) => Ok(value),
             (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
@@ -523,6 +528,28 @@ impl Fixture {
             Some(error) => Err(io::Error::other(error)),
             None => Ok(()),
         }
+    }
+}
+
+/// The lifetime of one isolated Elasticsearch test scope.
+#[derive(Debug)]
+pub struct OpenScope {
+    scope: Scope,
+    release: DropGuard,
+    cleanup: JoinHandle<Result<(), StdArc<io::Error>>>,
+}
+
+impl OpenScope {
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub async fn close(self) -> io::Result<()> {
+        drop(self.release);
+        self.cleanup
+            .await
+            .assured("the fixture lifecycle task owns scope cleanup until it completes")
+            .map_err(io::Error::other)
     }
 }
 

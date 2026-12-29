@@ -222,6 +222,12 @@ pub(crate) enum ConnectorDeclarationIssue {
     ReservedPrometheusHistogramLabel { key: String },
     #[error("{} VALUES key {key:?} contains a NUL byte", ConnectorKind::MongoDb)]
     MongoDbFieldName { key: String },
+    #[error("Elasticsearch VALUES key {key:?} is empty or reserved for document metadata")]
+    ElasticsearchFieldName { key: String },
+    #[error("Elasticsearch DOCUMENT ID requires a STRING expression that cannot produce null")]
+    NullableElasticsearchDocumentId,
+    #[error("Elasticsearch DOCUMENT ID must contain 1 to {maximum} UTF-8 bytes")]
+    ElasticsearchDocumentIdSize { maximum: usize },
     #[error(
         "{} FIFO queue '{queue}' takes no per-message DELAY",
         ConnectorKind::Sqs
