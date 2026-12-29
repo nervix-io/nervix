@@ -1519,5 +1519,7 @@ For Nervix listener addresses and bounds, distinguish graph endpoint input limit
 shared by public listeners. Before suggesting server flags for HTTP bodies or headers, WebSocket
 input or writes, TLS or idle deadlines, or native gRPC, read
 [Node Settings → Listener Bounds](../../../docs/src/node-settings.md#listener-bounds)
-and the HTTP endpoint section of Ingestors. Consult the committed per-node capability claims
-before suggesting local tuning or diagnosing a 413, 408, 431 or 503 response.
+and the endpoint sections of Ingestors. Graph WebSocket frame and message limits are committed
+cluster parameters. Use first-bootstrap flags for the initial values and `ALTER CLUSTER SET`
+for a live cluster. Check each node's Data capacity before increasing them. Consult committed
+node capabilities when tuning local listener limits or diagnosing an HTTP refusal.

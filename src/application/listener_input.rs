@@ -11,7 +11,7 @@
 )]
 
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     io,
     pin::Pin,
     task::{Context, Poll},
@@ -27,12 +27,16 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{AdmissionError, Charge, DataKind, Executor, Reservation};
 use nervix_primitives::{
     sync::{Arc, CancellationToken, blocking::Mutex},
-    time::{Instant, timeout},
+    time::{DeadlinePause, PausableDeadline},
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{listener_capacity::InputRefusal, listener_settings::ListenerSettings};
+use super::{
+    listener_capacity::InputRefusal,
+    listener_io::{OwedAnswer, OwedAnswers},
+    listener_settings::ListenerSettings,
+};
 
 /// A read window belongs to one backing allocation. No pointer is dereferenced here.
 #[derive(Clone, Copy)]
@@ -110,11 +114,12 @@ struct ActiveInput {
     reservation: Reservation,
     /// What the request's read allocations take of `reservation`.
     required: u64,
-    /// The part of `reservation` held for the copy of a body whose length the request declared,
+    /// The part of `reservation` held for the body's copy,
     /// until the copy takes it.
     body_share: u64,
     refusal: Option<InputRefusal>,
     executor: Executor,
+    deadline: Option<InputDeadline>,
     /// The room a read waits for before it reads into an allocation the charge does not cover
     /// yet. It ends with the request, which gives up its place in the class's queue.
     growth: Option<GrowthWait>,
@@ -134,9 +139,8 @@ impl ActiveInput {
 
 /// Refuse at once input that could never be charged: what the request already holds and the
 /// `more` bytes it needs together pass Data, the most new work from a source may reserve, so no
-/// room the node frees is enough while the request keeps its input, and a wait would last until
-/// the body's deadline. The bytes the request received cannot be given back and read again, so it
-/// is refused instead.
+/// room the node frees is enough while the request keeps its input. The bytes the request
+/// received cannot be given back and read again, so it is refused instead.
 fn within_the_class(executor: &Executor, held: u64, more: u64) -> Result<(), Report<InputRefusal>> {
     let capacity = executor.data_limits().data.as_u64();
     let requested = nervix_primitives::expect_lint!(
@@ -211,9 +215,8 @@ impl InputAccounting {
             () = transport.finish() => {},
         }
     }
-    /// Admit one request's input: its read scratch, and the copy of a body whose length the
-    /// request declared, `body_share` bytes. A full class holds the request back until room frees
-    /// or the body's deadline passes; only input larger than the whole class is refused at once.
+    /// Admit one request's read scratch and the `body_share` for its body allocations. A full class holds the request back until room frees
+    /// without spending the client's time budget.
     async fn begin(
         &self,
         executor: &Executor,
@@ -229,19 +232,17 @@ impl InputAccounting {
         let charge = initial
             .checked_add(body_share)
             .ok_or_else(|| Report::new(InputRefusal::MemoryCapacity))?;
-        let reservation = nervix_primitives::declare_timer!(
-            deadline,
-            "Bounds the wait by the operation's deadline",
-            timeout(
-                deadline.remaining(),
-                executor.reserve(DataKind::Source, charge),
-            )
-        )
-        .await
-        .map_err(Report::new)
-        .change_context(InputRefusal::MemoryCapacity)?
-        .change_context(InputRefusal::MemoryCapacity)?;
-        Ok(self.admit(executor, reservation, initial, body_share))
+        let reservation = deadline
+            .reserve(executor, charge)
+            .await
+            .change_context(InputRefusal::MemoryCapacity)?;
+        Ok(self.admit(
+            executor,
+            reservation,
+            initial,
+            body_share,
+            Some(deadline.clone()),
+        ))
     }
 
     /// Make `reservation`, which holds `initial` bytes of read scratch and `body_share` bytes for
@@ -252,6 +253,7 @@ impl InputAccounting {
         reservation: Reservation,
         initial: u64,
         body_share: u64,
+        deadline: Option<InputDeadline>,
     ) -> InputGuard {
         let mut ledger = self.ledger.lock();
         ledger.active = Some(ActiveInput {
@@ -260,6 +262,7 @@ impl InputAccounting {
             body_share,
             refusal: None,
             executor: executor.clone(),
+            deadline,
             growth: None,
             copied: 0,
         });
@@ -359,8 +362,12 @@ impl InputAccounting {
                         .assured("a charge that could not grow holds less than its target");
                     within_the_class(&active.executor, active.held(), extra)?;
                     let executor = active.executor.clone();
+                    let deadline = active.deadline.clone();
                     active.growth = Some(Box::pin(async move {
-                        executor.reserve(DataKind::Source, extra).await
+                        match deadline {
+                            Some(deadline) => deadline.reserve(&executor, extra).await,
+                            None => executor.reserve(DataKind::Source, extra).await,
+                        }
                     }));
                     return Ok(Observed::Waiting);
                 }
@@ -397,7 +404,7 @@ struct InputGuard {
     accounting: InputAccounting,
 }
 impl InputGuard {
-    /// The share admitted for the copy of the body the request declared, once.
+    /// The share admitted for the body's copy, once.
     fn take_body_share(&self) -> Option<Reservation> {
         let mut ledger = self.accounting.ledger.lock();
         let mut active = ledger
@@ -419,6 +426,7 @@ impl InputGuard {
             .split(kept)
             .assured("a charge splits at a size it holds");
         active.body_share = 0;
+        active.copied = share;
         ledger.active = Some(ActiveInput {
             reservation,
             ..active
@@ -426,16 +434,8 @@ impl InputGuard {
         Some(body)
     }
 
-    /// The input the request holds beside its body's copy: its read scratch and allocations.
-    fn input_bytes(&self) -> u64 {
-        match self.accounting.ledger.lock().active.as_ref() {
-            Some(active) => active.reservation.bytes(),
-            None => 0,
-        }
-    }
-
-    /// Record the charge of the body's copy, which the request holds beside its input, so a read
-    /// that could never fit beside both is refused at once.
+    /// Set up a retained copy directly in a read-admission test.
+    #[cfg(test)]
     fn record_copy(&self, bytes: u64) {
         if let Some(active) = self.accounting.ledger.lock().active.as_mut() {
             active.copied = bytes;
@@ -485,23 +485,39 @@ impl AccountedBody {
     }
 }
 
-/// The time one body has to arrive. Waiting for its frames and growing its buffer share it.
+/// Time for a client to send a body, and the connection whose idle timer follows its progress.
+/// Both timers exclude waits for the node's memory.
+#[derive(Clone)]
 struct InputDeadline {
-    started: Instant,
-    budget: Duration,
+    clock: PausableDeadline,
+    answers: Option<OwedAnswers>,
 }
 impl InputDeadline {
-    fn start(budget: Duration) -> Self {
+    fn start(budget: Duration, answers: Option<OwedAnswers>) -> Self {
         Self {
-            started: Instant::now(),
-            budget,
+            clock: PausableDeadline::start(budget),
+            answers,
         }
     }
-    /// What is left of the budget, or nothing once it has passed.
-    fn remaining(&self) -> Duration {
-        self.budget
-            .checked_sub(self.started.elapsed())
-            .unwrap_or_default()
+
+    async fn reserve(
+        &self,
+        executor: &Executor,
+        bytes: u64,
+    ) -> Result<Reservation, Report<AdmissionError>> {
+        let mut reserve = std::pin::pin!(executor.reserve(DataKind::Source, bytes));
+        let mut paused: Option<(DeadlinePause, Option<OwedAnswer>)> = None;
+        poll_fn(|cx| {
+            let outcome = reserve.as_mut().poll(cx);
+            if outcome.is_pending() && paused.is_none() {
+                paused = Some((
+                    self.clock.pause(),
+                    self.answers.as_ref().map(OwedAnswers::owe),
+                ));
+            }
+            outcome
+        })
+        .await
     }
 }
 
@@ -538,36 +554,21 @@ impl BodyGrowth {
     }
 }
 
-/// What a request brings to its body's copy: the share admitted with a body whose length it
-/// declared, and the input it holds beside the copy.
-struct CopyAdmission {
-    share: Option<Reservation>,
-    held: u64,
-}
-
-/// A body copied out of the frames it arrived in, charged for its whole allocation.
+/// A body copied out of its frames. For an unknown length, admission covers the old and new
+/// allocations together before the first frame can be read.
 struct BodyBuffer {
     bytes: Vec<u8>,
     reservation: Reservation,
 }
+
 impl BodyBuffer {
-    /// Copy the first two data frames into a buffer sized to the declared length, or to twice
-    /// what they hold when the request declared none. Each frame is at most one read buffer.
-    ///
-    /// A declared body's copy uses the share admitted with the request. Any other copy waits for
-    /// its charge, holding the request's read scratch, until the body's deadline: the bytes
-    /// received so far cannot be given back and read again. A copy the class could never hold
-    /// beside the input the request holds is refused at once.
-    async fn start(
+    fn start(
         first: &Bytes,
         second: &Bytes,
         declared: Option<u64>,
         growth: BodyGrowth,
-        executor: &Executor,
-        deadline: &InputDeadline,
-        admission: CopyAdmission,
+        reservation: Reservation,
     ) -> Result<Self, Report<InputRefusal>> {
-        let CopyAdmission { share, held } = admission;
         let needed = first
             .len()
             .checked_add(second.len())
@@ -578,143 +579,74 @@ impl BodyBuffer {
                 .max(needed),
             None => growth.grown(needed, needed),
         };
-        let charge = u64::try_from(capacity).assured("a native capacity fits a byte count");
-        let reservation = match share {
-            Some(share) if share.bytes() >= charge => share,
-            share => {
-                drop(share);
-                within_the_class(executor, held, charge)?;
-                nervix_primitives::declare_timer!(
-                    deadline,
-                    "Bounds the wait by the operation's deadline",
-                    timeout(
-                        deadline.remaining(),
-                        executor.reserve(DataKind::Source, charge),
-                    )
-                )
-                .await
-                .map_err(Report::new)
-                .change_context(InputRefusal::MemoryCapacity)?
-                .change_context(InputRefusal::MemoryCapacity)?
-            }
-        };
+        Self::fits(&reservation, capacity)?;
         let mut bytes = Vec::with_capacity(capacity);
         bytes.extend_from_slice(first);
         bytes.extend_from_slice(second);
         Ok(Self { bytes, reservation })
     }
 
-    /// Copy one more data frame into the buffer, after growing it when the frame does not fit.
-    /// `input` is what the request holds beside the copy.
     async fn append(
-        self,
+        mut self,
         frame: &Bytes,
         growth: BodyGrowth,
-        executor: &Executor,
-        deadline: &InputDeadline,
-        input: u64,
     ) -> Result<Self, Report<InputRefusal>> {
         let needed = self
             .bytes
             .len()
             .checked_add(frame.len())
             .ok_or_else(|| Report::new(InputRefusal::BodyCapacity))?;
-        let mut buffer = if needed > self.bytes.capacity() {
-            self.grow(needed, growth, executor, deadline, input).await?
-        } else {
-            self
-        };
-        buffer.bytes.extend_from_slice(frame);
-        Ok(buffer)
-    }
-
-    /// Move the body into an allocation that holds `needed`. Both allocations exist while the
-    /// bytes move, so both stay charged until the old one is released. A body of at most one
-    /// read buffer moves at once; a larger one moves on the connection in cooperative units of
-    /// the copy bound, at most [`nervix_execution::COOPERATIVE_UNIT_BYTES`], with a yield between
-    /// them, while both allocations stay charged.
-    ///
-    /// A class with no room for the larger allocation holds the body back until room frees or
-    /// the body's deadline passes, while the body keeps what it holds: its bytes cannot be read
-    /// again. Only a move the whole class could never hold beside the request's `input` is
-    /// refused at once.
-    async fn grow(
-        self,
-        needed: usize,
-        growth: BodyGrowth,
-        executor: &Executor,
-        deadline: &InputDeadline,
-        input: u64,
-    ) -> Result<Self, Report<InputRefusal>> {
-        let Self {
-            bytes,
-            mut reservation,
-        } = self;
-        let capacity = growth.grown(bytes.capacity(), needed);
-        let held = u64::try_from(bytes.capacity()).assured("a native capacity fits a byte count");
-        let grown = u64::try_from(capacity).assured("a native capacity fits a byte count");
-        let overlap = held
-            .checked_add(grown)
-            .ok_or_else(|| Report::new(InputRefusal::MemoryCapacity))?;
-        if let Err(refusal) = reservation.grow_to(overlap) {
-            if !matches!(
-                refusal.current_context(),
-                AdmissionError::BudgetExhausted { .. }
-            ) {
-                return Err(refusal.change_context(InputRefusal::MemoryCapacity));
-            }
-            let extra = overlap
-                .checked_sub(reservation.bytes())
-                .assured("a charge that could not grow holds less than its target");
-            within_the_class(executor, input, overlap)?;
-            let granted = nervix_primitives::declare_timer!(
-                deadline,
-                "Bounds the wait by the operation's deadline",
-                timeout(
-                    deadline.remaining(),
-                    executor.reserve(DataKind::Source, extra),
-                )
-            )
-            .await
-            .map_err(Report::new)
-            .change_context(InputRefusal::MemoryCapacity)?
-            .change_context(InputRefusal::MemoryCapacity)?;
-            reservation = reservation
-                .merge(granted)
-                .change_context(InputRefusal::MemoryCapacity)?;
-        }
-        if bytes.len() <= growth.inline_copy {
+        if needed > self.bytes.capacity() {
+            let capacity = growth.grown(self.bytes.capacity(), needed);
+            let overlap = self
+                .bytes
+                .capacity()
+                .checked_add(capacity)
+                .ok_or_else(|| Report::new(InputRefusal::MemoryCapacity))?;
+            Self::fits(&self.reservation, overlap)?;
             let mut moved = Vec::with_capacity(capacity);
-            moved.extend_from_slice(&bytes);
-            drop(bytes);
-            return Self::release_moved(moved, reservation);
+            if self.bytes.len() <= growth.inline_copy {
+                moved.extend_from_slice(&self.bytes);
+            } else {
+                // Both allocations stay charged while the copy yields between cooperative units.
+                let unit = growth
+                    .copy_unit
+                    .min(nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into());
+                for chunk in self.bytes.chunks(unit) {
+                    moved.extend_from_slice(chunk);
+                    nervix_execution::yield_unit().await;
+                }
+            }
+            self.bytes = moved;
         }
-        // The copy runs on this task in cooperative units, yielding between them, so a large body
-        // never keeps the async worker from its other tasks.
-        let unit = growth
-            .copy_unit
-            .min(nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into());
-        let mut moved = Vec::with_capacity(capacity);
-        for chunk in bytes.chunks(unit) {
-            moved.extend_from_slice(chunk);
-            nervix_execution::yield_unit().await;
-        }
-        drop(bytes);
-        Self::release_moved(moved, reservation)
+        self.bytes.extend_from_slice(frame);
+        Ok(self)
     }
 
-    /// Keep the charge for the moved body's allocation alone, now that the old one is gone.
-    fn release_moved(
-        bytes: Vec<u8>,
-        reservation: Reservation,
-    ) -> Result<Self, Report<InputRefusal>> {
-        let capacity =
-            u64::try_from(bytes.capacity()).assured("a native capacity fits a byte count");
-        let (reservation, released) = reservation
-            .split(capacity)
-            .change_context(InputRefusal::MemoryCapacity)?;
+    fn fits(reservation: &Reservation, capacity: usize) -> Result<(), Report<InputRefusal>> {
+        let requested: u64 = capacity.arch_into();
+        let available = reservation.bytes();
+        if requested > available {
+            return Err(Report::new(AdmissionError::ExceedsBudget {
+                class: Charge::from(DataKind::Source).as_str(),
+                requested,
+                capacity: available,
+            })
+            .change_context(InputRefusal::MemoryCapacity));
+        }
+        Ok(())
+    }
+
+    fn into_body(self) -> AccountedBody {
+        let (reservation, released) = self
+            .reservation
+            .split(self.bytes.capacity().arch_into())
+            .assured("the body fits its pre-admitted memory");
         drop(released);
-        Ok(Self { bytes, reservation })
+        AccountedBody {
+            bytes: Bytes::from(self.bytes),
+            _reservation: reservation,
+        }
     }
 }
 
@@ -733,32 +665,18 @@ impl ArrivedBody {
         frame: Bytes,
         declared: Option<u64>,
         growth: BodyGrowth,
-        executor: &Executor,
-        deadline: &InputDeadline,
         guard: &InputGuard,
     ) -> Result<Self, Report<InputRefusal>> {
         match self {
             Self::Empty => Ok(Self::Shared(frame)),
             Self::Shared(first) => {
-                let share = guard.take_body_share();
-                let admission = CopyAdmission {
-                    share,
-                    held: guard.input_bytes(),
-                };
-                let buffer = BodyBuffer::start(
-                    &first, &frame, declared, growth, executor, deadline, admission,
-                )
-                .await?;
-                guard.record_copy(buffer.reservation.bytes());
+                let share = guard
+                    .take_body_share()
+                    .assured("a request with two nonempty frames admitted room for a copy");
+                let buffer = BodyBuffer::start(&first, &frame, declared, growth, share)?;
                 Ok(Self::Copied(buffer))
             }
-            Self::Copied(buffer) => {
-                let buffer = buffer
-                    .append(&frame, growth, executor, deadline, guard.input_bytes())
-                    .await?;
-                guard.record_copy(buffer.reservation.bytes());
-                Ok(Self::Copied(buffer))
-            }
+            Self::Copied(buffer) => Ok(Self::Copied(buffer.append(&frame, growth).await?)),
         }
     }
 
@@ -784,10 +702,7 @@ impl ArrivedBody {
             }
             Self::Copied(buffer) => {
                 drop(guard);
-                AccountedBody {
-                    bytes: Bytes::from(buffer.bytes),
-                    _reservation: buffer.reservation,
-                }
+                buffer.into_body()
             }
         }
     }
@@ -797,6 +712,24 @@ pub(super) async fn collect(
     body: &mut Incoming,
     executor: &Executor,
     accounting: &InputAccounting,
+    answers: &OwedAnswers,
+) -> Result<AccountedBody, Report<InputRefusal>> {
+    let deadline = InputDeadline::start(
+        accounting.settings.http_body_timeout(),
+        Some(answers.clone()),
+    );
+    nervix_primitives::select! {
+        biased;
+        result = collect_body(body, executor, accounting, &deadline) => result,
+        elapsed = deadline.clock.expired() => Err(Report::new(elapsed).change_context(InputRefusal::BodyTimeout)),
+    }
+}
+
+async fn collect_body(
+    body: &mut Incoming,
+    executor: &Executor,
+    accounting: &InputAccounting,
+    deadline: &InputDeadline,
 ) -> Result<AccountedBody, Report<InputRefusal>> {
     let settings = accounting.settings;
     let cap = settings.http_body_bytes().as_u64();
@@ -806,26 +739,18 @@ pub(super) async fn collect(
     }
     // Read before the first frame: the hint shrinks as the body is consumed.
     let declared = hint.exact();
-    let deadline = InputDeadline::start(settings.http_body_timeout());
     let growth = BodyGrowth::new(settings);
-    // A body whose length the request declared is admitted whole with it, so its copy never
-    // waits for room while the request holds its read scratch.
-    let guard = accounting
-        .begin(executor, &deadline, declared.unwrap_or(0))
-        .await?;
+    // Admit the copy with the read scratch. With an unknown length, charge both allocations
+    // needed during growth before reading, so two partial bodies cannot hold each other's room.
+    let copy_share = settings
+        .http_body_copy_share(declared)
+        .ok_or_else(|| Report::new(InputRefusal::MemoryCapacity))?;
+    let guard = accounting.begin(executor, deadline, copy_share).await?;
     let mut arrived = ArrivedBody::Empty;
     let mut total = 0_u64;
     loop {
         nervix_primitives::task::consume_budget().await;
-        let next = nervix_primitives::declare_timer!(
-            deadline,
-            "Bounds the wait by the operation's deadline",
-            timeout(deadline.remaining(), body.frame())
-        )
-        .await
-        .map_err(Report::new)
-        .change_context(InputRefusal::BodyTimeout)?;
-        let Some(frame) = next else {
+        let Some(frame) = body.frame().await else {
             break;
         };
         let frame = frame.map_err(|error| accounting.read_error(error))?;
@@ -843,9 +768,7 @@ pub(super) async fn collect(
         if total > cap {
             return Err(Report::new(InputRefusal::BodyCapacity));
         }
-        arrived = arrived
-            .receive(bytes, declared, growth, executor, &deadline, &guard)
-            .await?;
+        arrived = arrived.receive(bytes, declared, growth, &guard).await?;
     }
     Ok(arrived.into_body(guard).held_in(executor))
 }
@@ -924,6 +847,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AccountedIo<IO> {
 ))]
 mod tests {
     use nervix_execution::{CpuForm, CpuSemaphore, ExecutionConfig};
+    use nervix_primitives::time::timeout;
     use nervix_recovery::{Discarded as _, NoReceiver as _};
 
     use super::*;
@@ -937,7 +861,7 @@ mod tests {
         let reservation = executor
             .try_reserve(DataKind::Source, initial)
             .assured("the class has room for the scratch");
-        accounting.admit(executor, reservation, initial, 0)
+        accounting.admit(executor, reservation, initial, 0, None)
     }
 
     /// Observe `range` once, as a read would before filling it.
@@ -1175,42 +1099,31 @@ mod tests {
             inline_copy: 4,
             copy_unit: 1,
         };
-        let started = InputDeadline::start(std::time::Duration::from_secs(30));
+        let reservation = executor
+            .try_reserve(DataKind::Source, 128)
+            .assured("the body admits the two possible 64-byte allocations");
         let buffer = BodyBuffer::start(
             &Bytes::from_static(b"left"),
             &Bytes::from_static(b"right"),
             None,
             growth,
-            &executor,
-            &started,
-            CopyAdmission {
-                share: None,
-                held: 0,
-            },
+            reservation,
         )
-        .await
         .assured("the first two frames are charged");
         assert_eq!(buffer.bytes.capacity(), 18);
-        // A permit would miss this deadline; the move needs none.
-        let deadline = InputDeadline::start(std::time::Duration::from_millis(1));
-        let buffer = buffer
-            .append(
-                &Bytes::from_static(b"0123456789"),
-                growth,
-                &executor,
-                &deadline,
-                0,
-            )
-            .await
-            .assured("a body moves on its connection without a permit");
+        let buffer = timeout(
+            Duration::from_secs(1),
+            buffer.append(&Bytes::from_static(b"0123456789"), growth),
+        )
+        .await
+        .assured("a body moves on its connection without a permit")
+        .assured("the copy was charged at admission");
         assert_eq!(buffer.bytes, b"leftright0123456789");
         assert_eq!(buffer.bytes.capacity(), 36);
-        assert_eq!(
-            executor.data_memory().total_bytes,
-            36,
-            "only the moved allocation stays charged"
-        );
-        drop(buffer);
+        assert_eq!(executor.data_memory().total_bytes, 128);
+        let body = buffer.into_body();
+        assert_eq!(executor.data_memory().total_bytes, 36);
+        drop(body);
         occupied.release().await;
         assert_eq!(executor.data_memory().total_bytes, 0);
     }
@@ -1224,7 +1137,7 @@ mod tests {
         let guard = accounting
             .begin(
                 &executor,
-                &InputDeadline::start(std::time::Duration::from_secs(30)),
+                &InputDeadline::start(std::time::Duration::from_secs(30), None),
                 0,
             )
             .await
@@ -1343,17 +1256,6 @@ mod tests {
         Executor::new(config).assured("Data holds a pair of the small relay operations")
     }
 
-    /// Data of 4 MiB, and the growth of a body limited to `limit` bytes.
-    fn four_mebibyte_intake(limit: usize) -> (Executor, BodyGrowth) {
-        let executor = data_of(ubyte::ByteUnit::Mebibyte(4));
-        let growth = BodyGrowth {
-            limit,
-            inline_copy: 16,
-            copy_unit: 4096,
-        };
-        (executor, growth)
-    }
-
     /// The refusal of input the class could never hold beside what its request holds: at once,
     /// with the typed admission cause, a 503.
     fn assert_refused_beyond_the_class(error: &Report<InputRefusal>) {
@@ -1368,137 +1270,56 @@ mod tests {
         );
     }
 
-    /// A body's copy the class could hold beside its request's input, but has no room for now,
-    /// waits for the room other input holds and starts once that input ends.
-    #[nervix_primitives::test]
-    async fn a_body_copy_waits_for_room_other_input_holds_and_starts_once_it_frees() {
-        let (executor, growth) = four_mebibyte_intake(1024 * 1024);
-        // The request holds 1 MiB and other input 2.5 MiB, so the 1 MiB copy of two 256 KiB
-        // frames fits the class beside the request, but not while the other input holds it.
-        let input = executor
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_streamed_body_waits_before_it_takes_either_copy_or_read_room() {
+        let executor = data_of(ubyte::ByteUnit::Mebibyte(4));
+        let accounting = InputAccounting::new(ListenerSettings::default());
+        let held = executor
             .try_reserve(DataKind::Source, 1024 * 1024)
-            .assured("the request's input fits");
-        let other = executor
-            .try_reserve(DataKind::Source, 5 * 512 * 1024)
-            .assured("the other input fits");
-        let first = Bytes::from(vec![1; 256 * 1024]);
-        let second = Bytes::from(vec![2; 256 * 1024]);
-        let deadline = InputDeadline::start(std::time::Duration::from_secs(30));
-        let mut copy = Box::pin(BodyBuffer::start(
-            &first,
-            &second,
-            None,
-            growth,
-            &executor,
-            &deadline,
-            CopyAdmission {
-                share: None,
-                held: input.bytes(),
-            },
-        ));
-        let first_poll = std::future::poll_fn(|context| {
-            Poll::Ready(std::future::Future::poll(copy.as_mut(), context))
-        })
-        .await;
-        assert!(
-            first_poll.is_pending(),
-            "a full class holds the copy back instead of refusing it"
-        );
-        drop(other);
-        let buffer = timeout(std::time::Duration::from_secs(30), copy)
+            .assured("other input holds one MiB");
+        let deadline = InputDeadline::start(Duration::from_secs(1), None);
+        let share = 2 * 1024 * 1024;
+        let mut admission = Box::pin(accounting.begin(&executor, &deadline, share));
+        let mut expired = Box::pin(deadline.clock.expired());
+        assert!(futures_util::poll!(admission.as_mut()).is_pending());
+        assert_eq!(executor.data_memory().total_bytes, held.bytes());
+        nervix_primitives::time::advance(Duration::from_secs(2)).await;
+        assert!(futures_util::poll!(expired.as_mut()).is_pending());
+
+        drop(held);
+        let guard = admission
             .await
-            .assured("the freed room reaches the waiting copy")
-            .assured("the copy starts once its charge is granted");
-        assert_eq!(buffer.bytes.len(), 512 * 1024);
-        assert_eq!(buffer.reservation.bytes(), 1024 * 1024);
-        drop(buffer);
-        drop(input);
+            .assured("the whole intake fits as soon as the other input ends");
+        let copy = guard
+            .take_body_share()
+            .assured("both possible copies were admitted up front");
+        assert_eq!(copy.bytes(), share);
+        drop(copy);
+        drop(guard);
         assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
-    /// A body's copy the class could never hold beside the input its request holds is refused at
-    /// once, rather than held until the body's deadline for room no release could give it.
     #[nervix_primitives::test]
-    async fn a_body_copy_the_class_could_never_hold_beside_its_input_is_refused_at_once() {
-        let (executor, growth) = four_mebibyte_intake(2 * 1024 * 1024);
-        // The request holds 3 MiB; its two 384 KiB frames start a 1.5 MiB copy.
-        let input = executor
-            .try_reserve(DataKind::Source, 3 * 1024 * 1024)
-            .assured("the request's input fits");
-        let first = Bytes::from(vec![1; 384 * 1024]);
-        let second = Bytes::from(vec![2; 384 * 1024]);
-        let deadline = InputDeadline::start(std::time::Duration::from_secs(30));
-        let copy = BodyBuffer::start(
-            &first,
-            &second,
-            None,
-            growth,
-            &executor,
-            &deadline,
-            CopyAdmission {
-                share: None,
-                held: input.bytes(),
-            },
-        );
-        let Err(error) = timeout(std::time::Duration::from_secs(1), copy)
+    async fn a_streamed_body_whose_peak_cannot_fit_refuses_before_taking_any_room() {
+        let executor = data_of(ubyte::ByteUnit::Mebibyte(4));
+        let accounting = InputAccounting::new(ListenerSettings::default());
+        let deadline = InputDeadline::start(Duration::from_secs(30), None);
+        let intake = accounting.begin(&executor, &deadline, 4 * 1024 * 1024);
+        let Err(error) = timeout(Duration::from_secs(1), intake)
             .await
-            .assured("a copy that could never fit is refused without waiting")
+            .assured("the input can be refused without waiting for room")
         else {
-            panic!("a copy the class could never hold beside its input is refused");
+            panic!("the whole intake must fit before reading");
         };
         assert_refused_beyond_the_class(&error);
-        assert_eq!(
-            executor.data_memory().total_bytes,
-            3 * 1024 * 1024,
-            "the refused copy took no charge"
-        );
-        drop(input);
         assert_eq!(executor.data_memory().total_bytes, 0);
-    }
-
-    /// Moving a body into a larger allocation keeps both while the bytes move. A move the class
-    /// could never hold beside the request's input is refused at once.
-    #[nervix_primitives::test]
-    async fn a_body_move_the_class_could_never_hold_beside_its_input_is_refused_at_once() {
-        let (executor, growth) = four_mebibyte_intake(4 * 1024 * 1024);
-        let input = executor
-            .try_reserve(DataKind::Source, 2 * 1024 * 1024)
-            .assured("the request's input fits");
-        let held = input.bytes();
-        let first = Bytes::from(vec![1; 256 * 1024]);
-        let second = Bytes::from(vec![2; 256 * 1024]);
-        let deadline = InputDeadline::start(std::time::Duration::from_secs(30));
-        let buffer = BodyBuffer::start(
-            &first,
-            &second,
-            None,
-            growth,
-            &executor,
-            &deadline,
-            CopyAdmission { share: None, held },
-        )
-        .await
-        .assured("a 1 MiB copy fits beside the 2 MiB input");
-        // A 600 KiB frame moves the 1 MiB copy into 2 MiB: 3 MiB while both exist, beside 2 MiB
-        // of input in a 4 MiB class.
-        let frame = Bytes::from(vec![3; 600 * 1024]);
-        let grown = buffer.append(&frame, growth, &executor, &deadline, held);
-        let Err(error) = timeout(std::time::Duration::from_secs(1), grown)
-            .await
-            .assured("a move that could never fit is refused without waiting")
-        else {
-            panic!("a move the class could never hold beside its input is refused");
-        };
-        assert_refused_beyond_the_class(&error);
-        drop(input);
-        intake_returns_to_zero(&executor).await;
     }
 
     /// A read into a new allocation the class could never hold beside the request's input and its
     /// body's copy is refused at once, and parks no wait.
     #[nervix_primitives::test]
     async fn a_read_the_class_could_never_hold_beside_its_input_and_copy_is_refused_at_once() {
-        let (executor, _) = four_mebibyte_intake(1024 * 1024);
+        let executor = data_of(ubyte::ByteUnit::Mebibyte(4));
         let accounting = InputAccounting::new(ListenerSettings::default());
         let guard = admitted(&accounting, &executor);
         let copy = executor
@@ -1555,7 +1376,7 @@ mod shuttle_checks {
                 let reservation = executor
                     .try_reserve(DataKind::Source, initial)
                     .assured("input admission");
-                let guard = accounting.admit(&executor, reservation, initial, 0);
+                let guard = accounting.admit(&executor, reservation, initial, 0, None);
                 let reader = accounting.clone();
                 let observation = nervix_primitives::thread::spawn(move || {
                     let mut context = Context::from_waker(std::task::Waker::noop());

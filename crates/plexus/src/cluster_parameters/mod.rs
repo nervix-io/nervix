@@ -335,6 +335,18 @@ impl<'src> OfferedAssignments<'src> {
                 ClusterParameterChange::HttpHeaderFields,
             ),
             assignment(
+                ClusterParameterKey::EndpointWebsocketMaxMessageBytes,
+                Identifier::EndpointWebsocketMaxMessageBytes,
+                byte_value(),
+                ClusterParameterChange::EndpointWebsocketMaxMessageBytes,
+            ),
+            assignment(
+                ClusterParameterKey::EndpointWebsocketMaxFrameBytes,
+                Identifier::EndpointWebsocketMaxFrameBytes,
+                byte_value(),
+                ClusterParameterChange::EndpointWebsocketMaxFrameBytes,
+            ),
+            assignment(
                 ClusterParameterKey::ClientBatchRows,
                 Identifier::ClientBatchRows,
                 u64_value("integer_literal"),

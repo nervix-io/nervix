@@ -141,6 +141,58 @@ impl SettingDefinition for ResourceMaxArchiveBytes {
     }
 }
 
+/// The most incoming bytes one message on a graph-defined WebSocket endpoint may carry.
+pub struct EndpointWebsocketMaxMessageBytes;
+
+impl SettingDefinition for EndpointWebsocketMaxMessageBytes {
+    type Class = ClusterParameters;
+    type Value = u64;
+    type Context = ();
+    type Error = ClusterParameterError;
+
+    const NAME: &'static str = "endpoint-websocket-max-message-bytes";
+    const DERIVATION: Option<&'static str> = None;
+
+    fn default_value(_: &()) -> u64 {
+        // tungstenite 0.24 WebSocketConfig::max_message_size.
+        64 * 1024 * 1024
+    }
+
+    fn validate(value: &u64, _: &()) -> Result<(), Report<ClusterParameterError>> {
+        ClusterParameterKey::EndpointWebsocketMaxMessageBytes.validate_count(
+            *value,
+            1,
+            isize::MAX as u64,
+        )
+    }
+}
+
+/// The most incoming payload bytes one frame on a graph-defined WebSocket endpoint may carry.
+pub struct EndpointWebsocketMaxFrameBytes;
+
+impl SettingDefinition for EndpointWebsocketMaxFrameBytes {
+    type Class = ClusterParameters;
+    type Value = u64;
+    type Context = ();
+    type Error = ClusterParameterError;
+
+    const NAME: &'static str = "endpoint-websocket-max-frame-bytes";
+    const DERIVATION: Option<&'static str> = None;
+
+    fn default_value(_: &()) -> u64 {
+        // tungstenite 0.24 WebSocketConfig::max_frame_size.
+        16 * 1024 * 1024
+    }
+
+    fn validate(value: &u64, _: &()) -> Result<(), Report<ClusterParameterError>> {
+        ClusterParameterKey::EndpointWebsocketMaxFrameBytes.validate_count(
+            *value,
+            1,
+            isize::MAX as u64,
+        )
+    }
+}
+
 /// The most extracted bytes one resource version may contain.
 pub struct ResourceMaxExtractedBytes;
 

@@ -89,10 +89,8 @@ that HTTP connectors may use.
 | `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
 | `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
 | `--endpoint-http-request-body-copy-unit-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
-| `--endpoint-http-request-body-timeout` | 30 s | Complete HTTP input, including moving its body to a larger buffer |
+| `--endpoint-http-request-body-timeout` | 30 s | Time to read and assemble a complete HTTP body, excluding waits for Data |
 | `--public-listener-http1-refusal-drain-timeout` | 5 s | Drain after an endpoint refuses an HTTP body or a cleartext endpoint, console or observability listener refuses an excess connection |
-| `--endpoint-websocket-max-message-bytes` | 64 MiB | Ingest endpoint WebSocket message |
-| `--endpoint-websocket-max-frame-bytes` | 16 MiB | Ingest endpoint WebSocket frame |
 | `--public-listener-websocket-write-buffer-bytes` | 128 KiB | Outgoing bytes an endpoint or console WebSocket collects before writing |
 | `--client-session-grpc-server-max-header-list-bytes` | 16 KiB | HTTP/2 header list |
 | `--client-session-grpc-server-max-handlers-per-connection` | 128 | Concurrent request handlers per gRPC connection |
@@ -100,7 +98,7 @@ that HTTP connectors may use.
 | `--client-session-grpc-server-max-streams-per-connection` | 256 | HTTP/2 streams per gRPC connection |
 | `--client-session-grpc-server-stream-receive-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC stream |
 | `--client-session-grpc-server-connection-receive-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC connection |
-| `--client-session-grpc-server-stream-send-buffer-bytes` | 400 KiB | Response bytes one gRPC stream queues before it waits |
+| `--client-session-grpc-server-stream-send-buffer-bytes` | 400 KiB | HTTP/2 send queue threshold for one gRPC stream |
 | `--client-session-grpc-server-max-pending-reset-streams` | 20 | Client-reset gRPC streams that may wait unaccepted |
 | `--client-session-grpc-server-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
 | `--client-session-grpc-server-remembered-reset-streams` | 50 | gRPC streams the listener reset that it remembers at once |
@@ -134,14 +132,39 @@ receive windows bound what clients send ahead of the listener's reading: one str
 `--client-session-grpc-server-stream-receive-window-bytes`, one connection across all of its streams at most
 `--client-session-grpc-server-connection-receive-window-bytes`. Both are at most 2,147,483,647 bytes, the largest window HTTP/2
 can advertise, and the connection window is at least 65,535 bytes, the window RFC 9113 gives every
-new connection, which a receiver can only raise. Clients of the gRPC listener therefore hold at
-most `--public-listener-max-connections` connection windows of input on a node, 1 GiB at the defaults. Each
-stream queues at most `--client-session-grpc-server-stream-send-buffer-bytes` of responses before it waits for its client, at
-most 4,294,967,295 bytes, so one connection queues at most `--client-session-grpc-server-max-streams-per-connection` times that. These
-bounds are declared rather than reserved in Data, and the startup memory check does not add
-them. The windows never adapt to measured bandwidth, which would grow them past their declared
-size. The listener accepts HTTP/2 frames of up to 16 KiB, the frame every HTTP/2 peer must accept;
-the windows, not the frame size, bound what a connection buffers. HTTP/2's rapid-reset protection
+new connection, which a receiver can only raise. At the defaults, up to 1 GiB of HTTP/2 data on a
+node can wait in the receive windows. The windows stay at their declared sizes.
+
+The gRPC decoder keeps bytes after it takes them out of the HTTP/2 receive window. Each open
+stream can hold one session frame of up to `--session-frame-bytes` (4 MiB by default), its
+five-byte gRPC header and up to one extra HTTP/2 DATA frame of 16 KiB. These are the live bytes.
+For allocation sizing, take four times the larger of that sum and the 8 KiB starting capacity.
+This covers growth by doubling and unused space before the decoder's read position. Allow two
+such allocations if a resize temporarily holds the old and new buffers. Use
+`--client-session-grpc-server-max-streams-per-connection` to bound how many of these decoders one
+connection can keep open. A streaming response can outlive the request handler that opened it,
+so the handler limit bounds concurrent handler futures.
+
+On output the HTTP/2 send queue stops taking chunks at
+`--client-session-grpc-server-stream-send-buffer-bytes`, a setting of at most 4,294,967,295 bytes.
+The chunk that crosses the threshold and one more chunk waiting for HTTP/2 send capacity can
+coexist. Each chunk holds up to 32 KiB of coalesced output plus one session frame and its gRPC
+header. Multiply the queue threshold plus those two chunks by the stream limit for one
+connection. The session's two queues before the transport together hold at most
+`--session-queue-memory-bytes` of encoded frame payloads, using the configured frame bound
+to limit the number of queued frames.
+
+A compliant client producer asks for credit before sending a batch. Nervix reserves the batch
+bytes in Data before granting that credit. The session envelope and the decoder's storage
+remain within the transport bounds above. An incoming frame is subject to those bounds before
+Nervix verifies its credit. A submitted batch can share the decoder's backing allocation until
+the producer finishes with it. Allow at most one such backing for each outstanding submitted
+batch, bounded by each producer's admitted batch window (at most 1,024) and up to 32 producers
+per session. Several batches can share one backing. A consumer's delivery stays charged at
+the emitter until settlement. The session and HTTP/2 output buffers can hold its encoded
+transport copy beside bounded control replies.
+
+HTTP/2's rapid-reset protection
 ends a connection with `ENHANCE_YOUR_CALM` when its client resets more than
 `--client-session-grpc-server-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
 reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors. The listener
@@ -167,13 +190,56 @@ DATA frame, and a connection that sends more than `--client-session-grpc-server-
 life is disconnected with `ENHANCE_YOUR_CALM`. The defaults are the values hyper 1.12 and h2 0.4.20
 applied before Nervix declared them.
 
-An endpoint or console WebSocket collects up to `--public-listener-websocket-write-buffer-bytes` of outgoing frames
-before writing them to its connection. A peer that stops reading holds at most that buffer, one
-more message and its 14-byte frame header: an endpoint socket's messages are at most
-`--endpoint-websocket-max-message-bytes`, a console socket's one session frame. The socket refuses a message
-beyond that, and startup refuses a write buffer whose capacity does not fit the address space.
-Incoming frames are read in fixed 4 KiB chunks into storage that grows only to the frame being
-assembled, which the frame and message limits cap.
+The cluster controls the WebSocket receive limits on graph endpoints.
+
+| Cluster parameter | Default | Applies to |
+| --- | --- | --- |
+| `ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES` | 16 MiB | Payload bytes in one frame |
+| `ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES` | 64 MiB | Payload bytes in one complete message |
+
+The flags `--endpoint-websocket-max-frame-bytes` and `--endpoint-websocket-max-message-bytes`
+seed the record at first bootstrap. Change them on a running cluster with `ALTER CLUSTER SET`.
+A joining or returning node reads the active record and checks its own memory and write buffer
+before serving requests. Commits check every admitted node's capacities. A node needs Data for
+one frame plus twice the message limit, 144 MiB at the defaults. The two message buffers cover
+the moment an assembly moves from one allocation to another. A live connection keeps the
+limits it opened with. New upgrades take the current cluster values.
+
+```plexus
+ALTER CLUSTER SET ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES = 256KiB,
+                  ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES = 1MiB;
+```
+
+The endpoint asks Data for room before it reads a frame's payload. For an unfragmented message
+it reserves the actual payload size. A fragmented receive reserves enough for the whole receive
+before reading its first nonempty fragment, so partial messages cannot wait on room each other
+holds. It gives back the unused share once the message is assembled and carries the remaining
+reservation until the message is handled. A socket may keep one message read ahead of the
+previous reply. Both messages stay charged. The WebSocket frame header is at most 14 bytes and
+the ping, pong and close payloads have a fixed 125-byte limit. The codec also keeps 8 KiB of
+fixed read storage per connection. The HTTP upgrade uses the declared HTTP/1 parser buffers.
+Socket and TLS buffers sit below the WebSocket payload reader.
+
+The console socket uses one `--session-frame-bytes` for both its frame and message limit.
+The console's receive storage is declared transport memory. It holds a 4 KiB read chunk and
+a frame read buffer with room for one frame, its header and a read chunk of overhang. The codec
+can hold a separate frame payload while moving the message it is assembling. For allocator
+growth and the overlap of old and new buffers, allow four times the frame read buffer's live
+bytes, five additional session-frame sizes and the 4 KiB read chunk per active socket.
+A submitted producer batch can retain the buffer of one decoded message, at up to twice the
+session-frame size per outstanding batch, with the same credit windows as gRPC.
+
+An endpoint or console WebSocket collects up to `--public-listener-websocket-write-buffer-bytes`
+of outgoing frames before writing to its connection. The total queue limit is that threshold
+plus the larger of the endpoint's message limit (or the console's session frame limit) and
+125 bytes, plus a 14-byte frame header. An outgoing reply can use any free space in the queue.
+The write queue holds copies of encoded frames outside Data. Its backing allocation can reach
+twice the queue's byte limit when it grows. A move can briefly have two such allocations.
+The codec can also hold one automatic control reply of at most 125 payload bytes.
+Endpoint acknowledgements and signaling
+replies are bounded control output. A console stream can also carry consumer deliveries whose
+payloads stay charged at their emitter.
+
 The startup preflight requires Data to hold two body limits plus the declared initial read scratch
 and collection metadata: an endpoint's request input is new work from a source, which reserves
 within Data. An explicit inconsistent pair refuses startup before stores
@@ -183,8 +249,11 @@ Read and write byte progress both renew idle time. The idle deadline ends a conn
 stopped talking, never one whose client waits for the node: from an HTTP endpoint request's complete
 body until its answer is ready, and from a WebSocket data frame's arrival until the endpoint's
 ingestors took or refused it, the deadline holds while the endpoint waits for the graph's
-acknowledgement or for a paused or restarting ingestor. The idle time starts again once the answer
-is ready. That wait ends as the ingestor's mode declares, at its `ACK TIMEOUT`, the client's
+acknowledgement or for a paused or restarting ingestor. Both HTTP and WebSocket input also
+hold the idle timer while waiting for Data. The idle time starts again when the node finishes
+its wait. A WebSocket ping that follows an unread data frame on the wire cannot overtake it.
+A client with a shorter ping or write deadline can end its own connection while the server is
+still waiting for memory. An ingestor's wait ends as its mode declares, at its `ACK TIMEOUT`, the client's
 disconnect or the intake's end ([endpoint manual](ingestors.md#http-endpoint)). A WebSocket upgrade
 retains the accepted socket's lease and deadline, so a silent peer eventually loses its connection
 while the node waits for its next frame. The frame size setting caps each frame's payload. The
@@ -202,12 +271,12 @@ admission.
 
 HTTP endpoint bodies reserve in [Data](execution-primitives.md#data-admission), as new work from a
 source. The reservation counts the transport read buffers a request holds conservatively, and its
-body buffer exactly, including both allocations while a body moves to a larger buffer. A full Data
-holds a request back rather than refusing it: the request's read scratch, with the whole copy of a
-body whose length it declared, is reserved up front, a read into an allocation the reservation does
-not cover yet waits for room before it reads, and the growth of an undeclared body waits the same
-way, each within the body's deadline. A request that waits gives up its place when it ends. Work the
-node accepted and batches from other nodes get room before it does.
+body buffer. The request reserves its read scratch and body buffers up front. The reservation
+covers one copy of a declared length, or twice the body limit when the length is unknown.
+That extra room lets a streamed body grow without waiting on room another partial body holds.
+A read into an allocation the reservation does not cover yet waits for room before it reads.
+Time spent waiting for memory does not use the body's deadline. A request that waits gives up
+its place when it ends. Work the node accepted and batches from other nodes get room first.
 
 A body that arrives in a single data frame keeps the shared byte buffer it was read into, with no
 copy. From the second data frame on, the endpoint copies each frame into one body buffer as it
@@ -216,21 +285,19 @@ holding one per read: the charge follows the body's size, however the network sp
 buffer is sized to a declared `Content-Length`; without one it doubles as frames arrive, up to
 `--endpoint-http-max-request-body-bytes`. Every move runs on the connection's own task: a body of at most one read
 buffer moves at once, and a larger one moves in cooperative units of `--endpoint-http-request-body-copy-unit-bytes`, at
-most 64 KiB each, yielding between them. Both allocations stay charged while the bytes move, and the
-final body keeps the charge for its own allocation until dispatch ends.
+most 64 KiB each, yielding between them. Both allocations stay charged while the bytes move.
+Once the body is complete, the endpoint gives back any unused room and the body keeps the
+charge for its own allocation until dispatch ends.
 
 The endpoint's public input outcomes are:
 
 | Status | Reason | Meaning |
 | --- | --- | --- |
 | 413 | `http_body_capacity` | The declared length or accumulated chunked payload exceeds the cap |
-| 408 | `http_body_timeout` | The complete body did not arrive by its deadline |
+| 408 | `http_body_timeout` | The body used its receive and assembly time budget |
 | 431 | HTTP header capacity | Hyper refuses an oversized request head and closes the connection |
-| 503 | `http_input_memory_capacity` | Data cannot back retained input before the body's deadline passes while the request waits for room, the input could never fit in Data beside what its request already holds, or the node stops |
+| 503 | `http_input_memory_capacity` | The input could never fit in Data beside what its request already holds, or the node stops |
 | 400 | `http_body_invalid` | Malformed or interrupted HTTP body framing, including oversized chunked trailers |
-
-The HTTP input completion budget distinguishes phases: expiry while receiving bytes returns 408;
-expiry while the server waits for input memory returns 503.
 
 Input refusals admit no payload to the graph. Hyper completes the response and closes its write
 side before a bounded transport drain discards residual bytes, so an ongoing upload cannot reset
@@ -1806,7 +1873,7 @@ describes, defaults included.
 | `--dns-cache-entries`, `--dns-positive-max-ttl`, `--dns-negative-max-ttl`, `--dns-hook-lookup-budget`, `--dns-address-family-policy`, `--dns-trust-negative-answers`, `--dns-concurrent-lookups` | node capability | name resolution |
 | `--interconnect-concurrent-handshakes` and the other [transport capacities](#transport-resolver-and-database-capacities) | node capability | interconnect transport |
 | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes`, `--interconnect-bulk-chunk-bytes`, `--interconnect-bulk-receive-window` | node capability | peer receive bounds |
-| `--public-listener-*`, `--listener-accept-retry-delay`, `--endpoint-http-max-request-body-bytes`, `--endpoint-http-request-body-copy-unit-bytes`, `--endpoint-http-request-body-timeout`, `--endpoint-websocket-max-message-bytes`, `--endpoint-websocket-max-frame-bytes`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
+| `--public-listener-*`, `--listener-accept-retry-delay`, `--endpoint-http-max-request-body-bytes`, `--endpoint-http-request-body-copy-unit-bytes`, `--endpoint-http-request-body-timeout`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
 | `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--connector-partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
 | `--state-inspection-max-rows`, `--state-inspection-max-sections`, `--state-inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |
@@ -1819,6 +1886,7 @@ describes, defaults included.
 | `--domain-drain-timeout`, `--entity-gate-deadline`, `--remote-ack-*`, `--remote-relay-*` | cluster parameter | cluster policy |
 | `--runtime-delivery-capacity` and the data-plane runtime options above | node capability | data-plane capacity |
 | `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
+| `--endpoint-websocket-max-frame-bytes`, `--endpoint-websocket-max-message-bytes` | cluster parameter | [endpoint WebSocket limits](#listener-bounds) |
 | `--emitter-batch-max-messages`, `--client-producer-session-bytes`, `--client-consumer-session-bytes`, `--udf-code-bytes`, `--udf-compile-budget`, `--connector-http-request-max-header-bytes`, `--connector-http-request-max-header-fields`, `--client-batch-rows` | cluster parameter | model and session policy |
 | `--restore-staging-max-bytes` | node capability | runtime |
 | `--transaction-idle-timeout`, `--transaction-tombstone-retention`, `--transaction-max-statements`, `--transaction-max-source-bytes`, `--transaction-max-open` | cluster parameter | transaction limits |
