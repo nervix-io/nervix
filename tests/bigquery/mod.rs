@@ -338,8 +338,7 @@ fn format_bigquery_rows(reply: &Value) -> Vec<String> {
         .collect()
 }
 
-async fn start_controlled_bigquery_peer(
-    world: &mut ScenarioWorld,
+struct ControlledPeerSpec {
     tables: Vec<String>,
     dataset: String,
     script: VecDeque<ScriptedBigQueryAction>,
@@ -347,7 +346,18 @@ async fn start_controlled_bigquery_peer(
     initial_token: String,
     node_id: String,
     placeholder: String,
-) {
+}
+
+async fn start_controlled_bigquery_peer(world: &mut ScenarioWorld, spec: ControlledPeerSpec) {
+    let ControlledPeerSpec {
+        tables,
+        dataset,
+        script,
+        default_action,
+        initial_token,
+        node_id,
+        placeholder,
+    } = spec;
     initialize_scenario_identity(world);
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
         .expect("self-signed peer certificate should generate");
@@ -551,17 +561,19 @@ async fn given_controlled_bigquery_lost_reply_peer(
     let dataset = expand_placeholders(world, &dataset);
     start_controlled_bigquery_peer(
         world,
-        vec![table],
-        dataset,
-        VecDeque::from([
-            ScriptedBigQueryAction::Confirm,
-            ScriptedBigQueryAction::DropAfterAccept,
-            ScriptedBigQueryAction::Confirm,
-        ]),
-        ScriptedBigQueryAction::Confirm,
-        TOKEN.to_owned(),
-        node_id,
-        placeholder,
+        ControlledPeerSpec {
+            tables: vec![table],
+            dataset,
+            script: VecDeque::from([
+                ScriptedBigQueryAction::Confirm,
+                ScriptedBigQueryAction::DropAfterAccept,
+                ScriptedBigQueryAction::Confirm,
+            ]),
+            default_action: ScriptedBigQueryAction::Confirm,
+            initial_token: TOKEN.to_owned(),
+            node_id,
+            placeholder,
+        },
     )
     .await;
 }
@@ -581,16 +593,18 @@ async fn given_controlled_bigquery_row_errors_peer(
     let dataset = expand_placeholders(world, &dataset);
     start_controlled_bigquery_peer(
         world,
-        vec![table],
-        dataset,
-        VecDeque::from([
-            ScriptedBigQueryAction::RejectRow1FieldsError,
-            ScriptedBigQueryAction::Confirm,
-        ]),
-        ScriptedBigQueryAction::Confirm,
-        TOKEN.to_owned(),
-        node_id,
-        placeholder,
+        ControlledPeerSpec {
+            tables: vec![table],
+            dataset,
+            script: VecDeque::from([
+                ScriptedBigQueryAction::RejectRow1FieldsError,
+                ScriptedBigQueryAction::Confirm,
+            ]),
+            default_action: ScriptedBigQueryAction::Confirm,
+            initial_token: TOKEN.to_owned(),
+            node_id,
+            placeholder,
+        },
     )
     .await;
 }
@@ -610,13 +624,15 @@ async fn given_controlled_bigquery_unavailable_peer(
     let dataset = expand_placeholders(world, &dataset);
     start_controlled_bigquery_peer(
         world,
-        vec![table],
-        dataset,
-        VecDeque::new(),
-        ScriptedBigQueryAction::Unavailable,
-        TOKEN.to_owned(),
-        node_id,
-        placeholder,
+        ControlledPeerSpec {
+            tables: vec![table],
+            dataset,
+            script: VecDeque::new(),
+            default_action: ScriptedBigQueryAction::Unavailable,
+            initial_token: TOKEN.to_owned(),
+            node_id,
+            placeholder,
+        },
     )
     .await;
 }
@@ -636,13 +652,15 @@ async fn given_controlled_bigquery_stalled_append_peer(
     let dataset = expand_placeholders(world, &dataset);
     start_controlled_bigquery_peer(
         world,
-        vec![table],
-        dataset,
-        VecDeque::new(),
-        ScriptedBigQueryAction::StallForever,
-        TOKEN.to_owned(),
-        node_id,
-        placeholder,
+        ControlledPeerSpec {
+            tables: vec![table],
+            dataset,
+            script: VecDeque::new(),
+            default_action: ScriptedBigQueryAction::StallForever,
+            initial_token: TOKEN.to_owned(),
+            node_id,
+            placeholder,
+        },
     )
     .await;
 }
@@ -669,13 +687,15 @@ async fn given_controlled_bigquery_rotatable_peer(
     let initial_token = expand_placeholders(world, &initial_token);
     start_controlled_bigquery_peer(
         world,
-        tables,
-        dataset,
-        VecDeque::new(),
-        ScriptedBigQueryAction::Confirm,
-        initial_token,
-        node_id,
-        placeholder,
+        ControlledPeerSpec {
+            tables,
+            dataset,
+            script: VecDeque::new(),
+            default_action: ScriptedBigQueryAction::Confirm,
+            initial_token,
+            node_id,
+            placeholder,
+        },
     )
     .await;
 }

@@ -626,14 +626,13 @@ fn extract_decimal_string(array: &ArrayRef, row_index: usize) -> Result<String, 
     )
 )]
 mod tests {
-    use std::sync::Arc;
-
     use arrow_array::{
         BinaryArray, BooleanArray, Float64Array, Int64Array, StringArray, TimestampNanosecondArray,
         UInt64Array,
         builder::{Int64Builder, ListBuilder},
     };
     use arrow_schema::{Field, Schema, TimeUnit};
+    use nervix_primitives::sync::StdArc as Arc;
     use prost_reflect::{DescriptorPool, DynamicMessage};
     use prost_types::{FileDescriptorProto, FileDescriptorSet};
     use serde_json::json;

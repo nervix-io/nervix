@@ -803,9 +803,8 @@ fn compile_scalar(
     )
 )]
 mod tests {
-    use std::sync::Arc;
-
     use arrow_schema::TimeUnit;
+    use nervix_primitives::sync::StdArc as Arc;
     use serde_json::json;
 
     use super::*;

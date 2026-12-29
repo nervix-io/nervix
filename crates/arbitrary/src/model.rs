@@ -115,6 +115,7 @@ impl ModelVariant {
         Self::ClientWebsockets,
         Self::ClientSyslog,
         Self::ClientClickHouse,
+        Self::ClientBigQuery,
         Self::ClientPostgres,
         Self::ClientMySql,
         Self::ClientMongoDb,
@@ -141,7 +142,6 @@ impl ModelVariant {
         Self::Emitter,
         Self::Placement,
         Self::Udf,
-        Self::ClientBigQuery,
     ];
 
     /// The variant `model` is. The match is exhaustive, so a new Model family does not compile

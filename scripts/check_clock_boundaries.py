@@ -164,6 +164,7 @@ def main() -> int:
     runtime_root = ROOT / "src/runtime"
     actual_utc_owner = ROOT / PHYSICAL_TIME_OWNER
     actual_utc_consumers = {
+        ROOT / "crates/connectors/bigquery/src/transport.rs",
         ROOT / "crates/connectors/http/src/request/mod.rs",
         ROOT / "crates/connectors/http/src/request/emitter.rs",
         ROOT / "crates/connectors/iceberg/src/table/mod.rs",

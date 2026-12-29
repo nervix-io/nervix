@@ -13,6 +13,7 @@ default = []
 shuttle = [
   "nervix-connector/shuttle",
   "nervix-connector-fake/shuttle",
+  "nervix-execution/shuttle",
   "nervix-primitives/shuttle",
 ]
 

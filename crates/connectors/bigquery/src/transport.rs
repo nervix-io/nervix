@@ -37,6 +37,7 @@ use nervix_connector::{
 use nervix_connector_bigquery_declarations::BigQueryDeclarations;
 use nervix_dns::DnsResolver;
 use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_primitives::{sync::mpsc, time::timeout};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use prost_types::DescriptorProto;
 use reqwest::{
@@ -45,7 +46,6 @@ use reqwest::{
     redirect,
 };
 use thiserror::Error;
-use tokio::sync::mpsc;
 use tonic::{
     Request as GrpcRequest, Status as GrpcStatus, Streaming,
     metadata::MetadataValue,
@@ -141,6 +141,22 @@ pub(crate) enum RestTransportError {
     ResponseTooLarge { limit: usize },
     #[error("{BIGQUERY} REST tables.get response could not be parsed as table metadata")]
     InvalidJson,
+}
+
+/// Why per-RPC gRPC metadata could not be formatted for an `AppendRows` call.
+#[derive(Debug, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "gRPC metadata errors never quote token or credential bytes"
+    )
+)]
+enum GrpcMetadataError {
+    #[error("{BIGQUERY} access token cannot be formatted as gRPC metadata")]
+    InvalidAccessToken,
+    #[error("{BIGQUERY} write stream cannot be formatted as routing metadata")]
+    InvalidRoutingHeader,
 }
 
 /// Outcome of one `AppendRows` attempt on the Storage Write API `_default` stream.
@@ -306,7 +322,7 @@ impl BigQueryTransport {
                           tables.get"
             )
         )]
-        let timed = tokio::time::timeout(
+        let timed = timeout(
             self.settings.request_timeout,
             self.rest_client
                 .get(url)
@@ -394,7 +410,7 @@ impl BigQueryTransport {
                           Storage Write API AppendRows"
             )
         )]
-        let result = tokio::time::timeout(
+        let result = timeout(
             timeout_budget,
             self.append_rows_inner(
                 write_stream,
@@ -471,12 +487,12 @@ impl BigQueryTransport {
                 .assured("fresh channel receiver is alive");
             let outbound = tokio_stream_from_mpsc(rx);
             let mut grpc_req = GrpcRequest::new(outbound);
-            if let Err(message) = attach_grpc_metadata(&mut grpc_req, &self.token, write_stream) {
+            if let Err(err) = attach_grpc_metadata(&mut grpc_req, &self.token, write_stream) {
                 return AppendOutcome::FailedBeforeSend {
                     classification: GrpcFailureClassification::from_tonic_status(
                         &GrpcStatus::invalid_argument("invalid metadata"),
                     ),
-                    message,
+                    message: err.to_string(),
                 };
             }
             let mut client = BigQueryWriteClient::new(self.grpc_channel.clone())
@@ -603,16 +619,16 @@ fn attach_grpc_metadata<T>(
     request: &mut GrpcRequest<T>,
     token: &AccessToken,
     write_stream: &str,
-) -> Result<(), String> {
+) -> Result<(), Report<GrpcMetadataError>> {
     let mut auth = MetadataValue::try_from(token.bearer_header())
-        .map_err(|_| format!("{BIGQUERY} access token cannot be formatted as gRPC metadata"))?;
+        .change_context(GrpcMetadataError::InvalidAccessToken)?;
     auth.set_sensitive(true);
     request.metadata_mut().insert("authorization", auth);
 
     let encoded_stream = utf8_percent_encode(write_stream, ROUTING_ENCODE_SET).to_string();
     let routing_value = format!("write_stream={encoded_stream}");
     let routing = MetadataValue::try_from(routing_value)
-        .map_err(|_| format!("{BIGQUERY} write stream cannot be formatted as routing metadata"))?;
+        .change_context(GrpcMetadataError::InvalidRoutingHeader)?;
     request.metadata_mut().insert(ROUTING_HEADER, routing);
     Ok(())
 }
