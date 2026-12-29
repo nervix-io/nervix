@@ -72,7 +72,7 @@ fn charged_class(semaphore: CpuSemaphore) -> Charge {
     match semaphore {
         CpuSemaphore::DataPath => DataKind::Completion.into(),
         CpuSemaphore::Password => MemoryClass::Credentials.into(),
-        CpuSemaphore::Control => MemoryClass::Bulk.into(),
+        CpuSemaphore::Control => MemoryClass::Commands.into(),
     }
 }
 
@@ -84,7 +84,7 @@ fn reserved_bytes(executor: &Executor, semaphore: CpuSemaphore) -> u64 {
     match semaphore {
         CpuSemaphore::DataPath => snapshot.data.total_bytes,
         CpuSemaphore::Password => snapshot.credentials_memory.reserved_bytes,
-        CpuSemaphore::Control => snapshot.bulk_memory.reserved_bytes,
+        CpuSemaphore::Control => snapshot.commands_memory.reserved_bytes,
     }
 }
 

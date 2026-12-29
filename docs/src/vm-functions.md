@@ -524,8 +524,7 @@ Window checkpoints nest two Arrow containers of the shared snapshot codec, the r
 and their argument columns, behind a header that counts the rows and both containers' bytes. A
 window whose retained rows fit one 8 MiB snapshot section is encoded in memory under the window's
 complete-payload admission; replica synchronization and ownership handoff use that resident
-encoding, which refuses a window whose rows exceed the whole bulk budget before it encodes a
-section. A larger window persists through the same container, sealed one group of rows after another
+encoding, which checks whether the window fits its Quiesce admission before it encodes a section. A larger window persists through the same container, sealed one group of rows after another
 and published as a segmented checkpoint. Its header leads the container but counts the groups, so it
 is written into the place kept for it once every group is encoded. The container goes into one
 staged file, or straight into the chunks of the state store while the node's [staging
@@ -533,7 +532,7 @@ area](backup-and-restore-architecture.md#staging-room) has no room for the file.
 filed under the container's digest, and nothing can be written behind them, so that way encodes the
 window three times: for its header, for the digest and for the chunks. Each bounded typed section of
 delayed histogram removals is encoded, written and released before the next, so the removals never
-hold more than one section of the bulk budget. All these encodings are byte-identical for the same
+hold more than one section's encoding room. All these encodings are byte-identical for the same
 window.
 A backup restore seals an archived window the same way, one archived section at a time and a
 group's input rows before its argument columns, keeping each archived Arrow section whenever its

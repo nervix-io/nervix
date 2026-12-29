@@ -39,7 +39,7 @@ use nervix_models::{
 use nervix_primitives::sync::Arc;
 
 use super::{
-    branch_state::{KeyspaceConversion, WindowStateConversion},
+    branch_state::{BranchStateRestoreError, KeyspaceConversion, WindowStateConversion},
     inferencer::InferencerConversion,
     installation::{CheckpointInstaller, PlacedCheckpoint},
     materialized::{
@@ -87,21 +87,86 @@ struct StateInstallation {
     inventories: std::collections::BTreeMap<ClusterNodeName, RestoreStateInventory>,
 }
 
-/// A state installation that stopped at an archived keyspace whose keys found no room.
+/// Lifecycle checkpoints are installed before the rest of a domain's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum InstallationPass {
+    Lifecycle,
+    State,
+}
+
+/// The next checkpoint in a pass. Its regrouped checkpoints precede its archive sections.
+#[derive(Debug, Clone, Copy)]
+enum InstallationPoint {
+    Regrouped(usize),
+    Archived(usize),
+}
+
+impl InstallationPass {
+    /// Where this pass starts after a retry. A completed pass has no remaining work.
+    fn start_at(self, resumed_at: Option<(Self, InstallationPoint)>) -> Option<InstallationPoint> {
+        match resumed_at {
+            Some((resumed_pass, _)) if self < resumed_pass => None,
+            Some((resumed_pass, point)) if self == resumed_pass => Some(point),
+            _ => Some(InstallationPoint::Regrouped(0)),
+        }
+    }
+}
+
+/// A state installation that stopped at a checkpoint whose conversion found no room.
 struct InterruptedInstallation {
     installation: StateInstallation,
-    /// The archived state the installation goes on with: every one before it is staged.
-    next: usize,
+    pass: InstallationPass,
+    next: InstallationPoint,
+}
+
+/// Counts the regrouped checkpoints a pass visits and the prefix its inventories already name.
+struct RegroupedProgress {
+    visited: usize,
+    completed: usize,
+}
+
+impl RegroupedProgress {
+    fn needs_checkpoint(&mut self) -> bool {
+        let index = self.visited;
+        self.visited = self
+            .visited
+            .checked_add(1)
+            .assured("the regrouped checkpoints fit the address space");
+        index >= self.completed
+    }
+
+    fn installed(&mut self) {
+        self.completed = self.visited;
+    }
 }
 
 /// What a run of a restore's steps takes over from one that ended for want of room, and what it
-/// leaves to the next when it ends so itself. All of it is the first step's the run applies, the one
-/// that found no room.
+/// leaves to the next when it ends so itself. The new run starts with the step that found no room.
 #[derive(Default)]
 pub(super) struct StepResumption {
     /// Draws restore metadata from the room the restore waited for.
     pub(super) room: Option<Executor>,
     installation: Option<InterruptedInstallation>,
+}
+
+impl StepResumption {
+    /// Keeps the staged inventory and the next checkpoint when this attempt needs more Data.
+    fn installation_failure(
+        &mut self,
+        failure: StepFailure,
+        installation: StateInstallation,
+        pass: InstallationPass,
+        next: InstallationPoint,
+    ) -> StepFailure {
+        if let StepFailure::MissingRoom { .. } = &failure {
+            self.installation = Some(InterruptedInstallation {
+                installation,
+                pass,
+                next,
+            });
+        }
+        failure
+    }
 }
 
 /// The steps of one admitted restore, taking effect in consensus and the stores this leader
@@ -275,10 +340,9 @@ impl SessionServiceImpl {
     /// Each checkpoint is converted in the room its restore claimed beside the archive, and goes
     /// straight into the state store of every node that keeps it.
     ///
-    /// The keyspaces converted on the way take their restore metadata from the room `resumption`
-    /// holds, when the restore waited for that, and from what the class has free otherwise. One that
-    /// finds no room leaves the installation in `resumption`, and the step goes on from that
-    /// keyspace once the restore waited for its room: what is staged stays staged.
+    /// A conversion that needs more room leaves its pass and checkpoint in `resumption`. The
+    /// restore gives back the Data it holds and continues from that checkpoint when it has enough
+    /// room. It keeps the checkpoints it has already staged and the inventories that count them.
     async fn install_restored_state(
         &self,
         execution: &CommandExecution,
@@ -300,11 +364,14 @@ impl SessionServiceImpl {
         let StepResumption { room, installation } = std::mem::take(resumption);
         let conversions = match room {
             Some(room) => room,
-            None => self.inner.runtime.executor().clone(),
+            None => archive.conversions().clone(),
         };
-        let room = archive.conversion_room(conversions, [domain]);
+        let room = archive.conversion_room(conversions);
         let (installation, resumed_at) = match installation {
-            Some(interrupted) => (interrupted.installation, Some(interrupted.next)),
+            Some(interrupted) => (
+                interrupted.installation,
+                Some((interrupted.pass, interrupted.next)),
+            ),
             None => (
                 self.begin_state_installation(execution, domain).await?,
                 None,
@@ -316,7 +383,7 @@ impl SessionServiceImpl {
             mut inventories,
         } = installation;
         let scheduled = schedule.domain(&domain.target);
-        let executor = self.inner.runtime.executor();
+        let executor = archive.conversions();
         let installer = CheckpointInstaller {
             service: self,
             authority: &authority,
@@ -345,13 +412,15 @@ impl SessionServiceImpl {
             .transpose()
             .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
         // Stage lifecycle before guest saves; the published generation contains both at once.
-        for first_lifecycle in [true, false] {
+        for pass in [InstallationPass::Lifecycle, InstallationPass::State] {
             nervix_primitives::task::consume_budget().await;
             if state == RestoreState::ConfigurationOnly {
                 break;
             }
-            // An installation stops only at a keyspace, once its regrouped state is staged.
-            if resumed_at.is_none()
+            let Some(point) = pass.start_at(resumed_at) else {
+                continue;
+            };
+            if let InstallationPoint::Regrouped(completed) = point
                 && let (Some(partitions), Some(scheduled)) = (partitions.as_ref(), scheduled)
             {
                 let regrouped = RegroupedState {
@@ -361,26 +430,55 @@ impl SessionServiceImpl {
                     scheduled,
                     partitions,
                 };
-                if first_lifecycle {
-                    self.install_regrouped_lifecycles(&regrouped, &mut inventories)
-                        .await?;
-                } else {
-                    self.install_regrouped_materialized(&regrouped, &mut inventories)
-                        .await?;
+                let mut progress = RegroupedProgress {
+                    visited: 0,
+                    completed,
+                };
+                let installed = match pass {
+                    InstallationPass::Lifecycle => {
+                        Self::install_regrouped_lifecycles(
+                            &regrouped,
+                            &mut inventories,
+                            &mut progress,
+                        )
+                        .await
+                    }
+                    InstallationPass::State => {
+                        Self::install_regrouped_materialized(
+                            &regrouped,
+                            &mut inventories,
+                            &mut progress,
+                        )
+                        .await
+                    }
+                };
+                if let Err(failure) = installed {
+                    return Err(resumption.installation_failure(
+                        failure,
+                        StateInstallation {
+                            authority,
+                            schedule,
+                            inventories,
+                        },
+                        pass,
+                        InstallationPoint::Regrouped(progress.completed),
+                    ));
                 }
             }
-            for (index, archived) in archive.states_for(&domain.source).iter().enumerate() {
+            let first = match point {
+                InstallationPoint::Regrouped(_) => 0,
+                InstallationPoint::Archived(index) => index,
+            };
+            for (index, archived) in archive
+                .states_for(&domain.source)
+                .iter()
+                .enumerate()
+                .skip(first)
+            {
                 nervix_primitives::task::consume_budget().await;
                 let is_lifecycle =
                     matches!(archived, DescribedRuntimeState::BranchLifecycle { .. });
-                if is_lifecycle != first_lifecycle {
-                    continue;
-                }
-                // Lifecycles are staged before any other state, so an installation that stopped at
-                // a keyspace staged every one of them, and every other state before the keyspace.
-                if let Some(next) = resumed_at
-                    && (is_lifecycle || index < next)
-                {
+                if is_lifecycle != (pass == InstallationPass::Lifecycle) {
                     continue;
                 }
                 let RestoredStateSection {
@@ -692,18 +790,16 @@ impl SessionServiceImpl {
                     }
                 };
                 if let Err(failure) = installed {
-                    // Only a keyspace finds no room, and the installation goes on from it.
-                    if let StepFailure::MissingRoom { .. } = &failure {
-                        resumption.installation = Some(InterruptedInstallation {
-                            installation: StateInstallation {
-                                authority,
-                                schedule,
-                                inventories,
-                            },
-                            next: index,
-                        });
-                    }
-                    return Err(failure);
+                    return Err(resumption.installation_failure(
+                        failure,
+                        StateInstallation {
+                            authority,
+                            schedule,
+                            inventories,
+                        },
+                        pass,
+                        InstallationPoint::Archived(index),
+                    ));
                 }
             }
         }
@@ -743,9 +839,9 @@ impl SessionServiceImpl {
     /// of the restored count: every archived entry whose key that unit owns, from whichever unit
     /// archived it.
     async fn install_regrouped_lifecycles(
-        &self,
         regrouped: &RegroupedState<'_>,
         inventories: &mut std::collections::BTreeMap<ClusterNodeName, RestoreStateInventory>,
+        progress: &mut RegroupedProgress,
     ) -> Result<(), StepFailure> {
         let mut entities = std::collections::BTreeMap::<NodeRef, ArchivedLifecycles>::new();
         for archived in regrouped.archive.states_for(&regrouped.domain.source) {
@@ -780,6 +876,9 @@ impl SessionServiceImpl {
                 let Some(placed_unit) = node.placement.unit(lifecycle.unit) else {
                     continue;
                 };
+                if !progress.needs_checkpoint() {
+                    continue;
+                }
                 let checkpoint = PlacedCheckpoint {
                     placement: StatePlacementEnvelope {
                         domain: regrouped.domain.target.clone(),
@@ -796,7 +895,7 @@ impl SessionServiceImpl {
                     assigned: &placed_unit.assigned_nodes,
                 };
                 let conversion = RegroupedLifecycleConversion {
-                    executor: self.inner.runtime.executor(),
+                    executor: regrouped.archive.conversions(),
                     entity: &reference.identifier,
                     lifecycle: Arc::new(lifecycle),
                     archived_bytes: archived.length,
@@ -805,6 +904,7 @@ impl SessionServiceImpl {
                     .installer
                     .install_converted(checkpoint, &conversion, inventories)
                     .await?;
+                progress.installed();
             }
         }
         Ok(())
@@ -814,9 +914,9 @@ impl SessionServiceImpl {
     /// per unit of the restored count: every archived row whose key that unit owns, from whichever
     /// unit archived it.
     async fn install_regrouped_materialized(
-        &self,
         regrouped: &RegroupedState<'_>,
         inventories: &mut std::collections::BTreeMap<ClusterNodeName, RestoreStateInventory>,
+        progress: &mut RegroupedProgress,
     ) -> Result<(), StepFailure> {
         let relays = ArchivedMaterializedUnit::of_divided_relays(
             regrouped.archive.states_for(&regrouped.domain.source),
@@ -850,6 +950,9 @@ impl SessionServiceImpl {
             };
             for (unit, placed_unit) in &node.placement.units {
                 nervix_primitives::task::consume_budget().await;
+                if !progress.needs_checkpoint() {
+                    continue;
+                }
                 // The unit's own archived rows come first, so a key archived twice keeps them.
                 archived.sort_by_key(|source| source.descriptor.unit != *unit);
                 let checkpoint = PlacedCheckpoint {
@@ -869,7 +972,7 @@ impl SessionServiceImpl {
                     assigned: &placed_unit.assigned_nodes,
                 };
                 let conversion = RegroupedMaterializedConversion {
-                    executor: self.inner.runtime.executor(),
+                    executor: regrouped.archive.conversions(),
                     archive: regrouped.archive,
                     archived: &archived,
                     target: RegroupTarget { unit: *unit, node },
@@ -880,6 +983,7 @@ impl SessionServiceImpl {
                     .installer
                     .install_converted(checkpoint, &conversion, inventories)
                     .await?;
+                progress.installed();
             }
         }
         Ok(())
@@ -945,6 +1049,7 @@ impl SessionServiceImpl {
             nervix_primitives::task::consume_budget().await;
             let id = &version.resource.id;
             let import = ImportedResourceVersion {
+                conversions: archive.conversions(),
                 restore: &execution.reference,
                 key: restored_upload_key(owner, id),
                 resource: version.resource.clone(),
@@ -957,6 +1062,9 @@ impl SessionServiceImpl {
                 {
                     let redirect = self.not_leader_response("", observed.clone()).await;
                     return Err(StepFailure::LeadershipLost(Box::new(redirect)));
+                }
+                if let Some(room) = BranchStateRestoreError::missing_room(&error) {
+                    return Err(StepFailure::MissingRoom { room });
                 }
                 return Err(StepFailure::Failed(format!(
                     "version {} of resource '{}' was not imported: {error:#}",
@@ -1024,5 +1132,47 @@ impl SessionServiceImpl {
             return Err(StepFailure::Failed(result.message));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restore_retries_its_lifecycle_checkpoint_and_runs_the_whole_next_pass() {
+        let stopped_at = Some((InstallationPass::Lifecycle, InstallationPoint::Archived(3)));
+        assert!(matches!(
+            InstallationPass::Lifecycle.start_at(stopped_at),
+            Some(InstallationPoint::Archived(3))
+        ));
+        assert!(matches!(
+            InstallationPass::State.start_at(stopped_at),
+            Some(InstallationPoint::Regrouped(0))
+        ));
+    }
+
+    #[test]
+    fn retries_do_not_count_regrouped_checkpoints_twice() {
+        let stopped_at = Some((InstallationPass::State, InstallationPoint::Regrouped(2)));
+        assert!(InstallationPass::Lifecycle.start_at(stopped_at).is_none());
+        let Some(InstallationPoint::Regrouped(completed)) =
+            InstallationPass::State.start_at(stopped_at)
+        else {
+            panic!("the state pass retries the first regrouped checkpoint it had yet to install");
+        };
+        let mut progress = RegroupedProgress {
+            visited: 0,
+            completed,
+        };
+        assert!(!progress.needs_checkpoint());
+        assert!(!progress.needs_checkpoint());
+        assert!(progress.needs_checkpoint());
+        progress.installed();
+        assert_eq!(progress.completed, 3);
     }
 }

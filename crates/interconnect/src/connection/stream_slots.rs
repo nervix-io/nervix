@@ -13,7 +13,7 @@
 //!
 //! No non-relay stream count here is chosen by hand: every lane on `Management`, `Commands`,
 //! `Replication` and the two `Bulk` RPC lanes gets [`STREAMS_PER_LANE`] (`1` active + `1`
-//! replacement), and `Bulk::Transfer` streams come from `BulkWindow / bulk_receive_window`.
+//! replacement). `Bulk::Transfer` slots follow how many receive windows fit the node's transfer memory.
 
 #![cfg_attr(
     nervix_lint,

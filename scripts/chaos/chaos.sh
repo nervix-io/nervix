@@ -192,7 +192,7 @@ restore-fault  One fault against a restore whose guest saves a delay on the lead
                judged by its traffic, and staging back to zero on every node (three-node)
                faults: leader-crash, leader-partition, owner-crash, reclamation-owner-crash
                (--fault, required)
-restore-volume  Three concurrent restores of an archive whose guest saves exceed the bulk budget,
+restore-volume  Three concurrent restores of an archive holding 40 MiB guest saves,
                 with each node's staging, storage and memory sampled every two seconds, every
                 restored domain compared with the archive, and staging back to zero (three-node)
 stale-follower  Offline follower, survivor log compaction and snapshot catch-up (three-node)

@@ -894,7 +894,7 @@ mod tests {
                             .await;
                     }
                     assert_eq!(
-                        executor.snapshot().bulk_memory.reserved_bytes,
+                        executor.snapshot().commands_memory.reserved_bytes,
                         0,
                         "neither a refused nor an accepted message stays charged"
                     );

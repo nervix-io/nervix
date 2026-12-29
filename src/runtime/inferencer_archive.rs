@@ -16,7 +16,7 @@
 use std::io::Write;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_primitives::sync::StdArc;
 
 use super::{
@@ -94,7 +94,7 @@ impl CapturedInferencer {
             .checked_mul(2)
             .ok_or_else(|| Report::new(SnapshotStagingError::Admission))?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, working.max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, working.max(1))
             .await
             .change_context(SnapshotStagingError::Admission)?;
         let stored_under = opened.revision;
@@ -169,7 +169,7 @@ impl CapturedInferencer {
         };
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 nervix_primitives::expect_lint!(
                     nervix::clamped_arithmetic,
                     "a retained charge that already covers the working set leaves nothing to add",
@@ -276,7 +276,7 @@ mod tests {
         let bits: [u32; 5] = [0, 0x8000_0000, 0x7fc0_1234, 0x7f80_0000, 0xff80_0000];
         let output = executor
             .run_blocking(
-                executor.charge_nothing(MemoryClass::Bulk),
+                executor.charge_nothing(nervix_execution::DataKind::Quiesce),
                 move |_, cancellation| {
                     let captured = CapturedInferencer {
                         revision: 1,
@@ -324,7 +324,7 @@ mod tests {
         let executor = StagedSnapshotWriter::encoding_test_executor(chunk);
         let snapshot_bytes = 1024;
         let charge = executor
-            .try_reserve(MemoryClass::Bulk, snapshot_bytes)
+            .try_reserve(nervix_execution::DataKind::Quiesce, snapshot_bytes)
             .assured("the stored tensor snapshot retains its native charge");
         let mut captured = CapturedInferencer {
             revision: 1,

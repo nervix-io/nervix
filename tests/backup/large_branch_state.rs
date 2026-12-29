@@ -44,16 +44,16 @@ fn then_stored_branch_capture_is_admitted(world: &mut ScenarioWorld) {
         .backup_memory
         .take()
         .assured("the preceding step measured a stored-state backup");
-    sampled.assert_bulk_within_budget();
-    sampled.assert_no_bulk_refusal("stored checkpoint capture uses bounded bulk groups");
+    sampled.assert_within_graph_memory();
+    sampled.assert_no_data_refusal("stored checkpoint capture admits its working memory");
     let threshold = f64::from(32 * 1024 * 1024);
     assert!(
         sampled
-            .metadata_peaks
-            .values()
-            .any(|peak| *peak > threshold),
+            .held_peaks
+            .iter()
+            .any(|(node, peak)| peak - sampled.initial_held[node] > threshold),
         "the selected stored checkpoint holds an admitted metadata view: {:?}",
-        sampled.metadata_peaks,
+        sampled.held_peaks,
     );
 }
 

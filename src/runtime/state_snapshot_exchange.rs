@@ -2,8 +2,8 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Describing a sealed generation to a requester, streaming its bytes through the bulk
-//!   pool, and staging, verifying and opening one on the receiving side.
+//! - **Owns.** Describing a sealed generation to a requester, streaming its bytes over the bulk
+//!   connection, and staging, verifying and opening one on the receiving side.
 //! - **Depends on.** The sealed snapshot form, the node's staging area, the interconnect's bulk
 //!   streams, and runtime state placements.
 //! - **Must not know.** How a snapshot was built or what installing it means to the state that
@@ -11,8 +11,8 @@
 //!
 //! Describing and transferring are separate steps. A requester that is already current learns so
 //! from the description and no scan or encoding happens for it. A requester that needs bytes takes
-//! them through the bulk pool in bounded chunks, so a snapshot larger than the node's
-//! transfer-memory budget moves without either side holding it whole.
+//! them in bounded chunks backed by Transfer memory. A snapshot larger than the node's
+//! transfer ceiling moves without either side holding it whole.
 //!
 //! A full staging area holds a transfer back on the requester's side only. The owner answers from
 //! a file where it has one or room for one, and otherwise encodes the state while it is taken.
@@ -301,7 +301,7 @@ impl Runtime {
                     (artifact, reader),
                     move |(artifact, mut reader)| async move {
                         let chunk = reader
-                            .next_chunk(chunk_bytes)
+                            .next_chunk_for(chunk_bytes, nervix_execution::DataKind::Transfer)
                             .await
                             .map_err(StreamHandlerError::with_cause)?;
                         Ok::<_, Report<StreamHandlerError>>(
@@ -492,11 +492,18 @@ impl Runtime {
                     nervix_primitives::task::consume_budget().await;
                     if !held_first_chunk {
                         held_first_chunk = true;
-                        // A scenario can hold one fetch here, with the transfer open and its first
-                        // chunk not yet stored.
+                        // A scenario can hold this transfer at its first chunk and ask
+                        // maintenance to sweep while the receive window is still backed.
                         self.inner
                             .fault_injection
-                            .hold_materialized_snapshot_fetch_if_armed(dispatcher.local_node_id())
+                            .hold_materialized_snapshot_fetch_if_armed(
+                                dispatcher.local_node_id(),
+                                || {
+                                    if let Some(store) = &self.inner.state_store {
+                                        store.staging_signals().sweep_owed();
+                                    }
+                                },
+                            )
                             .await;
                     }
                     staged.write_chunk(chunk).await.change_context_lazy(|| {

@@ -86,7 +86,7 @@ restore_sampler_start() {
     : >"${restore_sampler_dir}/samples.txt"
     chmod 0666 "${restore_sampler_dir}/samples.txt"
     restore_sampler_name="${project_name}-restore-sampler"
-    local series='^(nervix_restore_[a-z_]+|nervix_execution_memory_reserved_bytes[{]class="(bulk|restore_metadata)"[}]|nervix_jemalloc_resident_bytes) '
+    local series='^(nervix_restore_[a-z_]+|nervix_held_memory_bytes|nervix_data_limit_bytes|nervix_data_extra_used_bytes[{]extra="(quiesce|transfer)"[}]|nervix_data_requests_waiting[{]kind="(source|quiesce|transfer)"[}]|nervix_jemalloc_resident_bytes) '
     compose run --detach --no-deps --name "${restore_sampler_name}" \
         -v "${restore_sampler_dir}:/samples" probe sh -c "
             ordinal=0
@@ -116,8 +116,8 @@ restore_sampler_stop() {
 }
 
 # Prints the samples of SAMPLES_TXT as JSON lines, {at, ordinal, host, series}, in the order the
-# sampler took them. A series with a class label is named after its family and class, such as
-# nervix_execution_memory_reserved_bytes_bulk, and a node that did not answer has only
+# sampler took them. An extra or kind label becomes a suffix, such as
+# nervix_data_extra_used_bytes_quiesce. A node that did not answer has only
 # "unavailable". A line the sampler is still writing is left out.
 restore_samples_json() {
     awk '
@@ -128,7 +128,7 @@ restore_samples_json() {
                 order[++count] = key
             }
             name = $4
-            gsub(/[{]class="/, "_", name)
+            gsub(/[{](extra|kind)="/, "_", name)
             gsub(/"[}]/, "", name)
             values[key] = values[key] (values[key] == "" ? "" : ",") sprintf("\"%s\":%s", name, $5)
         }

@@ -316,12 +316,12 @@ names suspend, resume and close separately and retains the underlying typed repo
 is transient and keeps the emitter instance for its next policy attempt. Readiness changes do not
 clear pending-work failures; only a successful publish or commit clears the host's task failure.
 
-A materialized snapshot's open takes each section's bytes and its decoder's scratch as one bulk
-charge, which it waits for while it holds nothing else of the class. The decoded columns and row
+A materialized snapshot's open takes each section's bytes and its decoder's scratch together
+against the node's total. The decoded columns and row
 metadata the snapshot keeps are drawn from one state-read share, which the open waits for while it
 holds nothing of that class; an open that outgrows its share gives everything back and opens the
 container again within the share it needed. A container another node transferred is written to disk
-as it arrives and opened from there in the same way, and no open holds bulk memory while it waits
+as it arrives and opened from there in the same way. An open holds no section working memory while it waits
 for state-read memory. A stored window's input and argument sections declare their shares, and the
 window takes both as one charge before it opens either section. Memory pressure therefore delays a
 snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
@@ -2299,13 +2299,13 @@ failure beneath. None of these failures silently selects another resource versio
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
 failure, execution refusal and inspection timeout. Execution refusal
 retains the bounded executor's report beneath the inferencer context; it does not classify an uninspected model as
-malformed. The thirty-second inspection bound begins before the bulk-memory reservation and ends
+malformed. The thirty-second inspection bound begins before the Commands reservation and ends
 after release of the temporary session. A cancelled image read preserves the executor's ordinary
 `Cancelled` outcome beneath its inspection context; the awaiting request still receives its timeout
 or ends with its caller. Advisory image-read failures leave native image selection and load errors
 to ONNX Runtime. Debug events record memory admission, submission, job entry, native-image
-preparation, builder initialization, model loading and session release. A timeout also records bulk
-memory capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
+preparation, builder initialization, model loading and session release. A timeout also records
+Commands capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
 jobs, so an operator can distinguish memory waiting, permit waiting and dependency work. These are
 observations of the run; a successful later inspection does not identify the cause of an earlier
 timeout.
@@ -2480,15 +2480,11 @@ names the staging file and that failure. Cleanup failures for a new staging file
 failed, for an append that could not be cut back off, or for a rejected data file are logged with
 their paths or noted on the report without replacing the original publish or commit failure.
 
-An Iceberg commit charges the bulk memory class for the staged batches it reads back. A class
-with no room for the charge now holds the commit back until it has: the commit holds nothing of the
-class while it waits, and the emitter shows the wait as its transient status until the charge is
-granted, `Iceberg commit waits for room in the bulk memory class for <bytes> staged bytes`, or
-`Iceberg commit waits for the whole bulk memory class of <capacity> bytes for a staged batch of
-<bytes> bytes` when one staged batch is larger than the class, which charges the whole class and so
-waits until all of it is free. Waiting releases no staged record's acknowledgement. Only a closed
-class, while the node stops, fails the commit: the typed `AdmissionError` stays beneath
-`EmitterWriteError::Commit`, and the emitter retries with its policy.
+An Iceberg commit admits the staged bytes it reads back against Data and the Emitting Extra. While
+it waits, the emitter reports `Iceberg commit waits for emitting memory for <bytes> staged bytes`
+and keeps its staged rows and acknowledgements. A single staged batch larger than the Emitting
+ceiling reports its size and the available ceiling. A refusal retains its typed `AdmissionError`
+beneath `EmitterWriteError::Commit`, and the emitter retries with its policy.
 
 Starting an emitter on a node returns an `EmitterStartError` report. `EmitterStartError::Start`
 names the emitter and its domain, and the step that failed stays beneath it: an input relay the
@@ -3285,7 +3281,7 @@ state, a subscription interest or a unit that is moving away from the node that 
 each means for a requester.
 
 A bulk stream that cannot back its receive window sends nothing. Waiting for a window past the
-request's deadline reports `RequestTimeout`, like waiting for a stream slot. A `bulk_window` budget
+request's deadline reports `RequestTimeout`, like waiting for a stream slot. A Transfer budget
 that refuses the reservation reports `BulkReceiveWindowRefused` naming the peer, with the typed
 `AdmissionError` beneath it. A transport whose budget cannot back even one window refuses to bind
 with `BulkReceiveWindowUnbacked`, which carries the window and the budget as numbers.
@@ -4050,9 +4046,9 @@ fields, and names no state. A cut whose schedule places an entity whose state it
 node is refused as `StateUnplaced`, which carries the domain and the entity. Owner capture failures are classified at the
 interconnect boundary without guest bytes in the failure. A branch lifecycle or Kafka offset
 section names its entity when its checkpoint does not decode, its serializer scratch or conversion
-cannot be admitted to `restore_metadata`, or its record cannot be written; the failure renders every
+cannot be admitted to Data, or its record cannot be written; the failure renders every
 context of its report. A selected WASM guest section likewise names its processor when its
-checkpoint read, `restore_metadata` admission, or staged write fails or is interrupted; no failure
+checkpoint read, Data admission, or staged write fails or is interrupted; no failure
 includes guest bytes. Stored materialized capture refuses
 malformed headers, inconsistent group or row counts, oversized identity or column frames,
 truncated checkpoints and failed stored chunk digests. These

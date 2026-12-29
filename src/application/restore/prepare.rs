@@ -37,9 +37,7 @@ use nervix_backup::{
     ArchiveContents, ArchiveReadError, DescribedRuntimeState, DescribedSection, SectionPath,
     read_archive_contents,
 };
-use nervix_execution::{
-    Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
-};
+use nervix_execution::{Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
@@ -75,9 +73,7 @@ use crate::{
     registry::{
         ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan, deduplicator_skip_reason,
     },
-    runtime::{
-        SnapshotStaging, SnapshotStagingError, StagedArtifact, StagingNeed, restored_keyspace_bytes,
-    },
+    runtime::{SnapshotStaging, SnapshotStagingError, StagedArtifact, StagingNeed},
 };
 
 /// Why a restore was refused before it changed anything. No variant carries archive contents.
@@ -166,6 +162,7 @@ pub(in crate::application) enum ArchiveSectionReadError {
 pub(in crate::application) struct VerifiedArchive {
     staged: Arc<StagedRestoreArchive>,
     data: Arc<VerifiedArchiveData>,
+    conversions: Executor,
 }
 
 struct VerifiedArchiveData {
@@ -192,45 +189,25 @@ pub(super) struct PlannedRestore {
 }
 
 impl VerifiedArchive {
-    /// The room the deduplicator keyspaces of `domains` convert in: their restore metadata is drawn
-    /// through `conversions`, and the largest of them can take as much as the archive says of it,
-    /// up to everything the class holds beside the archive's description.
-    pub(super) fn conversion_room<'plan>(
-        &self,
-        conversions: Executor,
-        domains: impl IntoIterator<Item = &'plan PlannedDomain>,
-    ) -> ConversionRoom {
-        let class = conversions.memory(MemoryClass::RestoreMetadata);
-        let beside = class
-            .capacity_bytes
+    pub(super) fn conversions(&self) -> &Executor {
+        &self.conversions
+    }
+
+    /// Keeps an archive available for another attempt without reserving its idle conversion room.
+    pub(super) fn release_conversion_room(&mut self, executor: &Executor) {
+        self.conversions =
+            executor.allowance_of(executor.charge_nothing(nervix_execution::DataKind::Source));
+    }
+
+    /// Room for conversions after accounting for the archive description that stays live.
+    pub(super) fn conversion_room(&self, conversions: Executor) -> ConversionRoom {
+        let beside = conversions
+            .data_limits()
+            .data
+            .as_u64()
             .checked_sub(self.data.description.bytes())
-            .verified("the class granted the description's charge");
-        let mut room = 0_u64;
-        for domain in domains {
-            for state in self.states_for(&domain.source) {
-                let DescribedRuntimeState::Deduplicator {
-                    descriptor, groups, ..
-                } = state
-                else {
-                    continue;
-                };
-                let Some(schema) = domain.branch_state_schemas.deduplicator(&descriptor.entity)
-                else {
-                    continue;
-                };
-                let keyspace = restored_keyspace_bytes(
-                    descriptor.keys,
-                    schema,
-                    groups.iter().map(|group| group.length),
-                );
-                let keyspace = match keyspace {
-                    Some(bytes) => bytes.min(beside),
-                    None => beside,
-                };
-                room = room.max(keyspace);
-            }
-        }
-        ConversionRoom::new(conversions, room)
+            .verified("the archive description fits Data");
+        ConversionRoom::new(conversions, beside)
     }
 
     /// The room an installation converts this archive's checkpoints in, one after another. `executor`
@@ -299,8 +276,8 @@ impl VerifiedArchive {
         }
     }
 
-    /// Read one archived section of at most `limit` bytes whole, charging it to the bulk budget
-    /// through `executor`, which draws from its conversion's share. A longer section is refused
+    /// Read one archived section of at most `limit` bytes whole from the Data admitted for the
+    /// conversion. A longer section is refused
     /// before a byte of it is read.
     pub(in crate::application) async fn read_bounded_section(
         &self,
@@ -385,7 +362,7 @@ impl SessionServiceImpl {
         self.open_restore_archive(staged, description).await
     }
 
-    /// Opens `archive` again together with `room` more restore metadata for its conversions.
+    /// Reopens the description together with the Data its conversions need.
     ///
     /// Everything the restore holds of the class goes back first, its archive's description and
     /// what was planned from it included, and the description and the room are then one charge the
@@ -396,24 +373,41 @@ impl SessionServiceImpl {
         archive: VerifiedArchive,
         room: u64,
     ) -> Result<ReopenedArchive, Report<RestoreRefusal>> {
-        let VerifiedArchive { staged, data } = archive;
+        let VerifiedArchive {
+            staged,
+            data,
+            conversions,
+        } = archive;
         let description = data.description.bytes();
+        let kind = nervix_execution::DataKind::Source;
+        let current = conversions.budget_capacity(kind);
+        let beside = conversions
+            .data_limits()
+            .data
+            .as_u64()
+            .checked_sub(description)
+            .verified("the admitted description fits Data");
         drop(data);
+        drop(conversions);
+        let room = current
+            .checked_mul(2)
+            .unwrap_or(beside)
+            .min(beside)
+            .max(room);
         let admitted = description
             .checked_add(room)
             .ok_or_else(|| Report::new(RestoreRefusal::MetadataAdmission))?;
         let executor = self.inner.runtime.executor();
         let held = executor
-            .reserve(MemoryClass::RestoreMetadata, admitted)
+            .reserve(kind, admitted)
             .await
             .change_context(RestoreRefusal::MetadataAdmission)?;
         let (description, room) = held
             .split(description)
             .verified("the charge holds the description beside the room");
-        let conversions = executor
-            .allowance_of(room)
-            .verified("the room was split from a charge of the restore metadata class");
-        let archive = self.open_restore_archive(staged, description).await?;
+        let conversions = executor.allowance_of(room);
+        let mut archive = self.open_restore_archive(staged, description).await?;
+        archive.conversions = conversions.clone();
         Ok(ReopenedArchive {
             archive,
             conversions,
@@ -486,6 +480,8 @@ impl SessionServiceImpl {
         Ok(VerifiedArchive {
             staged,
             data: Arc::new(data),
+            conversions: executor
+                .allowance_of(executor.charge_nothing(nervix_execution::DataKind::Source)),
         })
     }
 
@@ -518,7 +514,7 @@ impl SessionServiceImpl {
         let recorded = recorded.clone();
         let label_limits = nervix_models::EntityLabelLimits::from(&self.cluster_parameters());
         let executor = self.inner.runtime.executor();
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
+        let charge = executor.charge_nothing(nervix_execution::DataKind::Source);
         let plan = executor
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
@@ -554,9 +550,9 @@ impl SessionServiceImpl {
     /// conversions its installation runs, so every refusal happens before the restore changes
     /// anything.
     ///
-    /// A conversion that finds no room for its keys ends the attempt: the restore gives back
-    /// everything it holds of restore metadata, waits for all of it together with the room its
-    /// conversions take, and is planned again from its archive within that room.
+    /// A conversion that finds no room ends the attempt. The restore gives back its Data, waits
+    /// for the archive description and the conversion's working memory in one reservation, and
+    /// plans again within that room.
     pub(super) async fn plan_whole_restore(
         &self,
         owner: &UserName,
@@ -564,7 +560,7 @@ impl SessionServiceImpl {
         archive: VerifiedArchive,
     ) -> Result<PlannedRestore, Report<RestoreRefusal>> {
         let mut archive = archive;
-        let mut conversions = self.inner.runtime.executor().clone();
+        let mut conversions = archive.conversions().clone();
         loop {
             nervix_primitives::task::consume_budget().await;
             let plan = self
@@ -596,7 +592,7 @@ impl SessionServiceImpl {
     /// Plans every domain's model run with the transaction planner, against the domain as the
     /// restore creates it, and returns each run's report, in plan order. A domain without models
     /// has no run to report. The keyspaces its state installation converts are converted here too,
-    /// taking their restore metadata through `conversions`.
+    /// charging their working set through `conversions`.
     async fn plan_model_runs(
         &self,
         plan: &RestorePlan,
@@ -614,7 +610,7 @@ impl SessionServiceImpl {
             }
             RestoreMode::Apply => None,
         };
-        let room = archive.conversion_room(conversions, plan.domains.values());
+        let room = archive.conversion_room(conversions);
         let mut reports = Vec::with_capacity(plan.domains.len());
         for domain in plan.domains.values() {
             nervix_primitives::task::consume_budget().await;
@@ -711,7 +707,7 @@ impl SessionServiceImpl {
                     // Validate the conversion the installation runs before admission. It is only
                     // counted here, and no checkpoint namespace is published.
                     let conversion = MaterializedConversion {
-                        executor: self.inner.runtime.executor(),
+                        executor: archive.conversions(),
                         archive,
                         descriptor,
                         groups,
@@ -764,7 +760,7 @@ impl SessionServiceImpl {
                 nervix_primitives::task::consume_budget().await;
                 archived.sort_by_key(|source| source.descriptor.unit != *unit);
                 let conversion = RegroupedMaterializedConversion {
-                    executor: self.inner.runtime.executor(),
+                    executor: archive.conversions(),
                     archive,
                     archived: &archived,
                     target: RegroupTarget { unit: *unit, node },
@@ -789,7 +785,7 @@ impl SessionServiceImpl {
         room: &ConversionRoom,
         scheduled: Option<&ScheduledDomain>,
     ) -> Result<(), Report<RestoreRefusal>> {
-        let executor = self.inner.runtime.executor();
+        let executor = archive.conversions();
         let staging = self.inner.runtime.snapshot_staging();
         let mut lifecycles = Vec::new();
         for archived in archive.states_for(&domain.source) {

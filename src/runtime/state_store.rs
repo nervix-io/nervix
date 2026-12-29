@@ -19,7 +19,7 @@ use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 pub(crate) use nervix_interconnect::{RuntimeState, RuntimeStateKind, StateSchema};
 use nervix_models::{
     BranchKeyFingerprint, CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation,
@@ -2558,7 +2558,7 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let installed = self

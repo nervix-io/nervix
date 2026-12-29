@@ -681,8 +681,8 @@ Restore storage qualification includes the store's cancellation, corruption, sna
 writer, active chunk liveness and many-key cleanup regressions in `just test-deloxide`,
 `just test-deloxide-order` and `just test-deloxide-stress`, plus the public one-node and three-node `@restore_installation`
 workloads, which `just test-deloxide-stress-restore` also runs under the bounded scheduling
-disturbance, for large saves, many checkpoints, native lifecycle and Kafka records above the default
-32 MiB bulk budget, active chunk replacement and purge, durable publication failure, restart and
+disturbance, for large saves, many checkpoints, native lifecycle and Kafka records over 32 MiB,
+active chunk replacement and purge, durable publication failure, restart and
 delayed coordinators. The many-checkpoint three-node case includes one replica per state; its
 one-MiB saves fit the replication operation's limit. Deloxide tracks the installation barrier and other
 boundary blocking locks; Fjall's internal locks, async authority ordering and memory ordering keep
@@ -701,14 +701,13 @@ capture admits its bounded row-view metadata before allocation. Archive conversi
 identity/Arrow group at a time. Native loading bounds row-view metadata by Data. Its row metadata and the decoded columns it retains through installation are drawn from one
 State Read share, which it waits for while it holds nothing of that class; a load that outgrows its
 share gives everything back and reads the container again within the share it needed, so it never
-waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
-bulk charge, taken while the load holds nothing else of the bulk class. A container another node
+waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are
+admitted together against the node's total. A container another node
 transferred is written to disk as it arrives, and its load reads it from there like any stored
 container. A load's first share is an estimate from the container's size, or, for a container
 already in memory, a bound from its section lengths. Each group's branch keys are charged by what
 they keep once decoded, and the load returns the unused part of its share when the snapshot is
-open. A load holds no bulk memory while it waits for State Read, so work that holds State Read and
-waits for the bulk class never waits for it. A pinned database reader retains one snapshot and one
+open. A load waits for State Read before it takes any section working memory. A pinned database reader retains one snapshot and one
 stored chunk through all section reads. Replica installation checks monotonic revision under the
 existing exclusive assignment barrier before replacing any entry.
 
@@ -3113,13 +3112,12 @@ the next capture includes those measurements. The guard belongs to cold checkpoi
 record or batch execution. The two interleaved-tenant window drain and relocation scenarios run
 in both diagnostic selections and the stressed restore selection. State-route selection uses the
 installed state handle and retained assignment slot.
-Checkpoint synchronization sends a bounded revision, length and digest description through that
-selected route. The replica fetches the exact revision through the bulk pool, admits the whole
-allocation and verifies every byte before installation. A handoff destination follows the same
-sequence from the source's captured checkpoint while its entity gate remains held. Neither
-path adds a shared hot-path lock or a new
-wait-and-notify protocol; Deloxide sees the existing state-store installation lock but cannot see
-stream scheduling or async memory admission.
+Checkpoint synchronization sends the revision, length and digest through that route. Before the
+replica opens the stream, it admits the receive window and one bounded storage buffer as Transfer
+work. It writes the checkpoint in pieces and verifies the complete revision before installation.
+A handoff destination follows the same sequence while its entity gate holds the source checkpoint.
+Deloxide sees the existing state-store installation lock. Stream scheduling and async memory
+admission are outside its observations.
 
 A replica's progress only rises within one owner history. Acknowledgements travel independently, and
 a replica acknowledges what it holds again whenever it is offered a checkpoint, whenever an owner
@@ -3284,7 +3282,7 @@ lifecycle, and no payload stays in memory. Lifecycle pruning visits only that en
 revisions without acquiring a registry shard. Catch-up steps and installation read the assignment
 slot the lifecycle retains. Cold assignment cleanup also discards superseded passive revisions. Cold
 promotion consumes the passive revision and reads the copy from the store under one
-`restore_metadata` charge of its exact length; non-branch handoff snapshots keep their revision and
+Data charge of its exact length; non-branch handoff snapshots keep their revision and
 length in a cold recovery registry the same way.
 
 The copy selection for a forced recovery is protected at the unit boundary. Before the first
@@ -4289,11 +4287,10 @@ local verification or Arrow decoding. Those local operations retain their own st
 admission; they do not keep Snapshot request or connection-stream permits while waiting for executor
 work.
 
-Metadata and Arrow decoding retain encoded input charged to the bulk pool. Additional scratch
-admission cannot wait behind those inputs: it refuses without queueing and releases the input,
-so concurrent reads can free room for one another. Framing input is released before the next read
+Metadata and Arrow decoding of a stored snapshot admit a section's encoded input and working
+scratch together against the node's total. Framing input is released before the next read
 to avoid retaining a stored reader's working charge across another admission. A generator reports
-the typed refusal and retries a complete read on its next occurrence. The bounded memory owner
+an impossible admission and retries a complete read on its next occurrence. The bounded memory owner
 tests and the public relocated-generator contention scenario exercise this progress contract;
 these async admission waits remain outside Deloxide's tracked locks.
 
@@ -4623,11 +4620,9 @@ Sequential dispatch checks every earlier unresolved delivery of the same source 
 branch; parallel dispatch counts assigned attempts against that stream's shared window.
 The actor keeps only a bounded queue of completed references for duplicate ACK recognition.
 
-A retained payload holds a charge on the emitter node's `bulk` pool, taken by a waiting
-reservation when the emitter publishes it, until application settlement or cancellation, and its
-prepared Arrow bytes and source members remain owned by the emitter host until the result is
-applied. That charge stands in for the removed consumer node credit until
-[Node Memory 07](https://app.clickup.com/t/86bd821tg) removes the `bulk` pool. A consumer attached
+A retained payload counts as Emitting work on the emitter's node until application settlement or
+cancellation. Its prepared Arrow bytes and source members remain owned by the emitter host until
+the result is applied. A consumer attached
 through another node takes no charge on its serving node, and relaying a delivery there never waits
 for memory: the serving node's relay asks the executing node for one delivery at a time, the next
 only once the client took the last one, with that delivery's place in the client's queue of one
@@ -4646,7 +4641,7 @@ consumer's route asks for an attempt only once its client's queue has room, and 
 end it withdraws what waits there, so no queue keeps the bytes of an attempt taken back.
 The `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` check runs the production
 delivery owner with deterministic attempt references and no timer wakeups to explore ACK versus
-consumer detachment. The `shuttle_publish_cancellation_and_ack_race_release_one_reservation`
+consumer detachment. The `shuttle_publish_cancellation_and_ack_race_release_one_retained_delivery`
 check also races publisher cancellation against application ACK and verifies the retained
 delivery's bulk charge returns once. The
 `shuttle_a_consumer_ended_at_its_ack_timeout_hands_its_reader_nothing_after_the_end` check races a
@@ -5017,7 +5012,7 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    origin has changed, the request encodes the current capture. The holder refreshes the row's
    retention when it confirms the release. Stopping the state task or retiring its transition ends
    its outstanding encoding waits.
-3. A processor claimant fetches each checkpoint through `FetchStateCheckpoint` on the bulk pool,
+3. A processor claimant fetches each checkpoint through `FetchStateCheckpoint` on a Bulk stream,
    returning the received copy to its owning unit supervisor. Only the unit supervisor, while it
    still owns the unit and is not frozen for a planned handoff, writes the copy under its own
    placement as the placement's newest revision, in [the claimant's own
@@ -5967,9 +5962,9 @@ The save runs on a task of its own, so that even a large lifecycle does not hold
 reads and commands. The unit also goes on taking its other keys' input until more input of installed
 claims waits than their bound allows. One save runs at a time. It covers every claim that installed
 before it started, and a claim that installs while it runs waits for the next one. The save takes
-its working set from the bulk memory class and waits for room there. A save that fails is reported
+its working set against the node's total as Quiesce work. A save that fails is reported
 and not repeated: its claims wait for the unit's next periodic snapshot, or for the save of a claim
-that installs before that. A lifecycle that needs more memory than the whole class has cannot be
+that installs before that. A lifecycle that exceeds the node's Quiesce admission limit cannot be
 saved this way, so the unit's own snapshot, which takes no charge, falls due at once and stores it.
 
 The save puts the lifecycle in the node's memory before it writes the store. A unit started again in
@@ -7965,7 +7960,7 @@ selection, its `stress-scenarios` invocation of the one- and three-node lifecycl
 drain of buffered branches before an alteration, interleaved branches with remote acknowledgement
 owners, a lost acknowledgement and a producer restart, session restarts that resume a producer and
 consumer, a domain restart that replaces its consumer, a memory-pressure pause of scheduled
-ingestors, an Iceberg commit that waits for room in the bulk memory class, a Roto function's
+ingestors, an Iceberg commit that waits for Data or the Emitting Extra, a Roto function's
 column builder, TLS rebinding of every HTTPS listener, batched inference over interleaved branches,
 a restarted voter's ownership, and graceful shutdown with a slow cordon release and diagnostic
 server processes that stop gracefully, and its
@@ -8423,7 +8418,7 @@ state preservation after a native failure.
 The ONNX inspection admission scenario holds the leader's control permits, sees the inspection
 behind CREATE INFERENCER wait for one, releases them and sees the same inferencer created on one
 and three nodes. Its paired stress registration reaches the occupancy holders mutex under bounded
-scheduling disturbance. It also observes the inspection's bulk-memory charge returning to zero.
+scheduling disturbance. It also observes the inspection's Commands charge returning to zero.
 The `owner.onnx-metadata-inspection` workload runs production-wrapper queue recovery in the fresh
 process the lane launches for that exact owner, then the bounded-read and cancellation regressions,
 including retaining the buffer charge while a
@@ -8850,11 +8845,11 @@ A family of names means each member runs independently through the recipe.
 | A drain beside an owner with more work (`src/runtime_drain_count/shuttle_tests.rs`; `src/runtime_drain_count.rs`) | `shuttle_an_owner_with_more_work_to_start_lets_a_drain_end_and_goes_on_after_it` has an owner start one item after another that nobody waits for, as a statement's pages do, while a drain registers with the count: the drain waits for the work it found and at most the one item whose start it raced, and the owner goes on once the drain has ended. |
 | Changes of state rows (`src/runtime/state_change/{shuttle_tests,tables_shuttle_tests}.rs`; `src/runtime/state_change/{mod,tables,keys,records,branch,lookup}.rs`) | Each check runs a page of a statement over the production unit: a delete over the supervisor and branch tasks of a deduplicator, and a delete or an update over the state task of a materialized relay. `shuttle_a_statement_and_the_owner_of_the_state_agree_on_every_change` races the withdrawal of a change with its beginning: exactly one side decides, and the statement learns which. `shuttle_a_branch_forgets_the_chosen_key_and_none_that_arrives_beside_the_change` races a batch with the removal: the chosen key goes, a key that arrives stays, and the batch is settled once. `shuttle_a_change_that_meets_the_end_of_its_branch_is_applied_before_it_or_not_at_all` races the end of the branch, and `shuttle_a_branch_its_partition_removes_during_a_statement_is_changed_or_absent` its removal by the partition. `shuttle_a_statement_called_off_half_way_leaves_exactly_the_rest_to_the_next_one` has two statements delete the same keys beside an arriving record and calls one off: it counts exactly the keys that went by then, and the other one the rest. `shuttle_a_statement_beside_a_planned_move_changes_each_branch_once` hands the unit over in the middle. `shuttle_a_commit_waits_for_no_further_step_of_a_statement_and_ends_it_truthfully` holds and drains the unit for a commit and then ends it: the drain waits for the step in hand, none begins while the hold stands, and the statement counts exactly the keys that went before. `shuttle_a_statement_waits_while_its_domain_rests_and_goes_on_after_it` pauses the domain: once the unit has no work left, its state stays as it is, and the statement goes on by itself after the pause. `shuttle_a_statement_whose_domain_stops_reports_no_branch_it_did_not_reach` stops it, so the unit and its branches end with their clock: the statement learns that the unit ended, reports none of its branches as failed, and counts exactly the keys that went. `shuttle_a_statement_drops_the_record_it_judged_and_never_a_newer_one` races a newer record with a delete. `shuttle_a_statement_corrects_the_record_it_judged_and_never_a_newer_one` races a newer and an older record with an update that adds to a field: the newer one stays, with the addition or without it but never with a value computed from the record it replaced, and the older one never replaces a corrected record. The next three run a delete and an update. `shuttle_a_record_whose_branch_is_removed_during_a_statement_goes_once` races the removal of the record's branch, after which no correction brings the record back, and `shuttle_a_relay_that_ends_during_a_statement_keeps_exactly_the_records_not_counted` the end of the state task: the statement counts exactly the records the next task finds changed. `shuttle_a_record_that_moves_beside_a_statement_is_changed_or_left_to_its_new_unit` races the claim of a record by the unit its key belongs to now: the record is changed where it was and the claim takes the corrected one or finds none, or it moves as it was and is left to that unit, never counted and left unchanged. `shuttle_a_statement_never_passes_over_a_branch_its_unit_takes_over` runs two statements beside a branch that moves to their unit, with a direct and an inherited count, on a node that knew the branch before or missed even how it began. The schedule picks for each step of the move whether the node hears of it, gets the owner's complete table instead, or misses it. Each statement has the tables confirmed as often as it needs to and then chooses its page. Once the unit began to take the branch over, every page has the branch, and where the count places the keys, every page has it from the start. The owner tests in `src/runtime/state_change/tables_tests.rs` hold a statement to the questions it asks: one for all its pages, two for each owner during a change, none that anybody else waits for, and new ones for the unit's next task. Those in `src/runtime/state_change/keys_tests.rs` play a unit in which the task of one branch ends beside the statement, or had ended before it: the page names the branch while its keys are still there, leaves it alone once another lifetime of its key began, and changes no branch a second time. One of them holds the unit for a commit: the page asks no branch for anything until the hold ended. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
-| Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs the read of a relay's description, which keeps a census while partitions move, beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
+| Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container that another node transferred while another operation holds State Read and requests all of the Quiesce room. `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` reads a relay census while another operation holds State Read and requests all of Commands. Both checks end with every charge returned. The decoder and census wait for State Read before they take their working memory. |
 | Restores beside each other (`src/runtime/window_state/restore_tests.rs` and `src/runtime/state_replication/unit_restore_tests.rs`) | `shuttle_windows_restored_beside_each_other_all_end` restores three windows, and `shuttle_relays_prepared_beside_each_other_all_end` prepares two relays of two units each, in a state-read class that holds one window or one unit. Whichever takes room first, every window and every unit restores whole and every charge is returned: no restore waits for room of the class while it holds part of it. The first check fails under a window that takes each section's share as it opens the section, and the second under a prepared unit that keeps the room it was opened in. |
 | Materialized dependency waits (`src/runtime/materialized_read.rs`) | `shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for` races the arrival of the state a `REQUIRED WAIT` message is parked on against the processor branch reading it and parking: the wait registers before the read, and again before every retry, so the arrival always wakes it. |
 | Domain routing waits (`src/runtime/domain_execution.rs`, `domain_routing_shuttle_tests.rs`) | `shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed` races a held delivery's wait for its domain's routing against installation publishing another domain's routing and then its own: the wait registers before it reads, so the publication wakes it, and it ends with exactly its own domain's routing. |
-| Client emitter retention (`src/runtime/client_emitter_shuttle_tests.rs`) | `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` and `shuttle_publish_cancellation_and_ack_race_release_one_reservation` release each retained delivery, and the `bulk` charge it holds, once. `shuttle_a_consumer_ended_at_its_ack_timeout_hands_its_reader_nothing_after_the_end` races a reader's request for the next attempt against its consumer's end at `ACK TIMEOUT`: the reader takes at most the attempt handed to it before the end, which was taken back, and reads nothing after it, and the delivery stays retained until its publisher cancels it, which leaves its bytes in no line or reader. |
+| Client emitter retention (`src/runtime/client_emitter_shuttle_tests.rs`) | `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` and `shuttle_publish_cancellation_and_ack_race_release_one_retained_delivery` release each retained delivery once. `shuttle_a_consumer_ended_at_its_ack_timeout_hands_its_reader_nothing_after_the_end` races a reader's request for the next attempt against its consumer's end at `ACK TIMEOUT`: the reader takes at most the attempt handed to it before the end, which was taken back, and reads nothing after it, and the delivery stays retained until its publisher cancels it, which leaves its bytes in no line or reader. |
 | Client consumer queues (`src/application/client_consumers_shuttle_tests.rs`) | `shuttle_a_relay_asks_for_the_next_delivery_only_once_its_client_took_the_last_one`, `shuttle_a_client_that_stops_reading_ends_the_relay_however_far_its_next_delivery_came` and `shuttle_a_stream_that_ends_withdraws_the_delivery_its_client_has_not_read` hold a forwarded consumer's relay to at most one delivery its client has not read, reading each once and in order, and to withdrawing it once the stream ends. `shuttle_a_consumer_that_ends_withdraws_the_delivery_waiting_for_its_client` races a client's read against its consumer's end: the client reads the waiting delivery or the end, nothing after the end, and no queue keeps the delivery's bytes. |
 | Admission and cancellation of a request (`src/application/session/admission_shuttle_tests.rs`; `src/application/session/admission.rs`) | `shuttle_a_request_is_called_off_exactly_when_it_was_admitted_before_its_cancellation` races a request that answers its own cancellation against its client's cancellation and the end of its session. Both are told the same: a request reported as not admitted never is admitted, and an admitted one wakes from its wait for a calling-off. |
 | The end of a sync (`src/application/domain_sync/registry_shuttle_tests.rs`; `src/application/domain_sync/registry.rs`) | `shuttle_a_sync_is_either_called_off_or_ended_and_listed_until_then` sends a running `SYNC` again under the same execution reference while its first run ends, and has another session cancel it. The second run calls the first one off and stays on the list until it ends itself, whenever the first one leaves. A run ends by itself exactly when nobody was told that it is called off. |
@@ -9488,12 +9483,9 @@ by one reading of the domain clock for each page, and the branch is not touched 
 
 ### Memory and time of a page
 
-The owner runs a page within allowances of the state-read, restore metadata and bulk classes, taken
-in that order (`Executor::within_allowance`). For a page another node reads, that includes writing
-the reply. Every charge draws from a share the page waited for while it held nothing. A page whose
-share has no room for something it needs gives everything back and runs again within the share it
-needed. So a full class holds a read back and never refuses it, and only a row or a window that a
-whole class could never hold is refused as too large.
+The owner uses bounded scratch for the page and its encoded reply. The bound is twice the working
+set of a snapshot section and a transfer chunk. Stored state takes its own State Read and Data
+admissions. A read that needs a larger working share returns its earlier share before waiting again.
 
 A page needs a charge only while it has examined nothing. Afterwards it takes a charge only while
 the share has room for it now (`Reservation::try_grow_to`), and where one does not fit it ends with
@@ -9618,7 +9610,7 @@ keeps one copy of each branch, which the rows' own answers tell apart.
 `just bench-state-inspection` measures a read beside the work it reads, on one host. A materialized
 relay owner holds 1,024 branches of 63 KiB rows and keeps applying records. A window branch retains
 1,024 such inputs and keeps publishing its window. Both run on an executor resolved for an 8 GiB
-node, whose bulk class holds a whole page's column charge, alone and with a concurrent reader that
+node, alone and with a concurrent reader that
 builds owner-side pages of the whole state, at the default row bound and within a tenth of the 64
 MiB session transfer bound. The benchmark prints the cost of each application or publication, with
 and without the reader. It requires the reader to complete pages during the measurement, and a page

@@ -241,11 +241,15 @@ async fn a_batch_larger_than_a_section_divides_into_parts_of_its_rows() {
 async fn a_branch_larger_than_its_nodes_bulk_memory_is_saved() {
     let bulk = 2 * 1024 * 1024;
     let executor = Executor::new(nervix_execution::ExecutionConfig {
-        budgets: nervix_execution::MemoryBudgets {
-            bulk: ByteUnit::Byte(bulk),
-            ..nervix_execution::MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Byte((ByteUnit::Byte(bulk)).as_u64() / 2),
+            quiesce_extra: ubyte::ByteUnit::Byte((ByteUnit::Byte(bulk)).as_u64().div_ceil(2)),
+            ..nervix_execution::ExecutionConfig::default().data
         },
         limits: nervix_execution::OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
             snapshot_section_bytes: ByteUnit::Kibibyte(64),
             snapshot_record_bytes: ByteUnit::Kibibyte(16),
             snapshot_header_bytes: ByteUnit::Kibibyte(16),
@@ -278,7 +282,7 @@ async fn a_branch_larger_than_its_nodes_bulk_memory_is_saved() {
         .assured("the copy was saved");
     assert_eq!(selected.metadata.revision(), revision);
     assert_eq!(selected.metadata.length, length);
-    assert_eq!(branch.executor.snapshot().bulk_memory.reserved_bytes, 0);
+    assert_eq!(branch.executor.data_memory().total_bytes, 0);
 }
 
 /// A copy too large for memory is saved while other files fill the staging area, both by the
@@ -310,11 +314,13 @@ async fn a_large_copy_is_saved_while_the_staging_area_is_full() {
         .await
         .assured("a periodic save needs no room for a file");
     assert_eq!(saved, Some(1));
+    assert_eq!(branch.executor.data_memory().total_bytes, 0);
     let stored = branch
         .stored_rows(&fixture)
         .await
         .assured("the stored branch had not ended");
     assert_same_rows(&stored, &held);
+    drop(stored);
 
     let in_one_batch = HeldShape {
         rows: 200,
@@ -323,12 +329,12 @@ async fn a_large_copy_is_saved_while_the_staging_area_is_full() {
     };
     let held = branch.hold(&fixture, in_one_batch);
     assert_eq!(branch.save_newest().await.lsm, 2);
+    assert_eq!(branch.executor.data_memory().total_bytes, 0);
     let stored = branch
         .stored_rows(&fixture)
         .await
         .assured("the stored branch had not ended");
     assert_same_rows(&stored, &held);
-    assert_eq!(branch.executor.snapshot().bulk_memory.reserved_bytes, 0);
     drop(other);
 }
 

@@ -119,8 +119,8 @@ placements; with replicas, failover promotes one as soon as the failed cut has r
 
 The cut captures every kind of runtime state the archive holds: WASM guest saves, Kafka ingestor
 offsets, branch lifecycle, fresh materialized relay generations, deduplicator keyspaces, the rows
-every window retains and each inferencer branch's published tensors. Each owner stages its share one checkpoint at a time, so state larger than the
-node's bulk memory budget is archived within it. [The Quiesced
+every window retains and each inferencer branch's published tensors. Each owner stages its share
+one checkpoint at a time in bounded pieces. [The Quiesced
 Cut](./backup-and-restore-architecture.md#the-quiesced-cut) and [Capture On The
 Owners](./backup-and-restore-architecture.md#capture-on-the-owners) describe each step.
 
@@ -569,7 +569,7 @@ the complete previous set or the complete restored one, never a mix. Restored st
 installs within each node's fixed working memory. Guest saves stream from the staged archive, and
 materialized relays, deduplicator keyspaces, windows, branch lifecycle and Kafka offsets convert one
 bounded group or entry at a time into a staged file on the leader, so a single relay, keyspace or
-window may exceed the 32 MiB bulk budget. Every node writes what it receives straight into its state
+window may exceed Data. Every node writes what it receives straight into its state
 store.
 [State Installation](./backup-and-restore-architecture.md#state-installation), [Converting Archived
 State](./backup-and-restore-architecture.md#converting-archived-state) and [Generation
@@ -620,13 +620,8 @@ A terminal failed restore requires a fresh target domain for another restore.
 Maintenance runs no sweep on a timer. A node sweeps once at startup, when a domain's committed
 restore installation changes or a restore that installs state stops applying, and when it stages or
 publishes restored state itself. It reclaims a chunk set on its own when the last hold on it is
-released, as when a restore's coordinator is lost while it sends a checkpoint, so a node where
-nothing changes scans nothing; [Restore Staging
-Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) lists every input. A
-round runs only when the node's bulk memory has room for its 2 MiB working set; under bulk memory
-pressure it is skipped and runs again after `--control-plane-restore-staging-memory-retry-interval`,
-one second by default, rather than waiting for that room, so reclamation never holds up the node's
-other bulk work. The public `/metrics` endpoint reports these node-local series. The gauges and the
+released, so a node where nothing changes scans nothing; [Restore Staging
+Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) lists every input. Each round removes one bounded database batch at a time and can run when Data is full. The public `/metrics` endpoint reports these node-local series. The gauges and the
 sweep count change when a sweep completes, and read zero until the first sweep completes:
 
 | Series | Meaning |
@@ -1091,18 +1086,18 @@ of it. A save that finds none writes straight into the node's database instead.
 | Wait for staging room | Until the retry validity of the command's execution reference ends |
 | One owner's capture inventory | One management reply of at most 68 KiB per owner and domain |
 | Inferencer tensors | One branch at a time, bounded by the declared snapshot-section footprint: live publications retain immutable native tensors; stored checkpoints decode under twice that bound, retain one bound and reuse that charge while staging. Capture reserves twice the footprint plus two 64 KiB blocks for projection and the staged writer's output buffer, one resolved bulk chunk of at least 64 KiB: 192 KiB beside the footprint at the default. Restore streams the raw archive slice through a 64 KiB reader, wrapping identical bits in the native frame under twice the footprint plus that reader and the same output buffer: 128 KiB beside the footprint at the default. |
-| WASM guest save capture | One selected save at a time: `restore_metadata` reserves three times its stored checkpoint size for the inline Fjall value and decoded reader; two 64 KiB bulk buffers cover segmented reads and transfer, and the staged writer's output buffer, one resolved bulk chunk (64 KiB at the default), covers staging. A save the owner's disk does not hold yet is read from the memory that already holds it and reserves no `restore_metadata`. A save up to the 64 MiB guest limit can exceed the 32 MiB default bulk budget. |
-| Kafka offset or branch lifecycle section capture | One checkpoint at a time per owner: `restore_metadata` holds twice the stored checkpoint plus 64 KiB for the whole section, beside serializer scratch of one resolver per entry; the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, streams the record |
+| WASM guest save capture | One selected save at a time. The capture admits the inline Fjall value and decoded reader when it needs them. Two 64 KiB buffers cover segmented reads and transfer. The writer stages one configured bulk chunk at a time. A saved state still held by the running guest is read from its existing reservation. |
+| Kafka offset or branch lifecycle section capture | One checkpoint at a time per owner. The capture admits the native section and its serializer scratch. The writer stages one configured bulk chunk at a time. |
 | One Kafka offset or branch lifecycle section | The 64 MiB record limit |
-| Native conversion I/O, checkpoint installation, complete generation publication and each maintenance round | Fixed 2 MiB bulk working-memory reservation per job; native conversion I/O reserves the staged writer's output buffer instead when one resolved bulk chunk is larger. 64 KiB buffers and checkpoint chunks |
-| Retained archive metadata and preparation per node | 2 GiB default independent admission class; 16 times record bytes plus 64 times Plexus bytes plus 2 MiB |
+| Native conversion I/O, checkpoint installation and complete generation publication | A 2 MiB working set for local storage, or one configured output chunk when that is larger. Restore conversion uses Data and local saves may use the Quiesce Extra. Checkpoint segments are 64 KiB. |
+| Retained archive metadata and preparation per node | 16 times record bytes plus 64 times Plexus bytes plus 2 MiB, admitted in Data |
 | Native conversion serializer scratch | Fixed-capacity entry resolvers plus the largest entry's nested resolvers, covered by the retained preparation charge |
 | Materialized identity group / Arrow group | 1 MiB / 8 MiB |
 | Materialized capture metadata / typed uniqueness metadata / native row views | 8 MiB each, independently admitted |
 | Deduplicator key group / window input group / window argument group | 8 MiB each; capture fills a group to at most half that bound, and a single larger row takes a group of its own |
-| Selected stored branch checkpoint capture | One checkpoint per owner at a time. Before opening, `restore_metadata` admits three times its stored length to cover an inline value's copies. Three 64 KiB bulk blocks and 8 KiB of framing, beside the staged writer's output buffer of one resolved bulk chunk of at least 64 KiB, cover staging. The complete immutable mapping and its retained indexes remain admitted; selected key parts and decoded columns have separate temporary metadata charges. |
-| Stored window structure conversion | `restore_metadata` admits a conservative eight times the native length plus 256 KiB for typed removals, descriptor projection and header scratch, independently of the mapping and bounded column buffers. A checkpoint that cannot fit these reservations is refused with its entity named. |
-| One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's keys are charged to `restore_metadata` while it converts, each with its entry, parts, values and encoding, beside the archive's metadata; a window conversion holds one archived section at a time |
+| Selected stored branch checkpoint capture | One checkpoint per owner at a time. Before opening, Data admits three times its stored length to cover an inline value's copies. Three 64 KiB bulk blocks and 8 KiB of framing, beside the staged writer's output buffer of one resolved bulk chunk of at least 64 KiB, cover staging. The complete immutable mapping and its retained indexes remain admitted; selected key parts and decoded columns have separate temporary metadata charges. |
+| Stored window structure conversion | Data admits a conservative eight times the native length plus 256 KiB for typed removals, descriptor projection and header scratch, independently of the mapping and bounded column buffers. A checkpoint that cannot fit these reservations is refused with its entity named. |
+| One archived deduplicator keyspace or window | The restore admits a keyspace's resident keys and the archive description together in Data. A window conversion holds one archived section at a time. |
 | Window checkpoint identity record | 1 MiB of row identities; a larger archived group splits into groups that fit |
 | Staging room a restore keeps beside its archive | 8 MiB, or what the area has beside the archive if that is less, and at least 1 MiB. A converted checkpoint that finds no more is written in pieces of that size |
 | Restored window rows a branch reopens | No row ceiling of their own; the rows and their views are charged to the independent state-read memory class while the branch reopens the window. The branch takes them as one charge, so the class holds at least the largest window |
@@ -1135,10 +1130,8 @@ The leader keeps the sections it captured or received as parts of the archive an
 them again, so a backup takes about its archive's size in the leader's staging area.
 
 A restore's model batch is not bounded by the statement and source-byte limits of a transaction.
-Each node must admit the
-bounded installation or publication job within its bulk working-memory budget (32 MiB by default).
-A state set, and an individual materialized relay, deduplicator keyspace or window, may exceed that
-budget. An individual job that cannot be admitted fails with the start gate still closed.
+Each node admits a fixed working set for installation and publication, using the Quiesce Extra when Data is full.
+A state set, and an individual materialized relay, deduplicator keyspace or window, may exceed Data. An individual job that cannot be admitted fails with the start gate still closed.
 
 A restored deduplicator keyspace, window or guest save larger than one 2 MiB replication message is
 installed on every assigned owner and replica, and its replicas follow the revisions the owner
@@ -1146,7 +1139,7 @@ publishes after `RESUME` through a bulk checkpoint transfer, which has no size b
 reads each chunk from its store and the replica writes it to its own as it arrives. The owner
 persists them: a window whose retained rows exceed one 8 MiB snapshot section is written part by
 part and published as a segmented checkpoint, so it survives a restart at any size its database
-volume holds rather than only within the bulk budget.
+volume holds.
 
 ## Failures
 
@@ -1161,15 +1154,12 @@ contents. The reasons are:
 - the backup needs more [staging room](#staging-room) than a node's whole staging area has, naming
   the node, or its retry validity ended before a node had the room
 - the archive could not be written on this node, or a record does not encode
-- a materialized checkpoint's next read, request envelope, staging operation or group conversion
-  cannot fit beside the Bulk memory it retains; the additional allocation refuses immediately
-  and releases its retained memory. Release the contention and start a new backup; extending
-  `TIMEOUT` does not make the overlapping allocations fit
+  backup's deadline while waiting for room
 - a captured branch lifecycle or Kafka offset checkpoint does not decode, its record exceeds the
   64 MiB record limit, or its lifecycle keys or serializer scratch cannot be admitted to
-  `restore_metadata` now, naming the entity; the checkpoint's own conversion charge waits for room
+  Data now, naming the entity; the checkpoint's own conversion charge waits for room
 - a selected WASM guest save cannot be read or its staged write is interrupted; the failure names
-  the processor without guest bytes, and its `restore_metadata` conversion charge waits for room
+  the processor without guest bytes, and its Data conversion charge waits for room
 - a node that runs the domain's work is not reported live when a quiesced cut starts, naming the
   domain, an entity the node runs and the node; the domain was not paused
 - a placement's scheduled state owner is not reported live when the cut captures, naming the

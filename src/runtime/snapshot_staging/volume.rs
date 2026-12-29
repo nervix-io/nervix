@@ -26,7 +26,7 @@ use arch_into::ArchInto as _;
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, DataKind, Reservation};
 use nervix_primitives::sync::Arc;
 use nervix_staging_room::HeldRoom;
 
@@ -266,7 +266,7 @@ impl StagedVolumeWriter {
         let end = self.end_with(length)?;
         let part = std::mem::take(&mut self.part);
         self.take_room(end).await?;
-        let charge = self.staging.executor.charge_nothing(MemoryClass::Bulk);
+        let charge = self.staging.executor.charge_nothing(DataKind::Source);
         self.run(charge, part, move |output, part, files, cancellation| {
             cancellation
                 .check()
@@ -440,7 +440,7 @@ impl StagedVolumeWriter {
             .staging
             .executor
             .run_blocking(
-                self.staging.executor.charge_nothing(MemoryClass::Bulk),
+                self.staging.executor.charge_nothing(DataKind::Source),
                 move |_charge, cancellation| {
                     cancellation
                         .check()
@@ -564,7 +564,7 @@ mod tests {
     async fn encoding_charge(executor: &Executor) -> Reservation {
         executor
             .reserve(
-                MemoryClass::Bulk,
+                DataKind::Source,
                 StagedSnapshotWriter::encoding_buffer_bytes(executor),
             )
             .await
@@ -652,7 +652,7 @@ mod tests {
             .read_at(second.position, &mut read)
             .assured("a part is read where it says it lies");
         assert_eq!(read, b"second");
-        assert_eq!(area.executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(area.executor.data_memory().total_bytes, 0);
         drop(volume);
         assert_eq!(area.files(), 0);
         assert!(area.has_room_for(4), "the volume gave back all its room");
@@ -732,7 +732,7 @@ mod tests {
         assert!(area.has_room_for(2));
         drop(held);
         assert!(area.has_room_for(3));
-        assert_eq!(area.executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(area.executor.data_memory().total_bytes, 0);
     }
 
     /// A part that could not be written whole leaves no trace, even when the volume ends shorter

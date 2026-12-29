@@ -124,3 +124,119 @@ async fn a_move_takes_its_relays_newest_row_along_while_the_staging_area_is_full
         .assured("the next owner fetches the copy from this node's store");
     assert_eq!(stored.revision(), copy.snapshot.revision());
 }
+
+#[nervix_primitives::test]
+async fn a_full_owner_counts_its_capture_until_the_handoff_copy_is_stored() {
+    use std::io::Read as _;
+
+    use nervix_execution::DataKind;
+    use nervix_primitives::time::timeout;
+
+    use crate::runtime_schema::{RuntimeValue, test_runtime_row};
+
+    let directory = tempfile::tempdir().assured("the state directory opens");
+    let database = fjall::Database::builder(directory.path())
+        .open()
+        .assured("the state database opens");
+    let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3600))
+        .assured("the runtime has a state store");
+    let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+        domain: crate::runtime::domain("default"),
+        state: nervix_interconnect::RuntimeState::MaterializedRelay {
+            schema: nervix_models::SchemaFingerprint::from_digest([1; 32]),
+        },
+        kind: ModelKind::Relay,
+        identifier: crate::runtime::named("profiles"),
+        unit: nervix_models::Unit::SINGLE,
+        branch_key: None,
+    };
+    let row = test_runtime_row([(
+        "payload".to_string(),
+        RuntimeValue::String("a".repeat(96 * 1024)),
+    )]);
+    let mut owner = runtime
+        .replicated_materialized_stream_state(
+            placement.clone(),
+            row.arrow_schema(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .originator
+        .assured("the state has a local owner");
+    owner
+        .update_last_by_timestamp(&None, row)
+        .assured("the owner publishes a record");
+
+    let executor = runtime.executor();
+    let data = executor.data_limits().data.as_u64();
+    let held = executor
+        .try_reserve(
+            DataKind::Source,
+            executor.data_memory().available_bytes(DataKind::Source),
+        )
+        .assured("the rest of Data is held by the test");
+    let quiesce = executor
+        .try_reserve(
+            DataKind::Quiesce,
+            executor.data_limits().quiesce_extra.as_u64(),
+        )
+        .assured("the test also holds the Quiesce Extra");
+    let before = executor.data_memory().total_bytes;
+    let store = runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the owner has a store");
+    let state = runtime
+        .inner
+        .replicated_materialized_stream_states
+        .get(&placement)
+        .map(|entry| ReplicatedMaterializedRelayState::read(entry.value()))
+        .assured("the owner is registered");
+    let mut capture = std::pin::pin!(runtime.store_frozen_materialized_state(&placement, &state));
+    timeout(Duration::from_secs(30), async {
+        loop {
+            assert!(futures_util::poll!(capture.as_mut()).is_pending());
+            if executor.data_memory().waiting_of(DataKind::Quiesce) == 1 {
+                break;
+            }
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .assured("the save reaches Quiesce admission after preparing its staging file");
+    assert!(
+        executor.data_memory().total_bytes > before,
+        "the frozen generation is counted while the encoder waits"
+    );
+    assert!(
+        store
+            .selected_copy(&placement)
+            .assured("the store reads")
+            .is_none()
+    );
+
+    drop(quiesce);
+    let described = timeout(Duration::from_secs(30), capture)
+        .await
+        .assured("the capture can finish while Data remains full")
+        .assured("the capture selects a checkpoint");
+    assert_eq!(executor.data_memory().total_bytes, data);
+    assert!(described.length > 64 * 1024);
+    let mut reader = store
+        .checkpoint_reader(&placement)
+        .assured("the store reads")
+        .assured("the captured checkpoint is present");
+    let mut payload = Vec::new();
+    reader
+        .read_to_end(&mut payload)
+        .assured("all stored pieces read");
+    assert_eq!(
+        u64::try_from(payload.len()).assured("the fixture fits u64"),
+        described.length
+    );
+    assert_eq!(blake3::hash(&payload).as_bytes(), &described.digest);
+    drop(held);
+}

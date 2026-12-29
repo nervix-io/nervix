@@ -233,7 +233,7 @@ an instruction to recreate the stored state; there is no second frame version an
 Decoding checks the frame length against its bound before alignment, the frame's revision against
 the one it is stored under and the archived lengths before allocating any owned tensor, and the
 decoded tensors before installation. Encoding and decoding run
-behind the node's data-path semaphore under a bulk memory charge of twice the snapshot footprint, the two
+behind the node's data-path semaphore under a Quiesce charge of twice the snapshot footprint, the two
 representations held at once, and check cancellation between tensors.
 
 ### The Bound
@@ -282,7 +282,7 @@ and when the owner offers what changed among the entity's branches, which it doe
 publication interval while they change. For each changed branch the replica asks the owner, which
 offers it a generation at least as new as the branch was when the question arrived: the newest one at
 that moment, or a later one that the store took while the question waited its turn. The owner stores
-the generation before it describes it, and the replica fetches it through the bulk pool from the
+the generation before it describes it, and the replica fetches it over a Bulk stream from the
 owner's store, writing each chunk to its own store as it arrives; the copy becomes the replica's
 checkpoint once its length and digest match. A replica can therefore hold a generation newer than the
 owner's last periodic write, and no copy of it lives only in either node's memory.
@@ -318,7 +318,7 @@ schedule changes, a replica that was offered an earlier generation can still fet
 The source describes each stored snapshot by its revision, length and digest. The
 destination fetches it through the bulk stream into its own store and verifies it, keeps it there
 as the prepared copy until activation, and restores it when the branch starts, reading it once
-under one `restore_metadata` charge of its exact length. A fetch, verification or restore failure ends the handoff before the schedule changes.
+under one Data charge of its exact length. A fetch, verification or restore failure ends the handoff before the schedule changes.
 A later handoff onto a node that previously owned the unit replaces every snapshot it stored for
 that unit, so it never resumes from tensors it held before. See [Planned Ownership Handoffs And
 Failover](./control-plane.md#planned-ownership-handoffs-and-failover).

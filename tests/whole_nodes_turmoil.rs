@@ -708,9 +708,8 @@ fn whole_nodes_count_on_through_a_partition_of_a_guests_replica() {
 fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
     Scenario {
         name: "consumers forwarded both ways between two full nodes",
-        fault_plan: "none; a client emitter on node-1 and one on node-2 fill their nodes' bulk \
-                     pools with deliveries for a consumer that reads each through the other node, \
-                     then both consumers read every delivery",
+        fault_plan: "hold Data full on node-1 and node-2 after each emitter retains its \
+                     deliveries, then read each consumer through the other node",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -1248,9 +1247,8 @@ enum Check {
 impl Check {
     fn bootstrap_replica_count(self) -> Option<usize> {
         match self {
-            // In Disrupt, the leader coordinates the move without holding its state. The
-            // forwarding case fills each node's bulk pool with client deliveries, and the state
-            // change restart recovers from the owner's own files.
+            // Disrupt moves state from its owner, ForwardedConsumers exercises delivery between
+            // full nodes, and the state change restart recovers from the owner's own files.
             Self::Disrupt
             | Self::ForwardedConsumers
             | Self::StateChange(StateChangeFault::OwnerRestart) => Some(0),
@@ -1683,9 +1681,6 @@ impl Fixture {
                     Some(RETIREMENT_SNAPSHOT_INTERVAL);
             }
         }
-        if check == Check::ForwardedConsumers {
-            settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
-        }
         if matches!(
             check,
             Check::Registry(RegistryFault::SnapshotCatchUp) | Check::PasswordRotation
@@ -1899,7 +1894,7 @@ async fn exercise(
             .await;
         }
         Check::ForwardedConsumers => {
-            return forwarded_consumers_plan(trace, &first, &second).await;
+            return forwarded_consumers_plan(trace, &first, &second, &pauses).await;
         }
         Check::ForwardedProducerRows(link) => {
             return producer_rows::exercise(
@@ -3718,24 +3713,16 @@ async fn check_session_response_date(node: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The bulk pool of every node in the forwarded consumer check: the smallest whole number of
-/// mebibytes that holds a sealed snapshot section's working set beside one body chunk, which every
-/// node's startup preflight requires, and eight of its deliveries fill it.
-const FORWARDED_BULK_MIB: u64 = 17;
 /// The padding of each row, so that a delivery of one row takes two mebibytes.
 const FORWARDED_PADDING_BYTES: usize = 2 * 1024 * 1024;
-/// The rows each producer sends, more than one node's bulk pool holds deliveries of, which its
-/// ingestor's route collects into one relay batch within the relay batch bound.
+/// The rows each producer sends, collected into one relay batch by its ingestor.
 const FORWARDED_ROWS: i64 = 10;
-/// The deliveries one node's bulk pool holds: eight two-mebibyte payloads and their Arrow framing
-/// fit seventeen mebibytes, and a ninth does not.
-const FORWARDED_FULL: &str = "retained batches: 8";
 
 /// Two client emitters, each sending one row per delivery and keeping several attempts outstanding.
 /// Each ingestor's route collects what its producer submits into one relay batch: an emitter that
 /// waits for its application's ACK takes the next batch of its relay only once every message of the
 /// one before is confirmed, and one submission carries no more than one session frame, so only a
-/// relay batch of many submissions brings an emitter more deliveries than its node's bulk pool holds.
+/// relay batch of many submissions puts all these deliveries in flight together.
 const FORWARDED_GRAPH: &str = "
     CREATE SCHEMA reading ( reading_id I64, padding STRING );
     CREATE RELAY east SCHEMA reading UNPARAMETRIZED;
@@ -3770,14 +3757,14 @@ fn reading_fields() -> Vec<SchemaField> {
 }
 
 /// Runs `east_out` on node-1 and `west_out` on node-2 and reads each through the other node, so
-/// each node serves a consumer of the emitter the other runs. Both emitters fill their nodes' bulk
-/// pools with deliveries before either consumer reads; the east consumer then reads all of its
-/// deliveries while node-2's pool is still full of west's, and the west consumer after it. Every
-/// row arrives once, and every batch the producers sent completes.
+/// each node serves a consumer of the emitter the other runs. Once both emitters hold their rows,
+/// the test fills Data on both nodes. Both readers must receive every row once and both producers
+/// must receive their acknowledgements while those holds are active.
 async fn forwarded_consumers_plan(
     trace: SemanticTrace,
     first: &Client,
     second: &Client,
+    pauses: &ConfiguredFaultInjection,
 ) -> io::Result<()> {
     command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
     first.set_domain(Some(domain())).await;
@@ -3804,11 +3791,28 @@ async fn forwarded_consumers_plan(
     );
     let (east_producer, east_sent) = send_rows(first, "east_in").await?;
     let (west_producer, west_sent) = send_rows(second, "west_in").await?;
-    wait_for_description(first, "east_out", FORWARDED_FULL).await?;
-    wait_for_description(first, "west_out", FORWARDED_FULL).await?;
+    let retained = format!("retained batches: {FORWARDED_ROWS}");
+    wait_for_description(first, "east_out", &retained).await?;
+    wait_for_description(first, "west_out", &retained).await?;
+    let held = [NODES[0], NODES[1]]
+        .into_iter()
+        .map(|node| {
+            let node = ClusterNodeName::parse(node).assured("the fixture node name is valid");
+            let executor = pauses.executor_on(&node);
+            let kind = nervix_execution::DataKind::Source;
+            let reservation = executor
+                .try_reserve(kind, executor.data_memory().available_bytes(kind))
+                .map_err(|error| io::Error::other(error.into_error()))?;
+            assert_eq!(
+                executor.data_memory().total_bytes,
+                executor.data_limits().data.as_u64()
+            );
+            Ok(reservation)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     trace.record(
         "observer",
-        "both emitters hold as many deliveries as their nodes' bulk pools allow",
+        "both nodes hold Data full with all deliveries outstanding",
     );
     let east_read = read_every_row(&east).await?;
     trace.record(
@@ -3840,6 +3844,7 @@ async fn forwarded_consumers_plan(
             }
         }
     }
+    drop(held);
     trace.record("observer", "every batch both producers sent completed");
     Ok(())
 }

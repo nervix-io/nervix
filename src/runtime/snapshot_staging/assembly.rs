@@ -21,7 +21,7 @@ use arch_into::ArchInto as _;
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, DataKind, Executor};
 use nervix_primitives::sync::Arc;
 
 use super::{
@@ -161,9 +161,14 @@ async fn verified_digest(
     parts: Arc<[PlacedPart]>,
     executor: &Executor,
 ) -> Result<[u8; 32], Report<SnapshotStagingError>> {
-    let block_bytes = executor.limits().bulk_chunk_bytes.as_u64();
+    let kind = executor.working_data_kind(DataKind::Source);
+    let block_bytes = executor
+        .limits()
+        .bulk_chunk_bytes
+        .as_u64()
+        .min(executor.budget_capacity(kind));
     let charge = executor
-        .reserve(MemoryClass::Bulk, block_bytes)
+        .reserve(kind, block_bytes.max(1))
         .await
         .change_context(SnapshotStagingError::Admission)?;
     executor
@@ -258,6 +263,7 @@ impl StagedAssembly {
             next: PartPosition::default(),
             remaining: self.length,
             executor: self.executor.clone(),
+            charge: DataKind::Source,
         }
     }
 }
@@ -268,6 +274,7 @@ pub(crate) struct StagedAssemblyReader {
     next: PartPosition,
     remaining: u64,
     executor: Executor,
+    charge: DataKind,
 }
 
 /// One chunk and where the reader goes on behind it.
@@ -282,17 +289,19 @@ impl StagedAssemblyReader {
         volume: Arc<StagedVolume>,
         part: VolumePart,
         executor: &Executor,
+        charge: DataKind,
     ) -> Self {
         Self {
             parts: Arc::from(vec![PlacedPart { volume, part }]),
             next: PartPosition::default(),
             remaining: part.length,
             executor: executor.clone(),
+            charge,
         }
     }
 
     /// Reads the next chunk of at most `limit` bytes, however many parts it spans. It is charged to
-    /// the bulk budget for as long as the caller holds it. Absent once everything was read.
+    /// the reader's kind of work for as long as the caller holds it. Absent at end of file.
     pub(crate) async fn next_chunk(
         &mut self,
         limit: u64,
@@ -300,10 +309,14 @@ impl StagedAssemblyReader {
         if self.remaining == 0 {
             return Ok(None);
         }
-        let length = self.remaining.min(limit.max(1));
+        let kind = self.executor.working_data_kind(self.charge);
+        let length = self
+            .remaining
+            .min(limit.max(1))
+            .min(self.executor.budget_capacity(kind).max(1));
         let charge = self
             .executor
-            .reserve(MemoryClass::Bulk, length)
+            .reserve(kind, length)
             .await
             .change_context(SnapshotStagingError::Admission)?;
         let parts = self.parts.clone();
@@ -468,12 +481,12 @@ mod tests {
             }
         }
         let (bytes, _) = read_all(
-            StagedAssemblyReader::of_part(right, other, &area.executor),
+            StagedAssemblyReader::of_part(right, other, &area.executor, DataKind::Source),
             64 * 1024,
         )
         .await;
         assert_eq!(bytes, b"other");
-        assert_eq!(area.executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(area.executor.data_memory().total_bytes, 0);
         drop(assembly);
         assert_eq!(area.files(), 0);
         assert!(area.has_room_for(8));
@@ -515,7 +528,7 @@ mod tests {
             refused.current_context(),
             SnapshotStagingError::DigestMismatch
         ));
-        assert_eq!(area.executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(area.executor.data_memory().total_bytes, 0);
     }
 
     /// Parts received into the frame volume beforehand are placed in archive order beside the

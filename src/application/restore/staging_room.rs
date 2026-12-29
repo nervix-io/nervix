@@ -26,7 +26,8 @@ use std::time::Duration;
 use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use meticulous::ResultExt as _;
+use nervix_execution::{ChargedBytes, DataKind, Executor};
 use nervix_models::{CommandExecutionReference, Restore, RestoreMode, RestoreState};
 use nervix_primitives::{
     sync::Arc,
@@ -118,19 +119,31 @@ impl RestoreStaging for ArchiveRoom {
 impl RestoreStagingWriter for ArchiveWriter {
     type Artifact = StagedRestoreArchive;
 
-    /// Charges the bytes to the bulk memory budget for as long as writing them takes.
+    /// Admits each bounded archive piece in Data for the duration of its write.
     async fn write(&mut self, bytes: Bytes) -> Result<(), Report<StagingFailure>> {
-        let length: u64 = bytes.len().arch_into();
-        let charge = self
+        let chunk = self
             .room
             .executor
-            .reserve(MemoryClass::Bulk, length)
-            .await
-            .change_context(StagingFailure)?;
-        self.writer
-            .write_chunk(ChargedBytes::from_owned(bytes.to_vec(), charge))
-            .await
-            .change_context(StagingFailure)
+            .limits()
+            .bulk_chunk_bytes
+            .as_u64()
+            .min(self.room.executor.data_limits().data.as_u64());
+        let chunk = usize::try_from(chunk).verified("a bounded archive chunk fits usize");
+        for piece in bytes.chunks(chunk) {
+            nervix_primitives::task::consume_budget().await;
+            let length: u64 = piece.len().arch_into();
+            let charge = self
+                .room
+                .executor
+                .reserve(DataKind::Source, length)
+                .await
+                .change_context(StagingFailure)?;
+            self.writer
+                .write_chunk(ChargedBytes::from_owned(piece.to_vec(), charge))
+                .await
+                .change_context(StagingFailure)?;
+        }
+        Ok(())
     }
 
     async fn finish(self) -> Result<StagedRestoreArchive, Report<StagingFailure>> {

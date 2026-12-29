@@ -506,7 +506,7 @@ mod tests {
         chunk_corruption_cannot_select_an_incomplete_generation();
         cleanup_commits_bounded_batches_across_many_checkpoint_keys();
         interrupted_cleanup_retains_future_staging_and_retries_the_published_generation();
-        a_guest_larger_than_the_bulk_budget_stages_and_publishes_in_one_fixed_reservation();
+        a_guest_larger_than_the_quiesce_budget_stages_and_publishes_in_one_fixed_reservation();
         a_missing_or_corrupt_required_format_marker_fails_to_open_the_current_store();
         malformed_current_namespace_keys_and_oversize_placements_fail_at_the_storage_boundary();
         super::super::tests::diagnostic_installation_writers_and_purges();
@@ -694,9 +694,13 @@ mod tests {
     }
 
     fn open_store(path: &std::path::Path) -> RuntimeStateStore {
+        open_store_with_executor(path, Executor::default())
+    }
+
+    fn open_store_with_executor(path: &std::path::Path, executor: Executor) -> RuntimeStateStore {
         RuntimeStateStore::from_database(
             Database::builder(path).open().assured("database opens"),
-            Executor::default(),
+            executor,
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
             nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
@@ -1499,12 +1503,31 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_guest_larger_than_the_bulk_budget_stages_and_publishes_in_one_fixed_reservation() {
+    async fn a_guest_larger_than_the_quiesce_budget_stages_and_publishes_in_one_fixed_reservation()
+    {
+        use nervix_execution::{DataLimits, ExecutionConfig, OperationLimits};
+        use ubyte::ByteUnit;
+
         let dir = tempfile::tempdir().assured("state directory opens");
-        let store = Arc::new(open_store(dir.path()));
-        let executor = store.executor.clone();
+        let defaults = ExecutionConfig::default();
+        let executor = Executor::new(ExecutionConfig {
+            data: DataLimits {
+                data: ByteUnit::Mebibyte(16),
+                quiesce_extra: ByteUnit::Mebibyte(16),
+                ..defaults.data
+            },
+            limits: OperationLimits {
+                relay_encoded_bytes: ByteUnit::Mebibyte(1),
+                relay_decoded_bytes: ByteUnit::Mebibyte(1),
+                relay_scratch_bytes: ByteUnit::Mebibyte(1),
+                ..defaults.limits
+            },
+            ..defaults
+        })
+        .assured("the configured Data and extras admit their working sets");
+        let store = Arc::new(open_store_with_executor(dir.path(), executor.clone()));
         assert_eq!(
-            executor.snapshot().bulk_memory.capacity_bytes,
+            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
             32 * 1024 * 1024
         );
         let length = 40 * 1024 * 1024_u64;
@@ -1527,13 +1550,16 @@ mod tests {
         let work_store = store.clone();
         let measured_executor = executor.clone();
         let reservation = executor
-            .reserve(MemoryClass::Bulk, RESTORE_STATE_WORKING_BYTES)
+            .reserve(
+                nervix_execution::DataKind::Quiesce,
+                RESTORE_STATE_WORKING_BYTES,
+            )
             .await
             .assured("fixed work fits the default budget");
         executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 assert_eq!(
-                    measured_executor.snapshot().bulk_memory.reserved_bytes,
+                    measured_executor.data_memory().total_bytes,
                     RESTORE_STATE_WORKING_BYTES
                 );
                 let began = nervix_primitives::time::Instant::now();
@@ -1588,8 +1614,8 @@ mod tests {
             })
             .await
             .assured("the admitted storage job completes");
-        assert_eq!(store.executor.snapshot().bulk_memory.reserved_bytes, 0);
-        assert_eq!(store.executor.snapshot().bulk_memory.refused, 0);
+        assert_eq!(store.executor.data_memory().total_bytes, 0);
+        assert_eq!(store.executor.snapshot().data.refused, 0);
     }
 
     #[test]

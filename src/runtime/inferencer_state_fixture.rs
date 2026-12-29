@@ -454,7 +454,7 @@ impl OwnedInference {
             lsm: revision,
             payload: self.generations.at(u64::from(batch)).copy.clone(),
         };
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
+        let charge = executor.charge_nothing(nervix_execution::DataKind::Quiesce);
         ReplicatedInferencerState::new(
             self.placement.clone(),
             Some((copy, charge)),

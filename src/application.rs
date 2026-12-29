@@ -931,10 +931,6 @@ impl Application {
         drop(storage_keys.keys);
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
-        let restore_staging_memory_retry = settings
-            .operational
-            .control_plane
-            .restore_staging_memory_retry_interval();
         let mut background_tasks = Vec::new();
         // The node's failure detection, once initialization has started it: the one background task
         // that outlives the others, until the runtime has stopped.
@@ -1938,7 +1934,7 @@ impl Application {
                     let archive_bytes = reader.archive_bytes();
                     let chunks = stream::unfold(Some(reader), |reader| async move {
                         let mut reader = reader?;
-                        match reader.next_chunk().await {
+                        match reader.next_chunk_for(nervix_execution::DataKind::Transfer).await {
                             Ok(Some(chunk)) => Some((Ok(chunk), Some(reader))),
                             Ok(None) => None,
                             Err(error) => Some((Err(StreamHandlerError::with_cause(error)), None)),
@@ -2390,7 +2386,6 @@ impl Application {
             maintenance::run_restore_staging_maintenance(
                 restore_maintenance_service,
                 restore_maintenance_shutdown,
-                restore_staging_memory_retry,
             )
             .await;
         }));

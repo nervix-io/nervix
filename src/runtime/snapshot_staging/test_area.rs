@@ -19,7 +19,9 @@ use error_stack::Report;
 #[cfg(feature = "testing")]
 use meticulous::OptionExt as _;
 use meticulous::ResultExt as _;
-use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    ChargedBytes, DataKind, ExecutionConfig, Executor, MemoryClass, Reservation,
+};
 use nervix_primitives::sync::Arc;
 
 use super::{
@@ -69,7 +71,7 @@ impl SnapshotStaging {
 
 pub(super) async fn charged(executor: &Executor, bytes: impl Into<Vec<u8>>) -> ChargedBytes {
     executor
-        .charge_owned(MemoryClass::Bulk, bytes.into())
+        .charge_owned(DataKind::Source, bytes.into())
         .await
         .assured("a small test chunk is admitted")
 }

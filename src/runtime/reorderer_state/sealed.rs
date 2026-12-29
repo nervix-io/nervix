@@ -43,7 +43,7 @@ pub(super) struct PlannedCopy<'g> {
     /// sections and the header of each container.
     late: u64,
     /// The most a side of one portion holds while its groups are sealed.
-    widest_side: u64,
+    working: u64,
     /// The most bytes the whole copy takes.
     bound: u64,
 }
@@ -52,7 +52,7 @@ impl<'g> PlannedCopy<'g> {
     /// Lays out the copy of `generation` at `revision`, whose rows are divided into `portions`.
     /// Nothing is encoded but the sections ahead of the rows.
     ///
-    /// Each side of a portion is charged to the state-read class only while its groups are bounded,
+    /// Each side of a portion is charged to Quiesce while its groups are bounded,
     /// so nothing is held once the copy is planned.
     pub(super) async fn of(
         generation: &'g ReordererGeneration,
@@ -71,7 +71,7 @@ impl<'g> PlannedCopy<'g> {
         }
         let mut planned = Vec::with_capacity(portions.len());
         let mut rows = 0_u64;
-        let mut widest_side = 0_u64;
+        let mut working = leading;
         let mut bound = late;
         for portion in portions {
             nervix_primitives::task::consume_budget().await;
@@ -88,7 +88,11 @@ impl<'g> PlannedCopy<'g> {
             let portion_rows = layout.planned(PortionSide::Rows).await?;
             let portion_order = layout.planned(PortionSide::Order).await?;
             for side in [&portion_rows, &portion_order] {
-                widest_side = widest_side.max(side.held_bytes);
+                let side_bytes = side
+                    .held_bytes
+                    .checked_add(side.container.working_bytes())
+                    .ok_or_else(unaddressable)?;
+                working = working.max(side_bytes);
                 bound = bound
                     .checked_add(side.container.groups_bound())
                     .ok_or_else(unaddressable)?;
@@ -106,7 +110,7 @@ impl<'g> PlannedCopy<'g> {
             rows,
             leading,
             late,
-            widest_side,
+            working,
             bound,
         })
     }
@@ -163,14 +167,14 @@ impl LaidOutCheckpoint for PlannedCopy<'_> {
     }
 
     /// One side of one portion is laid out at a time.
-    fn working_bytes(&self) -> u64 {
-        self.widest_side
+    fn working_bytes(&self, _executor: &Executor) -> Option<u64> {
+        Some(self.working)
     }
 
     /// Writes the same copy [`ReordererCopy::resident`] encodes in memory.
     ///
     /// The output takes every row before it takes any of their order. Each side of a portion is
-    /// laid out for the time its groups are sealed, and each sealed group's bulk charge ends once
+    /// laid out for the time its groups are sealed, and each sealed group's charge ends once
     /// the group is written, so no step holds the whole copy.
     async fn write_into<D: StagedDestination>(
         &self,
@@ -191,7 +195,10 @@ impl LaidOutCheckpoint for PlannedCopy<'_> {
             executor,
         )?;
         let leading = executor
-            .charge_owned(MemoryClass::Bulk, sections.leading().to_vec())
+            .charge_owned(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                sections.leading().to_vec(),
+            )
             .await
             .change_context(ReordererSnapshotError::Admission)?;
         output
@@ -212,7 +219,7 @@ struct PortionLayout<'p> {
 /// How the groups of one side of a portion are sealed.
 struct PlannedSide {
     container: ContainerPlan,
-    /// What the side holds of the state-read class while they are.
+    /// Room for the source data of one side while it encodes.
     held_bytes: u64,
 }
 

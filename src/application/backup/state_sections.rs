@@ -20,7 +20,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_backup::{ArchiveRecord, SectionContent, SectionPath, StateField, WasmStateDescriptor};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_interconnect::{
     RemoteOperationFailure, RuntimeState, StatePlacementEnvelope, StateSchema,
 };
@@ -38,7 +38,7 @@ use crate::{
     },
 };
 
-/// The bulk memory streaming one guest save holds: the segmented checkpoint reader's block and the
+/// What streaming one guest save holds: the segmented checkpoint reader's block and the
 /// transfer block, one persisted checkpoint segment each, and the staged writer's output buffer.
 fn guest_writer_bytes(executor: &Executor) -> u64 {
     let segment_bytes: u64 = RESTORE_STATE_CHUNK_BYTES.arch_into();
@@ -156,7 +156,7 @@ impl SessionServiceImpl {
         })?;
         let conversion = match conversion_bytes {
             Some(bytes) => executor
-                .reserve(MemoryClass::RestoreMetadata, bytes)
+                .reserve(nervix_execution::DataKind::Quiesce, bytes)
                 .await
                 .map_err(|error| {
                     error.change_context(failure_context(
@@ -164,10 +164,13 @@ impl SessionServiceImpl {
                         &format!("guest save of '{}' could not be admitted", entity.as_str()),
                     ))
                 })?,
-            None => executor.charge_nothing(MemoryClass::RestoreMetadata),
+            None => executor.charge_nothing(nervix_execution::DataKind::Quiesce),
         };
         let working = executor
-            .reserve(MemoryClass::Bulk, guest_writer_bytes(&executor))
+            .reserve(
+                nervix_execution::DataKind::Quiesce,
+                guest_writer_bytes(&executor),
+            )
             .await
             .map_err(|error| {
                 error.change_context(failure_context(

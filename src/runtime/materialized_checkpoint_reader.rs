@@ -22,7 +22,7 @@
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, Reservation};
 use nervix_models::RemoteRuntimeRecordMetadata;
 
 use super::{
@@ -66,7 +66,7 @@ impl CapturedMaterializedCheckpoint {
     ) -> Result<MaterializedCheckpointReader, Report<MaterializedSnapshotError>> {
         let working = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 crate::runtime::RESTORE_STATE_WORKING_BYTES,
             )
             .await
@@ -122,7 +122,7 @@ impl MaterializedCheckpointReader {
         // The group keeps its remote identities, which the section's own representation bounds.
         let metadata_bytes = identity_decoded_bound(length)?;
         let metadata = executor
-            .reserve(MemoryClass::Bulk, metadata_bytes.max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, metadata_bytes.max(1))
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         let (identities, scratch) = decode_rkyv::<SealedRecordIdentities>(
@@ -246,7 +246,7 @@ mod tests {
         let executor = Executor::default();
         let room = crate::runtime::RESTORE_STATE_WORKING_BYTES + 1024;
         let share = executor
-            .reserve_allowance(MemoryClass::Bulk, room)
+            .reserve_allowance(nervix_execution::DataKind::Quiesce, room)
             .await
             .assured("the untouched class grants the share");
         let result = open(&share, container(1)).now_or_never();
@@ -265,7 +265,7 @@ mod tests {
             "the capture needs more than its share, found {needed}"
         );
         drop(share);
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     }
 
     /// A group read within a share without room for it fails at once with the share it needs,
@@ -278,7 +278,7 @@ mod tests {
             .await
             .assured("the header opens");
         let share = executor
-            .reserve_allowance(MemoryClass::Bulk, 1)
+            .reserve_allowance(nervix_execution::DataKind::Quiesce, 1)
             .await
             .assured("the class grants a one-byte share");
         // The read takes its section through a storage job, so it ends after that job rather than at
@@ -297,7 +297,7 @@ mod tests {
         );
         drop(share);
         drop(reader);
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     }
 
     #[nervix_primitives::test]

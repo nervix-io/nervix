@@ -26,7 +26,7 @@ use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::ClaimOrigin;
 use nervix_checkpoint_replication::CheckpointReplication;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, InheritedCopyStanding,
 };
@@ -808,7 +808,7 @@ impl MaterializedRelayStateRead {
 
     /// Admit the row-view and grouping arrays before capturing a backup cut. Carrier columns and
     /// branch identities remain shared; the charge follows the immutable generation until its
-    /// archive sections have been staged. One capture cannot monopolize the bulk memory budget.
+    /// archive sections have been staged. The charge counts against the node's total.
     pub(super) fn capture_for_backup(
         &self,
         executor: &Executor,
@@ -831,7 +831,7 @@ impl MaterializedRelayStateRead {
                 return Err(Report::new(MaterializedSnapshotError::MetadataTooLarge));
             }
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, bytes.max(1))
+                .try_reserve(nervix_execution::DataKind::Quiesce, bytes.max(1))
                 .map_err(|error| error.change_context(MaterializedSnapshotError::Admission))?;
             Ok((self.capture_generation(), charge))
         })

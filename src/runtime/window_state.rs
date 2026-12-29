@@ -458,6 +458,11 @@ impl WindowTypedSection<'_> {
         ])
     }
 
+    /// Room for the source copy, growing serialization buffer and framed section.
+    fn working_bytes(&self) -> Result<u64, Report<WindowSnapshotError>> {
+        self.bound()?.checked_mul(4).ok_or_else(unaddressable)
+    }
+
     /// The section's encoding, refused beyond `limit` bytes.
     fn encode(&self, limit: u64) -> Result<rkyv::util::AlignedVec, Report<WindowSnapshotError>> {
         let section = WindowDelayedRemovalSection {
@@ -603,8 +608,8 @@ impl WindowProcessorStateSnapshot {
     }
 }
 
-/// Encode a window checkpoint in memory, for a window small enough to hold whole under the bulk
-/// budget: replica synchronization, ownership handoff, and periodic persistence of a window whose
+/// Encode a window checkpoint in memory, for a window small enough to hold whole under Quiesce
+/// admission: replica synchronization, ownership handoff, and periodic persistence of a window whose
 /// rows fit one snapshot section. A larger window is sealed part by part into a file by
 /// [`assembly::LiveWindowCheckpoint`], as the same container.
 pub(super) async fn encode_window_processor_snapshot(
@@ -612,14 +617,14 @@ pub(super) async fn encode_window_processor_snapshot(
     revision: u64,
     executor: &Executor,
 ) -> Result<Vec<u8>, Report<WindowSnapshotError>> {
-    // A window whose rows alone exceed the whole bulk budget can never be held whole, so it is
+    // A window whose rows alone exceed Quiesce capacity can never be held whole, so it is
     // refused before any section is encoded for nothing.
-    let bulk_capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let bulk_capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
     if snapshot.retains_more_than(bulk_capacity) {
         return Err(Report::new(WindowSnapshotError::Admission));
     }
     // The encoding holds every section it built while it builds the next one, so it takes its
-    // whole working set as one share of the bulk class, which it waits for while holding nothing:
+    // whole working set as one share, which it waits for while holding nothing:
     // its containers and the checkpoint that copies them are about three times its rows. A
     // window that needs more gives everything back and is encoded again within the share it
     // needed, so a full class holds the checkpoint back and never refuses it.
@@ -633,9 +638,13 @@ pub(super) async fn encode_window_processor_snapshot(
         share = padded.min(bulk_capacity);
     }
     executor
-        .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-            encode_window_processor_snapshot_within(snapshot, revision, &bulk).await
-        })
+        .within_allowance(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            share,
+            |bulk| async move {
+                encode_window_processor_snapshot_within(snapshot, revision, &bulk).await
+            },
+        )
         .await
         .change_context(WindowSnapshotError::Admission)?
 }
@@ -673,7 +682,10 @@ async fn encode_window_processor_snapshot_within(
         nervix_primitives::task::consume_budget().await;
         let encoded = section.encode(typed.limit)?;
         let encoded = executor
-            .charge_owned(MemoryClass::Bulk, encoded.to_vec())
+            .charge_owned(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                encoded.to_vec(),
+            )
             .await
             .change_context(WindowSnapshotError::Admission)?;
         typed_sections.push(encoded);
@@ -723,7 +735,10 @@ async fn encode_window_processor_snapshot_within(
         section: WindowSnapshotSection::Container,
     })?;
     let reservation = executor
-        .reserve(MemoryClass::Bulk, length_u64)
+        .reserve(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            length_u64,
+        )
         .await
         .change_context(WindowSnapshotError::Admission)?;
     // Copying the sections runs on this task in cooperative units, yielding between them, so a
@@ -874,7 +889,7 @@ impl WindowOpening {
 pub(in crate::runtime) struct WindowOpeningNeed {
     /// What the rows of both sections keep of the state-read class.
     pub(in crate::runtime) kept: u64,
-    /// The most the opening holds of the bulk class at once, since it opens one section after the
+    /// The most working memory the opening holds at once, since it opens one section after the
     /// other.
     pub(in crate::runtime) working: u64,
 }
@@ -1298,8 +1313,8 @@ impl ReplicatedWindowProcessorState {
     /// once the store took it.
     ///
     /// A live window whose retained rows exceed one snapshot section is written part by part instead
-    /// of being encoded in memory, so the windows the runtime persists are bounded by its disks
-    /// rather than by the bulk budget. It goes through a file while the staging area has room for
+    /// of being encoded in memory, so the windows the runtime persists are bounded by its disks.
+    /// It goes through a file while the staging area has room for
     /// one and straight into the store otherwise, so no save waits for that room.
     async fn save(
         &self,
@@ -2219,7 +2234,7 @@ pub(super) mod tests {
                         &generated.argument_values,
                     );
                 });
-                assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+                assert_eq!(executor.data_memory().total_bytes, 0);
             });
     }
 
@@ -2478,7 +2493,10 @@ pub(super) mod tests {
         for rows in [300, 200] {
             saved.publish_and_save(rows).await;
         }
-        assert_eq!(saved.executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(
+            saved.executor.reserved(nervix_execution::DataKind::Quiesce),
+            0
+        );
         drop(held);
     }
 
@@ -2535,7 +2553,7 @@ pub(super) mod tests {
             panic!("the second aggregate is a linear histogram");
         };
         assert_eq!(restored_removals, &delayed_removals);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     /// A window may retain more rows than one relay's row-view metadata ceiling, and a branch
@@ -2569,11 +2587,17 @@ pub(super) mod tests {
 
         let fixture = WindowSnapshotFixture::new();
         let executor = Executor::new(nervix_execution::ExecutionConfig {
-            budgets: nervix_execution::MemoryBudgets {
-                bulk: ubyte::ByteUnit::Kibibyte(512),
-                ..nervix_execution::MemoryBudgets::default()
+            data: nervix_execution::DataLimits {
+                data: ubyte::ByteUnit::Byte((ubyte::ByteUnit::Kibibyte(512)).as_u64() / 2),
+                quiesce_extra: ubyte::ByteUnit::Byte(
+                    (ubyte::ByteUnit::Kibibyte(512)).as_u64().div_ceil(2),
+                ),
+                ..nervix_execution::ExecutionConfig::default().data
             },
             limits: nervix_execution::OperationLimits {
+                relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+                relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+                relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
                 snapshot_section_bytes: ubyte::ByteUnit::Kibibyte(64),
                 snapshot_record_bytes: ubyte::ByteUnit::Kibibyte(16),
                 snapshot_header_bytes: ubyte::ByteUnit::Kibibyte(16),
@@ -2584,7 +2608,7 @@ pub(super) mod tests {
         })
         .assured("a small bulk budget above two sections is valid");
         let window = fixture.window_of(40_000, 9);
-        let granted = executor.snapshot().bulk_memory.granted;
+        let granted = executor.snapshot().data.granted;
         let error = encode_window_processor_snapshot(&window, 1, &executor)
             .await
             .expect_err("a window larger than the whole bulk budget is refused");
@@ -2593,7 +2617,7 @@ pub(super) mod tests {
             WindowSnapshotError::Admission
         ));
         assert_eq!(
-            executor.snapshot().bulk_memory.granted,
+            executor.snapshot().data.granted,
             granted,
             "no section was encoded for a window that can never be held whole"
         );

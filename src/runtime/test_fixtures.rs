@@ -2348,14 +2348,20 @@ pub(crate) fn single_worker_executor() -> Executor {
     .expect("the default budgets hold the default operation limits")
 }
 
-/// An executor whose whole bulk class is half a mebibyte, for tests of work too large for it.
-pub(crate) fn small_bulk_executor() -> Executor {
+/// An executor with half a mebibyte of Data and Quiesce Extra combined.
+pub(crate) fn small_quiesce_executor() -> Executor {
     Executor::new(nervix_execution::ExecutionConfig {
-        budgets: nervix_execution::MemoryBudgets {
-            bulk: ubyte::ByteUnit::Kibibyte(512),
-            ..nervix_execution::MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Byte((ubyte::ByteUnit::Kibibyte(512)).as_u64() / 2),
+            quiesce_extra: ubyte::ByteUnit::Byte(
+                (ubyte::ByteUnit::Kibibyte(512)).as_u64().div_ceil(2),
+            ),
+            ..nervix_execution::ExecutionConfig::default().data
         },
         limits: nervix_execution::OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
             snapshot_section_bytes: ubyte::ByteUnit::Kibibyte(64),
             snapshot_record_bytes: ubyte::ByteUnit::Kibibyte(16),
             snapshot_header_bytes: ubyte::ByteUnit::Kibibyte(16),
@@ -2364,7 +2370,7 @@ pub(crate) fn small_bulk_executor() -> Executor {
         },
         ..nervix_execution::ExecutionConfig::default()
     })
-    .expect("a small bulk budget above two sections is valid")
+    .expect("the small quiesce budget can hold a section")
 }
 
 /// The CPU semaphore a job a test holds runs behind.
@@ -2583,18 +2589,18 @@ impl FilledCpuPlace {
         .await
     }
 
-    /// The modeled semaphore requires positive acquisitions. These dummy jobs take the admission
-    /// token of Bulk memory each, leaving the real branch's charges in the node's total
+    /// The modeled semaphore requires positive acquisitions. These dummy jobs take one admission
+    /// token from Commands each, leaving the real branch's charges in the node's total
     /// independently observable.
     #[cfg(feature = "shuttle")]
-    pub(crate) async fn fill_with_bulk_charge(
+    pub(crate) async fn fill_with_command_charge(
         executor: &Executor,
         place: impl Into<CpuPlace>,
     ) -> Self {
         Self::fill_with_charge(
             executor,
             place.into(),
-            nervix_execution::MemoryClass::Bulk.into(),
+            nervix_execution::MemoryClass::Commands.into(),
             nervix_execution::ADMISSION_TOKEN_BYTES,
         )
         .await
