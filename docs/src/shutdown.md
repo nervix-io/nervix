@@ -1337,7 +1337,8 @@ confirm the position after it. They follow the new owner by now and confirm noth
 node, so the stop ends the wait. The ingestor reports the position as not committed, unless its
 replicas already hold it, reads nothing again and ends, and the node applies the schedule. The new
 owner reads that record again when its own copy of the positions does not cover it. An ingestor for
-which the schedule has no node left ends in the same way, and waits for a node that may take it.
+which the schedule has no node left, or one whose ingestor or domain was dropped meanwhile, ends in
+the same way.
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the
@@ -1614,12 +1615,18 @@ coordinator answers or its client gives it up; a later commit waits for that sam
 Cancelling the caller does not cancel or replace that native job. An ingestor whose process ends
 while its commit is unanswered, as a forced exit ends it, can leave the commit's outcome uncertain.
 `OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas, with no deadline of its own;
-it commits no consumer-group offset on Kafka. A `STOP` waits for such a commit as well. When a
-replica loses the ingestor's node before it could acknowledge the position, it acknowledges once the
-two can reach each other again, and the commit and the `STOP` go on. Only an ingestor that the
-schedule took from its node meanwhile gives its commit up, [as that node stops
-it](#when-the-former-owner-is-gone). Neither mode's commit confirmation waits for native client
-destruction, which runs separately under the executor's connector semaphore.
+it commits no consumer-group offset on Kafka. A planned `STOP` (without `ENFORCE`), a move, an
+`ALTER`, or a node save waits for such a commit on a unit this node still owns. When a replica
+loses the ingestor's node before it could acknowledge the position, it acknowledges once the two
+can reach each other again, and the commit and the `STOP` go on. Three events end the wait without
+waiting for further replica confirmation: the schedule took the unit from this node ([as that node
+stops it](#when-the-former-owner-is-gone)), `DROP INGESTOR` or `DROP DOMAIN` dropped the unit
+(whose replicas may already have withdrawn their copies and whose position nobody reads on from),
+or an enforced stop (`STOP ENFORCE AFTER` or `ENFORCE '<id>'`) reached enforcement while the node
+still owns the unit. In all three cases any position the replicas do not already hold counts as not
+confirmed, while a position the replicas already hold still counts as confirmed. Neither mode's
+commit confirmation waits for native client destruction, which runs separately under the executor's
+connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned

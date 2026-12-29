@@ -218,7 +218,12 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
 
 `STOP ENFORCE AFTER <duration>;` ends the domain's tasks at once once its time has passed: work
 still in motion is answered "not processed", the last snapshot of every processor's branch state is
-left as it was, and the answer says the stop was enforced and lists what it cut. A request or a
+left as it was, and the answer says the stop was enforced and lists what it cut. For a Kafka
+ingestor with `OFFSET BY DOMAIN`, enforcement also ends any wait for state replicas to confirm a
+committed reading position (in both `MODE NO ACK` and `MODE ACK SEQUENTIAL`): a position the
+replicas do not already hold counts as not confirmed, while a position they already hold still
+counts as confirmed. A planned `STOP` without `ENFORCE` continues waiting for live replicas on a
+unit its node still owns. A request or a
 client batch that an ingestor still has in hand is cut too, and its client hears that the outcome is
 unknown, because some of its records can have reached the graph already. A window branch continues
 from that snapshot after `START`, without the rows it confirmed after it ([Window Acknowledgements
