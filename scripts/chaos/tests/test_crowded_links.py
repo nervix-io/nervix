@@ -188,7 +188,7 @@ class Cluster:
     def metrics(self, url, timeout):
         reserved = 8388608 if self.full else 4096
         return io.BytesIO(
-            'nervix_execution_memory_capacity_bytes{class="bulk"} 1\n'
+            'nervix_execution_memory_capacity_bytes{class="commands"} 1\n'
             'nervix_execution_memory_capacity_bytes{class="relay"} 8388608\n'
             f'nervix_execution_memory_reserved_bytes{{class="relay"}} {reserved}\n'.encode())
 

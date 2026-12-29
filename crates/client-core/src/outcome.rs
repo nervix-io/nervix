@@ -18,9 +18,9 @@ use nervix_client_wire::{
     UploadFailure, UploadReply,
 };
 use nervix_models::{
-    BackupArchiveSummary, ClusterStatus, CommandExecutionReference, DropReport,
+    BackupArchiveSummary, ClusterStatus, CommandExecutionReference, DropReport, MemoryWarnings,
     ResourceDescription, ResourceUploadIdentity, RestoreReport, StateChangeReport, StopReport,
-    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    SyncReport, TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
     TransactionStatus,
 };
 use url::Url;
@@ -75,9 +75,16 @@ pub struct CommandOutcome {
     /// each partition. Present also when the statement was cancelled or failed on part of the table,
     /// so the caller learns what stays changed.
     pub state_change: Option<Box<StateChangeReport>>,
+    /// Where the graph a change left is planned to hold more memory than its servers have room
+    /// for, or not known to. Present for a change that succeeded and whose plan does not fit, or
+    /// cannot be told to fit yet. The change is applied either way.
+    pub memory_warnings: Option<Box<MemoryWarnings>>,
     /// What `SHOW CLUSTER STATUS` says of the node that answered it: the committed graphs it
     /// loaded, and why it could not load newer ones.
     pub cluster_status: Option<Box<ClusterStatus>>,
+    /// How far each partition a `SYNC` covered came, and which state has no saved form. Present
+    /// whether the statement completed, was cancelled or failed.
+    pub sync_report: Option<Box<SyncReport>>,
     /// Typed cluster user directory, current login, single-user description, redacted creation
     /// declaration or refusal.
     pub user_inspection: Option<Box<nervix_models::UserInspection>>,
@@ -139,7 +146,9 @@ impl CommandOutcome {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
             user_inspection: None,
         }
     }
@@ -236,6 +245,8 @@ impl CommandOutcome {
             CommandDisposition::OutcomeUnknown(_) => Routing::AwaitOutcome,
             CommandDisposition::Completed { .. }
             | CommandDisposition::Failed
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
             | CommandDisposition::TransactionTakenOver { .. }
             | CommandDisposition::ExecutionReferenceConflict(_)
             | CommandDisposition::ExecutionReferenceExpired
@@ -286,7 +297,9 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             drop_report: outcome.drop_report,
             stop_report: outcome.stop_report,
             state_change: outcome.state_change,
+            memory_warnings: outcome.memory_warnings,
             cluster_status: outcome.cluster_status,
+            sync_report: outcome.sync_report,
             user_inspection: outcome.user_inspection,
         }
     }

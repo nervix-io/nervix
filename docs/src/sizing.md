@@ -27,10 +27,7 @@ work; changing the interval changes their retry pace, not the work of healthy co
 
 The leader's maintenance, archive retention and restore staging maintenance have no polling rate
 either: each runs when what it reads changes and at the exact instant something it keeps becomes
-due. A restore staging round that finds no room for its working set in the `bulk` memory class is
-skipped and retried on `--control-plane-restore-staging-memory-retry-interval`, one second by
-default; a larger `bulk` class makes such skips rarer, and the interval changes only how soon a
-skipped round runs again.
+due. Restore staging cleanup visits one bounded database batch at a time, including when Data is full.
 
 Planned moves send their gate and handoff requests again only when the link to their node returns,
 so an unreachable node costs no requests while it is away.
@@ -136,7 +133,7 @@ from other nodes, then to sources: a source that finds no room stops reading unt
 [Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
 explains the order and the extras.
 
-Other memory the node uses keeps eight independent pools until their own removal. A pool never
+Other memory the node uses keeps five independent pools until their own removal. A pool never
 borrows from another, so work that fills one cannot take what another class needs.
 
 | Pool | Option | Share of memory | At least | Holds |
@@ -145,9 +142,6 @@ borrows from another, so work that fills one cannot take what another class need
 | `commands` | `--execution-commands-memory-bytes` | 1/32 | 24 MiB | Consensus commands and replication batches |
 | `state_read` | `--execution-state-read-memory-bytes` | 1/16 | | Decoded materialized snapshots, windows that reopen, what a state read keeps between pages, and the linear memory and table of every live WASM guest |
 | `state_read_cache` | `--execution-state-read-cache-memory-bytes` | 1/16 | | Retained materialized source views |
-| `bulk` | `--execution-bulk-memory-bytes` | 1/32 | 32 MiB | Whole transfers and large reads, such as resource archives and snapshots |
-| `bulk_window` | `--execution-bulk-window-memory-bytes` | 1/64 | 16 MiB | The receive window of every open bulk stream |
-| `restore_metadata` | `--execution-restore-metadata-memory-bytes` | 1/8 | | Archive descriptions and restore planning |
 | `credentials` | `--execution-credentials-memory-bytes` | 1/256 | 19 MiB | Password work and mounted NATS credentials files |
 
 A pool holds at most 4,294,967,295 bytes. A derived pool stops there, and a larger explicit value
@@ -172,7 +166,7 @@ watermarks follow from the same memory:
 | Encoded body and decoded data of one relay operation | `--execution-relay-encoded-bytes`, `--execution-relay-decoded-bytes` | 1/96 of memory each, at most 32 MiB |
 | Scratch of one relay operation | `--execution-relay-scratch-bytes` | 1/192 of memory, at most 16 MiB |
 | Resident replication batches | `--execution-resident-replication-batches` | The 2 MiB replication batches the commands pool holds beside one more, from 1 to 4 |
-| Bulk chunk | `--execution-bulk-chunk-bytes` | 1/512 of the bulk pool, at most 64 KiB |
+| Bulk chunk | `--execution-bulk-chunk-bytes` | 64 KiB |
 | Largest relay body and decoded batch the node accepts from a peer | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes` | The node's own relay operation limits |
 | Largest bulk chunk the node accepts from a peer | `--interconnect-bulk-chunk-bytes` | The node's own bulk chunk |
 | Memory-pressure high and low watermarks | `--memory-high-watermark`, `--memory-low-watermark` | 7/8 and 3/4 of memory |
@@ -188,13 +182,12 @@ until allocation falls to the low one, and reserve nothing.
 [Execution Capabilities](node-settings.md#execution-capabilities) owns these relationships.
 
 A 1 GiB node lets its graphs hold 716.8 MiB: Data 573.44 MiB and 35.84 MiB for each extra. Its
-eight pools derive `management` 8 MiB, `commands` 32 MiB, `state_read` and `state_read_cache`
-64 MiB each, `bulk` 32 MiB, `bulk_window` 16 MiB, `restore_metadata` 128 MiB and `credentials`
-19 MiB. Its relay operations take 1/96 and 1/192 of its memory, it keeps four resident replication
+five pools derive `management` 8 MiB, `commands` 32 MiB, `state_read` and `state_read_cache`
+64 MiB each and `credentials` 19 MiB. Its relay operations take 1/96 and 1/192 of its memory, it keeps four resident replication
 batches and a 64 KiB bulk chunk, and it pauses ingestors at 896 MiB and resumes them at 768 MiB.
 
 The startup check counts Data, the four extras and the two database caches against the node's
-memory. The eight pools keep their own budgets until their removal and are not counted:
+memory. The five pools keep their own budgets until their removal and are not counted:
 
 | Memory | Data and extras | Database caches | Checked total | High and low watermarks |
 | --- | --- | --- | --- | --- |
@@ -203,9 +196,9 @@ memory. The eight pools keep their own budgets until their removal and are not c
 | 16 GiB | 11,468.8 MiB | 64 MiB | 11,532.8 MiB | 14 GiB and 12 GiB |
 
 Client producers and consumers add nothing to this total. A producer's credit is reserved in Data,
-as new work from a source, for each batch it is about to send, and a consumer's deliveries are held
-in the `bulk` pool until the application settles them, so they wait for room there rather than
-being refused ([Client Session Protocol](client-session-protocol.md)). Both show in the node's held
+as new work from a source, for each batch it is about to send. A consumer's deliveries are held
+as Emitting work until the application settles them. The emitter waits for room against Data
+([Client Session Protocol](client-session-protocol.md)). Both show in the node's held
 memory. A credit counts in the `ingest` line of the node serving the producer, and of the node
 running its ingestor when that is another node, until its batch's outcome. A delivery counts once in
 the `emitters` line of the emitter's node until the application settles it. A consumer attached
@@ -303,7 +296,9 @@ container's 1 GiB:
   bound the room there.
 - **The four extras are no room.** They let only work the node has already accepted go past Data.
 - **It is an observation.** It reserves, moves and refuses nothing, and another program on the server
-  can take the memory at any moment.
+  can take the memory at any moment. Nervix reads it when a change adds work, to
+  [choose a server](memory-planning.md#how-a-server-is-chosen) for it and to
+  [warn](memory-planning.md#when-nervix-warns) when the server may not have enough.
 
 | After `not read:` | What it means |
 | --- | --- |
@@ -385,6 +380,15 @@ admitted node, in name order, whose interval does not fit:
 node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-probe-interval (1s) plus probe-timeout (100ms), a tenth of node-unavailability-timeout
 ```
 
+Raising `RUNTIME_STATE_REPLICA_COUNT` also gives the graphs that already run their further replicas,
+as soon as there are nodes for them. Lowering it takes none away from a graph node that stays where
+it is; see [Placement](placement.md#runtime-behavior).
+
+What most graph nodes changed since their last snapshot is in their owner's memory alone, so a
+longer `RUNTIME_STATE_SNAPSHOT_INTERVAL` leaves more to a crash.
+[`SYNC`](domains-and-time.md#saving-a-domain-on-request) saves and copies what a domain holds at
+once, whatever the interval.
+
 #### Cost Of The Default Replica
 
 Because a newly bootstrapped cluster keeps one replica of runtime state by default
@@ -442,7 +446,7 @@ enabling the default replica adds no wait to WASM callback latency.
 | --- | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | `30s` | Within every admitted node's shutdown timeout | How long a domain drain waits for the domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | `30s` | Within every admitted node's shutdown timeout | How long a coordinated entity gate may take to engage and drain |
-| `OWNERSHIP_HANDOFF_POLL_INTERVAL` | `250ms` | | How often planned ownership handoffs are reconciled |
+| `OWNERSHIP_HANDOFF_POLL_INTERVAL` | `250ms` | | How often planned ownership handoffs are reconciled, and how soon a replica that a [`SYNC`](domains-and-time.md#saving-a-domain-on-request) waits for tries again after it failed to copy a state |
 | `OWNERSHIP_FORCED_RECOVERY_BUDGET` | `5s` | | How long a forced ownership recovery gives its destination to prepare; an attempt that passes it is not published, every replica keeps its state, and the next scheduling pass prepares the recovery again |
 | `RUNTIME_READINESS_PROPAGATION_BOUND` | `30s` | | How long a live node has to report an applied revision ready; a completion barrier waits at most the node-unavailability timeout plus this bound |
 

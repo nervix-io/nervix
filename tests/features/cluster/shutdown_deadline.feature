@@ -136,8 +136,8 @@ Feature: Process shutdown and its timeout
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT unreachable_sink CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_emit_addr}}'
+        protocol = 'tcp',
+        addr = '{{syslog_emit_addr}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER held_output FROM held_events
         TO unreachable_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND

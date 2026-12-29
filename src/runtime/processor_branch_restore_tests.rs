@@ -95,6 +95,12 @@ impl OpenWindowFixture {
         })
     }
 
+    /// The unit the processor runs as in `domain`.
+    fn unit(&self, domain: &DomainName) -> DomainNodeUnitRef {
+        let owner = &self.template.owner;
+        DomainNodeUnitRef::new(owner.node.in_domain(domain), owner.unit)
+    }
+
     /// The same window processor on a node that takes over from a lost owner: its branches follow
     /// the parametrizer `by_tenant`, and every window copy it holds was published while its branch
     /// ran.
@@ -465,7 +471,7 @@ impl OpenWindowFixture {
         )
         .await
         .expect("the window branch builds")
-        .start(VecDeque::new())
+        .start(VecDeque::new(), None)
     }
 
     /// End the branch `task` runs for `key` in `mode`, as its unit ends it.
@@ -605,12 +611,16 @@ impl OpenWindowFixture {
 
 impl RunningProcessor {
     async fn checkpoint(&self) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+        self.checkpoint_for(UnitCheckpointPurpose::BackupCut).await
+    }
+
+    async fn checkpoint_for(
+        &self,
+        purpose: UnitCheckpointPurpose,
+    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         timeout(
             WAIT,
-            ScheduledNodeTask::checkpoint_via(
-                &self.commands,
-                ProcessorCheckpointPurpose::OwnershipHandoff,
-            ),
+            ScheduledNodeTask::checkpoint_via(&self.commands, purpose),
         )
         .await
         .expect("the processor answers its checkpoint")
@@ -622,7 +632,7 @@ impl RunningProcessor {
             loop {
                 match ScheduledNodeTask::checkpoint_via(
                     &self.commands,
-                    ProcessorCheckpointPurpose::OwnershipHandoff,
+                    UnitCheckpointPurpose::BackupCut,
                 )
                 .await
                 {
@@ -704,7 +714,7 @@ impl RunningProcessor {
             commands: self.commands,
             reads: self.reads,
             restore: self.restore,
-            change_turn: crate::runtime::state_change::ChangeTurn::default(),
+            change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
             claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
             course: self.course,
             tenure: self.tenure,
@@ -727,36 +737,35 @@ impl RunningProcessor {
     }
 }
 
-/// Every byte of `executor`'s bulk memory but one, held until the test releases it, so the next
-/// charge that needs more waits, and takes the one byte left as it starts waiting.
-struct HeldBulkMemory {
+/// All but one byte of the available quiesce room, held until the test releases it.
+struct HeldQuiesceMemory {
     executor: Executor,
     _held: nervix_execution::Reservation,
 }
 
-impl HeldBulkMemory {
+impl HeldQuiesceMemory {
     fn hold(executor: &Executor) -> Self {
         let free = executor
-            .memory(nervix_execution::MemoryClass::Bulk)
-            .available_bytes();
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Quiesce);
         let held = executor
             .try_reserve(
-                nervix_execution::MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 free.checked_sub(1)
-                    .assured("an idle bulk class has more than one byte free"),
+                    .assured("there is more than one byte of quiesce room"),
             )
-            .assured("the idle bulk class admits all but one byte of its free room");
+            .assured("the test can hold all but one byte of quiesce room");
         Self {
             executor: executor.clone(),
             _held: held,
         }
     }
 
-    /// Whether a charge waits for the room the hold keeps: a waiting charge takes the byte left.
+    /// A waiting quiesce charge makes that kind report no room.
     fn has_waiter(&self) -> bool {
         self.executor
-            .memory(nervix_execution::MemoryClass::Bulk)
-            .available_bytes()
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Quiesce)
             == 0
     }
 
@@ -1022,7 +1031,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         .await
         .expect("the processor takes the catalog its peers answered");
 
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     processor
         .commands
         .send(ProcessorNodeCommand::PartitionClaim(
@@ -1864,7 +1873,7 @@ async fn refuses_commands_until_it_has_restored() {
             ],
         )
         .await;
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     // The pending restore leaves this input in the relay while lifecycle commands answer.
@@ -1992,7 +2001,7 @@ async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_pr
             ],
         )
         .await;
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
@@ -2073,7 +2082,7 @@ async fn a_processor_stopped_while_its_restore_waits_for_a_place_ends_at_once() 
             }],
         )
         .await;
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let waiting = fixture.start(&runtime, &domain, &input, Vec::new());
     let refused = waiting
@@ -2140,7 +2149,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             ],
         )
         .await;
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
 
     let restoring = fixture.start(&runtime, &domain, &input, Vec::new());
@@ -2217,7 +2226,7 @@ async fn a_schema_change_carries_the_lifecycle_when_the_outgoing_restore_is_stil
             }],
         )
         .await;
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let outgoing = fixture.start(&runtime, &domain, &input, Vec::new());
     let refused = outgoing
@@ -2285,7 +2294,7 @@ async fn hands_over_while_it_restores() {
             ],
         )
         .await;
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let previous = fixture.start(&runtime, &domain, &input, Vec::new());
     let error = previous
@@ -2445,8 +2454,8 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
 }
 
 /// A processor whose lifecycle checkpoint names no branch, because every branch it had was removed,
-/// restores at once: the attempt has nothing to build or wait for, installs nothing, and takes the
-/// lifecycle's revision so that the task does not write the same lifecycle again.
+/// restores at once: the attempt has nothing to build or wait for and installs nothing. It stores
+/// and publishes the lifecycle under the revision it has, so the task does not write it again.
 #[nervix_primitives::test]
 async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing() {
     let fixture = OpenWindowFixture::new();
@@ -2478,10 +2487,16 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     assert_eq!(instances.version(), 4);
     assert_eq!(
         last_persisted_lru_lsm, 4,
-        "the task does not write the lifecycle it restored again"
+        "the task does not write the lifecycle its restore published again"
     );
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_claim_move_tests.rs"]
+mod claim_move;
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
@@ -2518,6 +2533,12 @@ mod owner_history;
 )]
 #[path = "processor_branch_restore_wait_tests.rs"]
 mod restore_waits;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_restored_list_tests.rs"]
+mod restored_list;
 #[cfg(feature = "shuttle")]
 #[cfg_attr(
     nervix_lint,

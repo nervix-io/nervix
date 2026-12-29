@@ -1350,6 +1350,7 @@ impl Runtime {
             entities,
             installed.as_deref(),
             &revision,
+            local_node_id,
         ))
         .await;
         // The inputs the swap replaced give up what they kept at their brokers for the same reason,
@@ -1433,6 +1434,8 @@ impl Runtime {
         error: Report<RuntimeError>,
     ) -> Report<RuntimeError> {
         let restored = Box::pin(self.restore_entity_swap(domain, journal)).await;
+        // The restore started tasks of its own, under the revision the swap was to replace.
+        self.announce_installed_revision(domain);
         if let Some(execution) = self.inner.executions.get(domain) {
             for (relay, units) in &fenced_routes {
                 if let Some(services) = execution.relay_services.get(relay) {
@@ -1695,6 +1698,7 @@ impl Runtime {
             let step = journal.record(IngestorSwap::new(ingestor.clone()));
             for unit in self.running_ingestor_units(domain, ingestor) {
                 nervix_primitives::task::consume_budget().await;
+                self.keep_ingestor_listener(desired, ingestor, unit, local_node_id);
                 let route_stop =
                     Self::ingestor_swap_route_stop(desired, ingestor, unit, local_node_id);
                 self.stop_ingestor_unit(domain, ingestor, unit, route_stop)
@@ -2016,15 +2020,13 @@ impl Runtime {
                         ExecutionBuildError::MaterializedStateInstaller { relay },
                     ));
                 };
-                if let Some(task) =
-                    self.spawn_materialized_stream_replica_poll_task(shutdown_tx, installer)
-                {
-                    placement
-                        .tasks
-                        .entry(*unit)
-                        .or_default()
-                        .replication
-                        .push(task);
+                let tasks = placement.tasks.entry(*unit).or_default();
+                if let Some(task) = self.spawn_materialized_stream_replica_poll_task(
+                    shutdown_tx,
+                    installer,
+                    tasks.copies.clone(),
+                ) {
+                    tasks.replication.push(task);
                 }
             }
         }
@@ -2121,15 +2123,13 @@ impl Runtime {
                             ingestor: IngestorName::from(&node.identifier),
                         })
                     })?;
-                    if let Some(task) =
-                        self.spawn_kafka_offset_replica_poll_task(shutdown_tx, installer)
-                    {
-                        placement
-                            .tasks
-                            .entry(*unit)
-                            .or_default()
-                            .replication
-                            .push(task);
+                    let tasks = placement.tasks.entry(*unit).or_default();
+                    if let Some(task) = self.spawn_kafka_offset_replica_poll_task(
+                        shutdown_tx,
+                        installer,
+                        tasks.copies.clone(),
+                    ) {
+                        tasks.replication.push(task);
                     }
                 }
             }
@@ -2172,25 +2172,33 @@ impl Runtime {
                             .checkpoints
                             .push(writer);
                     }
-                } else if let Some(task) =
-                    self.spawn_branch_aggregated_replica_poll_task(shutdown_tx, aggregate)
-                {
-                    placement
-                        .tasks
-                        .entry(*unit)
-                        .or_default()
-                        .replication
-                        .push(task);
+                } else {
+                    let tasks = placement.tasks.entry(*unit).or_default();
+                    if let Some(task) = self.spawn_branch_aggregated_replica_poll_task(
+                        shutdown_tx,
+                        aggregate,
+                        tasks.copies.clone(),
+                    ) {
+                        tasks.replication.push(task);
+                    }
                 }
             }
             if !executes_locally {
+                let tasks = placement.tasks.entry(*unit).or_default();
                 if let Some(task) = self
-                    .spawn_branch_state_replica_poll_task(shutdown_tx, domain, node, *unit)
+                    .spawn_branch_state_replica_poll_task(
+                        shutdown_tx,
+                        domain,
+                        node,
+                        *unit,
+                        local_node_id,
+                        tasks.copies.clone(),
+                    )
                     .change_context_lazy(|| ExecutionBuildError::StartStateReplica {
                         node: node.identity(),
                     })?
                 {
-                    placement.tasks.entry(*unit).or_default().branch_copies = Some(task);
+                    tasks.branch_copies = Some(task);
                 }
             } else if node.keeps(OwnershipStateComponent::BranchAggregated) {
                 self.inner.metrics.register_global_node_unit(

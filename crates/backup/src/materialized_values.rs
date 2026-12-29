@@ -143,7 +143,6 @@ impl Values<'_> {
                 unit,
                 schema: SchemaFingerprint::from_digest(self.digest()),
                 revision: self.0.entropy().any_u64(),
-                fence: self.0.entropy().any_u64(),
                 branch_generation: self.0.entropy().any_u64(),
                 record_count,
                 groups: u32::try_from(count).assured("bounded group counts fit"),

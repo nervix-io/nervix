@@ -23,6 +23,7 @@ use std::{
 };
 
 use error_stack::{Report, ResultExt as _};
+use fingerprints::{HandoffFingerprints, ownership_fingerprints};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
@@ -61,6 +62,7 @@ use super::{
         ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, HoldSettlement,
     },
     owed_request::{self, CommittedMember, Owed},
+    prepared_takeovers::TakeoverRound,
     session_service::SessionServiceImpl,
     transaction::TransactionStepImpactRecorder,
 };
@@ -71,103 +73,6 @@ use crate::{
     },
     runtime::{OwnershipHandoffError, OwnershipHandoffResult, Runtime},
 };
-
-fn ownership_fingerprints(
-    scheduled: &ScheduledDomain,
-) -> OwnershipHandoffResult<OwnershipFingerprints<'_>> {
-    OwnershipFingerprints::of(scheduled)
-        .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))
-}
-
-/// What the preparation of one unit is fenced by: the unit's ownership before its move commits and
-/// after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UnitHandoffFingerprints {
-    base: [u8; 32],
-    target: [u8; 32],
-}
-
-/// What the preparation of every unit a handoff moves or reads is fenced by.
-#[derive(Debug, Clone)]
-struct HandoffFingerprints {
-    units: BTreeMap<NodeUnitRef, UnitHandoffFingerprints>,
-}
-
-/// Which predecessor fingerprint a handoff preparation validates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BaseFingerprintScope {
-    PlannedHandoff,
-    ForcedRecovery,
-}
-
-impl HandoffFingerprints {
-    fn of(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-    ) -> OwnershipHandoffResult<Self> {
-        Self::collect(
-            current,
-            planned,
-            moves,
-            BaseFingerprintScope::PlannedHandoff,
-        )
-    }
-
-    fn for_forced_recovery(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-    ) -> OwnershipHandoffResult<Self> {
-        Self::collect(
-            current,
-            planned,
-            moves,
-            BaseFingerprintScope::ForcedRecovery,
-        )
-    }
-
-    fn collect(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-        scope: BaseFingerprintScope,
-    ) -> OwnershipHandoffResult<Self> {
-        let current = ownership_fingerprints(current)?;
-        let planned = ownership_fingerprints(planned)?;
-        let mut units = BTreeMap::new();
-        for moved in moves {
-            let mut read = vec![NodeUnitRef::new(moved.entity.clone(), moved.unit)];
-            match &moved.input {
-                PlannedOwnershipInput::Unit => {}
-                PlannedOwnershipInput::IngestorUnits(layout) => {
-                    for (unit, _) in &layout.sources {
-                        read.push(NodeUnitRef::new(moved.entity.clone(), *unit));
-                    }
-                }
-            }
-            for unit in read {
-                let base = match scope {
-                    BaseFingerprintScope::PlannedHandoff => current.base(&unit),
-                    BaseFingerprintScope::ForcedRecovery => current.forced_recovery_base(&unit),
-                };
-                let fingerprints = UnitHandoffFingerprints {
-                    base,
-                    target: planned.target(&unit),
-                };
-                units.insert(unit, fingerprints);
-            }
-        }
-        Ok(Self { units })
-    }
-
-    fn of_unit(&self, entity: &NodeRef, unit: Unit) -> UnitHandoffFingerprints {
-        *self
-            .units
-            .get(&NodeUnitRef::new(entity.clone(), unit))
-            .verified("a handoff fingerprints every unit its moves name before it prepares any")
-    }
-}
 
 pub(in crate::application) struct PlannedOwnershipHandoff {
     operation_id: String,
@@ -652,6 +557,9 @@ pub(super) struct ForcedRecoveryPreparations<'a> {
     service: &'a SessionServiceImpl,
     tenure: LeaderTenure,
     round: ForcedOwnershipRecoveryRound,
+    /// Lists the units that move for whoever relies on their owners, until this decision is applied
+    /// or given up. A decision that moves none has no list.
+    listed: Option<TakeoverRound<'a>>,
     attempts: Vec<RemotePrepareForcedOwnershipRecoveryRequest>,
     source_attempts: Vec<(ClusterNodeName, RemotePrepareForcedOwnershipRecoveryRequest)>,
     publication_may_be_applied: bool,
@@ -668,11 +576,35 @@ impl<'a> ForcedRecoveryPreparations<'a> {
             service,
             tenure,
             round,
+            listed: None,
             attempts: Vec::new(),
             source_attempts: Vec::new(),
             publication_may_be_applied: false,
             publication_confirmed: false,
         }
+    }
+
+    /// Lists the units of `moves` as being taken over. A destination may choose the copy it goes on
+    /// from as soon as it is asked, so this precedes every request.
+    fn list_units(&mut self, domain: &DomainName, moves: &[PlannedOwnershipMove]) {
+        let mut units = BTreeSet::new();
+        for moved in moves {
+            units.insert(NodeUnitRef::new(moved.entity.clone(), moved.unit));
+            match &moved.input {
+                PlannedOwnershipInput::Unit => {}
+                PlannedOwnershipInput::IngestorUnits(layout) => {
+                    for (source, _) in &layout.sources {
+                        units.insert(NodeUnitRef::new(moved.entity.clone(), *source));
+                    }
+                }
+            }
+        }
+        if units.is_empty() {
+            return;
+        }
+        let takeovers = &self.service.inner.prepared_takeovers;
+        let round = self.round.coordination.clone();
+        self.listed = Some(takeovers.begin(round, domain.clone(), units));
     }
 
     pub(super) fn begin_publication(&mut self) {
@@ -729,6 +661,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         attempts: &mut ForcedRecoveryPreparations<'_>,
     ) -> ForcedRecoveryReadiness {
         let moves = planned_ownership_moves(Some(current), Some(target));
+        attempts.list_units(current.domain(), &moves);
         let fingerprints = match HandoffFingerprints::for_forced_recovery(current, target, &moves) {
             Ok(fingerprints) => fingerprints,
             Err(reason) => {
@@ -1234,6 +1167,53 @@ pub(in crate::application) fn format_planned_ownership_move(
     )
 }
 
+/// Ingestor units that an `ALTER` layout change removes or moves off their current primary node
+/// (plus any ingestor units moved across nodes in the same batch). Disabling quiesce buffering on
+/// these units before pausing surviving units lets them cleanly unsubscribe and drain into the
+/// still-running graph while surviving units remain subscribed.
+pub(in crate::application) fn departing_ingestor_units(
+    current: Option<&ScheduledDomain>,
+    planned: Option<&ScheduledDomain>,
+) -> Vec<NodeUnitRef> {
+    let (Some(current), Some(planned)) = (current, planned) else {
+        return Vec::new();
+    };
+    let moves = planned_ownership_moves(Some(current), Some(planned));
+    let has_ingestor_layout_change = moves
+        .iter()
+        .any(|moved| matches!(moved.input, PlannedOwnershipInput::IngestorUnits(_)));
+    if !has_ingestor_layout_change {
+        return Vec::new();
+    }
+    let mut departing = BTreeSet::new();
+    for moved in &moves {
+        match &moved.input {
+            PlannedOwnershipInput::IngestorUnits(layout) => {
+                let planned_node = planned.node(&moved.entity);
+                for (unit, old_owner) in &layout.sources {
+                    let stays_on_same_node = match planned_node {
+                        Some(node) => match node.placement.unit(*unit) {
+                            Some(placement) => placement.primary_node.as_ref() == Some(old_owner),
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    if !stays_on_same_node {
+                        departing.insert(NodeUnitRef::new(moved.entity.clone(), *unit));
+                    }
+                }
+            }
+            PlannedOwnershipInput::Unit
+                if moved.entity.kind == nervix_models::ModelKind::Ingestor =>
+            {
+                departing.insert(NodeUnitRef::new(moved.entity.clone(), moved.unit));
+            }
+            PlannedOwnershipInput::Unit => {}
+        }
+    }
+    departing.into_iter().collect()
+}
+
 pub(in crate::application) fn planned_relocation_count(
     current: Option<&ScheduledDomain>,
     planned: Option<&ScheduledDomain>,
@@ -1294,6 +1274,21 @@ pub(in crate::application) fn planned_move_change(
     let change = inputs.placement_change(Some(planned));
     let handoff = planned_handoff_dependencies(inputs.scheduled(), Some(planned));
     inputs.depending_on(change, &handoff)
+}
+
+fn planned_ownership_handoff_gate_purpose(moves: &[PlannedOwnershipMove]) -> EntityGatePurpose {
+    // An ALTER that changes an ingestor's INSTANCES freezes unit state without overriding
+    // surviving instances' ON QUIESCE mode; departing instances are already suspended by the
+    // departing-units drain before surviving instances pause. Real node-to-node moves keep
+    // EntityGatePurpose::OwnershipHandoff and ignore ON QUIESCE.
+    if moves
+        .iter()
+        .any(|moved| matches!(moved.input, PlannedOwnershipInput::IngestorUnits(_)))
+    {
+        EntityGatePurpose::IngestorLayoutChange
+    } else {
+        EntityGatePurpose::OwnershipHandoff
+    }
 }
 
 impl SessionServiceImpl {
@@ -1394,11 +1389,12 @@ impl SessionServiceImpl {
         preparation_deadline: nervix_primitives::time::Instant,
         recorder: Option<&TransactionStepImpactRecorder>,
     ) -> Result<(), Report<DomainAlterError>> {
+        let purpose = gate.purpose();
         self.wait_for_cluster_entity_drain(
             gate,
             relays,
             targets,
-            EntityGatePurpose::OwnershipHandoff,
+            purpose,
             former_owners,
             preparation_deadline,
         )
@@ -1766,6 +1762,7 @@ impl SessionServiceImpl {
         // A node that hands batches to the owner of a relay the hold fences engages before that
         // owner, so that the batches it still sends enter the relay.
         let engagement_order = gate_plan.engagement_order(Some(current));
+        let handoff_purpose = planned_ownership_handoff_gate_purpose(&moves);
         let engagement = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -1776,7 +1773,7 @@ impl SessionServiceImpl {
                         domain,
                         relays,
                         targets,
-                        purpose: EntityGatePurpose::OwnershipHandoff,
+                        purpose: handoff_purpose,
                         participants: EntityGateParticipants::AvailableAmong(&participants),
                         carriers: &carriers,
                         engagement_order: &engagement_order,
@@ -1795,7 +1792,7 @@ impl SessionServiceImpl {
             () = self.leadership_ended(&tenure) => {
                 return Err(Report::new(DomainAlterError::EntityGate {
                     domain: domain.clone(),
-                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                    operation: handoff_purpose.operation_name(),
                     reason: "this node stopped leading the cluster before every participant held \
                              the planned move"
                         .to_string(),
@@ -1805,7 +1802,7 @@ impl SessionServiceImpl {
         .map_err(|_| {
             Report::new(DomainAlterError::EntityGate {
                 domain: domain.clone(),
-                operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                operation: handoff_purpose.operation_name(),
                 reason: "timed out preparing the ownership-handoff gate".to_string(),
             })
         })??;
@@ -2918,6 +2915,7 @@ impl SessionServiceImpl {
 }
 
 mod activation;
+mod fingerprints;
 mod preparation;
 mod preparation_discard;
 

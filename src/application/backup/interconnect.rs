@@ -1,10 +1,10 @@
 //! Typed node-to-node operations for capturing and installing backup state.
 //!
 //! Layer: control plane.
-//! - **Owns.** Backup drain, capture and inventory handlers, the bulk section fetch, and the
-//!   restore state-install handler, all bound to a coordinator process identity.
-//! - **Depends on.** The authenticated interconnect contract, shutdown's admitted-work view, and
-//!   typed state placements.
+//! - **Owns.** Backup drain, staging room, capture and inventory handlers, the bulk section fetch,
+//!   and the restore state-install handlers, all bound to a coordinator process identity.
+//! - **Depends on.** The authenticated interconnect contract, shutdown's admitted-work view, what
+//!   the node keeps for a coordination, and typed state placements.
 //! - **Must not know.** Archive encoding, database keys, or the client's backup destination.
 
 #![cfg_attr(
@@ -20,30 +20,30 @@ use std::collections::BTreeSet;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::OptionExt as _;
-use nervix_backup::{RecordKind, SectionContent};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use nervix_backup::{RecordKind, SectionContent, SectionPath};
+use nervix_execution::{DataKind, Executor};
 use nervix_interconnect::{
-    HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject,
-    StatePlacementEnvelope, StreamHandlerError, StreamingResponse, Transport,
+    HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject, StreamHandlerError,
+    StreamingResponse, Transport,
 };
 use nervix_models::{
     DomainName, DomainStatus, ModelKind, NodeUnitRef, RestoreStateAuthority, ScheduledDomain,
 };
 use nervix_primitives::{
-    sync::{Arc, Mutex as AsyncMutex, watch},
+    sync::{Arc, watch},
     time::Instant,
 };
 
 use super::{
-    CaptureSectionKey, CapturedSection, CapturedSectionStage,
+    captured_sections::{CapturedShare, PlacedSection, SectionCapture},
     cut_progress::{CaptureContext, CutPhase, CutProgress},
-    restore_storage::RestoredStateSource,
 };
 use crate::{
     application::session_service::SessionServiceImpl,
     runtime::{
-        CapturedDomainState, CapturedMaterializedState, RESTORE_STATE_CHUNK_BYTES,
-        RestoredRuntimeState, StagedArtifact, StagedSnapshotWriter,
+        CapturedDomainState, CapturedMaterializedState, RestoredRuntimeState,
+        RestoredUploadIdentity, SnapshotStaging, SnapshotStagingError, StagedAssemblyReader,
+        StagedVolumeWriter, StagingClaim, StagingNeed,
     },
 };
 
@@ -67,43 +67,40 @@ struct CaptureAttempt<'a, 'p> {
     status: &'a DomainStatus,
     primaries: &'a ahash::HashSet<NodeUnitRef>,
     scheduled: Option<&'a ScheduledDomain>,
+    space: &'a CaptureSpace,
     progress: &'a SharedProgress<'p>,
 }
 
-/// A receiving node keeps one bounded install in its staging area until all chunks verify.
-pub(in crate::application) struct RestoreUploadEntry {
-    pub(in crate::application) stage: Arc<AsyncMutex<RestoreUploadStage>>,
-    pub(in crate::application) expires_at: Instant,
+/// Where a capture writes the sections of its share.
+enum CaptureSpace {
+    /// Into the room this node promised its coordinator beforehand.
+    Promised(Arc<StagingClaim>),
+    /// Into what the staging area has free at the moment.
+    Free,
+    /// Nowhere: the coordinator only learns how much room they take.
+    Counted,
 }
 
-pub(in crate::application) struct RestoreUploadStage {
-    domain: DomainName,
-    authority: RestoreStateAuthority,
-    placement: StatePlacementEnvelope,
-    branch_fingerprint: Option<[u8; 32]>,
-    revision: u64,
-    length: u64,
-    digest: [u8; 32],
-    next_offset: u64,
-    writer: Option<StagedSnapshotWriter>,
-}
-
-impl RestoreUploadStage {
-    /// Whether a chunk has a length the stage accepts: it carries bytes, and no more than one
-    /// persisted checkpoint segment, the size the restoring leader cuts its chunks at.
-    fn accepts_chunk_length(payload: &[u8]) -> bool {
-        !payload.is_empty() && payload.len() <= RESTORE_STATE_CHUNK_BYTES
+impl CaptureSpace {
+    /// The empty volume one attempt of the capture writes into.
+    fn volume(&self, staging: &SnapshotStaging) -> StagedVolumeWriter {
+        match self {
+            Self::Promised(claim) => staging.volume_in(claim.clone()),
+            Self::Free => staging.volume(),
+            Self::Counted => staging.count_volume(),
+        }
     }
 }
 
 use nervix_interconnect::backup::CapturedStateSectionKind;
 pub(in crate::application) use nervix_interconnect::backup::{
-    CaptureDomainStateRequest, CaptureInventoryRequest, CapturedSectionInventory,
-    FetchCapturedSection, InstallRestoredStateAction, InstallRestoredStateRequest,
-    ReleaseCapturedSections, RestoreStateInventory,
+    CaptureDomainStateRequest, CaptureInventoryRequest, CapturePurpose, CapturedSectionInventory,
+    DomainStateCapture, FetchCapturedSection, InstallRestoredStateAction,
+    InstallRestoredStateRequest, ReleaseCapturedSections, ReleasedCapture, ReserveCaptureRoom,
+    RestoreStateInventory, StagingRoomRefusal,
 };
 
-fn section_kind(content: SectionContent) -> Option<CapturedStateSectionKind> {
+pub(super) fn section_kind(content: SectionContent) -> Option<CapturedStateSectionKind> {
     match content {
         SectionContent::Record(RecordKind::InferencerStateDescriptor) => {
             Some(CapturedStateSectionKind::InferencerDescriptor)
@@ -181,6 +178,12 @@ impl SessionServiceImpl {
         &self,
         interconnect: &Transport,
     ) -> Result<(), Report<HandlerRegistrationError>> {
+        let room = self.clone();
+        interconnect.register_handler::<ReserveCaptureRoom, _, _>(move |context, request| {
+            let service = room.clone();
+            let peer = context.peer_node_id().clone();
+            async move { service.handle_capture_room_request(&peer, request).await }
+        })?;
         let capture = self.clone();
         interconnect.register_handler::<CaptureDomainStateRequest, _, _>(
             move |context, request| {
@@ -209,7 +212,7 @@ impl SessionServiceImpl {
                 async move {
                     // Only the coordinator that staged the sections releases them.
                     if request.coordination.coordinator() == &peer {
-                        service.release_staged_backup_sections(&request);
+                        service.release_staged_backup_sections(request);
                     }
                 }
             },
@@ -234,30 +237,30 @@ impl SessionServiceImpl {
                             crate::fault_injection::BackupCutBoundary::SectionOpening,
                         )
                         .await;
-                    let artifact = service
-                        .take_captured_backup_section(&peer, &request)
+                    let section = service
+                        .captured_backup_section(&peer, &request)
                         .ok_or_else(|| {
                             StreamHandlerError::new("captured state section is unavailable")
                         })?;
-                    let reader = artifact
-                        .open_reader()
-                        .await
-                        .map_err(StreamHandlerError::with_cause)?;
-                    let length = artifact.length();
-                    let chunk_bytes = service.inner.runtime.executor().bulk_read_batch_bytes(
-                        std::num::NonZeroU32::new(16).assured("sixteen bulk quanta are positive"),
+                    let length = section.part.length;
+                    let executor = service.inner.runtime.executor();
+                    let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
+                    // The reader keeps the share's file until the coordinator took the section, even
+                    // when the coordinator releases the share meanwhile.
+                    let reader = StagedAssemblyReader::of_part(
+                        section.volume,
+                        section.part,
+                        executor,
+                        DataKind::Transfer,
                     );
-                    let chunks =
-                        stream::unfold(Some((reader, artifact)), move |state| async move {
-                            let (mut reader, artifact) = state?;
-                            match reader.next_chunk(chunk_bytes).await {
-                                Ok(Some(chunk)) => Some((Ok(chunk), Some((reader, artifact)))),
-                                Ok(None) => None,
-                                Err(error) => {
-                                    Some((Err(StreamHandlerError::with_cause(error)), None))
-                                }
-                            }
-                        });
+                    let chunks = stream::unfold(Some(reader), move |state| async move {
+                        let mut reader = state?;
+                        match reader.next_chunk(chunk_bytes).await {
+                            Ok(Some(chunk)) => Some((Ok(chunk), Some(reader))),
+                            Ok(None) => None,
+                            Err(error) => Some((Err(StreamHandlerError::with_cause(error)), None)),
+                        }
+                    });
                     Ok(StreamingResponse::new(length, chunks))
                 }
             },
@@ -299,7 +302,7 @@ impl SessionServiceImpl {
         let cut_executor = executor.clone();
         // The cut's job allocates nothing its token could be charged for: what the cut holds is
         // charged through the capture's shares.
-        let reservation = executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = executor.charge_nothing(DataKind::Quiesce);
         let read = executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 runtime.capture_backup_state(
@@ -354,11 +357,53 @@ impl SessionServiceImpl {
             })
     }
 
+    /// When nothing can take any more what this node keeps for a coordinator from now on: past the
+    /// backup command's whole retry validity nothing can retry the command that would take it. Until
+    /// then it waits for its coordinator for as long as the coordinator's run lives.
+    fn capture_expiry(&self) -> Instant {
+        Instant::now() + self.cluster_parameters().command_retry_validity()
+    }
+
+    /// Promises a coordinator the room of what it captures here, once this node's staging area has
+    /// it. The wait lasts as long as whoever holds the room needs it, and ends without the promise
+    /// only when the coordinator gives up on its request.
+    pub(super) async fn handle_capture_room_request(
+        &self,
+        peer: &nervix_models::ClusterNodeName,
+        request: ReserveCaptureRoom,
+    ) -> Result<(), StagingRoomRefusal> {
+        if self.inner.consensus.current_leader().await.as_ref() != Some(peer) {
+            return Err(StagingRoomRefusal::NotLeader);
+        }
+        let staging = self.inner.runtime.snapshot_staging();
+        let claimed = staging
+            .claim(StagingNeed::of_file(request.room_bytes))
+            .await;
+        // The area refuses only what it can never hold.
+        let Ok(claim) = claimed else {
+            return Err(StagingRoomRefusal::LargerThanArea {
+                asked_bytes: request.room_bytes,
+                area_bytes: staging.area_bytes(),
+            });
+        };
+        let promised = self.inner.coordinated_captures.promise(
+            request.coordination,
+            claim,
+            self.capture_expiry(),
+        );
+        if promised.is_err() {
+            return Err(StagingRoomRefusal::Released);
+        }
+        self.announce_backup_stage();
+        Ok(())
+    }
+
+    /// Captures this node's share of a cut, and keeps it until its coordinator fetched it.
     pub(crate) async fn handle_backup_capture_request(
         &self,
         peer: &nervix_models::ClusterNodeName,
         request: CaptureDomainStateRequest,
-    ) -> Result<(), RemoteOperationFailure> {
+    ) -> Result<DomainStateCapture, RemoteOperationFailure> {
         let mut progress = CutProgress::at(
             request.domain.clone(),
             CaptureContext::Owner {
@@ -433,11 +478,8 @@ impl SessionServiceImpl {
                         failure_context(&request.domain, "backup state section operation failed")
                     })?;
             }
-            // The cut keeps what it captured while it stages it, and staging takes more of the same
-            // classes, so the cut and its staging are one attempt within shares of restore metadata
-            // and then bulk memory, which the capture waits for while it holds nothing of either.
-            // A capture that needs more gives everything back and is cut again within larger
-            // shares, so a full class holds the capture back and never refuses it.
+            // Admit capture and staging together. The cut can hold the state while staging writes
+            // it, and a capture that needs more releases its attempt before waiting.
             self.checkpoint_cut_lifecycles(
                 &request.domain,
                 request.quiesced,
@@ -457,54 +499,79 @@ impl SessionServiceImpl {
                 .inner
                 .runtime
                 .backup_capture_bulk_bytes(&request.domain, &primaries);
-            let staged = {
+            let promised = self
+                .inner
+                .coordinated_captures
+                .promised(&request.coordination);
+            let space = match (request.purpose, promised) {
+                (CapturePurpose::Measure, _) => CaptureSpace::Counted,
+                (CapturePurpose::Stage, Some(claim)) => CaptureSpace::Promised(claim),
+                (CapturePurpose::Stage, None) => CaptureSpace::Free,
+            };
+            if let CaptureSpace::Promised(claim) = &space {
+                // Files of other work may lie in the promised room meanwhile. They end by
+                // themselves, and the capture waits for them before it holds any memory they may
+                // still need.
+                progress.enter(CutPhase::StagingRoom);
+                claim.call_in().await;
+            }
+            let captured = {
                 let shared = SharedProgress::new(&mut progress);
                 let attempt = CaptureAttempt {
                     request: &request,
                     status: &status,
                     primaries: &primaries,
                     scheduled,
+                    space: &space,
                     progress: &shared,
                 };
                 let executor = self.inner.runtime.executor();
                 let domain = &request.domain;
+                let working = metadata_share.checked_add(bulk_share).ok_or_else(|| {
+                    Report::new(failure_context(domain, "state capture size overflowed"))
+                })?;
                 executor
-                    .within_allowance(
-                        MemoryClass::RestoreMetadata,
-                        metadata_share,
-                        |metadata| async move {
-                            metadata
-                                .within_allowance(MemoryClass::Bulk, bulk_share, |bulk| async move {
-                                    self.capture_and_stage(&bulk, attempt).await
-                                })
-                                .await
-                                .change_context_lazy(|| {
-                                    failure_context(domain, "state capture admission failed")
-                                })?
-                        },
-                    )
+                    .within_allowance(DataKind::Quiesce, working, |working| async move {
+                        self.capture_and_stage(&working, attempt).await
+                    })
                     .await
-                    .change_context_lazy(|| {
-                        failure_context(&request.domain, "state capture admission failed")
-                    })??
             };
-            self.inner.captured_backup_sections.retain(|key, _| {
-                key.coordination != request.coordination || key.domain != request.domain
-            });
-            // A stage waits for its coordinator to fetch it for as long as the coordinator's run
-            // lives, and at most the backup command's whole retry validity: past it, nothing can
-            // retry the command that would fetch the stage.
-            let expires_at = Instant::now() + self.cluster_parameters().command_retry_validity();
-            for section in staged {
-                self.inner.captured_backup_sections.insert(
-                    section.key,
-                    CapturedSectionStage {
-                        artifact: Arc::new(section.artifact),
-                        content: section.content,
-                        expires_at,
-                    },
-                );
+            if let CaptureSpace::Promised(claim) = &space {
+                claim.lend();
             }
+            let captured = captured.change_context_lazy(|| {
+                failure_context(&request.domain, "state capture admission failed")
+            })?;
+            let share = match captured {
+                Ok(share) => share,
+                Err(error) if SnapshotStagingError::no_room_now_beneath(&error) => {
+                    // The capture let go of all it held. Its coordinator starts over once every
+                    // node promised it the room.
+                    tracing::info!(
+                        domain = %request.domain,
+                        coordination = %request.coordination,
+                        "the staging area has no room for this node's share of a backup now"
+                    );
+                    return Ok(DomainStateCapture::NoRoomNow);
+                }
+                Err(error) => return Err(error),
+            };
+            let answer = match request.purpose {
+                CapturePurpose::Stage => DomainStateCapture::Staged,
+                CapturePurpose::Measure => DomainStateCapture::Measured { room: share.room() },
+            };
+            self.inner
+                .coordinated_captures
+                .keep(
+                    request.coordination.clone(),
+                    request.domain.clone(),
+                    request.revision,
+                    share,
+                    self.capture_expiry(),
+                )
+                .change_context_lazy(|| {
+                    failure_context(&request.domain, "the captured state has no coordinator")
+                })?;
             self.announce_backup_stage();
             #[cfg(feature = "testing")]
             self.inner
@@ -515,28 +582,30 @@ impl SessionServiceImpl {
                     crate::fault_injection::BackupCopyBoundary::End,
                 )
                 .await;
-            Ok(())
+            Ok(answer)
         }
         .await;
         match &result {
-            Ok(()) => progress.log_completed(),
+            Ok(_) => progress.log_completed(),
             Err(_) => progress.log_failed(),
         }
         result.map_err(project_failure)
     }
 
     /// One attempt at this node's share of a cut and its staging, charging everything through
-    /// `executor`, which draws from the capture's shares. Everything it holds ends with it.
+    /// `executor`, which draws from the capture's shares. Everything it holds ends with it, the
+    /// share's file included.
     async fn capture_and_stage(
         &self,
         executor: &Executor,
         attempt: CaptureAttempt<'_, '_>,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
+    ) -> Result<CapturedShare, Report<RemoteOperationFailure>> {
         let CaptureAttempt {
             request,
             status,
             primaries,
             scheduled,
+            space,
             progress,
         } = attempt;
         let state = self
@@ -552,69 +621,55 @@ impl SessionServiceImpl {
             )
             .await?;
         progress.lock().enter(CutPhase::Staging);
-        let mut staged = self
-            .stage_guest_state_sections(executor, state.guest_saves, scheduled, request)
-            .await?;
-        staged.extend(
-            self.stage_native_metadata_sections(
-                executor,
-                state.native_metadata,
-                scheduled,
-                request,
-            )
-            .await?,
-        );
+        let staging = self.inner.runtime.snapshot_staging();
+        let mut capture = SectionCapture::into_volume(&request.domain, space.volume(staging));
+        self.stage_guest_state_sections(
+            executor,
+            &mut capture,
+            state.guest_saves,
+            scheduled,
+            request,
+        )
+        .await?;
+        self.stage_native_metadata_sections(
+            executor,
+            &mut capture,
+            state.native_metadata,
+            scheduled,
+            request,
+        )
+        .await?;
         match state.materialized {
             CapturedMaterializedState::Current(captured) => {
-                staged.extend(
-                    self.stage_materialized_sections(executor, captured, scheduled, request)
-                        .await?,
-                );
+                self.stage_materialized_sections(
+                    executor,
+                    &mut capture,
+                    captured,
+                    scheduled,
+                    request,
+                )
+                .await?;
             }
             CapturedMaterializedState::Stored(captured) => {
-                staged.extend(
-                    self.stage_stored_materialized_sections(executor, captured, scheduled, request)
-                        .await?,
-                );
+                self.stage_stored_materialized_sections(
+                    executor,
+                    &mut capture,
+                    captured,
+                    scheduled,
+                    request,
+                )
+                .await?;
             }
         }
-        staged.extend(
-            self.stage_branch_state_sections(executor, state.branch_states, scheduled, request)
-                .await?,
-        );
-        Ok(staged)
-    }
-
-    pub(super) async fn stage_captured_section(
-        &self,
-        executor: &Executor,
-        bytes: Vec<u8>,
-        domain: &DomainName,
-    ) -> Result<StagedArtifact, Report<RemoteOperationFailure>> {
-        let length =
-            u64::try_from(bytes.len()).map_err(|_| failed(domain, "state section is too large"))?;
-        let mut writer = self
-            .inner
-            .runtime
-            .try_stage_artifact(length)
-            .await
-            .change_context_lazy(|| failure_context(domain, "state staging quota is full"))?;
-        if !bytes.is_empty() {
-            let charge = executor
-                .reserve(MemoryClass::Bulk, length)
-                .await
-                .change_context_lazy(|| {
-                    failure_context(domain, "state section admission failed")
-                })?;
-            writer
-                .write_chunk(ChargedBytes::from_owned(bytes, charge))
-                .await
-                .change_context_lazy(|| failure_context(domain, "state section staging failed"))?;
-        }
-        writer
-            .finish_artifact()
-            .await
-            .change_context_lazy(|| failure_context(domain, "state section staging failed"))
+        self.stage_branch_state_sections(
+            executor,
+            &mut capture,
+            state.branch_states,
+            scheduled,
+            request,
+        )
+        .await?;
+        capture.finish(staging.area_bytes()).await
     }
 
     pub(crate) async fn handle_backup_inventory_request(
@@ -638,24 +693,15 @@ impl SessionServiceImpl {
                     "inventory coordinator is not the current leader",
                 ));
             }
-            let mut sections = self
-                .inner
-                .captured_backup_sections
-                .iter()
-                .filter(|entry| {
-                    entry.key().coordination == request.coordination
-                        && entry.key().domain == request.domain
+            self.inner
+                .coordinated_captures
+                .inventory(&request.coordination, &request.domain)
+                .ok_or_else(|| {
+                    failed(
+                        &request.domain,
+                        "the node keeps no captured state of this backup",
+                    )
                 })
-                .map(|entry| CapturedSectionInventory {
-                    path: entry.key().path.clone(),
-                    length: entry.value().artifact.length(),
-                    digest: entry.value().artifact.digest(),
-                    kind: section_kind(entry.value().content)
-                        .verified("capture staging holds only runtime state sections"),
-                })
-                .collect::<Vec<_>>();
-            sections.sort_by(|left, right| left.path.cmp(&right.path));
-            Ok(sections)
         }
         .await;
         match &result {
@@ -665,226 +711,132 @@ impl SessionServiceImpl {
         result.map_err(project_failure)
     }
 
-    /// Releases every section `request`'s coordination staged for its domain here.
+    /// Gives back what `request`'s coordination needs no longer here.
     pub(in crate::application) fn release_staged_backup_sections(
         &self,
-        request: &ReleaseCapturedSections,
+        request: ReleaseCapturedSections,
     ) {
-        self.inner.captured_backup_sections.retain(|key, _| {
-            key.coordination != request.coordination || key.domain != request.domain
-        });
+        self.inner.coordinated_captures.release(
+            request.coordination,
+            &request.released,
+            self.capture_expiry(),
+        );
+        // The node remembers a coordination that released everything until its expiry, which the
+        // retention of what it keeps has to learn.
+        self.announce_backup_stage();
     }
 
-    pub(crate) fn take_captured_backup_section(
+    /// Where a section its coordinator asks for lies. It stays until the coordinator releases it, so
+    /// a fetch that failed on its way can be repeated.
+    pub(super) fn captured_backup_section(
         &self,
         peer: &nervix_models::ClusterNodeName,
         request: &FetchCapturedSection,
-    ) -> Option<Arc<StagedArtifact>> {
+    ) -> Option<PlacedSection> {
         if request.coordination.coordinator() != peer {
             return None;
         }
-        let key = CaptureSectionKey {
-            coordination: request.coordination.clone(),
-            domain: request.domain.clone(),
-            path: request.path.clone(),
+        // A path the archive refuses names no captured section either.
+        let Ok(path) = SectionPath::parse(&request.path) else {
+            return None;
         };
         self.inner
-            .captured_backup_sections
-            .remove(&key)
-            .map(|(_, stage)| stage.artifact)
+            .coordinated_captures
+            .section(&request.coordination, &request.domain, &path)
     }
 
+    /// Refuses a restore's installation unless its admitted leader asks for it, and waits until this
+    /// node knows the restore.
+    async fn admit_restore_installation(
+        &self,
+        peer: &nervix_models::ClusterNodeName,
+        domain: &DomainName,
+        authority: &RestoreStateAuthority,
+    ) -> Result<(), Report<RemoteOperationFailure>> {
+        if peer != &authority.leader {
+            return Err(failed(
+                domain,
+                "state installer differs from the admitted leader",
+            ));
+        }
+        self.wait_for_restore_installation_revision(authority, domain)
+            .await?;
+        self.inner
+            .consensus
+            .with_restore_state_installation(domain, authority, || ())
+            .change_context_lazy(|| {
+                failure_context(domain, "backup state section operation failed")
+            })
+    }
+
+    /// Takes one step of a restore's installation on this node: the upload of one checkpoint into its
+    /// state store, or the publication of all that was uploaded.
     pub(crate) async fn handle_restore_state_install_request(
         &self,
         peer: &nervix_models::ClusterNodeName,
         request: InstallRestoredStateRequest,
     ) -> Result<(), RemoteOperationFailure> {
-        let result: Result<_, Report<RemoteOperationFailure>> = async {
-            if peer != &request.authority.leader {
-                return Err(failed(
-                    &request.domain,
-                    "state installer differs from the admitted leader",
-                ));
-            }
-            self.wait_for_restore_installation_revision(&request.authority, &request.domain)
-                .await?;
-            self.inner
-                .consensus
-                .with_restore_state_installation(&request.domain, &request.authority, || ())
-                .change_context_lazy(|| {
-                    failure_context(&request.domain, "backup state section operation failed")
-                })?;
-            match request.action {
-                InstallRestoredStateAction::Publish { inventory } => {
-                    self.publish_restored_state_generation(
-                        &request.domain,
-                        &request.authority,
-                        inventory,
-                    )
+        let InstallRestoredStateRequest {
+            coordination,
+            domain,
+            authority,
+            action,
+        } = request;
+        let upload = RestoredUploadIdentity {
+            upload: coordination,
+            domain,
+            authority,
+        };
+        self.take_installation_step(peer, &upload, action)
+            .await
+            .map_err(project_failure)
+    }
+
+    async fn take_installation_step(
+        &self,
+        peer: &nervix_models::ClusterNodeName,
+        upload: &RestoredUploadIdentity,
+        action: InstallRestoredStateAction,
+    ) -> Result<(), Report<RemoteOperationFailure>> {
+        self.admit_restore_installation(peer, &upload.domain, &upload.authority)
+            .await?;
+        match action {
+            InstallRestoredStateAction::Publish { inventory } => {
+                self.publish_restored_state_generation(&upload.domain, &upload.authority, inventory)
                     .await
+            }
+            InstallRestoredStateAction::Begin {
+                placement,
+                branch_fingerprint,
+                revision,
+                length,
+                digest,
+            } => {
+                if placement.domain != upload.domain {
+                    return Err(failed(
+                        &upload.domain,
+                        "restored placement belongs to another domain",
+                    ));
                 }
-                InstallRestoredStateAction::Begin {
+                let checkpoint = RestoredRuntimeState {
                     placement,
-                    branch_fingerprint,
+                    branch_fingerprint: branch_fingerprint
+                        .map(nervix_models::BranchKeyFingerprint::new),
                     revision,
                     length,
                     digest,
-                } => {
-                    if placement.domain != request.domain {
-                        return Err(failed(
-                            &request.domain,
-                            "restored placement belongs to another domain",
-                        ));
-                    }
-                    let writer = self
-                        .inner
-                        .runtime
-                        .try_stage_artifact(length)
-                        .await
-                        .change_context_lazy(|| {
-                            failure_context(
-                                &request.domain,
-                                "backup state section operation failed",
-                            )
-                        })?;
-                    self.inner.restored_state_uploads.insert(
-                        request.coordination,
-                        RestoreUploadEntry {
-                            stage: Arc::new(AsyncMutex::new(RestoreUploadStage {
-                                domain: request.domain,
-                                authority: request.authority,
-                                placement,
-                                branch_fingerprint,
-                                revision,
-                                length,
-                                digest,
-                                next_offset: 0,
-                                writer: Some(writer),
-                            })),
-                            expires_at: Instant::now()
-                                + self.cluster_parameters().command_retry_validity(),
-                        },
-                    );
-                    self.announce_backup_stage();
-                    Ok(())
-                }
-                InstallRestoredStateAction::Chunk { offset, payload } => {
-                    if !RestoreUploadStage::accepts_chunk_length(&payload) {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state chunk has an invalid length",
-                        ));
-                    }
-                    let entry = self
-                        .inner
-                        .restored_state_uploads
-                        .get(&request.coordination)
-                        .ok_or_else(|| {
-                            failed(&request.domain, "restored state upload was not started")
-                        })?;
-                    let stage = Arc::clone(&entry.stage);
-                    drop(entry);
-                    let mut stage = stage.lock().await;
-                    if stage.domain != request.domain
-                        || stage.authority != request.authority
-                        || stage.next_offset != offset
-                    {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state upload offset differs",
-                        ));
-                    }
-                    let length = u64::try_from(payload.len()).map_err(|_| {
-                        failed(
-                            &request.domain,
-                            "restored state chunk length exceeds address space",
-                        )
-                    })?;
-                    if offset
-                        .checked_add(length)
-                        .is_none_or(|end| end > stage.length)
-                    {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state chunk exceeds declared length",
-                        ));
-                    }
-                    let charge = self
-                        .inner
-                        .runtime
-                        .executor()
-                        .reserve(MemoryClass::Bulk, length)
-                        .await
-                        .change_context_lazy(|| {
-                            failure_context(
-                                &request.domain,
-                                "backup state section operation failed",
-                            )
-                        })?;
-                    let writer = stage.writer.as_mut().ok_or_else(|| {
-                        failed(&request.domain, "restored state upload is already sealed")
-                    })?;
-                    writer
-                        .write_chunk(ChargedBytes::from_owned(payload, charge))
-                        .await
-                        .change_context_lazy(|| {
-                            failure_context(
-                                &request.domain,
-                                "backup state section operation failed",
-                            )
-                        })?;
-                    stage.next_offset += length;
-                    Ok(())
-                }
-                InstallRestoredStateAction::Finish => {
-                    let (_, entry) = self
-                        .inner
-                        .restored_state_uploads
-                        .remove(&request.coordination)
-                        .ok_or_else(|| {
-                            failed(&request.domain, "restored state upload was not started")
-                        })?;
-                    let mut stage = entry.stage.lock().await;
-                    if stage.domain != request.domain
-                        || stage.authority != request.authority
-                        || stage.next_offset != stage.length
-                    {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state upload is incomplete",
-                        ));
-                    }
-                    let writer = stage.writer.take().ok_or_else(|| {
-                        failed(&request.domain, "restored state upload is already sealed")
-                    })?;
-                    let artifact = writer.finish_artifact().await.change_context_lazy(|| {
-                        failure_context(&request.domain, "backup state section operation failed")
-                    })?;
-                    if artifact.length() != stage.length || artifact.digest() != stage.digest {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state upload digest differs",
-                        ));
-                    }
-                    self.stage_restored_state_checkpoint(
-                        &request.authority,
-                        RestoredRuntimeState {
-                            placement: stage.placement.clone(),
-                            branch_fingerprint: stage
-                                .branch_fingerprint
-                                .map(nervix_models::BranchKeyFingerprint::new),
-                            revision: stage.revision,
-                            length: stage.length,
-                            digest: stage.digest,
-                        },
-                        RestoredStateSource::Upload(artifact),
-                    )
-                    .await
-                }
+                };
+                self.begin_restored_checkpoint(upload, checkpoint).await?;
+                // The upload ends with its coordinator's run, which the retention of what the node
+                // keeps has to learn.
+                self.announce_backup_stage();
+                Ok(())
             }
+            InstallRestoredStateAction::Chunk { offset, payload } => {
+                self.append_restored_chunk(upload, offset, payload).await
+            }
+            InstallRestoredStateAction::Finish => self.finish_restored_checkpoint(upload).await,
         }
-        .await;
-        result.map_err(project_failure)
     }
 
     /// Waits until this node's Raft state machine applied `authority`'s generation, for as long as
@@ -908,36 +860,38 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Releases the stages nothing can take any more: those whose coordinator's run ended, as
-    /// membership and the interconnect decide, and those past their command's retry validity.
-    /// Returns what the stages that remain wait for: the earliest expiry and every remote
-    /// coordinator run whose end releases one of them.
+    /// Releases what nothing can take any more: the captures, promised room and uploads whose
+    /// coordinator's run ended, as membership and the interconnect decide, and the captures and
+    /// promised room past their command's retry validity. Returns what the stages that remain wait
+    /// for: the earliest expiry and every remote coordinator run whose end releases one of them.
     pub(in crate::application) fn sweep_captured_backup_sections(&self) -> StageRetention {
         let now = Instant::now();
         let local = self.inner.consensus.local_node_id();
         let mut retention = StageRetention::default();
-        self.inner.captured_backup_sections.retain(|key, stage| {
-            let keep =
-                stage.expires_at > now && self.coordinator_run_lives(&key.coordination, local);
-            if keep {
-                retention.keeps(stage.expires_at, &key.coordination, local);
-            }
-            keep
-        });
         self.inner
-            .restored_state_uploads
-            .retain(|coordination, entry| {
-                let keep =
-                    entry.expires_at > now && self.coordinator_run_lives(coordination, local);
+            .coordinated_captures
+            .retain(|coordination, expires_at| {
+                let keep = expires_at > now && self.coordinator_run_lives(coordination, local);
                 if keep {
-                    retention.keeps(entry.expires_at, coordination, local);
+                    retention.waits_until(expires_at);
+                    retention.waits_for_run_of(coordination, local);
                 }
                 keep
             });
+        // An upload ends sooner with its installation, whose generation the state store retains only
+        // for as long as the restore applies.
+        for upload in self.inner.runtime.restored_uploads_in_progress() {
+            if self.coordinator_run_lives(&upload.upload, local) {
+                retention.waits_for_run_of(&upload.upload, local);
+            } else {
+                self.inner.runtime.end_restored_upload(&upload);
+            }
+        }
         retention
     }
 
-    /// Changes after every staged section or upload. Subscribe before sweeping the stages.
+    /// Changes after every capture, promise of room, release and upload. Subscribe before sweeping
+    /// the stages.
     pub(in crate::application) fn subscribe_backup_stage_additions(&self) -> watch::Receiver<u64> {
         self.inner.backup_stage_additions.subscribe()
     }
@@ -983,16 +937,18 @@ pub(in crate::application) struct CoordinatorRun {
 }
 
 impl StageRetention {
-    fn keeps(
-        &mut self,
-        expires_at: Instant,
-        coordination: &nervix_models::CoordinationIdentity,
-        local: &nervix_models::ClusterNodeName,
-    ) {
+    fn waits_until(&mut self, expires_at: Instant) {
         self.next_expiry = Some(match self.next_expiry {
             Some(earlier) if earlier <= expires_at => earlier,
             _ => expires_at,
         });
+    }
+
+    fn waits_for_run_of(
+        &mut self,
+        coordination: &nervix_models::CoordinationIdentity,
+        local: &nervix_models::ClusterNodeName,
+    ) {
         let coordinator = coordination.coordinator();
         if coordinator != local {
             self.coordinators.insert(CoordinatorRun {
@@ -1060,15 +1016,6 @@ mod tests {
     use meticulous::ResultExt as _;
 
     use super::*;
-
-    #[test]
-    fn a_restored_state_chunk_one_byte_over_a_checkpoint_segment_is_refused() {
-        let one_segment = vec![1; RESTORE_STATE_CHUNK_BYTES];
-        let one_byte_over = vec![1; RESTORE_STATE_CHUNK_BYTES + 1];
-        assert!(RestoreUploadStage::accepts_chunk_length(&one_segment));
-        assert!(!RestoreUploadStage::accepts_chunk_length(&one_byte_over));
-        assert!(!RestoreUploadStage::accepts_chunk_length(&[]));
-    }
 
     #[test]
     fn a_capture_failure_keeps_its_typed_cause_until_the_wire_projection() {
@@ -1209,31 +1156,39 @@ mod tests {
         std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
     }
 
-    /// Stages a three-byte Kafka offsets section of `coordination` for `domain` on `service`.
-    async fn stage_kafka_offsets(
+    /// Keeps a share of `domain` for `coordination` on `service`: one Kafka offsets section of three
+    /// bytes.
+    async fn keep_kafka_offsets(
         service: &SessionServiceImpl,
         coordination: nervix_models::CoordinationIdentity,
         domain: &DomainName,
-    ) -> CaptureSectionKey {
-        let artifact = service
-            .stage_captured_section(service.inner.runtime.executor(), vec![1, 2, 3], domain)
+    ) {
+        let staging = service.inner.runtime.snapshot_staging();
+        let mut capture = SectionCapture::into_volume(domain, staging.volume());
+        capture
+            .record(
+                service.inner.runtime.executor(),
+                SectionPath::domain_record(domain),
+                RecordKind::KafkaOffsets,
+                vec![1, 2, 3],
+            )
             .await
-            .assured("a three-byte section fits the staging quota");
-        let key = CaptureSectionKey {
-            coordination,
-            domain: domain.clone(),
-            path: "kafka/offsets".to_string(),
-        };
-        let stage = CapturedSectionStage {
-            artifact: Arc::new(artifact),
-            content: section_content(CapturedStateSectionKind::KafkaOffsets),
-            expires_at: Instant::now() + Duration::from_secs(3600),
-        };
+            .assured("a three-byte section fits the staging area");
+        let share = capture
+            .finish(staging.area_bytes())
+            .await
+            .assured("the share completes");
         service
             .inner
-            .captured_backup_sections
-            .insert(key.clone(), stage);
-        key
+            .coordinated_captures
+            .keep(
+                coordination,
+                domain.clone(),
+                1,
+                share,
+                Instant::now() + Duration::from_secs(3600),
+            )
+            .assured("the coordination still runs");
     }
 
     /// A stage waits for its coordinator for as long as the coordinator's run lives: the sweep
@@ -1262,34 +1217,32 @@ mod tests {
             7,
             1,
         );
-        let local_key = stage_kafka_offsets(&service, local.clone(), &domain).await;
-        let departed_key = stage_kafka_offsets(&service, departed, &domain).await;
+        keep_kafka_offsets(&service, local.clone(), &domain).await;
+        keep_kafka_offsets(&service, departed.clone(), &domain).await;
+        let keeps = |coordination| {
+            service
+                .inner
+                .coordinated_captures
+                .inventory(coordination, &domain)
+                .is_some()
+        };
 
         service.sweep_captured_backup_sections();
         assert!(
-            service
-                .inner
-                .captured_backup_sections
-                .contains_key(&local_key),
+            keeps(&local),
             "a stage whose coordinator's run lives survives the sweep"
         );
         assert!(
-            !service
-                .inner
-                .captured_backup_sections
-                .contains_key(&departed_key),
+            !keeps(&departed),
             "a stage whose coordinator left the cluster is released by the sweep"
         );
 
-        service.release_staged_backup_sections(&ReleaseCapturedSections {
-            coordination: local,
-            domain,
+        service.release_staged_backup_sections(ReleaseCapturedSections {
+            coordination: local.clone(),
+            released: ReleasedCapture::Domain(domain.clone()),
         });
         assert!(
-            !service
-                .inner
-                .captured_backup_sections
-                .contains_key(&local_key),
+            !keeps(&local),
             "the coordinator's release ends what its coordination staged"
         );
         drop(service);

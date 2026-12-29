@@ -27,7 +27,7 @@ use fjall::{
 };
 use futures_util::{FutureExt as _, Stream, StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, OrderedConsensusIo, Reservation};
+use nervix_execution::{Charge, DataKind, Executor, MemoryClass, OrderedConsensusIo, Reservation};
 use nervix_models::{
     LocalDatabaseFailures, LocalDatabaseFault, LocalDatabaseOperation, LocalDatabaseStore,
 };
@@ -144,7 +144,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "685a2a16b1b9857a", "_", $role)
+        concat!("raft_", "48a9adf2e035c2e0", "_", $role)
     };
 }
 
@@ -172,15 +172,15 @@ const KEY_CONTINUATION_SECRET: &[u8] = b"S";
 enum StorageCharge {
     Management,
     Commands,
-    Bulk,
+    Snapshot,
 }
 
 impl StorageCharge {
-    fn memory_class(self) -> MemoryClass {
+    fn charge(self) -> Charge {
         match self {
-            Self::Management => MemoryClass::Management,
-            Self::Commands => MemoryClass::Commands,
-            Self::Bulk => MemoryClass::Bulk,
+            Self::Management => MemoryClass::Management.into(),
+            Self::Commands => MemoryClass::Commands.into(),
+            Self::Snapshot => DataKind::Quiesce.into(),
         }
     }
 
@@ -189,7 +189,7 @@ impl StorageCharge {
     fn working_bytes(self, executor: &Executor) -> io::Result<u64> {
         let bytes = match self {
             Self::Management => executor.limits().management_storage_working_bytes(),
-            Self::Bulk => executor.limits().snapshot_section_working_bytes(),
+            Self::Snapshot => executor.limits().snapshot_section_working_bytes(),
             Self::Commands => executor.limits().command_state_storage_working_bytes(),
         };
         let Some(bytes) = bytes else {
@@ -210,26 +210,36 @@ impl StorageCharge {
 /// wait for storage. Commands working sets therefore take one of the store's turns before they ask
 /// the class, and the store has as many turns as the class holds working sets with room left
 /// beside them. A working set that waits for a turn holds no place in the class's queue.
-/// Bulk working sets use independent turns for the same reason: snapshot chunks and staging work
-/// must retain the room beside an admitted storage job.
+/// Snapshot working sets use an independent turn. A waiting section takes its turn before it
+/// reserves against the node's total as Quiesce work.
 struct WorkingSetAdmission {
     /// Shared with each turn a working set takes, because a log chunk keeps its turn beyond the
     /// read that took it.
     commands_turns: StdArc<Semaphore>,
-    /// Shared with each admitted Bulk storage job, which may outlive its asynchronous caller.
-    bulk_turns: StdArc<Semaphore>,
+    /// The ordered storage worker handles one snapshot section at a time. Waiters for its
+    /// next section wait here before reserving the section's memory.
+    snapshot_turn: StdArc<Semaphore>,
 }
 
 impl WorkingSetAdmission {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the ordered storage worker handles exactly one snapshot section at a time"
+        )
+    )]
+    const SNAPSHOT_TURNS: usize = 1;
+
     fn new(executor: &Executor) -> io::Result<Self> {
         Ok(Self {
             commands_turns: Self::turns(executor, StorageCharge::Commands)?,
-            bulk_turns: Self::turns(executor, StorageCharge::Bulk)?,
+            snapshot_turn: StdArc::new(Semaphore::new(Self::SNAPSHOT_TURNS)),
         })
     }
 
     fn turns(executor: &Executor, charge: StorageCharge) -> io::Result<StdArc<Semaphore>> {
-        let capacity = executor.memory(charge.memory_class()).capacity_bytes;
+        let capacity = executor.budget_capacity(charge.charge());
         let working_set = charge.working_bytes(executor)?;
         let beside_working_sets = capacity
             .checked_sub(1)
@@ -251,7 +261,7 @@ impl WorkingSetAdmission {
         let bytes = charge.working_bytes(executor)?;
         let turns = match charge {
             StorageCharge::Commands => Some(&self.commands_turns),
-            StorageCharge::Bulk => Some(&self.bulk_turns),
+            StorageCharge::Snapshot => Some(&self.snapshot_turn),
             StorageCharge::Management => None,
         };
         let turn = match turns {
@@ -264,7 +274,7 @@ impl WorkingSetAdmission {
             None => None,
         };
         let reservation = executor
-            .reserve(charge.memory_class(), bytes)
+            .reserve(charge.charge(), bytes)
             .await
             .map_err(io::Error::other)?;
         Ok(WorkingSet { reservation, turn })
@@ -328,7 +338,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 120,
+    ClusterState = 126,
 }
 
 #[derive(Debug)]
@@ -608,7 +618,11 @@ impl StateMachineData {
         for (_, user) in self.users.iter() {
             if self
                 .password_work
-                .is_none_or(|work| work.get() < user.password_credential.cost().get())
+                .is_none_or(|work| work.get() < user.record.password_credential.cost().get())
+                || user.credential_revision.revision() > self.credential_revision().revision()
+                || user.credential_change.as_ref().is_some_and(|change| {
+                    change.replaced.revision() >= user.credential_revision.revision()
+                })
             {
                 return Err(io::Error::other(StorageFailure::InvalidState));
             }
@@ -923,6 +937,7 @@ pub(super) struct StoreState {
     sm: Keyspace,
     snapshot: Keyspace,
     pub(super) state_machine: RwLock<StateMachineData>,
+    pub(super) credential_sessions: crate::credential_sessions::CredentialSessions,
     pub(super) snapshots: SnapshotGenerations,
     /// Appended entry bytes since the last completed snapshot, which the byte-based snapshot
     /// cadence watches, and the announcement that they crossed its threshold. Truncation leaves
@@ -1015,7 +1030,7 @@ impl GenerationSeal {
         let start = self.start.clone();
         let index = self.section_count;
         let written = inner
-            .run(StorageCharge::Bulk, move |inner, reservation| {
+            .run(StorageCharge::Snapshot, move |inner, reservation| {
                 inner.write_generation_section(
                     source,
                     generation,
@@ -1257,11 +1272,13 @@ impl StoreInner {
             Some(id) => id.index,
             None => 0,
         };
-        // Swap one coherent revision; destruction and notifications run after releasing the lock.
+        // Swap one coherent revision and revoke its superseded credentials before releasing the
+        // lock. Destruction and other notifications run after releasing it.
         // The derived announcements compare tree roots of the two revisions while both are held.
         let mut current = self.state_machine.write();
         let preceding = std::mem::replace(&mut *current, state);
         let derived = current.derived_changes_since(&preceding);
+        self.credential_sessions.publish(&current, &preceding);
         drop(current);
         drop(preceding);
         self.applied_tx.send_replace(revision);
@@ -1369,7 +1386,9 @@ impl StoreInner {
         let generation = self.snapshots.claim_generation();
         let result = async {
             let mut seal = self
-                .run(StorageCharge::Bulk, |inner, _| GenerationSeal::open(inner))
+                .run(StorageCharge::Snapshot, |inner, _| {
+                    GenerationSeal::open(inner)
+                })
                 .await?;
             while !seal.complete {
                 nervix_primitives::task::consume_budget().await;
@@ -1440,7 +1459,7 @@ impl StoreInner {
         index: u32,
         bytes: Vec<u8>,
     ) -> io::Result<()> {
-        self.run(StorageCharge::Bulk, move |inner, reservation| {
+        self.run(StorageCharge::Snapshot, move |inner, reservation| {
             let mut batch = DurableBatch::new(reservation)?;
             batch.insert(&inner.snapshot, &section_key(generation, index), &bytes)?;
             inner.commit(SNAPSHOTS, "snapshot_section", batch)
@@ -1452,7 +1471,7 @@ impl StoreInner {
         if self.snapshots.is_obsolete(generation) {
             return Err(io::Error::other(StorageFailure::SnapshotSuperseded));
         }
-        self.run(StorageCharge::Bulk, move |inner, _| {
+        self.run(StorageCharge::Snapshot, move |inner, _| {
             read_key::<Vec<u8>>(
                 &inner.snapshot,
                 &inner.failures,
@@ -1473,7 +1492,7 @@ impl StoreInner {
         manifest: SnapshotManifest,
         installing: Option<u64>,
     ) -> io::Result<()> {
-        self.run(StorageCharge::Bulk, move |inner, reservation| {
+        self.run(StorageCharge::Snapshot, move |inner, reservation| {
             let mut batch = DurableBatch::new(reservation)?;
             batch.insert(
                 &inner.snapshot,
@@ -1503,7 +1522,7 @@ impl StoreInner {
         manifest: &SnapshotManifest,
     ) -> io::Result<StateMachineData> {
         let generation = manifest.generation;
-        self.run(StorageCharge::Bulk, move |inner, reservation| {
+        self.run(StorageCharge::Snapshot, move |inner, reservation| {
             let mut batch = DurableBatch::new(reservation)?;
             for item in inner.sm.iter() {
                 let key = item
@@ -1522,7 +1541,7 @@ impl StoreInner {
         for index in 0..manifest.section_count {
             nervix_primitives::task::consume_budget().await;
             let bytes = self.read_section(generation, index).await?;
-            self.run(StorageCharge::Bulk, move |inner, reservation| {
+            self.run(StorageCharge::Snapshot, move |inner, reservation| {
                 let section: SnapshotSection = storage_decode(&bytes)?;
                 let mut batch = DurableBatch::new(reservation)?;
                 for record in section.records {
@@ -1533,7 +1552,7 @@ impl StoreInner {
             .await?;
         }
         let manifest = manifest.clone();
-        self.run(StorageCharge::Bulk, move |inner, reservation| {
+        self.run(StorageCharge::Snapshot, move |inner, reservation| {
             let mut batch = DurableBatch::new(reservation)?;
             batch.remove(&inner.snapshot, KEY_INSTALLING)?;
             inner.snapshots.publish(manifest);
@@ -1897,6 +1916,8 @@ impl FjallStore {
                                 sm,
                                 snapshot,
                                 state_machine: RwLock::new(empty_state),
+                                credential_sessions:
+                                    crate::credential_sessions::CredentialSessions::default(),
                                 snapshots: generations,
                                 snapshot_threshold: SnapshotThreshold::opened(
                                     snapshot_byte_threshold,
@@ -1947,7 +1968,7 @@ impl FjallStore {
         let Some(generation) = installing else {
             return self
                 .inner
-                .run(StorageCharge::Bulk, |inner, _| {
+                .run(StorageCharge::Commands, |inner, _| {
                     let metadata = StateMetadata::read(&inner.sm, &inner.failures)?
                         .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
                     StateMachineData::load(

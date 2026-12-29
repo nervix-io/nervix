@@ -764,12 +764,32 @@ impl Outcome {
         })
     }
 
+    /// How the `SYNC` the command ran ended and how far each partition came, whether it completed,
+    /// was cancelled or failed, or `None` for another command.
+    #[getter]
+    fn sync_report(&self) -> PyResult<Option<crate::sync_report::SyncReport>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .sync_report()
+                .map(crate::sync_report::SyncReport::new)
+        })
+    }
+
     #[getter]
     fn state_change(&self) -> PyResult<Option<crate::state_change::StateChangeReport>> {
         crate::errors::guarded_value(None, || {
             self.outcome
                 .state_change()
                 .map(crate::state_change::StateChangeReport::new)
+        })
+    }
+
+    #[getter]
+    fn memory_warnings(&self) -> PyResult<Option<crate::memory_warnings::MemoryWarnings>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .memory_warnings()
+                .map(crate::memory_warnings::MemoryWarnings::new)
         })
     }
 

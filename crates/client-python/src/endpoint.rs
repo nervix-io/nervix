@@ -204,12 +204,13 @@ pub(crate) struct SubmissionOutcome {
     outcome: host::SubmissionOutcome,
 }
 
-/// An admitted row that failed or was interrupted, indexed from zero.
+/// A submitted row that did not complete, indexed from zero.
 #[pyclass(frozen, module = "nervix_client")]
 pub(crate) struct SubmissionRow {
     row: u32,
     result: SubmissionRowResult,
     message: String,
+    retry_after_nanos: Option<i64>,
 }
 
 #[pymethods]
@@ -227,6 +228,11 @@ impl SubmissionRow {
     #[getter]
     fn message(&self) -> PyResult<String> {
         crate::errors::guarded_value(None, || self.message.clone())
+    }
+
+    #[getter]
+    fn retry_after_nanos(&self) -> PyResult<Option<i64>> {
+        crate::errors::guarded_value(None, || self.retry_after_nanos)
     }
 }
 
@@ -276,6 +282,7 @@ impl SubmissionOutcome {
                     row: entry.row,
                     result: SubmissionRowResult::from(entry.result),
                     message: entry.message.to_owned(),
+                    retry_after_nanos: entry.retry_after_nanos,
                 })
                 .collect()
         })

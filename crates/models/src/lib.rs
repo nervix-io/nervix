@@ -24,6 +24,7 @@ mod archived_count;
 #[cfg(feature = "arrow")]
 mod arrow_types;
 mod backup;
+mod byte_size;
 mod canonical;
 mod client_consumer;
 mod client_producer;
@@ -40,6 +41,7 @@ pub use data_plane_settings::*;
 mod decimal_type;
 mod domain_clock;
 mod domain_stop;
+mod domain_sync;
 mod duration_text;
 mod duration_value;
 mod emitter;
@@ -61,7 +63,9 @@ mod json_path;
 mod listener_bounds;
 mod local_database;
 pub use local_database::*;
+mod memory_plan;
 mod memory_reading;
+mod memory_request;
 mod message_error;
 mod model_index;
 mod name_spelling;
@@ -91,12 +95,13 @@ pub use node_state::{
     OwnershipStateComponent, StateChangeOperation, StateOrigin, StateReplication, StateTable,
 };
 pub use password_credential::{
-    PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
+    CredentialRevision, PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
 };
 mod mqtt_session_retirement;
 mod processor;
 mod quiesce;
 mod rebind_resource;
+mod relay;
 mod relay_access;
 mod remote;
 mod remote_branch_key;
@@ -122,6 +127,7 @@ mod state_inspection_catalog;
 mod state_inspection_settings;
 mod state_table_position;
 mod statement;
+mod sync_report;
 mod timestamp;
 mod udf;
 mod unit_placement;
@@ -137,6 +143,7 @@ pub use backup::{
     ArchiveDigest, Backup, BackupArchiveSummary, BackupCapture, BackupCut, BackupCutKind,
     BackupDomainSummary, BackupQuiesceCounters, BackupResources, BackupScope, DescribeBackup,
 };
+pub use byte_size::ByteSize;
 pub use canonical::{
     CanonicalPlexusError, EmitterPayloadContainer, EmitterPayloadPresentation, EntityPresentation,
     PLEXUS_LANGUAGE_VERSION, alter_avro_wire_schema_to_canonical_plexus,
@@ -149,12 +156,13 @@ pub use client_consumer::{
     ClientConsumerLimits, MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_CONSUMERS_PER_SESSION,
 };
 pub use client_producer::{
-    ClientAttachmentId, ClientBatchDefect, ClientEndpointContract, ClientOutcomeUncertainty,
-    ClientProcessingFailure, ClientProducerAdmission, ClientProducerDescription,
-    ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
-    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
-    ClientSubmissionRefusal, ClientSubmissionRows, MAX_CLIENT_PRODUCER_BATCHES,
-    MAX_CLIENT_PRODUCERS_PER_SESSION, MAX_CLIENT_ROW_DETAIL_BYTES,
+    ClientAttachmentId, ClientBatchDefect, ClientBatchRowVerdict, ClientBatchSplit,
+    ClientEndpointContract, ClientOutcomeUncertainty, ClientProcessingFailure,
+    ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
+    ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal,
+    ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome, ClientSubmissionRefusal,
+    ClientSubmissionRows, MAX_CLIENT_PRODUCER_BATCHES, MAX_CLIENT_PRODUCERS_PER_SESSION,
+    MAX_CLIENT_ROW_DETAIL_BYTES, split_client_batch,
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
@@ -179,21 +187,21 @@ pub use connector::{
     ClickHouseTableEmitterChange, ClickHouseTableEmitterMode, ClickHouseTableName,
     ClickHouseTablePublishingMode, ClickHouseValueMapping, ClientConfig, ClientConfigAlias,
     ClientConfigBlock, ClientConfigChoice, ClientConfigEntity, ClientConfigEntry, ClientConfigFile,
-    ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigReader, ClientConfigReaders, ClientConfigSchema, ClientConfigSchemaError,
-    ClientConfigStatementKey, ClientConfigStrippedPrefix, ClientConfigValue, ClientConsumerEmitter,
-    ClientConsumerEmitterChange, ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError,
-    ClientDeclaration, ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode,
-    ClientIngestMode, ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds,
-    ClientPoolBoundsError, ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange,
-    ClientResourceMount, ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration,
-    ConnectorDeclarations, ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
-    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
+    ClientConfigKey, ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigOwner,
+    ClientConfigPresence, ClientConfigReader, ClientConfigReaders, ClientConfigSchema,
+    ClientConfigSchemaError, ClientConfigStatementKey, ClientConfigStrippedPrefix,
+    ClientConfigValue, ClientConsumerEmitter, ClientConsumerEmitterChange,
+    ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError, ClientDeclaration,
+    ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode, ClientIngestMode,
+    ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds, ClientPoolBoundsError,
+    ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange, ClientResourceMount,
+    ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration, ConnectorDeclarations,
+    ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome, CreateClientAzureBlob,
+    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
+    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
+    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_REDIS_COMMAND_TIMEOUT, DeclaredBounds, DeclaredBuffer, DeclaredDelivery,
     DeclaredEvents, DeclaredIntakeBatch, DeclaredPolls, DeclaredPublishing, DeclaredQuiesce,
     DeclaredValueMapping, DeclaredWait, DriverUrl, EmitterBodyForm, EmitterChange,
@@ -301,13 +309,14 @@ pub use connector::{
     RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity, RabbitMqQueueEmitter,
     RabbitMqQueueEmitterChange, RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration,
     RabbitMqQueueIngestorChange, RabbitMqQueueName, RabbitMqQueuePublishingMode, RateLimit,
-    RateLimitBehavior, RateLimitDeclaration, RateLimitPauseRefusal, RateLimitRefusal, RateLimits,
-    RatePeriodError, RateQuantity, RateQuantityError, RedisChannelName, RedisChannelPattern,
-    RedisConfigEntry, RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RedisIngestor,
-    RedisIngestorAlteration, RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange,
-    RedisPubSubEmitterMode, RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
-    RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
-    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
+    RateLimitBehavior, RateLimitDeclaration, RateLimitPauseRefusal, RateLimitRefusal,
+    RateLimitReturn, RateLimits, RatePeriodError, RateQuantity, RateQuantityError,
+    RedisChannelName, RedisChannelPattern, RedisConfigEntry, RedisEmitter, RedisEmitterChange,
+    RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration, RedisIngestorEntity,
+    RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode, RedisPubSubIngestMode,
+    RedisPubSubIngestor, RedisPubSubIngestorChange, RedisPubSubPublishingMode,
+    RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability, S3ConfigEntry,
+    SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
     SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_EMITTER_OUTCOMES, SQS_MESSAGE_SIZE_MAXIMUM,
     SQS_MESSAGE_TOO_LONG_CODE, SQS_NON_EXISTENT_QUEUE_CODE, SQS_QUEUE_DOES_NOT_EXIST_CODE,
     SYSLOG_FRAME_LIMITS, ScalarEncoding, SentryConfigEntry, SentryEmitter, SentryEmitterChange,
@@ -334,8 +343,8 @@ pub use connector::{
     ZeroMqEmitterChange, ZeroMqEmitterEntity, ZeroMqIngestMode, ZeroMqIngestor,
     ZeroMqIngestorEntity, ZeroMqPullIngestor, ZeroMqPullIngestorAlteration,
     ZeroMqPullIngestorChange, ZeroMqPushEmitter, ZeroMqPushEmitterChange, ZeroMqPushEmitterMode,
-    ZeroMqPushPublishingMode, defined_names, validate_clickhouse_client_config,
-    validate_syslog_client_config, value_rule_admits_literal,
+    ZeroMqPushPublishingMode, defined_names, rate_limit_batch_measure_refusal,
+    validate_clickhouse_client_config, validate_syslog_client_config, value_rule_admits_literal,
 };
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use decimal_type::{
@@ -354,6 +363,10 @@ pub use domain_stop::{
     LICENSING_STOP_ENFORCE_AFTER, NodeStopReport, OperatorStopRequest, StopCut, StopCutKind,
     StopCutReason, StopCuts, StopEnding, StopReport, StopRequest, StopRequestAdmission,
     StopRequestId, StopWithdrawal,
+};
+pub use domain_sync::{
+    PartitionOwnership, PartitionSyncLevel, SyncDomain, SyncLevel, SyncReplicas, SyncReplicasError,
+    SyncTarget,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
 pub use duration_value::{
@@ -403,11 +416,19 @@ pub use inferencer_state_summary::{InferencerReplicaProgress, InferencerStateSum
 pub use ingestor_input::{IngestorInput, TransportIngestorInput};
 pub use json_path::{JsonPath, JsonPathError, JsonPathStep};
 pub use listener_bounds::ListenerBounds;
+pub use memory_plan::{
+    AddedUnits, AssessedNode, AssessedServer, AwaitingMemory, CrowdedParametrizer, HeldPer,
+    HoldingLimit, MemoryAssessment, MemoryPlanError, MemoryWarnings, NodeMemoryPlan,
+    NodeMemoryPlanParts, NodeMemoryPlanText, NodeShortfall, PlanBasis, PlannedHolding,
+    PlannedHoldingKind, PlannedMemory, PlannedServerRoom, PlannedUnitRange, PlannedUnitRun,
+    PlannedUnits, RunningCopies, ServerShortfall, UnitsOnServer, UnlimitedHolding,
+};
 pub use memory_reading::{
     ControlGroup, ControlGroupHierarchy, ControlGroupMemory, InspectedNodeMemory, Measured,
     MemoryFigure, MemoryRoom, MemoryRoomBound, MissingMemoryFigure, NodeMemoryReading,
     UnmeasuredReason,
 };
+pub use memory_request::{MemoryRequest, MemoryRequestAlteration};
 pub use message_error::{
     ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorClass, MessageErrorClassGroup,
     MessageErrorOperation, RaisedMessageError, RejectedErrorClass, ReportedError,
@@ -475,20 +496,21 @@ pub use prerequisites::{
 };
 pub use processor::{
     AlterCorrelator, AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation,
-    AlterErrorArmsError, AlterErrorArmsOperation, AlterInferencer, AlterJunction,
-    AlterJunctionError, AlterProcessorError, AlterProcessorOperation, AlterReingestor,
-    AlterReingestorError, AlterReorderer, AlterReordererError, AlterReordererOperation,
-    AlterWasmProcessor, AlterWindowProcessor, CorrelationKey, CorrelationTimeoutAction,
-    CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CorrelatorSide, CreateCorrelator,
-    CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
-    CreateWasmProcessor, CreateWindowProcessor, DescribeInferencer, DescribeWasmProcessor,
-    FlushPolicy, InferencerExecutionMode, InferencerInputSource, InferencerStateDeclaration,
-    InferencerStateInitial, InferencerStateInitialization, InferencerStateSave,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
-    InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
-    InferencerTensorSchemaError, InferencerWorkingMemory, InputCollectPolicy, KeyConstruction,
-    ProcessorInputWhere, ProcessorInputs, ProcessorKey, ProcessorOutput, ProcessorOutputs,
-    WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound, WindowStateLimit,
+    AlterErrorArmsError, AlterErrorArmsOperation, AlterHostProcessorOperation, AlterInferencer,
+    AlterJunction, AlterJunctionError, AlterProcessorError, AlterProcessorOperation,
+    AlterReingestor, AlterReingestorError, AlterReorderer, AlterReordererError,
+    AlterReordererOperation, AlterWasmProcessor, AlterWindowProcessor, CorrelationKey,
+    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CorrelatorSide,
+    CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor,
+    CreateReorderer, CreateWasmProcessor, CreateWindowProcessor, DescribeInferencer,
+    DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode, InferencerInputSource,
+    InferencerStateDeclaration, InferencerStateInitial, InferencerStateInitialization,
+    InferencerStateSave, InferencerTensorDeclaration, InferencerTensorDimension,
+    InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
+    InferencerTensorSchema, InferencerTensorSchemaError, InferencerWorkingMemory,
+    InputCollectPolicy, KeyConstruction, ProcessorInputWhere, ProcessorInputs, ProcessorKey,
+    ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
+    WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
@@ -511,6 +533,10 @@ pub use quiesce::{
     WaitLimit,
 };
 pub use rebind_resource::{RebindResource, RebindResourceMembers, RebindResourceSelection};
+pub use relay::{
+    AlterRelay, AlterRelayError, AlterRelayOperation, CreateRelay, MaterializedRelayState,
+    RelayParametrization, default_relay_buffer,
+};
 pub use relay_access::{
     RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay, RowAcknowledgement,
 };
@@ -586,29 +612,31 @@ pub use state_table_position::{
 pub use statement::{
     AckWindow, AlterGenerator, AlterGeneratorError, AlterGeneratorOperation, AlterIngestor,
     AlterIngestorError, AlterIngestorOperation, AlterParametrizer, AlterParametrizerError,
-    AlterParametrizerOperation, AlterRelay, AlterRelayError, AlterRelayOperation,
-    AlterTransportIngestorOperation, CodecBatchContainer, CodecEncoding, CodecEncodingRule,
-    CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig, CodecWireFormat, CordonNode,
-    CreateCodec, CreateDomain, CreateEndpoint, CreateGenerator, CreateIngestor, CreateLookup,
-    CreateParametrizer, CreateRelay, CreateResource, CreateSignalingProtocol, CreateStatement,
-    CreateSubscription, CreateUser, CreateVhost, DeleteSubscription, DescribeClient,
-    DescribeCluster, DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter,
-    DescribeEndpoint, DescribeIngestor, DescribeJunction, DescribeLicense, DescribeLookup,
-    DescribeParametrizer, DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer,
-    DescribeResource, DescribeTransaction, DescribeUdf, DescribeWindowProcessor, DomainConfig,
-    DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainTick,
-    DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
-    EndpointType, IngestTimestampSource, InspectionFormat, LookupQuery, MaterializedRelayState,
-    Model, ModelKind, NodeParametrization, PartitionSeed, ProtobufConfigKey, RelayParametrization,
-    Relocation, RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
-    RelocationSelection, RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization,
-    RetryPolicy, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
+    AlterParametrizerOperation, AlterTransportIngestorOperation, CodecBatchContainer,
+    CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
+    CodecWireFormat, CordonNode, CreateCodec, CreateDomain, CreateEndpoint, CreateGenerator,
+    CreateIngestor, CreateLookup, CreateParametrizer, CreateResource, CreateSignalingProtocol,
+    CreateStatement, CreateSubscription, CreateUser, CreateVhost, DeleteSubscription,
+    DescribeClient, DescribeCluster, DescribeCorrelator, DescribeDeduplicator, DescribeDomain,
+    DescribeEmitter, DescribeEndpoint, DescribeIngestor, DescribeJunction, DescribeLicense,
+    DescribeLookup, DescribeParametrizer, DescribePlacement, DescribeReingestor, DescribeRelay,
+    DescribeReorderer, DescribeResource, DescribeTransaction, DescribeUdf, DescribeWindowProcessor,
+    DomainConfig, DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus,
+    DomainTick, DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
+    EndpointType, IngestTimestampSource, InspectionFormat, LookupQuery, Model, ModelKind,
+    NodeParametrization, PartitionSeed, ProtobufConfigKey, Relocation, RelocationMember,
+    RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
+    RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization, RetryPolicy,
+    SetUserPassword, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
     ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
     SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
     SignalingWireFormat, StartDomain, StateInspectedProcessor, StateInspectionPageRequest,
     Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,
     UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup,
-    default_relay_buffer,
+};
+pub use sync_report::{
+    PartitionSync, PartitionSyncOutcome, SyncCancellation, SyncCounts, SyncEnding, SyncFailure,
+    SyncReport, SyncWait, SyncedPartition,
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};

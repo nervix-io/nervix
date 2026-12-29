@@ -51,9 +51,9 @@ Feature: OTEL emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE OTEL CLIENT otel_main
       CONFIG {
-        'endpoint' = '{{otel_collector_grpc_dns_addr}}',
-        'protocol' = 'grpc',
-        'timeout_ms' = 5000
+        endpoint = '{{otel_collector_grpc_dns_addr}}',
+        protocol = 'grpc',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER audit_to_otel
       FROM audit_events
@@ -188,16 +188,16 @@ Feature: OTEL emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE OTEL CLIENT otel_http
       CONFIG {
-        'endpoint' = '{{otel_collector_dns_addr}}',
-        'protocol' = 'http/protobuf',
-        'compression' = 'gzip',
-        'timeout_ms' = 5000
+        endpoint = '{{otel_collector_dns_addr}}',
+        protocol = 'http/protobuf',
+        compression = 'gzip',
+        timeout_ms = 5000
       };
       CREATE OTEL CLIENT otel_grpc
       CONFIG {
-        'endpoint' = '{{otel_collector_grpc_dns_addr}}',
-        'protocol' = 'grpc',
-        'timeout_ms' = 5000
+        endpoint = '{{otel_collector_grpc_dns_addr}}',
+        protocol = 'grpc',
+        timeout_ms = 5000
       };
       CREATE OTEL METRICS EMITTER request_count_to_otel
       FROM request_counts
@@ -308,9 +308,9 @@ Feature: OTEL emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE OTEL CLIENT otel_main
       CONFIG {
-        'endpoint' = '{{otel_collector_http_addr}}',
-        'protocol' = 'http/protobuf',
-        'timeout_ms' = 5000
+        endpoint = '{{otel_collector_http_addr}}',
+        protocol = 'http/protobuf',
+        timeout_ms = 5000
       };
       CREATE OTEL METRICS EMITTER temperature_to_otel
       FROM latency_points

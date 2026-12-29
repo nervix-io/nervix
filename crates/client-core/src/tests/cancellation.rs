@@ -8,29 +8,36 @@ use nervix_client_wire::{
     CancelOutcome, CancelRequest, CancelState, CancellationStage, ClientRequest,
     CommandDisposition, ReplyBody, RequestCancelled, UnknownOutcomeCause,
 };
-use nervix_models::ResourceUploadIdentity;
+use nervix_models::{
+    ResourceUploadIdentity, SyncCancellation, SyncEnding, SyncLevel, SyncReport, SyncTarget,
+};
 use nervix_primitives::sync::CancellationToken;
 
 use super::{
     Loopback, cause_beneath, command_reply, completed, domain, open_transaction, reference,
+    wire_outcome,
 };
 use crate::{ClientError, client::LOCAL_STATEMENT_IN_TRANSACTION};
 
 /// The reference `command_reply` answers under.
 const COMMAND_REFERENCE: &str = "command-1";
 
-/// Starts a prepared `CREATE RESOURCE` under `COMMAND_REFERENCE` that `cancellation` cancels, and
+/// The command most of these tests cancel. What it asks for does not matter to them.
+const COMMAND: &str = "CREATE RESOURCE models;";
+
+/// Starts `query` as a prepared command under `COMMAND_REFERENCE` that `cancellation` cancels, and
 /// returns the command request the client sent for it.
 async fn start_cancellable_command(
     loopback: &mut Loopback,
     cancellation: &CancellationToken,
+    query: &str,
 ) -> (
     nervix_primitives::task::JoinHandle<error_stack::Result<crate::CommandOutcome, ClientError>>,
     nervix_client_wire::ClientMessage,
 ) {
     let client = loopback.client.clone();
     let execution = client
-        .prepare_execution("CREATE RESOURCE models;")
+        .prepare_execution(query)
         .await
         .with_reference(reference(COMMAND_REFERENCE));
     let cancellation = cancellation.clone();
@@ -82,7 +89,7 @@ async fn cancel_in_flight(
 async fn a_command_cancelled_before_admission_fails_as_cancelled_with_no_effect() {
     let mut loopback = Loopback::new(Some(domain("tenant")));
     let cancellation = CancellationToken::new();
-    let (waiting, command) = start_cancellable_command(&mut loopback, &cancellation).await;
+    let (waiting, command) = start_cancellable_command(&mut loopback, &cancellation, COMMAND).await;
     cancel_in_flight(&mut loopback, &cancellation, &command).await;
     loopback
         .answer(
@@ -113,7 +120,7 @@ async fn a_command_cancelled_before_admission_fails_as_cancelled_with_no_effect(
 async fn a_command_cancelled_after_admission_is_uncertain_under_its_reference() {
     let mut loopback = Loopback::new(Some(domain("tenant")));
     let cancellation = CancellationToken::new();
-    let (waiting, command) = start_cancellable_command(&mut loopback, &cancellation).await;
+    let (waiting, command) = start_cancellable_command(&mut loopback, &cancellation, COMMAND).await;
     cancel_in_flight(&mut loopback, &cancellation, &command).await;
     loopback
         .answer(
@@ -151,7 +158,7 @@ async fn a_command_cancelled_after_admission_is_uncertain_under_its_reference() 
 async fn a_command_that_finished_before_its_cancellation_returns_its_outcome() {
     let mut loopback = Loopback::new(Some(domain("tenant")));
     let cancellation = CancellationToken::new();
-    let (waiting, command) = start_cancellable_command(&mut loopback, &cancellation).await;
+    let (waiting, command) = start_cancellable_command(&mut loopback, &cancellation, COMMAND).await;
     cancel_in_flight(&mut loopback, &cancellation, &command).await;
     loopback
         .answer(
@@ -169,10 +176,38 @@ async fn a_command_that_finished_before_its_cancellation_returns_its_outcome() {
 }
 
 #[nervix_primitives::test]
+async fn a_cancelled_command_the_server_ends_with_an_outcome_returns_its_report() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let cancellation = CancellationToken::new();
+    let (waiting, command) =
+        start_cancellable_command(&mut loopback, &cancellation, "SYNC DURABLE TO OWNER;").await;
+    cancel_in_flight(&mut loopback, &cancellation, &command).await;
+    let report = SyncReport {
+        domain: domain("tenant"),
+        level: SyncLevel::Durable(SyncTarget::Owner),
+        ending: SyncEnding::Cancelled(SyncCancellation::Requested),
+        partitions: Default::default(),
+        unsaved: Default::default(),
+    };
+    let mut ended = wire_outcome(COMMAND_REFERENCE, CommandDisposition::Failed, "cancelled");
+    ended.sync_report = Some(Box::new(report.clone()));
+    loopback
+        .answer(command.request_id, ReplyBody::Command(Box::new(ended)))
+        .await;
+
+    let outcome = waiting
+        .await
+        .assured("the command task runs to its end")
+        .assured("a command the server ended with an outcome returns it");
+    assert!(!outcome.succeeded());
+    assert_eq!(outcome.sync_report.as_deref(), Some(&report));
+}
+
+#[nervix_primitives::test]
 async fn a_call_cancelled_between_attempts_sends_nothing_more() {
     let mut loopback = Loopback::new(Some(domain("tenant")));
     let cancellation = CancellationToken::new();
-    let (waiting, command) = start_cancellable_command(&mut loopback, &cancellation).await;
+    let (waiting, command) = start_cancellable_command(&mut loopback, &cancellation, COMMAND).await;
     // The answer reaches the client before the cancellation does: no task runs between them, and
     // the client takes a reply that arrived over the cancellation of its wait.
     loopback
@@ -211,7 +246,8 @@ async fn a_call_cancelled_between_attempts_sends_nothing_more() {
 async fn a_cancellation_the_ended_session_cannot_send_leaves_the_command_uncertain() {
     let mut loopback = Loopback::new(Some(domain("tenant")));
     let cancellation = CancellationToken::new();
-    let (waiting, _command) = start_cancellable_command(&mut loopback, &cancellation).await;
+    let (waiting, _command) =
+        start_cancellable_command(&mut loopback, &cancellation, COMMAND).await;
     // The session's transport ends after the command went out, so its cancellation cannot be sent
     // and nothing answers the command.
     loopback.requests.close();

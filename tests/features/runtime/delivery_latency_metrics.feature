@@ -42,9 +42,9 @@ Feature: Delivery latency metrics
         TO emitted_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER publish FROM emitted_readings TO zeromq_main MODE NO ACK
         RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING reading_wire_codec

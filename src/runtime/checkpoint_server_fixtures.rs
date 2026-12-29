@@ -18,7 +18,7 @@ use std::{collections::BTreeSet, fmt::Debug, future::Future, pin::Pin, time::Dur
 
 use futures_util::{StreamExt as _, stream};
 use meticulous::ResultExt as _;
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_interconnect::{
     FetchStateCheckpoint, InterconnectStreamRequest as _, StateSnapshotEnvelope,
     StreamHandlerError, StreamingResponse, Transport,
@@ -68,11 +68,11 @@ impl CheckpointServer {
                 async move {
                     let [first, rest] = PARTS;
                     let first = executor
-                        .charge_owned(MemoryClass::Bulk, first.to_vec())
+                        .charge_owned(nervix_execution::DataKind::Quiesce, first.to_vec())
                         .await
                         .map_err(StreamHandlerError::with_cause)?;
                     let rest = executor
-                        .charge_owned(MemoryClass::Bulk, rest.to_vec())
+                        .charge_owned(nervix_execution::DataKind::Quiesce, rest.to_vec())
                         .await
                         .map_err(StreamHandlerError::with_cause)?;
                     let rest = async move {

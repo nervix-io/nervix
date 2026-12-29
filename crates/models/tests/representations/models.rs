@@ -207,6 +207,7 @@ fn assert_archived_count_records(count: usize) {
     };
     let relay = CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: RelayName::parse("notifications").assured("the literal follows the name rule"),
         schema: SchemaName::parse("notification").assured("the literal follows the name rule"),
         buffer: capacity,

@@ -44,11 +44,13 @@ mod enums;
 mod errors;
 mod event;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notice;
 mod schema;
 mod session;
 mod state_change;
+mod sync_report;
 mod user_inspection;
 mod values;
 
@@ -69,7 +71,9 @@ fn nervix_client(module: &Bound<'_, PyModule>) -> PyResult<()> {
     user_inspection::register(module)?;
     command_reports::register(module)?;
     state_change::register(module)?;
+    memory_warnings::register(module)?;
     cluster_status::register(module)?;
+    sync_report::register(module)?;
     clock::register(module)?;
     notice::register(module)?;
     endpoint::register(module)?;

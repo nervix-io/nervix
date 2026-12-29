@@ -1,7 +1,7 @@
 //! The checked opening of the current WebSocket session.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The bounded session opening, its limits and pacing, and their complete checked
+//! - **Owns.** The bounded session opening, its limits, pacing and credential identity, and their complete checked
 //!   decode.
 //! - **Depends on.** The frame codec, vocabulary bounds and setting definitions, and the fixed
 //!   opening envelope.
@@ -17,8 +17,8 @@ use std::time::Duration;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_models::{
-    CommandRetryValidity, SessionBoundValues, SessionBounds, SessionSnapshotInterval, Setting,
-    WebConsoleCapabilities, WebConsoleCapabilityValues,
+    CommandRetryValidity, CredentialRevision, SessionBoundValues, SessionBounds,
+    SessionSnapshotInterval, Setting, WebConsoleCapabilities, WebConsoleCapabilityValues,
 };
 
 use crate::{
@@ -44,6 +44,7 @@ pub enum SessionOpeningError {
 pub struct SessionOpened {
     pub limits: SessionLimits,
     pub pacing: SessionPacing,
+    pub credential_revision: CredentialRevision,
 }
 
 /// How the serving node paces a WebSocket session: how often it sends the selected domain's
@@ -149,6 +150,7 @@ impl SessionOpened {
                 nesting_depth: Some(wire_size(self.limits.nesting_depth())),
                 collection_entries: Some(wire_size(self.limits.collection_entries())),
                 string_bytes: Some(wire_size(self.limits.string_bytes())),
+                credential_revision: Some(self.credential_revision.revision()),
                 snapshot_interval_nanos: Some(nanos(self.pacing.snapshot_interval())),
                 command_retry_validity_nanos,
                 web_console_request_timeout_nanos: Some(nanos(web_console.request_timeout())),
@@ -175,7 +177,15 @@ impl SessionOpened {
     ) -> Result<Self, Report<WireDecodeError>> {
         let limits = Self::decode_limits(decoder, value)?;
         let pacing = Self::decode_pacing(decoder, value)?;
-        Ok(Self { limits, pacing })
+        let revision = decoder.required(
+            "SessionOpened.credential_revision",
+            value.credential_revision(),
+        )?;
+        Ok(Self {
+            limits,
+            pacing,
+            credential_revision: CredentialRevision::at_revision(revision),
+        })
     }
 
     fn decode_limits(
@@ -297,6 +307,7 @@ mod tests {
         let defaults = SessionPacing::default().web_console();
         let limits = SessionLimits::DEFAULT;
         let mut fields = wire::SessionOpenedArgs {
+            credential_revision: Some(1),
             frame_bytes: Some(wire_size(limits.frame_bytes())),
             transfer_bytes: Some(wire_size(limits.transfer_bytes())),
             nesting_depth: Some(wire_size(limits.nesting_depth())),

@@ -12,6 +12,8 @@
 //! test needs before it can exercise anything. A fixture used by one module belongs in
 //! that module's own test module instead.
 
+mod window;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -57,7 +59,10 @@ use nervix_wasm::{
     WasmAckSidecar, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow, WasmRoutedOutput,
 };
 
-pub(super) use self::scheduled_domains::{scheduled_single_partition, scheduled_statements};
+pub(super) use self::{
+    scheduled_domains::{scheduled_single_partition, scheduled_statements},
+    window::TestWindow,
+};
 use super::{
     branch_work::ViewGeneration,
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
@@ -108,7 +113,7 @@ pub(super) fn scheduled_unit(
         commands,
         reads,
         restore,
-        change_turn: crate::runtime::state_change::ChangeTurn::default(),
+        change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         course,
         tenure,
@@ -757,11 +762,13 @@ pub(super) fn apply_test_domain_status(
 /// unit's state for the next owner.
 pub(super) struct TestUnitFreeze {
     state: Arc<OwnershipHandoffFreezeState>,
+    watch: OwnershipHandoffFreezeWatch,
     holder: nervix_models::CoordinationIdentity,
 }
 
 impl TestUnitFreeze {
     pub(super) fn of(runtime: &super::Runtime, unit: DomainNodeUnitRef) -> Self {
+        let watch = OwnershipHandoffFreezeWatch::for_unit(runtime, unit.clone());
         let state = runtime
             .inner
             .frozen_ownership_handoff_entities
@@ -770,7 +777,26 @@ impl TestUnitFreeze {
             .clone();
         let holder = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
         state.insert(holder.clone());
-        Self { state, holder }
+        Self {
+            state,
+            watch,
+            holder,
+        }
+    }
+
+    /// What the holder asks the unit for as it captures the unit's state.
+    pub(super) fn checkpoint(&self) -> UnitCheckpointPurpose {
+        UnitCheckpointPurpose::OwnershipHandoff {
+            coordination: self.holder.clone(),
+        }
+    }
+
+    /// Begins to hand the unit's branches over to the holder, as the unit does once the holder
+    /// asked for its checkpoint.
+    pub(super) fn begin_hand_over(&self) -> HandOver {
+        self.watch
+            .begin_hand_over(&self.holder)
+            .assured("the holder freezes the unit until its freeze is lifted")
     }
 
     /// Lifts the freeze, as the end of the move does whether it completed or was called off.
@@ -1021,183 +1047,6 @@ pub(super) fn test_named_parametrization(
         },
         nervix_models::ResolvedParametrizerPartitions::ONE,
     )
-}
-
-/// One compiled single-route window processor state, driven the way its branch task drives it.
-pub(super) struct TestWindow {
-    pub(super) executor: Executor,
-    pub(super) plan: WindowAccumulatorPlan,
-    pub(super) compiled: CompiledWindowAggregateProgram,
-    pub(super) input_schema: Arc<CompiledSchema>,
-    pub(super) output_schema: Arc<CompiledSchema>,
-    pub(super) state: WindowProcessorState,
-}
-
-impl TestWindow {
-    pub(super) fn new(
-        set: &str,
-        input: &[OptionalTestField],
-        output: &[OptionalTestField],
-    ) -> Self {
-        Self::with_message_width(set, input, output, None)
-    }
-
-    /// Compile with the count-only width supplied by the production window plan.
-    pub(super) fn with_message_width(
-        set: &str,
-        input: &[OptionalTestField],
-        output: &[OptionalTestField],
-        window_message_width: Option<std::num::NonZeroU64>,
-    ) -> Self {
-        Self::with_settings(
-            set,
-            input,
-            output,
-            window_message_width,
-            nervix_vm::VmSettings::default(),
-        )
-    }
-
-    pub(super) fn with_settings(
-        set: &str,
-        input: &[OptionalTestField],
-        output: &[OptionalTestField],
-        window_message_width: Option<std::num::NonZeroU64>,
-        settings: nervix_vm::VmSettings,
-    ) -> Self {
-        let input_schema = test_optional_schema(input);
-        let output_schema = test_optional_schema(output);
-        let input_relay = named::<RelayName>("events");
-        let output_relay = named::<RelayName>("summary");
-        let relay_schemas = HashMap::from_iter([
-            (input_relay.clone(), input_schema.clone()),
-            (output_relay.clone(), output_schema.clone()),
-        ]);
-        let compiled = CompiledWindowAggregateProgram::compile(
-            &window_aggregate(set, &output_schema.arrow_schema()),
-            &[input_relay],
-            &output_relay,
-            &relay_schemas,
-            None,
-            nervix_vm::CompileOptions {
-                settings,
-                window_message_width,
-                ..nervix_vm::CompileOptions::default()
-            },
-        )
-        .expect("the test window route should compile");
-        let sketch_layout = compiled
-            .route
-            .demands
-            .iter()
-            .any(|demand| demand.sketch.is_some())
-            .then(|| {
-                WindowPaneLayout::for_width_and_step(Duration::from_secs(2), Duration::from_secs(1))
-                    .verified("the test window has valid duration panes")
-            });
-        let max_state_bytes = sketch_layout.and_then(|_| NonZeroU64::new(1_048_576));
-        let plan = WindowAccumulatorPlan::new([&compiled.route], sketch_layout, max_state_bytes);
-        let state = WindowProcessorState::new(&plan, 1);
-        Self {
-            executor: Executor::default(),
-            plan,
-            compiled,
-            input_schema,
-            output_schema,
-            state,
-        }
-    }
-
-    /// Evaluate one batch of `columns`, in input schema order, whose rows carry `timestamps`
-    /// as watermarks, admit every admissible row, and answer why the others were refused.
-    pub(super) async fn admit(
-        &mut self,
-        columns: Vec<ArrayRef>,
-        timestamps: &[i64],
-    ) -> Vec<String> {
-        let acks = vec![AckSet::empty(); timestamps.len()];
-        self.admit_acknowledged(columns, timestamps, acks).await
-    }
-
-    /// Like [`Self::admit`], where each row's message carries the acknowledgement set at its index.
-    pub(super) async fn admit_acknowledged(
-        &mut self,
-        columns: Vec<ArrayRef>,
-        timestamps: &[i64],
-        acks: Vec<AckSet>,
-    ) -> Vec<String> {
-        let schema = self.input_schema.arrow_schema();
-        let batch = RecordBatch::try_new(StdArc::clone(&schema), columns)
-            .expect("the test columns should match the input schema");
-        let carrier = Arc::new(
-            RuntimeRecordBatch::from_record_batch(schema, batch)
-                .expect("the test batch should be a valid relay batch"),
-        );
-        let mut evaluated = evaluate_window_arguments(
-            &self.executor,
-            &self.plan,
-            std::slice::from_ref(&self.compiled),
-            &carrier,
-            Timestamp::from_unix_nanos(1),
-        )
-        .await
-        .expect("the test batch's arguments should evaluate");
-        let mut refused = Vec::new();
-        let mut run = Vec::new();
-        for ((row, timestamp), acks) in timestamps.iter().enumerate().zip(acks) {
-            if let Some(refusal) = evaluated.take_refusal(row) {
-                refused.push(refusal.current_context().to_string());
-                continue;
-            }
-            let metadata = RuntimeRecordMetadata::from_ingested_at_watermarks(
-                Timestamp::from_unix_nanos(*timestamp),
-                Timestamp::from_unix_nanos(*timestamp),
-            );
-            let record = RuntimeRow::new(carrier.clone(), row, metadata)
-                .expect("every test row is inside its batch");
-            let message = RelayMessage {
-                key: None,
-                record,
-                acks,
-            };
-            run.push(WindowAdmission { message, row });
-        }
-        if let Err(error) = self
-            .state
-            .check_admission(&self.plan, Some(&evaluated.columns), &run)
-        {
-            refused.push(error.current_context().to_string());
-        } else {
-            self.state.admit(&evaluated.columns, run);
-        }
-        refused
-    }
-
-    pub(super) fn step(&mut self, count: usize, removed_at: i64) {
-        let removed = self
-            .state
-            .retract_oldest(count, Timestamp::from_unix_nanos(removed_at));
-        assert_eq!(removed.len(), count, "a test steps only over retained rows");
-    }
-
-    pub(super) async fn emit(
-        &self,
-    ) -> error_stack::Result<RuntimeRecordBatch, WindowProcessorError> {
-        super::window_processor::evaluate_window_aggregate(
-            &self.executor,
-            &self.compiled,
-            &self.state,
-            &self.output_schema,
-            Timestamp::from_unix_nanos(42),
-        )
-        .await
-    }
-
-    pub(super) async fn emitted(&self) -> RuntimeRecordBatch {
-        self.emit()
-            .await
-            .expect("the window aggregate should evaluate")
-    }
 }
 
 /// One field of a test schema whose optionality varies per field.
@@ -1580,6 +1429,7 @@ impl EntrypointTestDomain<'_> {
                 NodeSchedule::new(
                     nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named(relay),
                         schema: named("entrypoint_payload"),
                         buffer: nonzero_capacity(2),
@@ -1747,6 +1597,7 @@ pub(super) fn test_junction(name: &str, input: &str, output: &str) -> NodeSchedu
     scheduled_model(nervix_models::Model::Junction(
         nervix_models::CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             from: nervix_models::ProcessorInputs::single(named(input)),
             output_routes,
@@ -1778,6 +1629,7 @@ pub(super) fn test_event_relays(relays: &[&str]) -> Vec<NodeSchedule> {
         nodes.push(scheduled_model(nervix_models::Model::Relay(
             nervix_models::CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named(relay),
                 schema: named("event"),
                 buffer: NonZeroUsize::new(2).assured("two is not zero"),
@@ -1952,6 +1804,7 @@ fn install_test_execution(
 pub(super) struct FreezingMove {
     coordination: CoordinationIdentity,
     freeze: Arc<OwnershipHandoffFreezeState>,
+    watch: OwnershipHandoffFreezeWatch,
 }
 
 impl FreezingMove {
@@ -1965,6 +1818,7 @@ impl FreezingMove {
             &unit.entity.domain,
             &[],
             &EntityGateTargets::Units(vec![member]),
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
         if !drained.is_drained() {
             return None;
@@ -1978,7 +1832,23 @@ impl FreezingMove {
         Some(Self {
             coordination,
             freeze,
+            watch: OwnershipHandoffFreezeWatch::for_unit(runtime, unit.clone()),
         })
+    }
+
+    /// What the move asks the unit for as it captures the unit's state.
+    pub(super) fn checkpoint(&self) -> UnitCheckpointPurpose {
+        UnitCheckpointPurpose::OwnershipHandoff {
+            coordination: self.coordination.clone(),
+        }
+    }
+
+    /// Begins to hand the unit's branches over to the move, as the unit does once the move asked
+    /// for its checkpoint.
+    pub(super) fn begin_hand_over(&self) -> HandOver {
+        self.watch
+            .begin_hand_over(&self.coordination)
+            .assured("the move freezes the unit until it ends")
     }
 
     /// Gives the move up, so the unit goes on where it is.
@@ -2080,6 +1950,7 @@ pub(super) fn test_tenant_relay(
 ) -> nervix_models::Model {
     nervix_models::Model::Relay(nervix_models::CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         schema: named("event"),
         buffer: NonZeroUsize::new(2).assured("two is not zero"),
@@ -2477,14 +2348,20 @@ pub(crate) fn single_worker_executor() -> Executor {
     .expect("the default budgets hold the default operation limits")
 }
 
-/// An executor whose whole bulk class is half a mebibyte, for tests of work too large for it.
-pub(crate) fn small_bulk_executor() -> Executor {
+/// An executor with half a mebibyte of Data and Quiesce Extra combined.
+pub(crate) fn small_quiesce_executor() -> Executor {
     Executor::new(nervix_execution::ExecutionConfig {
-        budgets: nervix_execution::MemoryBudgets {
-            bulk: ubyte::ByteUnit::Kibibyte(512),
-            ..nervix_execution::MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Byte((ubyte::ByteUnit::Kibibyte(512)).as_u64() / 2),
+            quiesce_extra: ubyte::ByteUnit::Byte(
+                (ubyte::ByteUnit::Kibibyte(512)).as_u64().div_ceil(2),
+            ),
+            ..nervix_execution::ExecutionConfig::default().data
         },
         limits: nervix_execution::OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
             snapshot_section_bytes: ubyte::ByteUnit::Kibibyte(64),
             snapshot_record_bytes: ubyte::ByteUnit::Kibibyte(16),
             snapshot_header_bytes: ubyte::ByteUnit::Kibibyte(16),
@@ -2493,7 +2370,7 @@ pub(crate) fn small_bulk_executor() -> Executor {
         },
         ..nervix_execution::ExecutionConfig::default()
     })
-    .expect("a small bulk budget above two sections is valid")
+    .expect("the small quiesce budget can hold a section")
 }
 
 /// The CPU semaphore a job a test holds runs behind.
@@ -2712,18 +2589,18 @@ impl FilledCpuPlace {
         .await
     }
 
-    /// The modeled semaphore requires positive acquisitions. These dummy jobs take the admission
-    /// token of Bulk memory each, leaving the real branch's charges in the node's total
+    /// The modeled semaphore requires positive acquisitions. These dummy jobs take one admission
+    /// token from Commands each, leaving the real branch's charges in the node's total
     /// independently observable.
     #[cfg(feature = "shuttle")]
-    pub(crate) async fn fill_with_bulk_charge(
+    pub(crate) async fn fill_with_command_charge(
         executor: &Executor,
         place: impl Into<CpuPlace>,
     ) -> Self {
         Self::fill_with_charge(
             executor,
             place.into(),
-            nervix_execution::MemoryClass::Bulk.into(),
+            nervix_execution::MemoryClass::Commands.into(),
             nervix_execution::ADMISSION_TOKEN_BYTES,
         )
         .await

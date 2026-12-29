@@ -205,6 +205,7 @@ fn planned_source(domain: &DomainName, entity: IngestorEntity) -> Arc<IngestorSt
         }),
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: ingestor.clone(),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)

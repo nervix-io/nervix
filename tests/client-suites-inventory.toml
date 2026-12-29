@@ -238,6 +238,31 @@ tier = "cluster"
 
 [[test]]
 host = "python"
+identity = "cluster/test_command_reports.py::test_memory_warnings_say_what_a_change_needs_that_its_servers_lack"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::CommandReportsTest#test_memory_warnings_say_what_a_change_needs_that_its_servers_lack"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.CommandReportTests#memoryWarningsSayWhatAChangeNeedsThatItsServersLack"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_memory_warnings_say_what_a_change_needs_that_its_servers_lack"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_memory_warnings_say_what_a_change_needs_that_its_servers_lack"
+tier = "cluster"
+
+[[test]]
+host = "python"
 identity = "cluster/test_command_reports.py::test_a_state_change_report_says_what_each_partition_changed"
 tier = "cluster"
 
@@ -259,6 +284,31 @@ tier = "cluster"
 [[test]]
 host = "cpp"
 identity = "test_state_change_report_says_what_each_partition_changed"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_command_reports.py::test_a_sync_report_says_how_far_each_partition_came"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::CommandReportsTest#test_a_sync_report_says_how_far_each_partition_came"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.CommandReportTests#aSyncReportSaysHowFarEachPartitionCame"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_sync_report_says_how_far_each_partition_came"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_sync_report_says_how_far_each_partition_came"
 tier = "cluster"
 
 [[test]]
@@ -1438,4 +1488,29 @@ tier = "cluster"
 [[test]]
 host = "cpp"
 identity = "test_entity_labels_retain_exact_values_and_revision_views"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_producers.py::test_rate_limit_skip_pause_and_not_taken"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::EndpointsTest#test_rate_limit_skip_pause_and_not_taken"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.ClusterTests#rateLimitSkipPauseAndNotTaken"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_b14_rate_limit_skip_pause_and_not_taken"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_b14_rate_limit_skip_pause_and_not_taken"
 tier = "cluster"

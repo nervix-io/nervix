@@ -39,16 +39,16 @@ Feature: Ingestor parametrization consistency
 
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-parametrized-mqtt-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-parametrized-mqtt-{{test_id}}'
         };
 
       CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{redis_addr}}',
-          'max_message_size' = '1048576',
-          'idle_timeout_ms' = '30000'
+          addr = '{{redis_addr}}',
+          max_message_size = '1048576',
+          idle_timeout_ms = '30000'
         }; CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
@@ -109,14 +109,14 @@ Feature: Ingestor parametrization consistency
 
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-parametrized-mqtt-a-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-parametrized-mqtt-a-{{test_id}}'
         };
 
       CREATE MQTT CLIENT mqtt_secondary
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-parametrized-mqtt-b-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-parametrized-mqtt-b-{{test_id}}'
         };
 
       CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_branch TTL 5m MAX BRANCHES 1024 EVICT LRU; CREATE MQTT TOPIC INGESTOR mqtt_notifications

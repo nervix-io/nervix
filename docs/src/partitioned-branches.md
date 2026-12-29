@@ -220,6 +220,11 @@ partition shares: 1 in partitions 0-3
 effective max branches: 4 (the transport's 4 partitions exceed max branches 2; each holds one branch)
 ```
 
+The change that brings this about, such as an `ALTER PARAMETRIZER` that lowers the maximum, gets a
+[warning](memory-planning.md#how-many-branches-one-unit-serves) in its reply. A count that exceeds the
+maximum only once it is observed is written to the log of the leader that observed it, and
+`DESCRIBE DOMAIN` shows it for as long as it holds.
+
 `ALTER PARAMETRIZER ... SET MAX BRANCHES` raises the maximum, so the partitions share it again.
 Until the count is first observed, `DESCRIBE PARAMETRIZER` reports the shares as awaiting topology.
 

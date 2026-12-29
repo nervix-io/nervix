@@ -46,10 +46,6 @@ impl ControlPlaneCadences {
                 "runtime_state_retry",
                 capabilities.runtime_state_retry_interval(),
             ),
-            (
-                "restore_staging_memory_retry",
-                capabilities.restore_staging_memory_retry_interval(),
-            ),
         ] {
             let mut label = LabelPair::new();
             label.set_name("operation".to_string());

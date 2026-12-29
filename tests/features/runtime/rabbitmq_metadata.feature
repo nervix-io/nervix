@@ -43,8 +43,8 @@ Feature: RabbitMQ delivery metadata
       );
       CREATE RELAY orders SCHEMA delivered_order UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{rabbitmq_addr}}'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_orders
         FROM rabbit_main QUEUE 'orders_{{test_id}}' MODE <mode>
         ON QUIESCE SUSPEND DECODE USING order_codec
@@ -126,11 +126,11 @@ Feature: RabbitMQ delivery metadata
       CREATE SCHEMA delivered_notification ( user_id I64, redelivered BOOL OPTIONAL );
       CREATE RELAY notifications SCHEMA delivered_notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{rabbitmq_addr}}'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE MQTT CLIENT mqtt_out CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-rabbit-redelivered-out-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-rabbit-redelivered-out-{{test_id}}'
       };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'redelivered_{{test_id}}'
@@ -183,8 +183,8 @@ Feature: RabbitMQ delivery metadata
       CREATE RELAY readings SCHEMA timed_reading UNPARAMETRIZED;
       CREATE RELAY summaries SCHEMA summary UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{rabbitmq_addr}}'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_readings
         FROM rabbit_main QUEUE 'readings_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -237,8 +237,8 @@ Feature: RabbitMQ delivery metadata
       CREATE RELAY readings SCHEMA observed_reading UNPARAMETRIZED;
       CREATE RELAY refusals SCHEMA refused_reading UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{rabbitmq_addr}}'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR stamped
         FROM rabbit_main QUEUE 'stamped_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s

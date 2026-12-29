@@ -7,11 +7,35 @@ target = "x86_64-unknown-linux-gnu"
 version = 1
 
 [[proof]]
-assumptions = "the admitted batch has one terminal decision for each original row"
-bound = "every three-row sequence of completed, rejected, timed out or interrupted results, over the decision before diagnostic storage and wire encoding"
+assumptions = "password verification and local publication have identified the credential revision before this equality decision"
+bound = "every u64 verified revision and every optional u64 expected revision"
+harness = "password_credential::kani_proofs::a_continuing_call_requires_the_exact_credential_revision"
+id = "credential-revision-continuation"
+invariant = "a fresh sign-in can open with any verified revision, and a continuing call can open only with its exact original revision"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/password_credential.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "the submitted batch has one terminal decision for each original row"
+bound = "every three-row sequence of completed, ack timed out, rejected, interrupted, throttled or not-taken results, over the decision before diagnostic storage and wire encoding"
 harness = "client_producer::kani_proofs::the_submission_outcome_keeps_each_noncompleted_row_once"
 id = "producer-submission-row-outcomes"
 invariant = "every noncompleted row appears once at its original index with the recorded cause, and a wholly completed batch has the compact outcome"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/client_producer.rs"
+timeout_seconds = 90
+witnesses = 6
+
+[[proof]]
+assumptions = "the batch has between zero and four rows, each yielding admitted, throttled, rejected or paused when judged in order"
+bound = "every batch length from 0 to 4 rows and every combination of four per-row verdicts"
+harness = "client_producer::kani_proofs::the_per_row_split_partitions_every_row_and_stops_at_the_first_pause"
+id = "client-producer-per-row-split"
+invariant = "rows are judged strictly in order until the end of the batch or the first PAUSE refusal; every row appears in exactly one of admitted, consumed, or the not-taken suffix; no row at or after the first PAUSE is judged, admitted, or consumed"
 package = "nervix-models"
 solver = "cadical"
 source = "crates/models/src/client_producer.rs"
@@ -773,3 +797,75 @@ solver = "cadical"
 source = "crates/relay-slicing/src/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 4
+
+[[proof]]
+assumptions = "the area is positive, as its type states"
+bound = "every positive u64 area"
+harness = "ledger::totals::kani_proofs::an_empty_area_has_all_its_room"
+id = "staging-room-empty-area"
+invariant = "a new area reports its exact size and can give or promise the whole of it at once"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 2
+
+[[proof]]
+assumptions = "nothing is held or promised beyond the area, and kept and leaving copies are part of what files hold, the only states the ledger's checked steps reach"
+bound = "every positive u64 area, every u64 count of held, promised, kept and leaving blocks satisfying the assumptions, and every u64 size"
+harness = "ledger::totals::kani_proofs::a_file_is_given_room_exactly_when_it_fits"
+id = "staging-room-file-fit"
+invariant = "a file fits exactly when what is held and its size together are at most the area, computed without a wrap; giving it room adds exactly its size to what is held, never exceeds the area and changes nothing else"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "nothing is held or promised beyond the area, and kept and leaving copies are part of what files hold, the only states the ledger's checked steps reach"
+bound = "every positive u64 area, every u64 count of held, promised, kept and leaving blocks satisfying the assumptions, and every pair of u64 sizes"
+harness = "ledger::totals::kani_proofs::a_promise_is_made_exactly_when_all_can_be_kept"
+id = "staging-room-promise"
+invariant = "a promise is made exactly when every earlier promise, the new one and the file that has waited longest together are at most the area, and afterwards that file is still certain to fit one day"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "nothing is held or promised beyond the area, and kept and leaving copies are part of what files hold, the only states the ledger's checked steps reach; the claims hold any part of what they were promised"
+bound = "every positive u64 area, every u64 count of held, promised, kept and leaving blocks satisfying the assumptions, and every u64 size"
+harness = "ledger::totals::kani_proofs::a_certain_file_fits_once_the_other_files_end"
+id = "staging-room-certain-file"
+invariant = "a file called certain fits once no file is left beside those of the claims, whatever part of their promises they hold"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 2
+
+[[proof]]
+assumptions = "nothing is held or promised beyond the area, and kept and leaving copies are part of what files hold, the only states the ledger's checked steps reach; a copy given up is one of the kept ones"
+bound = "every positive u64 area, every u64 count of held, promised, kept and leaving blocks satisfying the assumptions, and every u64 size"
+harness = "ledger::totals::kani_proofs::a_kept_copy_is_given_up_exactly_while_its_room_is_needed"
+id = "staging-room-kept-copies"
+invariant = "another kept copy is given up exactly while one is left and the asked size exceeds what is free or already leaving; the copy holds its room until its last reader ends, and then exactly its size is given back"
+package = "nervix-staging-room"
+solver = "cadical"
+source = "crates/staging-room/src/ledger/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "the verdict callback returns one of Accepted, Skipped, NeverAdmissible or Paused for every index in 0..len without error"
+bound = "every verdict sequence of length 0..=6 over all four verdict kinds"
+harness = "kani_proofs::split_read_partitions_every_verdict_sequence_in_order"
+id = "rate-limit-split-read"
+invariant = "every message lands in exactly one of accepted, skipped and returned; the returned suffix begins at the first PAUSE refusal; nothing after it is judged, accepted or skipped; original read order is preserved"
+package = "nervix-rate-limit"
+solver = "cadical"
+source = "crates/rate-limit/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6

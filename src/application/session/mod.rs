@@ -80,6 +80,7 @@ use nervix_client_wire::{
     SubscriptionType, SuggestRequest, UnsubscribeDisposition, UnsubscribeOutcome,
     UnsubscribeRequest, VerifiedFrame, WireDecodeError, WireEncodeError,
 };
+use nervix_consensus::CredentialRevocation;
 use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
     CommandExecutionReference, CreateSubscription, DeleteSubscription, DomainName,
@@ -98,6 +99,7 @@ use nervix_primitives::{
     task::AbortHandle,
     time::Instant,
 };
+use nervix_recovery::Discarded as _;
 use tracing::{debug, warn};
 
 use self::{
@@ -450,6 +452,13 @@ impl SessionShared {
         self.delivery.outbound.ended().await;
     }
 
+    async fn credential_revoked(&self) -> CredentialRevocation {
+        match self.delivery.outbound.authentication() {
+            Some(authentication) => authentication.revoked().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Takes the request's in-flight entry. `true` means the caller owes it its terminal reply.
     fn finish(&self, request_id: RequestId) -> bool {
         self.in_flight.lock().remove(&request_id).is_some()
@@ -527,9 +536,9 @@ impl SessionShared {
         queued
     }
 
-    /// Encodes a reply. A reply carrying an impact report can be large, so it is encoded behind the
-    /// control semaphore under the bulk memory class; every other reply is small and encoded in
-    /// place.
+    /// Encodes a reply. A reply carrying an impact report or the partitions of a sync can be large,
+    /// so it is encoded behind the control semaphore within the session transfer limit. Other
+    /// replies are small and encoded in place.
     async fn encode_reply(
         &self,
         reply: Reply,
@@ -551,6 +560,7 @@ impl SessionShared {
                 outcome.inspection.is_some()
                     || outcome.state.is_some()
                     || outcome.node_inspection.is_some()
+                    || outcome.sync_report.is_some()
                     || outcome.user_inspection.is_some()
             }
             _ => false,
@@ -565,7 +575,7 @@ impl SessionShared {
         // produces is bounded by the session transfer limit, which the encoder enforces as the
         // reply grows. A charge taken here would wait for room while the report holds part of the
         // same class.
-        let reservation = executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = executor.charge_nothing(MemoryClass::Commands);
         let limits = *self.limits();
         let encoded = executor
             .run(
@@ -639,7 +649,9 @@ impl SessionShared {
                 .checked_add(1)
                 .verified("the count is below the in-flight limit, checked above");
         }
-        let admission = Arc::new(RequestAdmission::default());
+        let admission = Arc::new(RequestAdmission::for_authentication(
+            self.delivery.outbound.authentication().cloned(),
+        ));
         // A client chooses the interval, so one too long for any instant to fall due at asks for
         // no report the session could ever send.
         let progress = match progress {
@@ -834,8 +846,28 @@ impl SessionShared {
     /// Ends every request still in flight when the session ends. A request not yet admitted is
     /// decided cancelled, so it never begins an effect after its client is gone; an admitted one
     /// runs to its end without a reply, which comes soon for one that answers its own cancellation.
-    fn abandon_in_flight(&self) {
-        let abandoned = std::mem::take(&mut *self.in_flight.lock());
+    fn abandon_in_flight(&self, keep_reply: Option<&CommandExecutionReference>) -> bool {
+        let mut in_flight = self.in_flight.lock();
+        let mut abandoned = std::mem::take(&mut *in_flight);
+        if let Some(reference) = keep_reply {
+            // In-flight commands are capped by the session limit. Only an admitted command can
+            // have made the credential change whose execution reference the publication carries.
+            let kept = abandoned.entries.iter().find_map(|(id, entry)| {
+                if entry.command.as_ref() == Some(reference) && entry.admission.admitted() {
+                    Some(*id)
+                } else {
+                    None
+                }
+            });
+            if let Some(id) = kept
+                && let Some(entry) = abandoned.remove(&id)
+            {
+                in_flight.entries.insert(id, entry);
+                in_flight.requests = 1;
+            }
+        }
+        let retained = !in_flight.entries.is_empty();
+        drop(in_flight);
         for entry in abandoned.entries.into_values() {
             let stage = entry.admission.cancel();
             if let CancelledStage::BeforeAdmission = stage
@@ -844,6 +876,7 @@ impl SessionShared {
                 task.abort();
             }
         }
+        retained
     }
 }
 
@@ -950,10 +983,16 @@ impl SessionServiceImpl {
 
         let mut closed_cleanly = false;
         let mut node_stopping = false;
+        let mut revoked = None;
+        let mut credential_revoked = std::pin::pin!(shared.credential_revoked());
         loop {
             nervix_primitives::task::consume_budget().await;
             let item = nervix_primitives::select! {
                 biased;
+                change = credential_revoked.as_mut() => {
+                    revoked = Some(change);
+                    break;
+                }
                 _ = shared.ended() => break,
                 _ = self.inner.admission_shutdown.cancelled() => {
                     shared.end(SessionEndReason::ServerShuttingDown);
@@ -987,6 +1026,10 @@ impl SessionServiceImpl {
                     };
                     let accepted = nervix_primitives::select! {
                         biased;
+                        change = credential_revoked.as_mut() => {
+                            revoked = Some(change);
+                            break;
+                        }
                         _ = shared.ended() => break,
                         _ = self.inner.admission_shutdown.cancelled() => {
                             shared.end(SessionEndReason::ServerShuttingDown);
@@ -1007,14 +1050,20 @@ impl SessionServiceImpl {
             }
         }
 
-        if node_stopping {
+        if node_stopping || revoked.is_some() {
             // A stopping node reads nothing more from its clients. Letting go of the client's half
             // now ends the transport's call or connection right after the ending, instead of once
             // the work this session stopped waiting for has finished.
             drop(inbound);
         }
         shared.delivery.outbound.end(None);
-        shared.abandon_in_flight();
+        let keep_reply = revoked.as_ref().and_then(|change| change.command.as_ref());
+        let awaiting_reply = shared.abandon_in_flight(keep_reply);
+        if !awaiting_reply && let Some(reply) = shared.delivery.outbound.take_revocation_reply() {
+            reply
+                .send(None)
+                .discarded("the transport may already have left");
+        }
         drop(ordered_tx);
         events.abort();
         progress.abort();
@@ -1467,9 +1516,15 @@ async fn serve_command(
     let mut output = |record, deadline| -> futures_util::future::BoxFuture<'_, _> {
         Box::pin(shared.send_command_record(request_id, record, deadline))
     };
-    let processing = shared
-        .service
-        .process_command(command, subscriptions, admission, &mut output);
+    let authentication = shared.delivery.outbound.authentication();
+    let authenticated_at = authentication.map(nervix_consensus::UserAuthentication::revision);
+    let processing = shared.service.process_command(
+        command,
+        subscriptions,
+        admission,
+        authenticated_at,
+        &mut output,
+    );
     let processed = nervix_primitives::select! {
         biased;
         processed = processing => processed,
@@ -1477,6 +1532,15 @@ async fn serve_command(
     };
     let Ok(response) = processed else {
         return None;
+    };
+    let revocation_reply = if admission.admitted()
+        && let Some(revocation) =
+            authentication.and_then(nervix_consensus::UserAuthentication::revocation)
+        && revocation.command.as_ref() == Some(&execution_reference)
+    {
+        shared.delivery.outbound.take_revocation_reply()
+    } else {
+        None
     };
     let state_format = match (
         response.result.state.as_ref(),
@@ -1505,6 +1569,21 @@ async fn serve_command(
     } else {
         None
     };
+    if let Some(terminal) = revocation_reply {
+        let mut frame = None;
+        if shared.finish(request_id) {
+            let reply = Reply { request_id, body };
+            if let Ok(ReplyDelivery::Frame(encoded)) =
+                shared.encode_reply(reply, state_format).await
+            {
+                frame = Some(encoded);
+            }
+        }
+        terminal
+            .send(frame)
+            .discarded("the revoked session's transport may already have left");
+        return disposition;
+    }
     let queued = if shared.finish(request_id) {
         shared.reply_presented(request_id, body, state_format).await
     } else {

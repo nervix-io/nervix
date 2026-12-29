@@ -24,8 +24,8 @@ use nervix_models::{
     IngestorInstances, IngestorInstancingCapability, IngestorReferenceKind, LocatorDeclaration,
     LocatorName, LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports,
     OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PollIntakeBatch,
-    RateLimitBehavior, RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
-    defined_names,
+    RateLimitBehavior, RateLimitDeclaration, RateLimitReturn, SYSLOG_FRAME_LIMITS,
+    SyslogEmitterEntity, WaitBound, defined_names,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -242,8 +242,20 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
     }
     let rate_limit = json!({
         "class": match rate_limit {
-            RateLimitDeclaration::PauseAndSkip => "pause_and_skip",
-            RateLimitDeclaration::PauseIn { .. } => "pause_in",
+            RateLimitDeclaration::PauseAndSkip {
+                returns: RateLimitReturn::Return { .. },
+            } => "pause_and_skip_return",
+            RateLimitDeclaration::PauseAndSkip {
+                returns: RateLimitReturn::BudgetedRead,
+            } => "pause_and_skip",
+            RateLimitDeclaration::PauseIn {
+                returns: RateLimitReturn::Return { .. },
+                ..
+            } => "pause_in_return",
+            RateLimitDeclaration::PauseIn {
+                returns: RateLimitReturn::BudgetedRead,
+                ..
+            } => "pause_in",
             RateLimitDeclaration::SkipOnly { .. } => "skip_only",
             RateLimitDeclaration::Unheld => "unheld",
             RateLimitDeclaration::Paced => "paced",
@@ -252,6 +264,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "skip": skip,
         "refused": refused,
         "pause_refusal": rate_limit.pause_refusal().map(|reason| reason.reason()),
+        "return_guarantee": rate_limit.return_guarantee_in_some_mode(),
     });
     let mut payload_facts = Vec::new();
     for field in payload.fields() {
@@ -945,6 +958,7 @@ fn client_key(key: &ClientConfigKey) -> Value {
         ClientConfigValue::File(ClientConfigFile::MountedFile) => "driver file",
         _ => "none",
     };
-    json!({ "name": name, "presence": presence, "type": value, "owner": owner,
-        "confidential": confidential, "file": file, "block": block.keyword(), "readers": readers })
+    json!({ "name": name, "written": key.written_form().label(), "presence": presence,
+        "type": value, "owner": owner, "confidential": confidential, "file": file,
+        "block": block.keyword(), "readers": readers })
 }

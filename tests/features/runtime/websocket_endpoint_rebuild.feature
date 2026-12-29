@@ -709,7 +709,7 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO reports INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
-        'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.held}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM reports
         ATTACHED

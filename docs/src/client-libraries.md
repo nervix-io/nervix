@@ -29,8 +29,11 @@ published to a package registry.
   execution identity, and the restoration of subscriptions, domain clocks, producers and consumers
   behave the same in every language, because they are the same code.
 - **Producer row results.** A mixed batch gives the original row count and a typed result for
-  every row that failed or was interrupted. All row indices start at zero. A client receives one
-  complete batch outcome, even when the connection carries it in several frames.
+  every row that failed, was interrupted, was throttled by `RATE LIMIT … SKIP` (with its
+  `retry_after_nanos` wait), or was left `NotTaken` when a producer ended during a `RATE LIMIT …
+  PAUSE`. Under `PAUSE`, the shared Rust client automatically keeps `NotTaken` rows and continues
+  sending them ahead of later batches once admission opens. All row indices start at zero. A client
+  receives one complete batch outcome, even when the connection carries it in several frames.
 - **One recovery.** A call that ends before its outcome is known names the command's execution
   reference, and executing the same prepared execution again recovers that outcome instead of running
   the command twice.

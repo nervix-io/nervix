@@ -1472,7 +1472,7 @@ mod tests {
             encode_branch_lru_snapshot(&entries, None).assured("a current lifecycle encodes");
         let executor = nervix_execution::Executor::default();
         let reservation = executor
-            .reserve_admission(nervix_execution::MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .assured("the job is admitted");
         let walked = executor
@@ -1553,7 +1553,7 @@ mod tests {
             .to_vec();
         let executor = nervix_execution::Executor::default();
         let reservation = executor
-            .reserve_admission(nervix_execution::MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .assured("the job is admitted");
         executor

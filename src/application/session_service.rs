@@ -27,7 +27,7 @@ use nervix_models::{
     BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, KeyedProcessor,
     Model, ModelIndex, ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion,
     ReportedError, RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus,
-    SchemaField, SemanticReference, Setting, Statement, TransactionPosition, UserName,
+    SchemaField, SemanticReference, Statement, TransactionPosition, UserName,
 };
 use nervix_plexus::{
     Token, Word,
@@ -46,7 +46,7 @@ use tracing::warn;
 
 use super::{
     authentication::{AuthenticationPacing, AuthenticationSalts},
-    backup::{CaptureSectionKey, CapturedSectionStage, ServerRetainedBackups},
+    backup::{ServerRetainedBackups, captures::CoordinatedCaptures},
     client_consumers::ClientConsumerRouter,
     client_producers::ClientProducerRouter,
     client_traffic::ClientTraffic,
@@ -58,6 +58,7 @@ use super::{
     completion::ApplicationProgressState,
     configured_choices::{ConfiguredChoices, ConfiguredQuery},
     describe_output::placement_runtime_node_ref_suggestions,
+    domain_sync::SyncCommand,
     model_mutation::command_error,
     node_memory::NodeMemoryReader,
     observability_http::ObservedNode,
@@ -71,14 +72,16 @@ use super::{
     session::admission::{CallingOff, CancelledBeforeAdmission, RequestAdmission},
     statement_grammar::with_statement_grammar,
     subscription::{
-        SessionCommandOperation, SessionSubscriptions, SessionView, SubscriptionInterests,
-        SubscriptionSampler,
+        PendingSessionCommand, SessionCommandOperation, SessionSubscriptions, SessionView,
+        SubscriptionInterests, SubscriptionSampler,
     },
     tls::HttpsListenerCertificates,
     transaction::{SessionTransactionBindingError, TransactionRecovery},
 };
 use crate::{cluster, registry::RegistryError, resource::ResourceStore, runtime::Runtime};
 
+mod command_submission;
+mod opening;
 mod runtime_application;
 mod state_table_completion;
 
@@ -262,6 +265,10 @@ pub(in crate::application) struct SessionServiceInner {
     /// What each stop this leader owns waits for, and what each cancelled request was waiting
     /// for until its `STOP` answers.
     pub(in crate::application) domain_stops: super::domain_stop::DomainStops,
+    /// Every `SYNC` this node runs as the leader. Nothing of them is stored.
+    pub(in crate::application) domain_syncs: super::domain_sync::DomainSyncs,
+    /// The units this leader is preparing another server to take over.
+    pub(in crate::application) prepared_takeovers: super::prepared_takeovers::PreparedTakeovers,
     /// Calls adopting the same replicated transaction share one executor without serializing
     /// commits in independent domains.
     pub(in crate::application) transaction_executions:
@@ -281,18 +288,12 @@ pub(in crate::application) struct SessionServiceInner {
     /// The archives this node's backups assembled, until a download collects each or its retry
     /// validity ends.
     pub(in crate::application) retained_backups: ServerRetainedBackups,
-    /// Node-local staged state sections awaiting the coordinator's bulk fetch.
-    pub(in crate::application) captured_backup_sections:
-        DashMap<CaptureSectionKey, CapturedSectionStage, RandomState>,
-    /// Changes after every staged section or upload, so archive retention re-arms its earliest
-    /// expiry and the coordinator runs it waits for.
+    /// What this node keeps for the coordinators of backups: its shares of their cuts, and the
+    /// staging room it promised them.
+    pub(in crate::application) coordinated_captures: CoordinatedCaptures,
+    /// Changes after every capture, promised room or upload, so archive retention re-arms its
+    /// earliest expiry and the coordinator runs it waits for.
     pub(in crate::application) backup_stage_additions: watch::Sender<u64>,
-    /// Quota-charged, partially received guest saves awaiting a verified restore install.
-    pub(in crate::application) restored_state_uploads: DashMap<
-        nervix_models::CoordinationIdentity,
-        crate::application::backup::interconnect::RestoreUploadEntry,
-        RandomState,
-    >,
     /// The verified archives this node's restores read, until each restore finishes or its retry
     /// validity ends.
     pub(in crate::application) restore_archives: ServerRestoreArchives,
@@ -1376,31 +1377,6 @@ fn rebind_resource_before_for(input: &str, cursor: usize) -> Option<ResourceName
 }
 
 impl SessionServiceImpl {
-    pub(in crate::application) fn session_limits(&self) -> nervix_client_wire::SessionLimits {
-        self.inner.session_limits
-    }
-
-    /// What a console WebSocket's opening announces: the session's limits, and how this node
-    /// paces the session and the web console it serves. The cluster's command retry validity is
-    /// announced once this node has applied the committed cluster parameters.
-    pub(in crate::application) fn session_opening(&self) -> nervix_client_wire::SessionOpened {
-        let operational = &self.inner.operational;
-        let snapshot_interval = Setting::new(operational.session.snapshot_interval(), &())
-            .assured("the node's resolved snapshot interval passed its definition's validation");
-        let command_retry_validity = self.inner.consensus.cluster_parameters().map(|applied| {
-            Setting::new(applied.values.command_retry_validity(), &())
-                .assured("committed parameters passed their definitions' validation")
-        });
-        nervix_client_wire::SessionOpened {
-            limits: self.session_limits(),
-            pacing: nervix_client_wire::SessionPacing::new(
-                snapshot_interval,
-                command_retry_validity,
-                operational.web_console,
-            ),
-        }
-    }
-
     pub(in crate::application) async fn apply_current_cluster_state(
         &self,
     ) -> error_stack::Result<(), crate::runtime::RuntimeError> {
@@ -1743,33 +1719,12 @@ impl SessionServiceImpl {
         page_basis.page(&req, response_suggestions)
     }
 
-    /// Serves one command request of a session, from its text to its typed result.
-    ///
-    /// `admission` is decided immediately before the command's first effect: a request cancelled
-    /// before that point returns [`CancelledBeforeAdmission`] having changed nothing.
-    pub(in crate::application) async fn process_command(
-        &self,
-        req: CommandRequest,
-        subscriptions: &mut SessionSubscriptions,
-        admission: &RequestAdmission,
-        output: &mut super::command_result::CommandRecordOutput<'_>,
-    ) -> Result<CommandResponse, CancelledBeforeAdmission> {
-        let response =
-            Box::pin(self.process_command_with_reference(req, subscriptions, admission, output))
-                .await?;
-        #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .pause_command_response_delivery_if_armed(self.inner.consensus.local_node_id())
-            .await;
-        Ok(response)
-    }
-
     async fn process_command_with_reference(
         &self,
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
+        authenticated_at: Option<nervix_models::CredentialRevision>,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let execution_reference = &req.execution_reference;
@@ -1789,6 +1744,19 @@ impl SessionServiceImpl {
                 return Ok(CommandResponse::executed(result));
             }
         };
+
+        if client_statements.len() != 1
+            && client_statements.iter().any(|parsed| {
+                matches!(
+                    parsed.statement,
+                    ClientStatement::Server(Statement::SetUserPassword(_))
+                )
+            })
+        {
+            return Ok(CommandResponse::executed(command_error(
+                "submit ALTER USER SET PASSWORD as a separate command".to_owned(),
+            )));
+        }
 
         let observes_cluster = client_statements.iter().all(|parsed| {
             matches!(
@@ -2058,11 +2026,19 @@ impl SessionServiceImpl {
                     execution_reference.clone(),
                     subscriptions.user.clone(),
                     request,
+                    authenticated_at,
                 )
                 .await;
             let admitted = match admitted {
                 Ok(admitted) => admitted,
-                Err(result) => return Ok(CommandResponse::executed(*result)),
+                Err(result) => {
+                    request.record_password_change(
+                        &subscriptions.user,
+                        execution_reference,
+                        &result.disposition,
+                    );
+                    return Ok(CommandResponse::executed(*result));
+                }
             };
             #[cfg(feature = "testing")]
             self.inner
@@ -2086,27 +2062,64 @@ impl SessionServiceImpl {
                 origin: CommandOrigin::Recovered,
             },
             None => {
-                if answers_its_cancellation {
-                    admission.admit_answering()?;
-                } else if !reads_entity_state_only {
-                    admission.admit()?;
-                }
-                let result = Box::pin(self.process_session_command_operations(
-                    operations,
-                    subscriptions,
-                    CallingOff::WithRequest(admission),
-                    output,
-                ))
-                .await;
+                let sync = requested_sync(&operations, execution_reference, &req.query);
+                let result = if let Some(sync) = sync {
+                    Box::pin(self.execute_sync(sync, admission)).await?
+                } else {
+                    if answers_its_cancellation {
+                        admission.admit_answering()?;
+                    } else if !reads_entity_state_only {
+                        admission.admit()?;
+                    }
+                    Box::pin(self.process_session_command_operations(
+                        operations,
+                        subscriptions,
+                        CallingOff::WithRequest(admission),
+                        output,
+                    ))
+                    .await
+                };
                 CommandResponse::executed(
                     self.command_with_transaction_status(result, subscriptions)
                         .await,
                 )
             }
         };
+        if let Some(request) = &persistent_request {
+            request.record_password_change(
+                &subscriptions.user,
+                execution_reference,
+                &response.result.disposition,
+            );
+        }
         drop(execution_guard);
         Ok(response)
     }
+}
+
+/// The `SYNC` that `operations`, everything the request `reference` asks for, consist of, if it is
+/// one. Outside a transaction a request holds one statement, and inside one a `SYNC` is refused.
+fn requested_sync<'a>(
+    operations: &'a [SessionCommandOperation],
+    reference: &'a CommandExecutionReference,
+    query: &'a str,
+) -> Option<SyncCommand<'a>> {
+    let [
+        SessionCommandOperation::Execute(PendingSessionCommand {
+            statement: ClientStatement::Server(Statement::SyncDomain(sync)),
+            domain,
+            ..
+        }),
+    ] = operations
+    else {
+        return None;
+    };
+    Some(SyncCommand {
+        reference,
+        query,
+        domain: domain.as_ref(),
+        sync: *sync,
+    })
 }
 
 /// The answer to a request whose execution reference aged out of execution history.

@@ -160,27 +160,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            bulk_memory_bytes: if self.entropy.flag() {
-                Some(ByteUnit::Byte(
-                    self.entropy.between(1..=u64::from(u32::MAX)),
-                ))
-            } else {
-                None
-            },
-            bulk_window_memory_bytes: if self.entropy.flag() {
-                Some(ByteUnit::Byte(
-                    self.entropy.between(1..=u64::from(u32::MAX)),
-                ))
-            } else {
-                None
-            },
-            restore_metadata_memory_bytes: if self.entropy.flag() {
-                Some(ByteUnit::Byte(
-                    self.entropy.between(1..=u64::from(u32::MAX)),
-                ))
-            } else {
-                None
-            },
             credentials_memory_bytes: if self.entropy.flag() {
                 Some(ByteUnit::Byte(
                     self.entropy.between(1..=u64::from(u32::MAX)),

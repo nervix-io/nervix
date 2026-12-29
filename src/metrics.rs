@@ -76,6 +76,7 @@ mod interconnection;
 mod maintenance;
 mod node_loss;
 mod physical_memory;
+mod planned_memory;
 mod restore_staging;
 mod session;
 mod state_changes;
@@ -95,6 +96,7 @@ use maintenance::MaintenanceMetrics;
 use node_loss::NodeLossMetrics;
 pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
 pub(crate) use physical_memory::PhysicalMemorySeries;
+pub(crate) use planned_memory::{DomainMemoryPlans, PlannedMemorySeries};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -135,6 +137,7 @@ const INGESTOR_DECODE_REJECTIONS_TOTAL: &str = "ingestor_decode_rejections_total
 const INGESTOR_OVERSIZED_PAYLOADS_TOTAL: &str = "ingestor_oversized_payloads_total";
 const INGESTOR_HEADER_VALUES_DROPPED_TOTAL: &str = "ingestor_header_values_dropped_total";
 const INGESTOR_RATE_LIMIT_PAUSED_TOTAL: &str = "ingestor_rate_limit_paused_total";
+const INGESTOR_RATE_LIMIT_RETURNED_TOTAL: &str = "ingestor_rate_limit_returned_total";
 const INGESTOR_RATE_LIMIT_THROTTLED_TOTAL: &str = "ingestor_rate_limit_throttled_total";
 const INGESTOR_RATE_LIMIT_PAUSE_SECONDS_TOTAL: &str = "ingestor_rate_limit_pause_seconds_total";
 const INGESTOR_RATE_LIMIT_REJECTED_TOTAL: &str = "ingestor_rate_limit_rejected_total";
@@ -2433,6 +2436,7 @@ struct PrometheusMetrics {
     ingestor_oversized_payloads_total: IntCounterVec,
     ingestor_header_values_dropped_total: IntCounterVec,
     ingestor_rate_limit_paused_total: IntCounterVec,
+    ingestor_rate_limit_returned_total: IntCounterVec,
     ingestor_rate_limit_throttled_total: IntCounterVec,
     ingestor_rate_limit_pause_seconds_total: CounterVec,
     ingestor_rate_limit_rejected_total: IntCounterVec,
@@ -2867,6 +2871,19 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
+        let ingestor_rate_limit_returned_total = IntCounterVec::new(
+            Opts::new(
+                INGESTOR_RATE_LIMIT_RETURNED_TOTAL,
+                "Total messages a RATE LIMIT PAUSE clause returned unconsumed to an ingestor's \
+                 transport or answered not taken.",
+            )
+            .namespace("nervix"),
+            INGESTOR_QUIESCE_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
         let ingestor_rate_limit_throttled_total = IntCounterVec::new(
             Opts::new(
                 INGESTOR_RATE_LIMIT_THROTTLED_TOTAL,
@@ -3080,6 +3097,7 @@ impl PrometheusMetrics {
             );
         for family in [
             &ingestor_rate_limit_paused_total,
+            &ingestor_rate_limit_returned_total,
             &ingestor_rate_limit_throttled_total,
             &ingestor_rate_limit_rejected_total,
             &ingestor_rate_limit_program_rejections_total,
@@ -3356,6 +3374,7 @@ impl PrometheusMetrics {
             ingestor_oversized_payloads_total,
             ingestor_header_values_dropped_total,
             ingestor_rate_limit_paused_total,
+            ingestor_rate_limit_returned_total,
             ingestor_rate_limit_throttled_total,
             ingestor_rate_limit_pause_seconds_total,
             ingestor_rate_limit_rejected_total,
@@ -4185,6 +4204,8 @@ pub(crate) struct NodeBatchMetricsSpec<'a> {
 pub(crate) struct IngestorRateLimitCounters {
     /// How many times the unit paused its source for its `PAUSE` allowances.
     pub(crate) paused: IntCounter,
+    /// Messages a `PAUSE` clause returned unconsumed to the transport or answered not taken.
+    pub(crate) returned: IntCounter,
     /// Payloads consumed when a `SKIP` allowance cannot admit them now.
     pub(crate) throttled: IntCounter,
     /// How long, in seconds of the physical clock, the unit paused its source.
@@ -5068,6 +5089,9 @@ impl RuntimeMetrics {
             paused: prometheus
                 .ingestor_rate_limit_paused_total
                 .with_label_values(&labels),
+            returned: prometheus
+                .ingestor_rate_limit_returned_total
+                .with_label_values(&labels),
             throttled: prometheus
                 .ingestor_rate_limit_throttled_total
                 .with_label_values(&labels),
@@ -5637,6 +5661,7 @@ impl RuntimeMetrics {
                 &prometheus.ingestor_oversized_payloads_total,
                 &prometheus.ingestor_header_values_dropped_total,
                 &prometheus.ingestor_rate_limit_paused_total,
+                &prometheus.ingestor_rate_limit_returned_total,
                 &prometheus.ingestor_rate_limit_throttled_total,
                 &prometheus.ingestor_rate_limit_rejected_total,
                 &prometheus.ingestor_rate_limit_program_rejections_total,
@@ -5726,9 +5751,16 @@ impl RuntimeMetrics {
         self.series.prometheus.text(Vec::new())
     }
 
-    /// [`Self::prometheus_text`] with the memory this node read for the scrape it answers.
-    pub(crate) fn prometheus_text_with_memory(&self, memory: &PhysicalMemorySeries<'_>) -> String {
-        self.series.prometheus.text(memory.families())
+    /// [`Self::prometheus_text`] with the memory this node read, and the memory planned for what it
+    /// runs, for the scrape it answers.
+    pub(crate) fn prometheus_text_with_memory(
+        &self,
+        physical: &PhysicalMemorySeries<'_>,
+        planned: &PlannedMemorySeries<'_>,
+    ) -> String {
+        let mut families = physical.families();
+        families.append(&mut planned.families());
+        self.series.prometheus.text(families)
     }
 
     /// Composition installs an independent observation collector on the node's shared registry.
@@ -7432,20 +7464,43 @@ impl From<&nervix_models::ClientSubmissionOutcome> for ClientSubmissionMetricKey
         use nervix_models::{ClientRowResult, ClientSubmissionOutcome};
         if let ClientSubmissionOutcome::Rows(rows) = outcome {
             // This counter continues to count batches. A failed row gives the batch its
-            // processing failure label. A batch with only interrupted rows is uncertain.
+            // processing failure label; otherwise interruption, throttling or not-taken rows
+            // decide the cause in that precedence order.
             let failure = rows.incomplete.iter().find_map(|row| match row.result {
                 ClientRowResult::Failed { failure, .. } => Some(failure),
-                ClientRowResult::Interrupted => None,
+                ClientRowResult::Interrupted
+                | ClientRowResult::Throttled { .. }
+                | ClientRowResult::NotTaken => None,
             });
-            return match failure {
-                Some(failure) => Self {
+            if let Some(failure) = failure {
+                return Self {
                     class: "processing_failed",
                     cause: (&failure).into(),
-                },
-                None => Self {
+                };
+            }
+            if rows
+                .incomplete
+                .iter()
+                .any(|row| matches!(row.result, ClientRowResult::Interrupted))
+            {
+                return Self {
                     class: "outcome_unknown",
                     cause: "interrupted",
-                },
+                };
+            }
+            if rows
+                .incomplete
+                .iter()
+                .any(|row| matches!(row.result, ClientRowResult::Throttled { .. }))
+            {
+                return Self {
+                    class: "row_outcomes",
+                    cause: "throttled",
+                };
+            }
+            return Self {
+                class: "row_outcomes",
+                cause: "not_taken",
             };
         }
         Self {
@@ -7497,10 +7552,20 @@ impl ClientSubmissionCounters {
                     cause: (&failure).into(),
                 }),
             )
-            .chain(std::iter::once(ClientSubmissionMetricKey {
-                class: "outcome_unknown",
-                cause: "interrupted",
-            }));
+            .chain([
+                ClientSubmissionMetricKey {
+                    class: "outcome_unknown",
+                    cause: "interrupted",
+                },
+                ClientSubmissionMetricKey {
+                    class: "row_outcomes",
+                    cause: "throttled",
+                },
+                ClientSubmissionMetricKey {
+                    class: "row_outcomes",
+                    cause: "not_taken",
+                },
+            ]);
         for key in keys {
             let child = vector.with_label_values(&[
                 domain.as_str(),
@@ -7767,6 +7832,10 @@ mod tests {
                 .map(|failure| single_row(ClientRowResult::failed(failure))),
         );
         outcomes.push(single_row(ClientRowResult::Interrupted));
+        outcomes.push(single_row(ClientRowResult::Throttled {
+            retry_after: nervix_models::DurationValue::from_nanoseconds(1_000_000),
+        }));
+        outcomes.push(single_row(ClientRowResult::NotTaken));
         for uncertainty in ClientOutcomeUncertainty::iter() {
             outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(uncertainty));
         }

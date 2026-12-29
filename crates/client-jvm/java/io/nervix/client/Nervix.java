@@ -67,7 +67,7 @@ public final class Nervix {
         static Part of(int code) { return decode(values(), code); }
     }
     public enum Disposition implements Coded {
-        COMPLETED(1), FAILED(2), NOT_LEADER(3), TRANSACTION_DETACHED(4), TRANSACTION_TAKEN_OVER(5), OUTCOME_UNKNOWN(6), EXECUTION_REFERENCE_CONFLICT(7), EXECUTION_REFERENCE_EXPIRED(8), PREVIEW_STALE(9);
+        COMPLETED(1), FAILED(2), NOT_LEADER(3), TRANSACTION_DETACHED(4), TRANSACTION_TAKEN_OVER(5), OUTCOME_UNKNOWN(6), EXECUTION_REFERENCE_CONFLICT(7), EXECUTION_REFERENCE_EXPIRED(8), PREVIEW_STALE(9), USER_NOT_FOUND(10), PASSWORD_TOO_SHORT(11), PASSWORD_TOO_LONG(12);
         private final int code;
         Disposition(int code) { this.code = code; }
         public int code() { return code; }
@@ -150,6 +150,136 @@ public final class Nervix {
         StateChangeFailure(int code) { this.code = code; }
         public int code() { return code; }
         static StateChangeFailure of(int code) { return decode(values(), code); }
+    }
+    /** The safety a SYNC asked for: where the state of every partition had to be. */
+    public enum SyncLevel implements Coded {
+        /** On the disk of the server that runs the partition. */
+        DURABLE_TO_OWNER(1),
+        /** On the disk of the server that runs the partition, and on the disks of as many replicas as the statement named. */
+        DURABLE_TO_REPLICAS(2),
+        /** On the disk of the server that runs the partition, and on the disks of as many replicas as the cluster keeps of every partition. */
+        DURABLE_TO_ALL_REPLICAS(3),
+        /** On as many replicas as the statement named, at least in memory. */
+        IN_MEMORY_TO_REPLICAS(4),
+        /** On as many replicas as the cluster keeps of every partition, at least in memory. */
+        IN_MEMORY_TO_ALL_REPLICAS(5);
+        private final int code;
+        SyncLevel(int code) { this.code = code; }
+        public int code() { return code; }
+        static SyncLevel of(int code) { return decode(values(), code); }
+    }
+    /** How a SYNC ended. */
+    public enum SyncEnding implements Coded {
+        /** Every partition reached the level. */
+        REACHED(1),
+        /** CANCEL from any session, or the interruption of the one that waited, called it off. */
+        CANCELLED_BY_REQUEST(2),
+        /** Its own CANCEL AFTER passed. */
+        CANCELLED_BY_LIMIT(3),
+        /** The domain began to stop, which never waits for a SYNC. */
+        CANCELLED_BY_STOP(4),
+        /** The server that ran it no longer leads the cluster, and the new leader does not go on with it. */
+        CANCELLED_BY_LEADERSHIP_LOSS(5),
+        /** A partition can no longer reach the level, so it ended without waiting for the others. */
+        FAILED(6);
+        private final int code;
+        SyncEnding(int code) { this.code = code; }
+        public int code() { return code; }
+        static SyncEnding of(int code) { return decode(values(), code); }
+    }
+    /** Whether one partition reached the level a SYNC asked for. */
+    public enum PartitionSyncOutcome implements Coded {
+        /** Everything the partition held at the request is where the level asks for it. */
+        REACHED(1),
+        /** The statement ended while the partition still waited. */
+        CANCELLED(2),
+        /** The partition can no longer reach the level for what it held at the request. */
+        FAILED(3);
+        private final int code;
+        PartitionSyncOutcome(int code) { this.code = code; }
+        public int code() { return code; }
+        static PartitionSyncOutcome of(int code) { return decode(values(), code); }
+    }
+    /** What a cancelled partition was waiting for. */
+    public enum SyncWaitKind implements Coded {
+        /** A server to run it: none did. */
+        NO_OWNER(1),
+        /** The server that runs it, which had not begun to save it: it took the partition over, started it, handed it to another server, was being replaced by one, or could not be reached. */
+        OWNER(2),
+        /** The server that runs it, which was saving some of its states. */
+        SAVE(3),
+        /** Memory or a free worker on the server that runs it, to save some of its states with. */
+        CAPACITY(4),
+        /** More servers to keep a copy: the cluster has fewer than the level asks for. */
+        SERVERS(5),
+        /** Replicas that had not confirmed their copies yet. */
+        REPLICAS(6);
+        private final int code;
+        SyncWaitKind(int code) { this.code = code; }
+        public int code() { return code; }
+        static SyncWaitKind of(int code) { return decode(values(), code); }
+    }
+    /** Why a partition can no longer reach the level a SYNC asked for. */
+    public enum SyncFailure implements Coded {
+        /** The server that ran the partition was lost. The copy that took its place may lack what changed before the request. */
+        OWNER_LOST(1),
+        /** The server that runs the partition could not save its state. */
+        SAVE_FAILED(2);
+        private final int code;
+        SyncFailure(int code) { this.code = code; }
+        public int code() { return code; }
+        static SyncFailure of(int code) { return decode(values(), code); }
+    }
+    /** A state a graph node keeps. */
+    public enum OwnershipStateComponent implements Coded {
+        /** The metrics a graph node aggregates over its branches. */
+        BRANCH_AGGREGATED(1),
+        /** The branches a graph node has, which name the branches whose own states it keeps. */
+        BRANCH_LIFECYCLE(2),
+        /** The keys a deduplicator has seen within its time. */
+        DEDUPLICATOR(3),
+        /** The positions a Kafka topic ingestor has read, which the domain keeps. */
+        KAFKA_OFFSETS(4),
+        /** The rows of a relay's materialized state. */
+        MATERIALIZED_RELAY(5),
+        /** What a WASM processor's guest saved. */
+        WASM_PROCESSOR(6),
+        /** The windows a window processor has open. */
+        WINDOW_PROCESSOR(7),
+        /** The tensors an inferencer carries from one message to the next. */
+        INFERENCER(8),
+        /** Rows a reorderer holds until their release time. */
+        REORDERER_ROWS(9),
+        /** Records a correlator holds until their partner arrives. */
+        CORRELATOR_RECORDS(10),
+        /** Messages a REQUIRED WAIT retains until their state is present. */
+        REQUIRED_WAIT_MESSAGES(11),
+        /** Records an emitter has not completed at its completion point: the publish confirmation, or the commit. */
+        EMITTER_UNCOMMITTED_RECORDS(12),
+        /** Rows an Iceberg emitter staged for its next commit. */
+        ICEBERG_STAGED_ROWS(13),
+        /** What an ingestor's RATE LIMIT still allows. */
+        RATE_LIMIT_ALLOWANCES(14);
+        private final int code;
+        OwnershipStateComponent(int code) { this.code = code; }
+        public int code() { return code; }
+        static OwnershipStateComponent of(int code) { return decode(values(), code); }
+    }
+    /** What a planned memory figure stands on: the graph node's MEMORY REQUEST, or the most it can hold by the limits its graph declares. */
+    public enum PlanBasis implements Coded {
+        REQUEST(1), MAXIMUM(2);
+        private final int code;
+        PlanBasis(int code) { this.code = code; }
+        public int code() { return code; }
+        static PlanBasis of(int code) { return decode(values(), code); }
+    }
+    /** What bounds the room a server has for more memory: Data, the RAM available on the whole server, or the limit of a control group. */
+    public enum MemoryRoomBound implements Coded {
+        DATA(1), AVAILABLE_RAM(2), CONTROL_GROUP(3);
+        private final int code;
+        MemoryRoomBound(int code) { this.code = code; }
+        public int code() { return code; }
+        static MemoryRoomBound of(int code) { return decode(values(), code); }
     }
     /** A typed refusal to read graph state; an empty page has no refusal. */
     public enum InspectionRejection implements Coded {
@@ -343,7 +473,7 @@ public final class Nervix {
         static BatchDefect of(int code) { return decode(values(), code); }
     }
     public enum SubmissionRowResult implements Coded {
-        ACK_TIMED_OUT(1), REJECTED(2), INTERRUPTED(3);
+        ACK_TIMED_OUT(1), REJECTED(2), INTERRUPTED(3), THROTTLED(4), NOT_TAKEN(5);
         private final int code;
         SubmissionRowResult(int code) { this.code = code; }
         public int code() { return code; }
@@ -377,7 +507,7 @@ public final class Nervix {
         static CompletionKind of(int code) { return decode(values(), code); }
     }
     public enum FailureKind implements Coded {
-        INVALID_ARGUMENT(1), CONNECT(2), TRANSPORT(3), UNCERTAIN(4), REJECTED(5), DEADLINE(6), CANCELLED(7), OVERFLOW(8), PROTOCOL(9), TYPE(10), CLOSED(11), INTERRUPTED(12), REOPEN_REQUIRED(13), FATAL(14);
+        INVALID_ARGUMENT(1), CONNECT(2), TRANSPORT(3), UNCERTAIN(4), REJECTED(5), DEADLINE(6), CANCELLED(7), OVERFLOW(8), PROTOCOL(9), TYPE(10), CLOSED(11), INTERRUPTED(12), REOPEN_REQUIRED(13), FATAL(14), AUTHENTICATION_REVOKED(15);
         private final int code;
         FailureKind(int code) { this.code = code; }
         public int code() { return code; }
@@ -486,6 +616,14 @@ public final class Nervix {
         private static final long serialVersionUID = 1L;
         FatalException(String message, String reference, int refusal) {
             super(FailureKind.FATAL, message, reference, refusal);
+        }
+    }
+
+    /** The credential that opened the session was superseded. Sign in again. */
+    public static final class AuthenticationRevokedException extends ClientException {
+        private static final long serialVersionUID = 1L;
+        AuthenticationRevokedException(String message, String reference, int refusal) {
+            super(FailureKind.AUTHENTICATION_REVOKED, message, reference, refusal);
         }
     }
 
@@ -760,6 +898,124 @@ public final class Nervix {
         }
     }
     /**
+     * What a change is warned about. No warning refuses the change.
+     *
+     * @param shortfalls the servers that lack the room for what the change adds to them, in name
+     *     order; a command that makes several changes warns of each in turn, so a server can be
+     *     listed more than once
+     * @param awaiting the graph nodes that are planned before their input has reported how many
+     *     partitions it has, ordered by kind and name
+     * @param crowded the parametrizers whose input has more partitions than MAX BRANCHES, in name
+     *     order
+     */
+    public record MemoryWarnings(List<ServerShortfall> shortfalls, List<AwaitingMemory> awaiting, List<CrowdedParametrizer> crowded) {
+        MemoryWarnings(Object[] fields) {
+            this(
+                Arrays.stream((Object[]) fields[0]).map(shortfall -> new ServerShortfall((Object[]) shortfall)).toList(),
+                Arrays.stream((Object[]) fields[1]).map(awaiting -> new AwaitingMemory((Object[]) awaiting)).toList(),
+                Arrays.stream((Object[]) fields[2]).map(crowded -> new CrowdedParametrizer((Object[]) crowded)).toList()
+            );
+        }
+    }
+    /**
+     * An amount of memory a change is planned to need. The bytes retain unsigned bits.
+     *
+     * @param bytes the bytes that are planned
+     * @param atLeast whether something the figure counts has no size limit, so that it can be more
+     */
+    public record PlannedMemory(long bytes, boolean atLeast) {
+        private static PlannedMemory of(long[] numbers, int index) {
+            return new PlannedMemory(numbers[index], numbers[index + 1] != 0);
+        }
+    }
+    /**
+     * A server that lacks the room for what the change adds to it.
+     *
+     * @param server the server's name
+     * @param room the room it had when the change was planned
+     * @param planned what the change adds to it in all
+     * @param shortBy how much more that is than the server has room for
+     * @param nodes everything the change adds to it, ordered by kind and name
+     */
+    public record ServerShortfall(String server, MemoryRoom room, PlannedMemory planned, PlannedMemory shortBy, List<NodeShortfall> nodes) {
+        ServerShortfall(Object[] fields) {
+            this(
+                (String) fields[0], new MemoryRoom((Object[]) fields[2]),
+                PlannedMemory.of((long[]) fields[1], 0), PlannedMemory.of((long[]) fields[1], 2),
+                Arrays.stream((Object[]) fields[3]).map(node -> new NodeShortfall((Object[]) node)).toList()
+            );
+        }
+    }
+    /**
+     * The room a server had for more memory when the change was planned. The bytes retain unsigned
+     * bits.
+     *
+     * @param bytes the room
+     * @param bound what bounds it
+     * @param controlGroup the path of the control group that bounds it, or null for every other bound
+     * @param complete whether the server read every figure its room depends on; a figure it could not
+     *     read may bound the room more tightly
+     */
+    public record MemoryRoom(long bytes, MemoryRoomBound bound, String controlGroup, boolean complete) {
+        MemoryRoom(Object[] fields) {
+            this((long[]) fields[0], (String) fields[1]);
+        }
+        private MemoryRoom(long[] numbers, String controlGroup) {
+            this(numbers[0], MemoryRoomBound.of(Math.toIntExact(numbers[1])), controlGroup, numbers[2] != 0);
+        }
+    }
+    /**
+     * A graph node the change adds to a server that lacks the room. The units retain unsigned bits.
+     *
+     * @param entityKind the graph node's kind as Plexus names it, such as DEDUPLICATOR
+     * @param entity the graph node's name
+     * @param units how many of its partitions or instances the server gets; a graph node that runs as
+     *     one unit counts as one
+     * @param planned what these units are planned to hold together
+     * @param basis what that figure stands on
+     * @param elsewhere another server that has the room and that the graph node's placement rules
+     *     allow, or null when there is none
+     */
+    public record NodeShortfall(String entityKind, String entity, long units, PlannedMemory planned, PlanBasis basis, String elsewhere) {
+        NodeShortfall(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (long[]) fields[2], (String) fields[3]);
+        }
+        private NodeShortfall(String entityKind, String entity, long[] numbers, String elsewhere) {
+            this(entityKind, entity, numbers[0], PlannedMemory.of(numbers, 1), PlanBasis.of(Math.toIntExact(numbers[3])), elsewhere);
+        }
+    }
+    /**
+     * A graph node that is planned before its input has reported how many partitions it has. What one
+     * partition of it is planned to hold is not known yet.
+     *
+     * @param entityKind the graph node's kind as Plexus names it, such as INGESTOR
+     * @param entity the graph node's name
+     * @param planned what is planned for it in all
+     * @param basis what that figure stands on
+     */
+    public record AwaitingMemory(String entityKind, String entity, PlannedMemory planned, PlanBasis basis) {
+        AwaitingMemory(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (long[]) fields[2]);
+        }
+        private AwaitingMemory(String entityKind, String entity, long[] numbers) {
+            this(entityKind, entity, PlannedMemory.of(numbers, 0), PlanBasis.of(Math.toIntExact(numbers[2])));
+        }
+    }
+    /**
+     * A parametrizer whose input has more partitions than MAX BRANCHES. Every partition holds at
+     * least one branch, so the parametrizer can hold more than MAX BRANCHES of them. The branches
+     * retain unsigned bits.
+     *
+     * @param parametrizer the parametrizer's name
+     * @param partitions how many partitions its input has
+     * @param maxBranches its MAX BRANCHES
+     */
+    public record CrowdedParametrizer(String parametrizer, int partitions, long maxBranches) {
+        CrowdedParametrizer(Object[] fields) {
+            this((String) fields[0], Math.toIntExact(((long[]) fields[1])[0]), ((long[]) fields[1])[1]);
+        }
+    }
+    /**
      * What a cluster status says of the node that answered it and the cluster schedule. A revision
      * retains unsigned bits.
      *
@@ -817,6 +1073,96 @@ public final class Nervix {
      */
     public record RefusedGraphs(long revision, String domain, String reason) {
         RefusedGraphs(Object[] fields) { this(((long[]) fields[0])[0], (String) fields[1], (String) fields[2]); }
+    }
+    /**
+     * How a SYNC ended, how far each partition came, and what the domain keeps that no save covers.
+     *
+     * @param domain the domain whose state the statement saved
+     * @param level the safety the statement asked for
+     * @param levelReplicas how many replicas of each partition the statement named, or null for a
+     *     level that names no number
+     * @param ending how the statement ended
+     * @param cancelAfterNanos the CANCEL AFTER that passed, or null unless it ended the statement;
+     *     nanoseconds that retain unsigned bits
+     * @param partitions every partition whose state is saved, once each, ordered by its entity's
+     *     kind's text, such as window_processor, then by the entity's name, then by the unit and then
+     *     by the owner
+     * @param unsaved every graph node that keeps a state with no saved form, ordered by its kind's
+     *     text and then by its name
+     */
+    public record SyncReport(String domain, SyncLevel level, Long levelReplicas, SyncEnding ending, Long cancelAfterNanos, List<PartitionSync> partitions, List<UnsavedStates> unsaved) {
+        SyncReport(Object[] fields) {
+            this((String) fields[0], (long[]) fields[1], (Long) fields[2], (Long) fields[3], (Object[]) fields[4], (Object[]) fields[5]);
+        }
+        private SyncReport(String domain, long[] numbers, Long levelReplicas, Long cancelAfterNanos, Object[] partitions, Object[] unsaved) {
+            this(domain, SyncLevel.of(Math.toIntExact(numbers[0])), levelReplicas, SyncEnding.of(Math.toIntExact(numbers[1])), cancelAfterNanos, partitions(partitions), unsaved(unsaved));
+        }
+        private static List<PartitionSync> partitions(Object[] partitions) {
+            return Arrays.stream(partitions).map(partition -> new PartitionSync((Object[]) partition)).toList();
+        }
+        private static List<UnsavedStates> unsaved(Object[] unsaved) {
+            return Arrays.stream(unsaved).map(entity -> new UnsavedStates((Object[]) entity)).toList();
+        }
+    }
+    /**
+     * One partition a SYNC covered, and how it ended. One server runs a unit of a graph node, so a
+     * unit is one partition. The exception is a graph node that runs on every server, such as an
+     * HTTP endpoint's ingestor: its unit is a partition on each of them, and no replica copies its
+     * state.
+     *
+     * @param entityKind the entity's kind as Plexus names it, such as WINDOW PROCESSOR
+     * @param entity the entity's name
+     * @param unitKind which kind of the entity's execution units the partition is
+     * @param unitIndex the unit's number among the entity's partitions or instances, retaining
+     *     unsigned bits, or null for its single unit
+     * @param owner the server that ran the partition last, its new one after a move and the lost one
+     *     after a loss, or null while no server ran it
+     * @param confirmed how many replicas confirmed the partition's whole state at the level
+     * @param asked how many replicas had to confirm it: as many as the level asks for, and none for
+     *     a graph node that runs on every server
+     * @param outcome whether the partition reached the level
+     * @param waitingFor what the partition was waiting for, or null unless it was cancelled
+     * @param failure why the partition can no longer reach the level, or null unless it failed
+     */
+    public record PartitionSync(String entityKind, String entity, InspectionUnitKind unitKind, Long unitIndex, String owner, long confirmed, long asked, PartitionSyncOutcome outcome, SyncWait waitingFor, SyncFailure failure) {
+        PartitionSync(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (long[]) fields[2], (Long) fields[3], (String) fields[4], (Object[]) fields[5], (Long) fields[6]);
+        }
+        private PartitionSync(String entityKind, String entity, long[] numbers, Long unitIndex, String owner, Object[] waitingFor, Long failure) {
+            this(entityKind, entity, InspectionUnitKind.of(Math.toIntExact(numbers[0])), unitIndex, owner, numbers[2], numbers[3], PartitionSyncOutcome.of(Math.toIntExact(numbers[1])), waitingFor == null ? null : new SyncWait(waitingFor), failure == null ? null : SyncFailure.of(Math.toIntExact(failure)));
+        }
+    }
+    /**
+     * What a partition was waiting for when its SYNC ended.
+     *
+     * @param kind what it was waiting for
+     * @param states the states that still had to be saved, at least one and in declared order, or
+     *     null unless the partition waited for a save or for the capacity to save with
+     * @param assigned how many servers keep a copy of the partition, fewer than the level asks for,
+     *     or null unless it waited for more of them
+     * @param nodes the servers that keep a copy and had not confirmed it, at least one and in name
+     *     order, or null unless the partition waited for them
+     */
+    public record SyncWait(SyncWaitKind kind, List<OwnershipStateComponent> states, Long assigned, List<String> nodes) {
+        SyncWait(Object[] fields) {
+            this(SyncWaitKind.of(Math.toIntExact(((long[]) fields[0])[0])), fields[1] == null ? null : UnsavedStates.states((long[]) fields[1]), (Long) fields[2], fields[3] == null ? null : values((Object[]) fields[3], String.class));
+        }
+    }
+    /**
+     * The states one graph node keeps that have no saved form, so neither a SYNC nor the regular
+     * schedule saves them.
+     *
+     * @param entityKind the entity's kind as Plexus names it, such as REORDERER
+     * @param entity the entity's name
+     * @param states the states, at least one and in declared order
+     */
+    public record UnsavedStates(String entityKind, String entity, List<OwnershipStateComponent> states) {
+        UnsavedStates(Object[] fields) {
+            this((String) fields[0], (String) fields[1], states((long[]) fields[2]));
+        }
+        private static List<OwnershipStateComponent> states(long[] codes) {
+            return Arrays.stream(codes).mapToObj(code -> OwnershipStateComponent.of(Math.toIntExact(code))).toList();
+        }
     }
     public record PacedClock(long generation, long periodNanos, long skewNanos, long logicalOrigin, long utcAnchor, double rate) {}
     public record Tick(long generation, long id, long logicalBoundary, long authorityUtc, long servingLogical) {}
@@ -887,9 +1233,9 @@ public final class Nervix {
         public String attachment() { return attachment; }
     }
     /** A row that did not complete, indexed from zero within the submission. */
-    public record SubmissionRow(long row, SubmissionRowResult result, String message) {
-        SubmissionRow(long row, int result, String message) {
-            this(row, SubmissionRowResult.of(result), message);
+    public record SubmissionRow(long row, SubmissionRowResult result, String message, Long retryAfterNanos) {
+        SubmissionRow(long row, int result, String message, long retryAfterNanos) {
+            this(row, SubmissionRowResult.of(result), message, retryAfterNanos < 0 ? null : retryAfterNanos);
         }
     }
     public static final class SubmissionInfo {
@@ -1139,9 +1485,23 @@ public final class Nervix {
         public StateChangeReport stateChange() {
             return read(p -> { Object[] fields = Native.outcomeStateChange(p); return fields == null ? null : new StateChangeReport(fields); });
         }
+        /**
+         * What the servers lack of the memory planned for the change this command made, or null
+         * without such a warning. The change was made all the same.
+         */
+        public MemoryWarnings memoryWarnings() {
+            return read(p -> { Object[] fields = Native.outcomeMemoryWarnings(p); return fields == null ? null : new MemoryWarnings(fields); });
+        }
         /** What a cluster status says of the node that answered it, or null for another command. */
         public ClusterStatus clusterStatus() {
             return read(p -> { Object[] fields = Native.outcomeClusterStatus(p); return fields == null ? null : new ClusterStatus(fields); });
+        }
+        /**
+         * How the SYNC this command ran ended and how far each partition came, whether it completed,
+         * was cancelled or failed, or null for another command.
+         */
+        public SyncReport syncReport() {
+            return read(p -> { Object[] fields = Native.outcomeSyncReport(p); return fields == null ? null : new SyncReport(fields); });
         }
         public EntityLabelsInspection entityLabels() {
             return read(p -> { long handle = Native.outcomeEntityLabels(p); return handle == 0 ? null : new EntityLabelsInspection(handle); });

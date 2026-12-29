@@ -110,9 +110,9 @@ name with underscores. The typed native client definitions supply both help and 
 The server reports every request the CLI sends while it still serves it, four times per the shorter
 of the request and call timeouts and at least every 100 milliseconds, and each report starts both
 timeouts again. A statement the server keeps working on, such as a `STOP` that waits for the
-domain's work in motion or a `START` that waits for another node to start the domain's ingestors,
-therefore runs as long as it needs; the timeouts end only a wait in which neither the answer nor a
-report arrived.
+domain's work in motion, a `SYNC` that waits for a replica or a `START` that waits for another node
+to start the domain's ingestors, therefore runs as long as it needs; the timeouts end only a wait in
+which neither the answer nor a report arrived.
 
 Durations accept one millisecond through 24 hours. Neither backoff base, `--retry-backoff` or
 `--restoration-backoff`, can exceed its ceiling. Capacities must be positive, fit the native
@@ -176,17 +176,21 @@ keeps running. Its exit status describes how the REPL itself ended.
 
 ## Interrupting A Statement
 
-A statement that waits with no time limit, such as a `STOP`, prints its id when it begins to wait:
+A statement that waits with no time limit, a `STOP` or a `SYNC`, prints its id when it begins to
+wait:
 
 ```text
 STOP waits since 2026-11-30T10:15:00+00:00 under id '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00': CANCEL '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00' calls it off, ENFORCE '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00' forces it through
 ```
 
+A `SYNC` cannot be forced through, so its line names only the `CANCEL`.
+
 Ctrl-C while a statement runs interrupts that statement, in the REPL, in `--command`, and in the
 node administration subcommands. Ctrl-C on a statement that waits this way sends `CANCEL` with its
-id, which calls the operation off, and the CLI then prints the statement's own outcome. A second
-Ctrl-C stops waiting for that outcome. Both commands can also be typed in another session; see
-[Ending A Waiting Operation By Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
+id, which calls the operation off, and the CLI then prints the statement's own outcome. The
+statement has failed, so `--command` exits with status `1`. A second Ctrl-C stops waiting for that
+outcome. Both commands can also be typed in another session; see [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay waits for every unit's owner with no time limit and prints the description at once, then each
@@ -213,7 +217,8 @@ it and reports what the server decided:
   `--command` then exits with status `130`.
 - When the server had already admitted it, the command keeps running and only the wait for it ends.
   Its outcome is not known yet, as [Uncertain Outcomes](#uncertain-outcomes) describes, and
-  `--command` exits with status `3`.
+  `--command` exits with status `3`. Only a `SYNC` does not run on: it ends, the CLI prints its
+  outcome, and `--command` exits with status `1`.
 - When the command finished before the cancellation took hold, the CLI prints its outcome as usual.
 - A `DELETE ... STATE` or `UPDATE ... STATE` that began ends instead, and answers with its outcome: the
   CLI prints how many rows each partition had changed by then, and `--command` exits with status `1`.
@@ -269,11 +274,12 @@ refused as expired, after which its outcome can no longer be recovered. An uploa
 upload identity instead, as [Session And Transaction
 Statements](#session-and-transaction-statements) describes.
 
-A `DELETE ... STATE` and an `UPDATE ... STATE` have no outcome to recover, because the server records
-nothing about them: sent again, the statement runs again, on the rows that match then. The CLI says so
-when the answer is lost, and the REPL runs a repeated one as a new statement. When the session of a
-`DELETE` is lost, the CLI itself sends it again on the next one. It never does that with an `UPDATE`,
-which could change a row twice, and ends the wait at once:
+A `SYNC`, a `DELETE ... STATE` and an `UPDATE ... STATE` have no outcome to recover, because the
+server records nothing about them: sent again, the statement runs again. For a `SYNC` that is always
+safe, and a state change runs on the rows that match then. The CLI says so when the answer is lost,
+and the REPL runs a repeated one as a new statement. When the session of a `SYNC` or a `DELETE` is
+lost, the CLI itself sends it again on the next one. It never does that with an `UPDATE`, which could
+change a row twice, and ends the wait at once:
 
 ```text
 nervix[quickstart]> UPDATE RELAY profiles MATERIALIZED STATE record SET quota = state.quota + 1;
@@ -330,7 +336,10 @@ Multi-word creation heads are offered as one item, such as `PACED DOMAIN`, `WIRE
 after its name, suggestions follow that kind's body.
 
 Connector completion follows the selected entity's declaration: delivery modes, options,
-envelope clauses, property keys and client configuration keys stay specific to that entity.
+envelope clauses, property keys and client configuration keys stay specific to that entity. Inside
+a client's `CONFIG`, `INGESTOR`, `EMITTER`, or `QUERY` block, completion offers that block's
+remaining unquoted lower-case Nervix setting names and declared quoted driver properties, omitting
+keys already written in the block.
 Expression positions offer ordinary functions, ingestor expressions also offer the header reads
 their entity supports, and emitter `INVOKE` offers header writes only for an entity that supports
 them. This includes ingestor `FILTER WHERE`, emitter input `WHERE`, and constructions inside
@@ -372,7 +381,8 @@ queued resource has no versions to suggest, because `UPLOAD RESOURCE` is not tra
 Submitted lines are stored in `.nervix_client_history`, relative to the directory the client was
 started in, capped at 200 entries. `ArrowUp` and `ArrowDown` walk it.
 
-Any submission that enters a user password position (such as `CREATE USER ... WITH PASSWORD ...`,
+Any submission that enters a user password position (such as `CREATE USER ... WITH PASSWORD ...`
+or `ALTER USER ... SET PASSWORD ...`,
 including unfinished, multiline, pasted, malformed, or mixed-statement input) is omitted from
 `.nervix_client_history` completely so it never enters on-disk history, `ArrowUp`/`Ctrl-R` recall,
 or inline hints. `nervix-cli` does not rewrite an existing history file on disk; remove any
@@ -387,6 +397,10 @@ the source excerpt is omitted altogether when a malformed or unfinished password
 recovered), keeping the error message and bounds visible without echoing the password. The
 `<redacted>` marker is not a valid literal and cannot execute as a password or retry. Autocomplete
 requests likewise never transmit an in-progress password literal.
+
+Submit `ALTER USER … SET PASSWORD` from an interactive prompt over TLS. When the affected login
+ends, restart the CLI with the current password. If the command's reply was lost, the CLI reports
+the execution reference so the same account can recover its outcome after signing in.
 
 ### Asynchronous Output
 
@@ -512,7 +526,8 @@ applying one model change:
 | `CREATE SUBSCRIPTION` / `DELETE SUBSCRIPTION` | start and stop a read-only relay subscription |
 | `ATTACH DOMAIN CLOCK` / `DETACH DOMAIN CLOCK` | start and stop following the active domain's clock |
 
-`USE`, `LIST DOMAINS`, `UPLOAD RESOURCE`, `BACKUP`, `DESCRIBE BACKUP`, `RESTORE`, and the domain
+`USE`, `LIST DOMAINS`, `UPLOAD RESOURCE`, `BACKUP`, `DESCRIBE BACKUP`, `RESTORE`,
+`ALTER USER … SET PASSWORD`, and the domain
 clock statements must be submitted on their own, and never inside a transaction. `ATTACH DOMAIN CLOCK` prints the clock the serving node
 has installed, then each change above the prompt as described in
 [Asynchronous Output](#asynchronous-output):
@@ -666,8 +681,10 @@ machine to the leader, and prints the restore's report when it ends; `--command`
 status of that outcome. A restore whose outcome is not known prints its execution reference, and
 sending it again under that reference, by running the statement again in the REPL or with
 `--execution-reference`, resumes it rather than repeating it. The `restore` subcommand does
-the same with arguments instead of Plexus, shows how much of the archive was sent while it streams,
-and exits with a nonzero status whenever the restore did not complete:
+the same with arguments instead of Plexus and shows how much of the archive was sent while it
+streams. An uncertain restore exits with status 3. Run the same subcommand with the reported
+`--execution-reference` to recover its outcome. If the restore replaced the password of the
+account that ran it, sign in with the installed password to recover the result.
 
 ```bash
 nervix-cli restore cluster --input cluster.nvxb --on-existing-user skip
@@ -680,8 +697,11 @@ nervix-cli restore domain payments --input payments.nvxb --resume --format json
 materialized rows, deduplicator keys and windows. The default leaves it stopped; a subsequent
 normal `START` advances its generation and clears materialized state, while deduplicator keys and
 windows continue. A window whose model or branch incarnation changed starts empty, and the report
-lists it among its warnings. Text and JSON reports include each domain's status and
-start generation, including the planned lifecycle of a dry run.
+lists it among its warnings. A domain that is
+[planned to hold more memory](memory-planning.md#when-nervix-warns) than its servers have room for is
+listed there too, and the JSON report carries its figures under `memory_warnings`. Text and JSON
+reports include each domain's status and start generation, including the planned lifecycle of a dry
+run.
 
 `--dry-run` verifies the archive and plans the restore without changing anything, and `--format
 json` prints the report, or the failure, as one JSON document. The Rust client sends the archive

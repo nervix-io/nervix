@@ -221,6 +221,59 @@ client never sends one again by itself, and an `UPDATE` whose session was lost t
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:state_change}}
 ```
 
+### Read Sync Reports
+
+`outcome.syncReport()` returns a `SyncReport` record after a `SYNC` that began, whether its outcome
+completed or failed, and `null` otherwise. `level()` is a `SyncLevel`, and `levelReplicas()` the
+number of replicas of a level that names one, or `null`. Each `PartitionSync` in `partitions()` has
+its entity's kind as Plexus names it, its name, its unit as an `InspectionUnitKind` with an index,
+the `owner()` that ran it, or `null` while no server did, how many replicas `confirmed()` it and how
+many the level `asked()` for, and its `outcome()`. An ingestor that runs on every server has one
+partition for each of them. `unsaved()` lists, as `UnsavedStates`, the graph nodes that keep a state
+with no saved form, which no `SYNC` covers. The records are copies, so they outlive the outcome.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:sync_report}}
+```
+
+A `SYNC` that was called off, or that a partition can no longer fulfil, is a `FAILED` outcome whose
+report says how far each partition came. `ending()` says what ended it, and `cancelAfterNanos()` is
+its own `CANCEL AFTER` when that did, with unsigned bits, or `null`. A `CANCELLED` partition has a
+`SyncWait` in `waitingFor()`: its `kind()` says what the partition still waited for, with the
+`states()` its server had yet to save, the number of servers `assigned()` to keep a copy, or the
+`nodes()` that had not confirmed theirs. The ones its kind does not name are `null`. A `FAILED`
+partition has a `SyncFailure` in `failure()`. [Sync
+Reports](client-session-protocol.md#sync-reports) describes every ending and every wait.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:sync_report_cancelled}}
+```
+
+### Read Memory Warnings
+
+`outcome.memoryWarnings()` returns a `MemoryWarnings` record after a change that Nervix made although
+the memory it is planned to need does not fit, or cannot be told yet, and `null` otherwise. The
+disposition is `COMPLETED` in both cases, so a program that ignores the warnings loses nothing but the
+advice ([When Nervix Warns](memory-planning.md#when-nervix-warns)).
+
+Each `ServerShortfall` names a `server()`, its `room()`, what the change is `planned()` to add to it and
+what it is `shortBy()`. Its `nodes()` are the graph nodes the change adds there: each `NodeShortfall`
+has the `entityKind()` as Plexus names it, the `entity()`, the `units()` the server gets, what they are
+`planned()` to hold together, the `basis()` of that figure, and `elsewhere()`, another server that has
+the room, or `null`. A `PlannedMemory` counts `bytes()`; with `atLeast()` true, something it counts has
+no size limit and the figure is a lower bound. A `MemoryRoom` says what `bound()` the room, with the
+`controlGroup()` when it was one, and is not `complete()` when the server could not read a figure its
+room depends on.
+
+`awaiting()` lists the graph nodes whose input has not reported how many partitions it has, with what
+is planned for all of them together. `crowded()` lists each `CrowdedParametrizer` whose input has more
+`partitions()` than its `maxBranches()`. The records are copies, so they outlive the outcome, and their
+bytes and counts keep unsigned bits.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:memory_warnings}}
+```
+
 ### Inspect Materialized State
 
 `Outcome.stateInspection()` returns an independently retained `Nervix.Inspection`, or `null` when
@@ -483,9 +536,12 @@ produced by other Arrow tooling.
 `rejoin` waits for the retained result and returns credit. `SubmissionInfo.result()` gives
 `COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `ROW_OUTCOMES` with typed row
 results, or `OUTCOME_UNKNOWN` with its uncertainty. For `ROW_OUTCOMES`, `rowCount()` gives the
-submitted count and `incomplete()` gives the indexed rows that failed or were interrupted. Indices
-start at zero. Rows absent from that list completed. A failure or unknown outcome can already have
-effects. Java represents causes absent from an outcome class as `null`.
+submitted count and `incomplete()` gives the indexed rows whose result is `ACK_TIMED_OUT`,
+`REJECTED`, `INTERRUPTED`, `THROTTLED` (carrying `retryAfterNanos()`), or `NOT_TAKEN` (when the
+producer ended while holding rows paused by `RATE LIMIT … PAUSE`; otherwise the producer keeps and
+resends paused rows ahead of later batches once admission opens). Indices start at zero. Rows
+absent from that list completed. A failure or unknown outcome can already have effects. Java
+represents causes absent from an outcome class as `null`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:rejoin}}
@@ -556,6 +612,8 @@ well as the report.
 ```
 
 ## Errors
+
+`AuthenticationRevokedException` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
 
 Every classified failure derives from `ClientException`. Its `kind()`, optional execution reference
 and optional open refusal let the application branch on typed information. Its message preserves

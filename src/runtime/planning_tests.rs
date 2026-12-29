@@ -1261,6 +1261,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                 identifier: named("orders_ingestor"),
                 model: nervix_models::Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("orders_ingestor"),
                     output_routes: (ProcessorOutputs::single(named("orders")))
                         .with_flush_policy(FlushPolicy::Each {
@@ -1291,6 +1292,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                 identifier: named("dedup_orders"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_orders"),
                     from: ProcessorInputs::single(named("orders"))
                         .with_collect_policy("25ms".to_string(), Some("2MiB".to_string())),
@@ -1313,6 +1315,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                 identifier: named("dedup_projected_orders"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_projected_orders"),
                     from: ProcessorInputs::single(named("projected_orders")),
                     output_routes: (ProcessorOutputs::single(named("aggregated_orders")))
@@ -1334,6 +1337,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                 identifier: named("orders_emitter"),
                 model: nervix_models::Model::Emitter(CreateEmitter {
                     labels: Default::default(),
+                    memory_request: None,
                     instances: nervix_models::EmitterInstances::ONE,
                     name: named("orders_emitter"),
                     from: ProcessorInputs::single(named("aggregated_orders")),
@@ -1427,6 +1431,7 @@ fn parametrized_node_specs_capture_window_processor_as_branch_node() {
                 identifier: named("metrics_ingestor"),
                 model: nervix_models::Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("metrics_ingestor"),
                     output_routes: (ProcessorOutputs::single(named("metrics")))
                         .with_flush_policy(FlushPolicy::Each {
@@ -1457,6 +1462,7 @@ fn parametrized_node_specs_capture_window_processor_as_branch_node() {
                 identifier: named("metric_window"),
                 model: nervix_models::Model::WindowProcessor(CreateWindowProcessor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("metric_window"),
                     from: ProcessorInputs::single(named("metrics")),
                     output_routes: window_outputs(
@@ -1484,6 +1490,7 @@ fn parametrized_node_specs_capture_window_processor_as_branch_node() {
                 identifier: named("dedup_summary"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_summary"),
                     from: ProcessorInputs::single(named("metric_summary")),
                     output_routes: (ProcessorOutputs::single(named("projected_summary")))
@@ -1548,6 +1555,7 @@ fn parametrized_node_specs_capture_inferencer_as_branch_node() {
                 identifier: named("features_ingestor"),
                 model: nervix_models::Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("features_ingestor"),
                     output_routes: (ProcessorOutputs::single(named("features")))
                         .with_flush_policy(FlushPolicy::Each {
@@ -1610,6 +1618,7 @@ fn parametrized_node_specs_capture_inferencer_as_branch_node() {
                 identifier: named("dedup_scores"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_scores"),
                     from: ProcessorInputs::single(named("scores")),
                     output_routes: (ProcessorOutputs::single(named("projected_scores")))
@@ -1685,6 +1694,7 @@ fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
                 identifier: named("tenant_partition"),
                 model: nervix_models::Model::Reingestor(CreateReingestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("tenant_partition"),
                     from: ProcessorInputs::single(named("orders")),
                     output_routes: with_inherit_all(ProcessorOutputs::single(named(
@@ -1706,6 +1716,7 @@ fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
                 identifier: named("dedup_orders"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_orders"),
                     from: ProcessorInputs::single(named("tenant_orders")),
                     output_routes: (ProcessorOutputs::single(named("projected_orders")))
@@ -1753,6 +1764,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                 identifier: named("orders_ingestor"),
                 model: nervix_models::Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("orders_ingestor"),
                     output_routes: (ProcessorOutputs::single(named("orders")))
                         .with_flush_policy(FlushPolicy::Each {
@@ -1783,6 +1795,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                 identifier: named("orders_splitter"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("orders_splitter"),
                     from: ProcessorInputs::single(named("orders")),
                     output_routes: (ProcessorOutputs::new(vec![
@@ -1822,6 +1835,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                 identifier: named("dedup_urgent"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_urgent"),
                     from: ProcessorInputs::single(named("urgent_orders")),
                     output_routes: (ProcessorOutputs::single(named("urgent_projected")))
@@ -1843,6 +1857,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                 identifier: named("dedup_default"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_default"),
                     from: ProcessorInputs::single(named("default_orders")),
                     output_routes: (ProcessorOutputs::single(named("default_projected")))
@@ -1911,6 +1926,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                 identifier: named("left_ingestor"),
                 model: nervix_models::Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("left_ingestor"),
                     output_routes: (ProcessorOutputs::single(named("left_stream")))
                         .with_flush_policy(FlushPolicy::Each {
@@ -1942,6 +1958,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                 identifier: named("right_ingestor"),
                 model: nervix_models::Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("right_ingestor"),
                     output_routes: (ProcessorOutputs::single(named("right_stream")))
                         .with_flush_policy(FlushPolicy::Each {
@@ -1973,6 +1990,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                 identifier: named("join_streams"),
                 model: nervix_models::Model::Junction(CreateJunction {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("join_streams"),
                     from: ProcessorInputs::new(
                         vec![named("left_stream"), named("right_stream")],
@@ -1995,6 +2013,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                 identifier: named("dedup_joined"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_joined"),
                     from: ProcessorInputs::single(named("joined_stream")),
                     output_routes: (ProcessorOutputs::single(named("projected_joined")))
@@ -2062,6 +2081,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
                 identifier: named("orders_ingestor"),
                 model: nervix_models::Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("orders_ingestor"),
                     output_routes: (ProcessorOutputs::single(named("orders")))
                         .with_flush_policy(FlushPolicy::Each {
@@ -2093,6 +2113,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
                 identifier: named("orders_filter"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("orders_filter"),
                     from: ProcessorInputs::new(
                         vec![named("orders")],
@@ -2120,6 +2141,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
                 identifier: named("dedup_projected"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_projected"),
                     from: ProcessorInputs::single(named("projected_orders")),
                     output_routes: (ProcessorOutputs::single(named("aggregated_orders")))
@@ -2182,6 +2204,7 @@ fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() 
                 identifier: named("orders_ingestor"),
                 model: nervix_models::Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("orders_ingestor"),
                     output_routes: (ProcessorOutputs::single(named("orders")))
                         .with_flush_policy(FlushPolicy::Each {
@@ -2213,6 +2236,7 @@ fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() 
                 identifier: named("dedup_orders"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_orders"),
                     from: ProcessorInputs::single(named("orders")),
                     output_routes: (ProcessorOutputs::single(named("projected_orders")))
@@ -2248,6 +2272,7 @@ fn parametrized_processor_specs_do_not_require_an_entrypoint() {
                 identifier: named("orders"),
                 model: nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("orders"),
                     schema: named("order_event"),
                     buffer: nonzero!(1usize),
@@ -2260,6 +2285,7 @@ fn parametrized_processor_specs_do_not_require_an_entrypoint() {
                 identifier: named("dedup_orders"),
                 model: nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_orders"),
                     from: ProcessorInputs::single(named("orders")),
                     output_routes: (ProcessorOutputs::single(named("projected_orders")))

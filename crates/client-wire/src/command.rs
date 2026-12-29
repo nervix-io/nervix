@@ -3,9 +3,10 @@
 use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
-    BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    RestoreReport, StateChangeReport, StopReport, TransactionInspection,
-    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
+    BackupArchiveSummary, CommandExecutionReference, DropReport, MemoryWarnings,
+    ResourceDescription, RestoreReport, StateChangeReport, StopReport, SyncReport,
+    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    TransactionStatus,
 };
 
 use crate::{
@@ -57,6 +58,18 @@ wire_enum!(ALL_EXECUTION_REFERENCE_CONFLICTS: ExecutionReferenceConflict => wire
     Position,
 });
 
+/// How an entered password failed the shared profile, without including its value or size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordProfileRefusal {
+    TooShort,
+    TooLong,
+}
+
+wire_enum!(ALL_PASSWORD_PROFILE_REFUSALS: PasswordProfileRefusal => wire::PasswordProfileRefusal {
+    TooShort,
+    TooLong,
+});
+
 /// What became of a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandDisposition {
@@ -66,6 +79,8 @@ pub enum CommandDisposition {
     },
     /// The command failed definitively; the outcome's message and diagnostics say why.
     Failed,
+    UserNotFound(nervix_models::UserName),
+    PasswordProfileRefused(PasswordProfileRefusal),
     NotLeader(LeaderRedirect),
     /// The serving leader holds no binding for the session's transaction. Attach it again and
     /// retry.
@@ -106,6 +121,23 @@ impl CommandDisposition {
                 wire::CommandDisposition::RequestFailed,
                 wire::RequestFailed::create(encoder.fbb(), &wire::RequestFailedArgs {}),
             ),
+            Self::UserNotFound(user) => {
+                let name = encoder.text("UserNotFound.name", user.as_str())?;
+                let missing = wire::UserNotFound::create(
+                    encoder.fbb(),
+                    &wire::UserNotFoundArgs { name: Some(name) },
+                );
+                EncodedUnion::new(wire::CommandDisposition::UserNotFound, missing)
+            }
+            Self::PasswordProfileRefused(refusal) => {
+                let profile = wire::PasswordProfileRefused::create(
+                    encoder.fbb(),
+                    &wire::PasswordProfileRefusedArgs {
+                        reason: Some((*refusal).into()),
+                    },
+                );
+                EncodedUnion::new(wire::CommandDisposition::PasswordProfileRefused, profile)
+            }
             Self::NotLeader(redirect) => EncodedUnion::new(
                 wire::CommandDisposition::LeaderRedirect,
                 redirect.encode(encoder)?,
@@ -216,6 +248,15 @@ impl CommandDisposition {
                 expected: decode_preview_identity(decoder, stale.expected())?,
                 current: decode_preview_identity(decoder, stale.current())?,
             });
+        }
+        if let Some(missing) = outcome.disposition_as_user_not_found() {
+            let name = decoder.name("UserNotFound.name", missing.name())?;
+            return Ok(Self::UserNotFound(name));
+        }
+        if let Some(profile) = outcome.disposition_as_password_profile_refused() {
+            let reason =
+                decoder.required_enumeration("PasswordProfileRefused.reason", profile.reason())?;
+            return Ok(Self::PasswordProfileRefused(reason));
         }
         match outcome.disposition_type() {
             wire::CommandDisposition::RequestFailed => Ok(Self::Failed),
@@ -357,8 +398,14 @@ pub struct CommandOutcome {
     pub stop_report: Option<Box<StopReport>>,
     /// What a statement that changes a state table changed, whether or not it finished.
     pub state_change: Option<Box<StateChangeReport>>,
+    /// Where the graph a command changed is planned to hold more memory than its servers have room
+    /// for, or not known to. The command succeeded all the same.
+    pub memory_warnings: Option<Box<MemoryWarnings>>,
     /// What `SHOW CLUSTER STATUS` says of the node that answered it.
     pub cluster_status: Option<Box<nervix_models::ClusterStatus>>,
+    /// How a SYNC that began ended, for each partition it covered, whether it reached its level,
+    /// was called off or failed.
+    pub sync_report: Option<Box<SyncReport>>,
     /// Typed cluster user directory, current login, single-user description, redacted creation
     /// declaration or refusal.
     pub user_inspection: Option<Box<nervix_models::UserInspection>>,
@@ -440,7 +487,9 @@ impl CommandOutcome {
                 drop_report: reports.drop_report,
                 stop_report: reports.stop_report,
                 state_change: reports.state_change,
+                memory_warnings: reports.memory_warnings,
                 cluster_status: reads.cluster_status,
+                sync_report: reports.sync_report,
                 user_inspection: reads.user_inspection,
             },
         ))
@@ -519,7 +568,9 @@ impl CommandOutcome {
             drop_report: reports.drop_report,
             stop_report: reports.stop_report,
             state_change: reports.state_change,
+            memory_warnings: reports.memory_warnings,
             cluster_status: reads.cluster_status,
+            sync_report: reports.sync_report,
             user_inspection: reads.user_inspection,
         })
     }

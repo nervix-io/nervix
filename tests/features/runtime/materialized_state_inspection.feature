@@ -542,7 +542,7 @@ Feature: Bounded typed materialized relay inspection
       """
 
   @materialized_state_inspection
-  Scenario: A materialized page read from another node waits for bulk memory on the reading node
+  Scenario: A materialized page read from another node waits for commands memory on the reading node
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -588,18 +588,18 @@ Feature: Bounded typed materialized relay inspection
     # hundred bytes and gives back, but not for its container: receiving and opening two small rows
     # takes about 5 KiB, the container's bytes beside the decoders' scratch and what the rows keep.
     When inspection client "reader" connects away from the last relay owner when possible
-    And bulk memory on the reading node keeps only "3072" bytes free
+    And commands memory on the reading node keeps only "3072" bytes free
     And client "reader" begins executing these Plexus commands in the background
       """
       SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the background Plexus execution is still running after "2s"
-    When bulk memory on the reading node is released
+    When commands memory on the reading node is released
     Then within "30s" the background Plexus execution reaches a successful outcome
     And the background read answered 2 rows of 2 from a remote owner
 
   @materialized_state_inspection
-  Scenario Outline: A read during a partition count change waits for state-read memory while it holds no bulk memory
+  Scenario Outline: A read during a partition count change waits for state-read memory while it holds no commands memory
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     # The read waits for as long as the scenario holds the memory it needs, so its own deadline
@@ -652,8 +652,8 @@ Feature: Bounded typed materialized relay inspection
     And the cluster is restarted
     Then within "60s" a client of every node sees relay "events" hold 2 materialized rows
     # The scenario stands for an operation that holds the node's state-read memory and needs its
-    # whole bulk memory to finish. The read waits for state-read memory meanwhile. It must hold no
-    # bulk memory while it waits, or neither of the two could go on before the read's deadline.
+    # whole commands memory to finish. The read waits for state-read memory meanwhile. It must hold no
+    # commands memory while it waits, or neither of the two could go on before the read's deadline.
     When inspection client "reader" connects to the owner of partition 1 of the last read
     And state-read memory on the reading node keeps only "1" bytes free
     And client "reader" begins executing these Plexus commands in the background
@@ -661,7 +661,7 @@ Feature: Bounded typed materialized relay inspection
       <read>
       """
     Then within "60s" a charge waits for state-read memory on the reading node
-    And within "30s" the reading node grants its whole bulk memory
+    And within "30s" the reading node grants its whole commands memory
     And the background Plexus execution is still running after "100ms"
     When state-read memory on the reading node is released
     Then within "60s" the background Plexus execution reaches a successful outcome
@@ -678,7 +678,7 @@ Feature: Bounded typed materialized relay inspection
       | 3            | DESCRIBE RELAY events;                                           | partition 1: branches: 1 |
 
   @materialized_state_inspection
-  Scenario: A materialized page read from another node waits for the owner's bulk memory to hold its first row
+  Scenario: A remote materialized inspection builds its page while the owner's Commands memory is nearly full
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -710,28 +710,22 @@ Feature: Bounded typed materialized relay inspection
       SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
-    # The owner keeps room for the page's descriptor, but not for encoding its first row, which
-    # carries a 1 MiB message. The first row is what makes the read progress, so the owner waits
-    # for room for it, holding nothing, rather than refusing the read.
+    # The owner has room to receive the request. The rows exceed the Commands room left.
     When inspection client "reader" connects away from the last relay owner when possible
-    And bulk memory on the owner of the last read relay keeps only "524288" bytes free
+    And commands memory on the owner of the last read relay keeps only "524288" bytes free
     Then client "reader" describes relay "events" with the last inspection's exact counts
     When client "reader" begins executing these Plexus commands in the background
       """
       SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
-    Then the background Plexus execution is still running after "2s"
-    # Once the memory is released, the owner's page runs again within the share its first row
-    # needed and carries that row. The reply then asks the owner for the next page, with the other.
-    When bulk memory on every node is released
     Then within "30s" the background Plexus execution reaches a successful outcome
     And the background read answered 2 rows of 2 from a remote owner
+    When commands memory on every node is released
 
   @materialized_state_inspection
-  Scenario: A materialized relay read the owner's bulk memory cannot hold in one page pages through every row
-    # A save of the records waits for more bulk memory than the scenario leaves free, and every read
-    # behind it waits as well, so none is due while the scenario runs.
-    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+  Scenario: A materialized relay read larger than the reply limit returns every row across pages
+    Given every node starts with state-inspection-max-rows = 2
+    And runtime replication is configured with replica count 0 and snapshot interval "1h"
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -759,12 +753,6 @@ Feature: Bounded typed materialized relay inspection
     And http payload for tenant "west" with value 4 and a 1048576 byte message is posted to host "paged-relay-{{test_id}}.example.com" path "/events"
     And http payload for tenant "centre" with value 5 and a 1048576 byte message is posted to host "paged-relay-{{test_id}}.example.com" path "/events"
     And http payload for tenant "edge" with value 6 and a 1048576 byte message is posted to host "paged-relay-{{test_id}}.example.com" path "/events"
-    Then within "30s" a client of every node sees relay "events" hold 6 materialized rows
-    # Each record carries its 1 MiB message. A page for another node sets every row's bytes aside
-    # twice, for the columns it gathers and for the body that carries them. With 5 MiB left on the
-    # relay's owner a page ends after its second row, because the third no longer fits, and the read
-    # goes on with the owner's next page until it has them all.
-    When bulk memory on the owner of the last read relay keeps only "5242880" bytes free
-    Then a client of every other node reads relay "events" materialized state at the default limit with every row once from more than one page of its owner
-    When bulk memory on every node is released
-    Then within "30s" every node reserves only the bulk memory the scenario holds
+    Then within "30s" DESCRIBE relay "events" reports 6 state rows
+    Then a client of every other node reads relay "events" materialized state at the default limit of 2 rows with every row once from more than one page of its owner
+    And within "30s" every node reserves only the commands memory the scenario holds

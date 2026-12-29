@@ -32,7 +32,7 @@ async fn start_session_ingestor(
     client_id: Option<&str>,
 ) {
     let identity = match client_id {
-        Some(client_id) => format!(", 'client_id' = '{client_id}'"),
+        Some(client_id) => format!(", client_id = '{client_id}'"),
         None => String::new(),
     };
     let commands = expand_placeholders(
@@ -44,7 +44,7 @@ async fn start_session_ingestor(
             CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
             CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
             CREATE RELAY output SCHEMA item UNPARAMETRIZED;
-            CREATE MQTT CLIENT broker CONFIG {{ 'addr' = '{{{{mqtt_addr}}}}'{identity} }};
+            CREATE MQTT CLIENT broker CONFIG {{ addr = '{{{{mqtt_addr}}}}'{identity} }};
             CREATE MQTT TOPIC INGESTOR {name}
               FROM broker TOPIC 'session_{{{{test_id}}}}' INSTANCES {instances}
               SESSION PERSISTENT QOS 1 MODE NO ACK

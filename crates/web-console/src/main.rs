@@ -110,7 +110,7 @@ use node_panel::{ClusterEventLog, NodePanel};
 use pacing::ConsolePacing;
 use redirect_chain::{NextAttempt, RedirectChain};
 use request_handoff::{RequestReceiver, RequestSender, request_handoff};
-use resource_upload::UploadAnswer;
+use resource_upload::{UploadAnswer, UploadStatus};
 use tab_restoration::{
     AfterFailure, RestorationFailure, RestorationPause, RestorationWait, TabRestoration,
 };
@@ -199,7 +199,7 @@ struct WebConsoleSession {
     state: RwSignal<ConsoleConnectionState>,
     request_tx: RwSignal<Option<RequestSender>>,
     leader: LeaderWatch,
-    auth_token: ReadSignal<Option<String>>,
+    credentials: Credentials,
     pacing: RwSignal<ConsolePacing>,
 }
 
@@ -254,7 +254,7 @@ struct WebConsoleSignals {
     session_generation: RwSignal<u64>,
     create: CreateSignals,
     selected_resource: RwSignal<Option<String>>,
-    upload_status: RwSignal<String>,
+    upload_status: RwSignal<UploadStatus>,
     backups: BackupSignals,
     /// What the session learned about the leader, and the console it talks to: the page's own, or
     /// the leader's once the session followed a redirect. Uploads, downloads and restores go there
@@ -380,7 +380,7 @@ impl WebConsoleSignals {
         self.terminal_lines.set(TermLineHistory::default());
         self.create.connection_lost();
         self.selected_resource.set(None);
-        self.upload_status.set(String::new());
+        self.upload_status.set(UploadStatus::Idle);
         self.backups.clear();
     }
 
@@ -1783,6 +1783,8 @@ enum SessionStep {
     Redirect(Url),
     /// End the connection and connect again at the same address after the reconnect delay.
     Reconnect,
+    /// The credential changed. The console needs a sign-in of its own before opening again.
+    AuthenticationRevoked,
     /// Stop reading the connection at once: a reply on it broke the session contract, so nothing
     /// later on it can be trusted. Its unanswered ordered requests wait for the next connection,
     /// which opens at the same address after the reconnect delay.
@@ -1793,6 +1795,7 @@ enum SessionStep {
 enum ConnectionEnd {
     /// The connection closed or failed. The next one opens at the same address.
     Dropped,
+    AuthenticationRevoked,
     /// The session continues at the leader's web console.
     Redirected(Url),
     /// The console stopped issuing requests, so the session is over.
@@ -2038,13 +2041,13 @@ fn App() -> impl IntoView {
     let session_generation = RwSignal::new(0_u64);
     let create = CreateSignals::new();
     let selected_resource = RwSignal::new(None::<String>);
-    let upload_status = RwSignal::new(String::new());
+    let upload_status = RwSignal::new(UploadStatus::Idle);
     let leader = LeaderWatch::new(web_console_http_base_url());
     let pacing = RwSignal::new(ConsolePacing::default());
     let backups = BackupSignals::new(
         ConsoleHandles {
             leader,
-            auth_token,
+            credentials,
             terminal_lines,
             transaction_status,
             pacing,
@@ -2196,7 +2199,7 @@ fn App() -> impl IntoView {
             cursor: safe_cursor,
             domain: domain.clone(),
         }));
-        let auth_at_schedule = suggestion_session.auth_token.get_untracked();
+        let auth_at_schedule = suggestion_session.credentials.token().get_untracked();
         spawn_local(async move {
             nervix_primitives::declare_timer!(
                 pacing,
@@ -2205,7 +2208,7 @@ fn App() -> impl IntoView {
             )
             .await;
             if suggestion_request_sequence.get_untracked() != request_sequence
-                || suggestion_session.auth_token.get_untracked() != auth_at_schedule
+                || suggestion_session.credentials.token().get_untracked() != auth_at_schedule
                 || (continuation.is_some()
                     && suggestion_continuation.get_untracked() != continuation)
             {
@@ -3032,7 +3035,7 @@ fn use_websocket_session(signals: WebConsoleSignals) -> WebConsoleSession {
         state,
         request_tx,
         leader: signals.leader,
-        auth_token: signals.credentials.token(),
+        credentials: signals.credentials,
         pacing: signals.pacing,
     }
 }
@@ -3161,11 +3164,19 @@ async fn run_websocket_session(
                         consoles.paused_at(leader.console().as_deref());
                     }
                     end_requests_of_connection(signals, &mut requests);
-                    if !matches!(&ended, ConnectionEnd::ConsoleClosed) {
+                    if !matches!(
+                        &ended,
+                        ConnectionEnd::ConsoleClosed | ConnectionEnd::AuthenticationRevoked
+                    ) {
                         interrupt_subscription_tabs(signals);
                     }
                     match ended {
                         ConnectionEnd::Dropped => leader.connection_ended(),
+                        ConnectionEnd::AuthenticationRevoked => {
+                            auth_error.set(Some(authentication_ended_message(&requests, signals)));
+                            signals.credentials.sign_out();
+                            continue;
+                        }
                         ConnectionEnd::Redirected(console) => {
                             redirected_url = web_console_websocket_url_from_base(
                                 &console,
@@ -3193,7 +3204,9 @@ async fn run_websocket_session(
         if !opened_this_attempt
             && credentials.use_token(&current_auth_token)
             && credentials_invalid(
+                &url,
                 &current_auth_token,
+                signals.credentials.revision().get_untracked(),
                 signals
                     .pacing
                     .get_untracked()
@@ -3203,7 +3216,12 @@ async fn run_websocket_session(
             .await
             && credentials.use_token(&current_auth_token)
         {
-            auth_error.set(Some("Authentication failed".to_string()));
+            let message = if signals.credentials.revision().get_untracked().is_some() {
+                authentication_ended_message(&requests, signals)
+            } else {
+                "Authentication failed".to_string()
+            };
+            auth_error.set(Some(message));
             signals.credentials.sign_out();
             requests.clear_held();
             redirected_url = None;
@@ -3229,21 +3247,39 @@ async fn run_websocket_session(
     }
 }
 
-/// A failed WebSocket handshake does not tell browser JavaScript whether the server rejected the
-/// credentials or was unreachable. The same-origin authentication probe does: a valid
+/// A WebSocket opening reports the same browser error for an unreachable node or a rejected
+/// credential. The authentication probe on the same node distinguishes them. A valid
 /// credential gets `204 No Content`, and a rejected credential gets `401 Unauthorized` without a
 /// browser-managed Basic authentication challenge.
 /// Network failures and a probe that `timeout`, the announced connect timeout, does not see
 /// answered leave the token in place for the next reconnect attempt.
-async fn credentials_invalid(auth_token: &str, timeout: Duration) -> bool {
-    let Some(base) = web_console_http_base_url() else {
+async fn credentials_invalid(
+    websocket_url: &str,
+    auth_token: &str,
+    revision: Option<nervix_models::CredentialRevision>,
+    timeout: Duration,
+) -> bool {
+    let Ok(mut url) = Url::parse(websocket_url) else {
         return false;
     };
-    let Ok(mut url) = Url::parse(&base) else {
-        return false;
+    let scheme = match url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        _ => return false,
     };
+    if url.set_scheme(scheme).is_err() {
+        return false;
+    }
     url.set_path("/console/auth");
-    url.query_pairs_mut().append_pair("auth", auth_token);
+    url.query_pairs_mut()
+        .clear()
+        .append_pair("auth", auth_token);
+    if let Some(revision) = revision {
+        url.query_pairs_mut().append_pair(
+            nervix_client_wire::websocket::CREDENTIAL_REVISION_QUERY,
+            &revision.revision().to_string(),
+        );
+    }
     let response = gloo_net::http::Request::get(url.as_str()).send().fuse();
     let timeout = nervix_primitives::declare_timer!(
         deadline,
@@ -3269,25 +3305,34 @@ async fn read_session_opening(
     signals: WebConsoleSignals,
     credentials: &mut CredentialsFollower,
     current_auth_token: &str,
-) -> Option<SessionLimits> {
+) -> Result<Option<SessionLimits>, ConnectionEnd> {
     let message = nervix_primitives::unmodeled::futures::select! {
         message = messages.next().fuse() => message,
-        () = credentials.replaced(current_auth_token).fuse() => return None,
+        () = credentials.replaced(current_auth_token).fuse() => return Ok(None),
     };
     if !credentials.use_token(current_auth_token) {
-        return None;
+        return Ok(None);
     }
-    let Some(Ok(WebSocketMessage::Bytes(payload))) = message else {
-        return None;
+    let payload = match message {
+        Some(Ok(WebSocketMessage::Bytes(payload))) => payload,
+        Some(Err(WebSocketError::ConnectionClose(closed)))
+            if closed.code == nervix_client_wire::websocket::AUTHENTICATION_REVOKED_CLOSE_CODE =>
+        {
+            return Err(ConnectionEnd::AuthenticationRevoked);
+        }
+        _ => return Ok(None),
     };
     match nervix_client_wire::SessionOpened::verify(Bytes::from(payload)) {
         Ok(opened) => {
+            if !signals.credentials.accept(opened.credential_revision) {
+                return Err(ConnectionEnd::AuthenticationRevoked);
+            }
             signals.pacing.update(|pacing| pacing.adopt(opened.pacing));
-            Some(opened.limits)
+            Ok(Some(opened.limits))
         }
         Err(error) => {
             leptos::logging::error!("invalid session opening: {error:#}");
-            None
+            Ok(None)
         }
     }
 }
@@ -3305,21 +3350,36 @@ async fn drain_closed_connection(
     current_auth_token: &str,
 ) -> Option<ConnectionEnd> {
     let limits =
-        read_session_opening(&mut socket, signals, credentials, current_auth_token).await?;
+        match read_session_opening(&mut socket, signals, credentials, current_auth_token).await {
+            Ok(Some(limits)) => limits,
+            Ok(None) => return None,
+            Err(end) => return Some(end),
+        };
     requests.install_limits(limits);
     let codec = ClientWebSocketCodec::new(limits);
-    while let Some(Ok(message)) = socket.next().await {
+    while let Some(message) = socket.next().await {
         if !credentials.use_token(current_auth_token) {
             return Some(ConnectionEnd::Dropped);
         }
-        let WebSocketMessage::Bytes(payload) = message else {
-            continue;
+        let payload = match message {
+            Ok(WebSocketMessage::Bytes(payload)) => payload,
+            Ok(WebSocketMessage::Text(_)) => continue,
+            Err(WebSocketError::ConnectionClose(closed))
+                if closed.code
+                    == nervix_client_wire::websocket::AUTHENTICATION_REVOKED_CLOSE_CODE =>
+            {
+                return Some(ConnectionEnd::AuthenticationRevoked);
+            }
+            Err(_) => break,
         };
         let Ok(frame) = codec.decode(WebSocketData::Binary(Bytes::from(payload))) else {
             continue;
         };
         match receive_frame(signals, state, requests, &frame) {
             SessionStep::Redirect(leader) => return Some(ConnectionEnd::Redirected(leader)),
+            SessionStep::AuthenticationRevoked => {
+                return Some(ConnectionEnd::AuthenticationRevoked);
+            }
             // Nothing after a reply that broke the session contract is read.
             SessionStep::Abandon => return Some(ConnectionEnd::Dropped),
             SessionStep::Continue
@@ -3349,8 +3409,10 @@ async fn serve_connection(
     current_auth_token: &str,
 ) -> ConnectionEnd {
     let opening = read_session_opening(&mut socket, signals, credentials, current_auth_token);
-    let Some(limits) = opening.await else {
-        return ConnectionEnd::Dropped;
+    let limits = match opening.await {
+        Ok(Some(limits)) => limits,
+        Ok(None) => return ConnectionEnd::Dropped,
+        Err(end) => return end,
     };
     requests.install_limits(limits);
     queued.set_frame_limit(limits.frame_bytes());
@@ -3426,6 +3488,8 @@ async fn serve_connection(
                         WebSocketData::Binary(Bytes::from(payload))
                     }
                     Ok(WebSocketMessage::Text(_)) => WebSocketData::Text,
+                    Err(WebSocketError::ConnectionClose(closed))
+                        if closed.code == nervix_client_wire::websocket::AUTHENTICATION_REVOKED_CLOSE_CODE => return ConnectionEnd::AuthenticationRevoked,
                     Err(error) => {
                         leptos::logging::error!("web console websocket failed: {error:?}");
                         return ConnectionEnd::Dropped;
@@ -3461,6 +3525,7 @@ async fn serve_connection(
         };
         match step {
             SessionStep::Continue => {}
+            SessionStep::AuthenticationRevoked => return ConnectionEnd::AuthenticationRevoked,
             // Confirming the leader ended these waits, so their timers have nothing left to end.
             SessionStep::LeaderConfirmed => command_waits.clear(),
             SessionStep::RetryCommand(wait) => {
@@ -3550,6 +3615,47 @@ fn end_requests_of_connection(signals: WebConsoleSignals, requests: &mut Session
             .update(|terminal| terminal.extend(lost_update_lines(&query)));
     }
     signals.create.connection_lost();
+}
+
+fn authentication_ended_message(requests: &SessionRequests, signals: WebConsoleSignals) -> String {
+    use std::fmt::Write as _;
+
+    let mut message = "Authentication has ended. Sign in again.".to_string();
+    for (order, request) in &requests.held {
+        let ConsoleRequest::Command { request, .. } = request else {
+            continue;
+        };
+        if requests
+            .unconfirmed_commands
+            .is_some_and(|last| *order <= last)
+            || requests.command_retries.is_uncertain(*order)
+        {
+            write!(
+                message,
+                " Use execution reference {} to recover the command's outcome.",
+                request.execution_reference
+            )
+            .assured("formatting a command reference into a string cannot fail");
+        }
+    }
+    if let Some(reference) = signals.backups.unanswered_restore() {
+        write!(
+            message,
+            " Use execution reference {reference} to recover the restore's outcome."
+        )
+        .assured("formatting a restore reference into a string cannot fail");
+    }
+    if let Some(identity) = signals
+        .upload_status
+        .with_untracked(UploadStatus::unanswered)
+    {
+        write!(
+            message,
+            " Use upload identity {identity} to recover the upload's outcome."
+        )
+        .assured("formatting an upload identity into a string cannot fail");
+    }
+    message
 }
 
 /// The terminal lines about the statement `query`, which updates state rows and whose connection
@@ -3912,12 +4018,15 @@ fn transaction_to_attach(status: Option<&TransactionStatus>) -> Option<String> {
 
 /// What the terminal shows when a command it sent begins to wait.
 fn waiting_line(waiting: &WaitingOperation, id: &CommandExecutionReference) -> String {
-    format!(
-        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off, ENFORCE '{id}' forces it \
-         through",
+    let mut line = format!(
+        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off",
         waiting.kind.statement(),
         waiting.since.as_datetime().to_rfc3339()
-    )
+    );
+    if waiting.kind.can_be_enforced() {
+        line.push_str(&format!(", ENFORCE '{id}' forces it through"));
+    }
+    line
 }
 
 /// Applies what the serving node says about the leader: that it leads itself, so it runs what the
@@ -4090,6 +4199,7 @@ fn apply_event(
         }
         ServerEvent::LeaderWriteReady => SessionStep::Continue,
         ServerEvent::SessionEnding(ending) => match ending.reason {
+            SessionEndReason::AuthenticationRevoked => SessionStep::AuthenticationRevoked,
             SessionEndReason::ServerShuttingDown => {
                 signals.terminal_lines.update(|lines| {
                     lines.push(TermLine::info("the server is shutting down"));
@@ -4480,7 +4590,7 @@ fn show_create_outcome(
         && let (Some(resource), Some(domain)) = (context.resource, context.domain)
     {
         signals.selected_resource.set(Some(resource.clone()));
-        signals.upload_status.set(String::new());
+        signals.upload_status.set(UploadStatus::Idle);
         let issued = requests.issue(ConsoleRequest::Command {
             request: CommandRequest {
                 query: format!("DESCRIBE RESOURCE {resource};"),
@@ -5088,6 +5198,8 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
             lines
         }
         CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::ExecutionReferenceConflict(_)
@@ -5521,9 +5633,10 @@ fn notice_line(notice: ServerNotice) -> TermLine {
 }
 
 /// The controls that end the wait of one operation: the command each sends names the operation by
-/// its id.
+/// its id. An operation that cannot be enforced is only offered to be called off.
 fn resolution_controls(
     id: CommandExecutionReference,
+    kind: nervix_models::WaitingOperationKind,
     websocket_state: RwSignal<ConsoleConnectionState>,
     run_command: impl Fn(Option<String>) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
@@ -5545,6 +5658,14 @@ fn resolution_controls(
             </button>
         }
     };
+    let enforce = kind.can_be_enforced().then(|| {
+        resolve(
+            OperationResolution::Enforce,
+            "operation-enforce-button",
+            "Enforce",
+            "Force this operation through now; unfinished work is cut",
+        )
+    });
     view! {
         {resolve(
             OperationResolution::Cancel,
@@ -5552,12 +5673,7 @@ fn resolution_controls(
             "Cancel",
             "Call this operation off; nothing is cut",
         )}
-        {resolve(
-            OperationResolution::Enforce,
-            "operation-enforce-button",
-            "Enforce",
-            "Force this operation through now; unfinished work is cut",
-        )}
+        {enforce}
     }
 }
 
@@ -5578,7 +5694,9 @@ fn OperationControls(
                 let statement = waiting.kind.statement();
                 let controls = waiting
                     .id
-                    .map(|id| resolution_controls(id, websocket_state, run_command));
+                    .map(|id| {
+                        resolution_controls(id, waiting.kind, websocket_state, run_command)
+                    });
                 view! {
                     <span class="operation-wait" title=format!("{statement} waits since {since}")>
                         <span class="operation-wait-label">{format!("{statement} waits")}</span>
@@ -5792,7 +5910,7 @@ fn Sidebar(
     cluster_counters: RwSignal<ClusterCounters>,
     resource_details: RwSignal<BTreeMap<String, ResourceDetailView>>,
     selected_resource: RwSignal<Option<String>>,
-    upload_status: RwSignal<String>,
+    upload_status: RwSignal<UploadStatus>,
     create: CreateSignals,
     web_console_session: WebConsoleSession,
     run_command: impl Fn(Option<String>) + Copy + Send + Sync + 'static,
@@ -6019,7 +6137,7 @@ fn Sidebar(
                                             run_command(Some(command));
                                         }
                                         selected_resource.set(Some(name.clone()));
-                                        upload_status.set(String::new());
+                                        upload_status.set(UploadStatus::Idle);
                                         request_resource_describe(
                                             request_tx,
                                             resource_details,
@@ -6107,7 +6225,7 @@ fn Sidebar(
                     details=resource_details
                     upload_status=upload_status
                     leader=web_console_session.leader
-                    auth_token=web_console_session.auth_token
+                    credentials=web_console_session.credentials
                     pacing=web_console_session.pacing
                     request_tx=web_console_session.request_tx
                     active_domain=active_domain
@@ -6368,9 +6486,9 @@ fn command_execution_reference() -> CommandExecutionReference {
 fn ResourceDialog(
     resource: impl Fn() -> String + Copy + Send + Sync + 'static,
     details: RwSignal<BTreeMap<String, ResourceDetailView>>,
-    upload_status: RwSignal<String>,
+    upload_status: RwSignal<UploadStatus>,
     leader: LeaderWatch,
-    auth_token: ReadSignal<Option<String>>,
+    credentials: Credentials,
     pacing: RwSignal<ConsolePacing>,
     request_tx: RwSignal<Option<RequestSender>>,
     active_domain: RwSignal<Option<DomainName>>,
@@ -6388,12 +6506,18 @@ fn ResourceDialog(
     let trigger_upload = move |input: web_sys::HtmlInputElement| {
         let resource_name = resource();
         let Some(upload_domain) = active_domain.get_untracked() else {
-            upload_status.set("no active domain selected".to_string());
+            upload_status.set(UploadStatus::Decided(
+                "no active domain selected".to_string(),
+            ));
             return;
         };
-        upload_status.set("uploading".to_string());
+        upload_status.set(UploadStatus::Preparing);
         uploading.set(true);
-        let attempt_auth = auth_token.get_untracked();
+        let attempt_auth = credentials.token().get_untracked();
+        let upload_credentials = UploadCredentials {
+            token: attempt_auth.clone(),
+            revision: credentials.revision().get_untracked(),
+        };
         let (abort, registration) = AbortHandle::new_pair();
         upload_abort.update(|active| {
             if let Some(previous) = active.replace(abort) {
@@ -6407,8 +6531,9 @@ fn ResourceDialog(
                     upload_domain,
                     input,
                     leader,
-                    attempt_auth.clone(),
+                    upload_credentials,
                     pacing,
+                    upload_status,
                 ),
                 registration,
             )
@@ -6416,7 +6541,7 @@ fn ResourceDialog(
             let Ok(message) = outcome else {
                 return;
             };
-            if auth_token.get_untracked() != attempt_auth {
+            if credentials.token().get_untracked() != attempt_auth {
                 return;
             }
             upload_abort.set(None);
@@ -6490,8 +6615,8 @@ fn ResourceDialog(
                         <span>"Upload directory"</span>
                     </button>
                 </div>
-                <Show when=move || !upload_status.get().is_empty() fallback=|| ()>
-                    <p class="resource-upload-status">{move || upload_status.get()}</p>
+                <Show when=move || !upload_status.with(|status| matches!(status, UploadStatus::Idle)) fallback=|| ()>
+                    <p class="resource-upload-status">{move || upload_status.with(UploadStatus::text)}</p>
                 </Show>
                 <div class="resource-version-list">
                     <div class="resource-version-title">
@@ -6582,6 +6707,11 @@ fn event_target_input(event: &ev::Event) -> web_sys::HtmlInputElement {
         .verified("this handler is only bound to the upload input element")
 }
 
+struct UploadCredentials {
+    token: Option<String>,
+    revision: Option<nervix_models::CredentialRevision>,
+}
+
 /// Uploads the files selected in `input` as a new version of `resource`, and returns what the
 /// dialog shows of the outcome.
 ///
@@ -6597,18 +6727,21 @@ async fn upload_resource_files(
     domain: DomainName,
     input: web_sys::HtmlInputElement,
     leader: LeaderWatch,
-    auth_token: Option<String>,
+    credentials: UploadCredentials,
     pacing: RwSignal<ConsolePacing>,
-) -> String {
+    status: RwSignal<UploadStatus>,
+) -> UploadStatus {
     let Some(files) = input.files() else {
-        return "no files selected".to_string();
+        return UploadStatus::Decided("no files selected".to_string());
     };
     if files.length() == 0 {
-        return "no files selected".to_string();
+        return UploadStatus::Decided("no files selected".to_string());
     }
     let form = match web_sys::FormData::new() {
         Ok(form) => form,
-        Err(cause) => return format!("failed to create upload form: {cause:?}"),
+        Err(cause) => {
+            return UploadStatus::Decided(format!("failed to create upload form: {cause:?}"));
+        }
     };
     for index in 0..files.length() {
         let Some(file) = files.item(index) else {
@@ -6624,19 +6757,25 @@ async fn upload_resource_files(
             .append_with_blob_and_filename("file", &file, &file_name)
             .is_err()
         {
-            return "failed to attach selected file".to_string();
+            return UploadStatus::Decided("failed to attach selected file".to_string());
         }
     }
     input.set_value("");
     let Some(window) = web_sys::window() else {
-        return "failed to access browser upload identity source".to_string();
+        return UploadStatus::Decided(
+            "failed to access browser upload identity source".to_string(),
+        );
     };
     let Ok(crypto) = window.crypto() else {
-        return "failed to access browser upload identity source".to_string();
+        return UploadStatus::Decided(
+            "failed to access browser upload identity source".to_string(),
+        );
     };
-    let upload_identity = crypto.random_uuid();
+    let upload_identity = nervix_models::ResourceUploadIdentity::parse(crypto.random_uuid())
+        .assured("a browser UUID fits the upload identity's length and alphabet");
     let mut leader = leader.follow();
     let mut retry_delay = pacing.get_untracked().retry().first();
+    status.set(UploadStatus::Sending(upload_identity.clone()));
     loop {
         leader.begin_attempt();
         let base_url = leader.console();
@@ -6644,12 +6783,20 @@ async fn upload_resource_files(
             base_url.as_deref(),
             &resource,
             domain.as_str(),
-            &upload_identity,
-            auth_token.as_deref(),
+            upload_identity.as_str(),
+            credentials.token.as_deref(),
         );
-        let answer = post_resource_upload(&url, &form).await;
+        let answer = post_resource_upload(&url, &form, credentials.revision).await;
         match answer {
-            UploadAnswer::Installed(text) | UploadAnswer::Failed(text) => return text,
+            UploadAnswer::Installed(text) | UploadAnswer::Failed(text) => {
+                return UploadStatus::Decided(text);
+            }
+            UploadAnswer::Unknown(reason) => {
+                return UploadStatus::Uncertain {
+                    identity: upload_identity,
+                    reason,
+                };
+            }
             UploadAnswer::NotDecided(_) => {}
         }
         let pause = || {
@@ -6668,10 +6815,21 @@ async fn upload_resource_files(
     }
 }
 
-/// Posts one attempt of an upload and reads what its answer decided. A request the browser could
-/// not build or send is a final failure.
-async fn post_resource_upload(url: &str, form: &web_sys::FormData) -> UploadAnswer {
-    let request = match gloo_net::http::Request::post(url).body(form.clone()) {
+/// Posts one attempt of an upload and reads what its answer decided. Losing the answer to an
+/// upload after sending it leaves its outcome unknown.
+async fn post_resource_upload(
+    url: &str,
+    form: &web_sys::FormData,
+    credential_revision: Option<nervix_models::CredentialRevision>,
+) -> UploadAnswer {
+    let mut request = gloo_net::http::Request::post(url);
+    if let Some(revision) = credential_revision {
+        request = request.header(
+            nervix_client_wire::CREDENTIAL_REVISION_HEADER,
+            &revision.revision().to_string(),
+        );
+    }
+    let request = match request.body(form.clone()) {
         Ok(request) => request,
         Err(error) => {
             return UploadAnswer::Failed(format!("failed to build upload request: {error}"));
@@ -6679,11 +6837,15 @@ async fn post_resource_upload(url: &str, form: &web_sys::FormData) -> UploadAnsw
     };
     let response = match request.send().await {
         Ok(response) => response,
-        Err(error) => return UploadAnswer::Failed(format!("upload request failed: {error}")),
+        Err(_) => return UploadAnswer::Unknown("The upload connection ended.".to_string()),
     };
     let status = response.status();
+    let authentication_revoked = response
+        .headers()
+        .get(nervix_client_wire::AUTHENTICATION_STATUS_HEADER)
+        .is_some_and(|value| value == nervix_client_wire::AUTHENTICATION_REVOKED);
     let text = response.text().await.unwrap_or_default();
-    UploadAnswer::of_response(status, text)
+    UploadAnswer::of_response(status, text, authentication_revoked)
 }
 
 fn web_console_resource_upload_url(
@@ -10232,7 +10394,7 @@ mod tests {
         let backups = BackupSignals::new(
             ConsoleHandles {
                 leader,
-                auth_token: credentials.token(),
+                credentials,
                 terminal_lines,
                 transaction_status,
                 pacing,
@@ -10272,7 +10434,7 @@ mod tests {
             session_generation: RwSignal::new(0),
             create: CreateSignals::new(),
             selected_resource: RwSignal::new(None),
-            upload_status: RwSignal::new(String::new()),
+            upload_status: RwSignal::new(UploadStatus::Idle),
             backups,
             leader,
         }
@@ -11287,7 +11449,7 @@ mod tests {
                 state,
                 request_tx,
                 leader: LeaderWatch::new(None),
-                auth_token: Credentials::new(None).token(),
+                credentials: Credentials::new(None),
                 pacing: RwSignal::new(ConsolePacing::default()),
             };
             assert!(matches!(
@@ -14607,6 +14769,14 @@ mod tests {
         assert!(line.contains(&format!("CANCEL '{}'", sent.execution_reference)));
         assert!(line.contains(&format!("ENFORCE '{}'", sent.execution_reference)));
         assert!(requests.newly_waiting(&own).is_empty(), "shown once");
+        let sync = WaitingOperation {
+            kind: nervix_models::WaitingOperationKind::Sync,
+            ..shown[0].clone()
+        };
+        let line = waiting_line(&sync, &sent.execution_reference);
+        assert!(line.starts_with("SYNC waits since"));
+        assert!(line.contains(&format!("CANCEL '{}'", sent.execution_reference)));
+        assert!(!line.contains("ENFORCE"), "a SYNC cannot be enforced");
     }
 
     #[test]
@@ -14928,7 +15098,9 @@ mod tests {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
             user_inspection: None,
         }
     }

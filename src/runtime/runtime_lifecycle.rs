@@ -155,6 +155,29 @@ impl Runtime {
             .verified("the None persistence path has no fallible step")
     }
 
+    /// A runtime that stages at most `mebibytes` at once and keeps its state in `db`, so a test can
+    /// fill the area every staged file shares.
+    #[cfg(test)]
+    pub(crate) fn with_staging_area(mebibytes: u64, db: Option<Database>) -> Self {
+        let mut settings = RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
+            .assured("an hour is a valid snapshot interval");
+        settings.data_plane =
+            nervix_models::DataPlaneSettings::resolve(nervix_models::DataPlaneSettingOverrides {
+                snapshot_staging_bytes: Some(
+                    mebibytes
+                        .checked_mul(1024 * 1024)
+                        .assured("a test names a small staging area"),
+                ),
+                ..Default::default()
+            })
+            .assured("any positive staging area resolves");
+        let environment = RuntimeEnvironment {
+            db,
+            ..RuntimeEnvironment::transient(Executor::default())
+        };
+        Self::with_environment(environment, settings).assured("a fresh test database opens")
+    }
+
     pub(in crate::runtime) fn with_persistence(
         db: Option<Database>,
         state_snapshot_interval: Duration,
@@ -317,6 +340,7 @@ impl Runtime {
                 client_ingestors: DashMap::default(),
                 client_emitters: DashMap::default(),
                 client_endpoint_starts: watch::channel(()).0,
+                ingestor_starts: watch::channel(()).0,
                 endpoint_intake_routes: EndpointIntakeRoutes::default(),
                 relay_boundary_fanouts: DashMap::default(),
                 events,
@@ -422,22 +446,9 @@ impl Runtime {
         &self.inner.executor
     }
 
-    /// Reserve staging space for an artifact of exactly `length` bytes this node assembles, under
-    /// the same quota incoming snapshot transfers share.
-    pub(crate) async fn stage_artifact(
-        &self,
-        length: u64,
-    ) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
-        self.inner.snapshot_staging.stage(length).await
-    }
-
-    /// Stages an artifact of `length` bytes, refusing rather than waiting when the node's staging
-    /// quota cannot hold it now.
-    pub(crate) async fn try_stage_artifact(
-        &self,
-        length: u64,
-    ) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
-        self.inner.snapshot_staging.try_stage(length).await
+    /// The node's staging area, whose room every file the node assembles or receives shares.
+    pub(crate) fn snapshot_staging(&self) -> &SnapshotStaging {
+        &self.inner.snapshot_staging
     }
 
     pub(crate) fn dns(&self) -> Option<&DnsResolver> {
@@ -1293,6 +1304,7 @@ impl Runtime {
                 replication,
                 branch_copies,
                 checkpoints,
+                copies: _,
             } = tasks;
             for task in replication.into_iter().chain(branch_copies) {
                 Self::await_shutdown_task(

@@ -5,15 +5,16 @@
 //! - **Owns.** Installing every branch a processor's branch lifecycle checkpoint or its previous
 //!   task's handoff names, all of them or none, except a branch the checkpoint names although
 //!   another unit has its newest state; releasing that lifecycle only once they are installed, and
-//!   giving the unit's own its next revision where it says something else than that one; building
-//!   them on executor work that waits for capacity instead of being refused, while telling the task
-//!   when it waits so that the task answers its commands meanwhile; when the owners of the lists
-//!   that decide about the restored branches are asked about them; and what a failed attempt waits
-//!   for before the next one.
+//!   telling the unit's replicas of it again then, and giving the unit's own its next revision
+//!   where it says something else than that one; building the branches on executor work that waits
+//!   for capacity instead of being refused, while telling the task when it waits so that the task
+//!   answers its commands meanwhile; when the owners of the lists that decide about the restored
+//!   branches are asked about them; and what a failed attempt waits for before the next one.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
-//!   restorable branch lifecycle with the partition transition it was stored in, the confirmation of
-//!   the unit's branch lists, the bounded executor's capacity waits and the runtime's announcements
-//!   of published state assignments and installed branch lifecycles.
+//!   restorable branch lifecycle with the partition transition it was stored in, the save of a
+//!   unit's branch list, the confirmation of the unit's branch lists, what the unit's partition tells
+//!   of the keys the unit can have claimed, the bounded executor's capacity waits and the runtime's
+//!   announcements of published state assignments and installed branch lifecycles.
 //! - **Must not know.** Plexus text, control-plane transactions, consensus, or connector protocols.
 //!
 //! An attempt that fails because what it reads has not arrived on this node yet waits for it: a
@@ -42,8 +43,11 @@ use error_stack::ResultExt as _;
 use nervix_execution::CapacityWaits;
 
 use super::{
-    branch_runtime::branch_lru_snapshot, capacity_attempt::CapacityAttempt, correlator_state,
-    reorderer::held_copy, *,
+    branch_runtime::{branch_lru_snapshot, save_restored_branch_list},
+    capacity_attempt::CapacityAttempt,
+    correlator_state,
+    reorderer::held_copy,
+    *,
 };
 
 /// Whether a processor task runs every branch it restores.
@@ -109,6 +113,8 @@ struct AskedLists {
 pub(super) struct FinishedRestore {
     /// Whether any branch continued from a copy whose rows the list decides about.
     pub(super) copies_await_list: bool,
+    /// Whether any restored misplaced branch started resting until its claimant confirms takeover.
+    pub(super) has_resting_misplaced: bool,
     /// Whether the lists this node knows may decide about the restored branches.
     pub(super) confirmation: ListConfirmation,
 }
@@ -154,6 +160,8 @@ struct InstalledBranches {
     /// decides about: a window's running copy, the rows a reorderer held or the records a
     /// correlator kept waiting.
     copies_await_list: bool,
+    /// Whether any restored misplaced branch started resting until its claimant confirms takeover.
+    has_resting_misplaced: bool,
 }
 
 impl PendingProcessorBranchRestore {
@@ -364,9 +372,9 @@ impl PendingProcessorBranchRestore {
         });
     }
 
-    /// Install every branch `attempt` built into `instances` and release the lifecycle that names
-    /// them, all of them or none. Returns what the unit still has to compare with its partition's
-    /// list of branches.
+    /// Install every branch `attempt` built into `instances`, all of them or none, release the
+    /// lifecycle that names them and tell the unit's replicas of it. Returns what the unit still
+    /// has to compare with its partition's list of branches.
     ///
     /// A failed attempt leaves `instances`, the lifecycle and the handed-over input as they were,
     /// and the next attempt waits for what can end the failure.
@@ -406,23 +414,63 @@ impl PendingProcessorBranchRestore {
         let Some(built) = built else {
             return Ok(FinishedRestore {
                 copies_await_list: false,
+                has_resting_misplaced: false,
                 confirmation,
             });
         };
-        let InstalledBranches {
-            offered,
-            copies_await_list,
-        } = built.start(context, template, instances, &mut self.source);
-        // The restored lifecycle is the one this node last persisted or had transferred to it, so
-        // the task writes it again only once it changes. One that the unit's replicas may not have
-        // been told of counts as changed: the unit's next periodic snapshot tells them.
-        if let Some(offered) = offered {
-            *last_persisted_lru_lsm = offered;
-        }
+        let installed = built.start(context, template, instances, &mut self.source);
+        installed.tell_replicas(context, template, instances, last_persisted_lru_lsm);
         Ok(FinishedRestore {
-            copies_await_list,
+            copies_await_list: installed.copies_await_list,
+            has_resting_misplaced: installed.has_resting_misplaced,
             confirmation,
         })
+    }
+}
+
+impl InstalledBranches {
+    /// Tell the unit's replicas of the lifecycle these branches resumed, and leave in
+    /// `last_persisted_lru_lsm` the revision they were told of last.
+    ///
+    /// A replica takes a branch's state only once it holds a lifecycle that names the branch, and it
+    /// is sent only what this process published. Branches that take no input do not change their
+    /// lifecycle, so a replica assigned since the process started would keep nothing of them until
+    /// their next input. The lifecycle a previous task of the unit in this process published is
+    /// neither stored nor published again, unless the task was cut off before it stored it.
+    ///
+    /// A lifecycle that the replicas may not have been told of before counts as changed: the unit's
+    /// next periodic snapshot tells them, which is no sooner than they are to hear of a key it no
+    /// longer names.
+    fn tell_replicas(
+        &self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        instances: &ProcessorBranches,
+        last_persisted_lru_lsm: &mut u64,
+    ) {
+        let Some(offered) = self.offered else {
+            return;
+        };
+        *last_persisted_lru_lsm = offered;
+        if offered != instances.version() {
+            return;
+        }
+        if let Err(error) = save_restored_branch_list(
+            &context.runtime_handle,
+            &context.domain,
+            template,
+            instances,
+            last_persisted_lru_lsm,
+        ) {
+            // The unit's next lifecycle snapshot stores and publishes it instead.
+            *last_persisted_lru_lsm = 0;
+            warn!(
+                domain = context.domain.as_str(),
+                processor = template.owner.node.identifier.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to publish the restored branches of a processor to its replicas"
+            );
+        }
     }
 }
 
@@ -572,6 +620,7 @@ impl BuiltBranches {
         // and a reorderer or a correlator every branch that continued with the rows of its copy.
         let mut recoveries = WindowRecoveries::default();
         let mut continued_with_rows = 0_usize;
+        let mut has_resting_misplaced = false;
         for mut built in branches {
             let continued_from = built.branch.take_window_recovery(template);
             if let Some(published_at) = continued_from {
@@ -587,7 +636,22 @@ impl BuiltBranches {
                 }
                 None => VecDeque::new(),
             };
-            let mut task = built.branch.start(pending_materialized);
+            // A restored branch whose key belongs to another partition under an open transition
+            // may already have been released to that partition after this unit's state was
+            // captured. Keep its timers resting until that partition confirms it did not take the
+            // key over.
+            let rest = if let Some(transition) = &template.partition_transition
+                && template.owner.node.kind.starts_results_in_time()
+                && transition.misplaces(&built.lifetime.key)
+            {
+                Some(super::branch_listing::branch_rest())
+            } else {
+                None
+            };
+            if rest.is_some() {
+                has_resting_misplaced = true;
+            }
+            let mut task = built.branch.start(pending_materialized, rest);
             if continued_from.is_some() {
                 task.continued_copy = Some(ContinuedCopy::window());
             } else if task.continued_copy.is_some() {
@@ -647,6 +711,7 @@ impl BuiltBranches {
         InstalledBranches {
             offered,
             copies_await_list: recoveries.any() || continued_with_rows > 0,
+            has_resting_misplaced,
         }
     }
 }

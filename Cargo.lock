@@ -7113,6 +7113,7 @@ name = "nervix-checkpoint-replication"
 version = "0.1.0-dev"
 dependencies = [
  "bolero",
+ "futures-util",
  "meticulous",
  "nervix-models",
  "nervix-primitives",
@@ -8993,6 +8994,7 @@ dependencies = [
  "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
+ "nervix-staging-room",
  "nervix-storage-keys",
  "nervix-test-environment",
  "nervix-tls",
@@ -9071,6 +9073,19 @@ dependencies = [
  "nervix-approx-into",
  "nervix-primitives",
  "simdutf8",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "nervix-staging-room"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "error-stack",
+ "meticulous",
+ "nervix-model-harness",
+ "nervix-primitives",
+ "nervix-recovery",
  "thiserror 2.0.24",
 ]
 
