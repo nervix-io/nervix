@@ -2464,6 +2464,9 @@ mod shuttle_tests {
                 match observed.outcome() {
                     Some(AckOutcome::Ack) => {}
                     Some(AckOutcome::NoAck(reason)) => assert_eq!(reason, "test failure"),
+                    Some(AckOutcome::Stopped) => {
+                        panic!("neither ack_success nor no_ack produces Stopped")
+                    }
                     None => panic!("both terminal transitions ran, so the root must be resolved"),
                 }
             },

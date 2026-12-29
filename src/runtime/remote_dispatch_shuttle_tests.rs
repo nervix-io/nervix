@@ -236,6 +236,9 @@ fn shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once() {
             Some(AckOutcome::NoAck(_)) => {
                 assert!(failed_by_sweep, "the root may fail only through the sweep")
             }
+            Some(AckOutcome::Stopped) => {
+                panic!("neither the sweep nor an Ack resolution produces Stopped")
+            }
             None => panic!("a share taken out of the registry must resolve its root"),
         }
     });
