@@ -1337,6 +1337,13 @@
           "run": ["wasm-reset-owner-loss"]
         },
         {
+          "id": "wasm-change-before-failover",
+          "shard": 3,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of an unrelated change committed before failover advancing a lost WASM owner's state generation and resetting its replicated state",
+          "run": ["wasm-change-before-failover"]
+        },
+        {
           "id": "held-rows",
           "shard": 15,
           "budget_minutes": 12,

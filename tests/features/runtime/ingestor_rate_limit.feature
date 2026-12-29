@@ -2228,9 +2228,8 @@ Feature: Ingestor rate limits
       """
 
     Examples:
-      | entity         | body                                                                                                             |
-      | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                  |
-      | NATS STREAM    | nats_main STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s |
+      | entity         | body                                                                                            |
+      | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s |
 
   @kafka_pause_return
   Scenario Outline: A Kafka ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every record once in order
@@ -3390,3 +3389,420 @@ Feature: Ingestor rate limits
       | 3            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 | reaches at least 1 |
       | 1            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           | equals 0           |
       | 3            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           | equals 0           |
+
+  @nats_pause_return
+  Scenario Outline: A NATS STREAM ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once
+    Given NATS is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "rate_nats_count_{{test_id}}" exists for subject "rate_nats_count_{{test_id}}.events"
+    And NATS JetStream durable pull consumer "reader_{{test_id}}" exists on stream "rate_nats_count_{{test_id}}"
+    And NATS JetStream message is published to subject "rate_nats_count_{{test_id}}.events"
+      """
+      {"seq":1}
+      """
+    And NATS JetStream message is published to subject "rate_nats_count_{{test_id}}.events"
+      """
+      {"seq":2}
+      """
+    And NATS JetStream message is published to subject "rate_nats_count_{{test_id}}.events"
+      """
+      {"seq":3}
+      """
+    And NATS JetStream message is published to subject "rate_nats_count_{{test_id}}.events"
+      """
+      {"seq":4}
+      """
+    And NATS JetStream message is published to subject "rate_nats_count_{{test_id}}.events"
+      """
+      {"seq":5}
+      """
+    And NATS JetStream message is published to subject "rate_nats_count_{{test_id}}.events"
+      """
+      {"seq":6}
+      """
+    When the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 65536 };
+      CREATE NATS STREAM INGESTOR limited
+        FROM nats_main STREAM 'rate_nats_count_{{test_id}}' CONSUMER 'reader_{{test_id}}'
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 2 PER 1s BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1}
+      "seq":2}
+      "seq":3}
+      "seq":4}
+      "seq":5}
+      "seq":6}
+      """
+    And arrival 3 came no sooner than "500ms" after the recorded rate limit start
+    And arrival 6 came no sooner than "2s" after the recorded rate limit start
+    And within "30s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_count_{{test_id}}" acknowledges through stream sequence 6 with nothing pending
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 2 PER 1s BURST 2 PAUSE
+      """
+    And the last command output contains
+      """
+      nervix_ingestor_rate_limit_returned_total:
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 7
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      connector="NATS"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @nats_pause_return
+  Scenario Outline: A NATS STREAM ingestor honors a measured bytes PAUSE clause without losing or throttling messages
+    Given NATS is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "rate_nats_bytes_{{test_id}}" exists for subject "rate_nats_bytes_{{test_id}}.events"
+    And NATS JetStream durable pull consumer "reader_{{test_id}}" exists on stream "rate_nats_bytes_{{test_id}}"
+    And NATS JetStream message is published to subject "rate_nats_bytes_{{test_id}}.events"
+      """
+      {"seq":1,"pad":"aaaaaaaaaaaaaaaaaaaa"}
+      """
+    And NATS JetStream message is published to subject "rate_nats_bytes_{{test_id}}.events"
+      """
+      {"seq":2,"pad":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+      """
+    And NATS JetStream message is published to subject "rate_nats_bytes_{{test_id}}.events"
+      """
+      {"seq":3,"pad":"cccccccccc"}
+      """
+    And NATS JetStream message is published to subject "rate_nats_bytes_{{test_id}}.events"
+      """
+      {"seq":4,"pad":"dddddddddddddddddddddddddddddddddddddddd"}
+      """
+    When the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64, pad STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, pad string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 65536 };
+      CREATE NATS STREAM INGESTOR limited
+        FROM nats_main STREAM 'rate_nats_bytes_{{test_id}}' CONSUMER 'reader_{{test_id}}'
+        MODE <mode>
+        RATE LIMIT 60 OF payload.bytes PER 1s BURST 90 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1}
+      "seq":2}
+      "seq":3}
+      "seq":4}
+      """
+    And arrival 4 came no sooner than "1500ms" after the recorded rate limit start
+    And within "30s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_bytes_{{test_id}}" acknowledges through stream sequence 4 with nothing pending
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 60 OF payload.bytes PER 1s BURST 90 PAUSE
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size | mode                                                                                     |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 1            | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+
+  @nats_pause_return
+  Scenario Outline: During a NATS STREAM rate-limit pause the server holds no waiting pull and only deliveries still in the graph
+    Given NATS is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "rate_nats_pending_{{test_id}}" exists for subject "rate_nats_pending_{{test_id}}.events"
+    And NATS JetStream durable pull consumer "reader_{{test_id}}" exists on stream "rate_nats_pending_{{test_id}}"
+    And NATS JetStream message is published to subject "rate_nats_pending_{{test_id}}.events"
+      """
+      {"seq":1}
+      """
+    And NATS JetStream message is published to subject "rate_nats_pending_{{test_id}}.events"
+      """
+      {"seq":2}
+      """
+    And NATS JetStream message is published to subject "rate_nats_pending_{{test_id}}.events"
+      """
+      {"seq":3}
+      """
+    And NATS JetStream message is published to subject "rate_nats_pending_{{test_id}}.events"
+      """
+      {"seq":4}
+      """
+    And NATS JetStream message is published to subject "rate_nats_pending_{{test_id}}.events"
+      """
+      {"seq":5}
+      """
+    And NATS JetStream message is published to subject "rate_nats_pending_{{test_id}}.events"
+      """
+      {"seq":6}
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 65536 };
+      CREATE NATS STREAM INGESTOR limited
+        FROM nats_main STREAM 'rate_nats_pending_{{test_id}}' CONSUMER 'reader_{{test_id}}'
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1}
+      "seq":2}
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_pending_{{test_id}}" acknowledges through stream sequence 2 with 0 undelivered, 4 awaiting acknowledgement, and no waiting pull request
+    When NATS JetStream message is published to subject "rate_nats_pending_{{test_id}}.events"
+      """
+      {"seq":7}
+      """
+    Then within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_pending_{{test_id}}" acknowledges through stream sequence 2 with 1 undelivered, 4 awaiting acknowledgement, and no waiting pull request
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @nats_pause_return
+  Scenario Outline: A NATS STREAM ACK SEQUENTIAL ingestor with MaxDeliver delivers every message through pauses without hitting the bound
+    Given NATS is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "rate_nats_max_deliver_{{test_id}}" exists for subject "rate_nats_max_deliver_{{test_id}}.events"
+    And NATS JetStream durable pull consumer "reader_{{test_id}}" exists on stream "rate_nats_max_deliver_{{test_id}}" with a delivery limit of 3
+    And NATS JetStream message is published to subject "rate_nats_max_deliver_{{test_id}}.events"
+      """
+      {"seq":1}
+      """
+    And NATS JetStream message is published to subject "rate_nats_max_deliver_{{test_id}}.events"
+      """
+      {"seq":2}
+      """
+    And NATS JetStream message is published to subject "rate_nats_max_deliver_{{test_id}}.events"
+      """
+      {"seq":3}
+      """
+    And NATS JetStream message is published to subject "rate_nats_max_deliver_{{test_id}}.events"
+      """
+      {"seq":4}
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 65536 };
+      CREATE NATS STREAM INGESTOR limited
+        FROM nats_main STREAM 'rate_nats_max_deliver_{{test_id}}' CONSUMER 'reader_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 2 PER 1s BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1}
+      "seq":2}
+      "seq":3}
+      "seq":4}
+      """
+    And within "30s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_max_deliver_{{test_id}}" acknowledges through stream sequence 4 with nothing pending
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @nats_pause_return
+  Scenario Outline: STOP, ALTER SET RATE LIMIT, and a planned move during a NATS STREAM pause deliver every returned message once
+    Given NATS is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "rate_nats_interrupt_{{test_id}}" exists for subject "rate_nats_interrupt_{{test_id}}.events"
+    And NATS JetStream durable pull consumer "reader_{{test_id}}" exists on stream "rate_nats_interrupt_{{test_id}}"
+    And NATS JetStream message is published to subject "rate_nats_interrupt_{{test_id}}.events"
+      """
+      {"seq":1}
+      """
+    And NATS JetStream message is published to subject "rate_nats_interrupt_{{test_id}}.events"
+      """
+      {"seq":2}
+      """
+    And NATS JetStream message is published to subject "rate_nats_interrupt_{{test_id}}.events"
+      """
+      {"seq":3}
+      """
+    And NATS JetStream message is published to subject "rate_nats_interrupt_{{test_id}}.events"
+      """
+      {"seq":4}
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 65536 };
+      CREATE NATS STREAM INGESTOR limited
+        FROM nats_main STREAM 'rate_nats_interrupt_{{test_id}}' CONSUMER 'reader_{{test_id}}'
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1}
+      "seq":2}
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_interrupt_{{test_id}}" acknowledges through stream sequence 2 with 0 undelivered, 2 awaiting acknowledgement, and no waiting pull request
+    Then <prepare_target>
+    When these Plexus commands are executed
+      """
+      <operation>
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":3}
+      "seq":4}
+      """
+    And within "30s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_interrupt_{{test_id}}" acknowledges through stream sequence 4 with nothing pending
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size | prepare_target                                                                       | operation                                                                     |
+      | 1            | the last command output owner is saved as placeholder "target_node"                  | STOP; START;                                                                  |
+      | 3            | the last command output owner is saved as placeholder "target_node"                  | STOP; START;                                                                  |
+      | 1            | the last command output owner is saved as placeholder "target_node"                  | ALTER NATS STREAM INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | the last command output owner is saved as placeholder "target_node"                  | ALTER NATS STREAM INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node" | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;       |

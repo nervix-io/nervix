@@ -1167,6 +1167,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/lost-list-owner-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
+"${script_dir}/wasm-change-before-failover-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
 "${script_dir}/returned-replica-self-test.sh"
 "${script_dir}/restarted-replica-self-test.sh"
