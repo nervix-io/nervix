@@ -404,8 +404,11 @@ pub(crate) fn command_dispositions() -> Vec<CommandDisposition> {
         CommandDisposition::Completed {
             already_existed: true,
         },
+        CommandDisposition::Unchanged,
         CommandDisposition::Failed,
         CommandDisposition::UserNotFound(name("operator")),
+        CommandDisposition::UserAccessSelfTarget(name("operator")),
+        CommandDisposition::LastEnabledUser,
         CommandDisposition::NotLeader(LeaderRedirect {
             leader: Some(leader()),
         }),

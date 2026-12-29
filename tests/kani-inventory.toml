@@ -19,6 +19,30 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
+assumptions = "committed directory lookup has resolved the actor state, target status, canonical name equality, and total enabled account count before the ordered decision runs"
+bound = "every optional actor status and u64 credential revision, every u64 authenticated revision, every optional target status, both canonical equality outcomes, both desired access statuses, and every usize enabled count"
+harness = "user_access::kani_proofs::user_access_decision_enforces_ordered_guards_and_never_disables_self_or_last_enabled"
+id = "user-access-ordered-decision"
+invariant = "actor authorization precedes target existence, self-disable refusal, unchanged no-op, and last-enabled protection; no permitted disable targets self or reduces the enabled count to zero"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/user_access.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "each user slot has at most one existing status and one archived status in canonical name order, and the initiating user names one slot"
+bound = "every combination of absent, enabled, or disabled existing and archived states across three user slots, all three ExistingUserPolicy values, and every initiator slot"
+harness = "user_access::kani_proofs::restore_users_entry_policy_never_allows_self_disable_or_zero_enabled_accounts"
+id = "restore-users-safety-policy"
+invariant = "an allowed user restore leaves at least one enabled account, never disables the initiating user under REPLACE even if other accounts stay enabled, and under SKIP leaves every existing user unchanged"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/user_access.rs"
+timeout_seconds = 60
+witnesses = 4
+
+[[proof]]
 assumptions = "the submitted batch has one terminal decision for each original row"
 bound = "every three-row sequence of completed, ack timed out, rejected, interrupted, throttled or not-taken results, over the decision before diagnostic storage and wire encoding"
 harness = "client_producer::kani_proofs::the_submission_outcome_keeps_each_noncompleted_row_once"

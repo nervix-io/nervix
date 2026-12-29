@@ -4462,7 +4462,7 @@ fn apply_command_outcome(
         }
         CommandPurpose::EndpointPauseSettings { revision } => {
             let settings = match outcome.disposition {
-                CommandDisposition::Completed { .. } => {
+                CommandDisposition::Completed { .. } | CommandDisposition::Unchanged => {
                     EndpointPauseSettingsResponse::Configuration(outcome.message)
                 }
                 _ => EndpointPauseSettingsResponse::Refused(outcome.message),
@@ -5179,7 +5179,7 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         return lines;
     }
     match disposition {
-        CommandDisposition::Completed { .. } => {
+        CommandDisposition::Completed { .. } | CommandDisposition::Unchanged => {
             let mut lines = completed_lines(message);
             if node_inspection.is_some() {
                 lines.extend(
@@ -5200,6 +5200,8 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         CommandDisposition::Failed
         | CommandDisposition::UserNotFound(_)
         | CommandDisposition::PasswordProfileRefused(_)
+        | CommandDisposition::UserAccessSelfTarget(_)
+        | CommandDisposition::LastEnabledUser
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::ExecutionReferenceConflict(_)
@@ -15833,5 +15835,49 @@ mod tests {
         let lines = command_outcome_lines(outcome, "SHOW CLUSTER STATUS;");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, message);
+    }
+
+    #[test]
+    fn user_access_dispositions_render_without_secret_redaction_and_preserve_history() {
+        let mut history = CommandHistory::default();
+        assert_eq!(history.push("ALTER USER sam DISABLE;"), HistoryPush::Kept);
+        assert_eq!(history.push("ALTER USER sam ENABLE;"), HistoryPush::Kept);
+        let first = history
+            .previous(String::new())
+            .expect("enable command should be recalled");
+        assert_eq!(first.command, "ALTER USER sam ENABLE;");
+        let second = history
+            .previous(String::new())
+            .expect("disable command should be recalled");
+        assert_eq!(second.command, "ALTER USER sam DISABLE;");
+
+        let unchanged = CommandOutcome {
+            disposition: CommandDisposition::Unchanged,
+            ..completed_outcome("user 'sam' is already disabled")
+        };
+        let unchanged_lines = command_outcome_lines(unchanged, "ALTER USER sam DISABLE;");
+        assert_eq!(unchanged_lines.len(), 1);
+        assert!(matches!(unchanged_lines[0].kind, TermLineKind::Output));
+        assert!(unchanged_lines[0].text.contains("already disabled"));
+
+        let self_target = CommandOutcome {
+            disposition: CommandDisposition::UserAccessSelfTarget(
+                nervix_models::UserName::parse("sam").assured("valid user name"),
+            ),
+            ..completed_outcome("cannot disable the currently authenticated user 'sam'")
+        };
+        let self_lines = command_outcome_lines(self_target, "ALTER USER sam DISABLE;");
+        assert!(!self_lines.is_empty());
+        assert!(matches!(self_lines[0].kind, TermLineKind::Error));
+        assert!(self_lines[0].text.contains("cannot disable"));
+
+        let last_enabled = CommandOutcome {
+            disposition: CommandDisposition::LastEnabledUser,
+            ..completed_outcome("cannot disable the last enabled user")
+        };
+        let last_lines = command_outcome_lines(last_enabled, "ALTER USER sam DISABLE;");
+        assert!(!last_lines.is_empty());
+        assert!(matches!(last_lines[0].kind, TermLineKind::Error));
+        assert!(last_lines[0].text.contains("last enabled"));
     }
 }

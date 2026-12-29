@@ -493,14 +493,17 @@ impl SessionServiceImpl {
         restore: &Restore,
         archive: &VerifiedArchive,
         recorded: &BTreeSet<RestoreStep>,
+        initiating_user: Option<&UserName>,
     ) -> Result<RestorePlan, Report<RestoreRefusal>> {
-        let users = self
+        let users: BTreeMap<UserName, nervix_models::UserAccessStatus> = self
             .inner
             .consensus
             .current_users()
             .await
-            .into_keys()
+            .into_iter()
+            .map(|(name, record)| (name, record.status))
             .collect();
+        let initiating_user = initiating_user.cloned();
         let domains = self
             .inner
             .consensus
@@ -529,6 +532,7 @@ impl SessionServiceImpl {
                         },
                         &ExistingState {
                             users: &users,
+                            initiating_user: initiating_user.as_ref(),
                             domains: &domains,
                             recorded: &recorded,
                             label_limits,
@@ -564,7 +568,7 @@ impl SessionServiceImpl {
         loop {
             nervix_primitives::task::consume_budget().await;
             let plan = self
-                .plan_restore(restore, &archive, &BTreeSet::new())
+                .plan_restore(restore, &archive, &BTreeSet::new(), Some(owner))
                 .await?;
             let planned = self
                 .plan_model_runs(&plan, owner, &archive, restore, conversions)

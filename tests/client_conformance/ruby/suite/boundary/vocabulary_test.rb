@@ -176,6 +176,13 @@ module RubySuite
           NX::Disposition::USER_NOT_FOUND => 10,
           NX::Disposition::PASSWORD_TOO_SHORT => 11,
           NX::Disposition::PASSWORD_TOO_LONG => 12,
+          NX::Disposition::UNCHANGED => 13,
+          NX::Disposition::USER_ACCESS_SELF_TARGET => 14,
+          NX::Disposition::LAST_ENABLED_USER => 15,
+        },
+        NX::UserAccessStatus => {
+          NX::UserAccessStatus::ENABLED => 1,
+          NX::UserAccessStatus::DISABLED => 2,
         },
         NX::UploadFailure => {
           NX::UploadFailure::INVALID_STREAM => 1,

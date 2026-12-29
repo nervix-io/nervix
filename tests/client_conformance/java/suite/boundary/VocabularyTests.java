@@ -175,7 +175,7 @@ public final class VocabularyTests {
         assertEquals(2, Nervix.Part.BRANCH.code());
 
         assertArrayEquals(new Nervix.Disposition[] {
-            Nervix.Disposition.COMPLETED, Nervix.Disposition.FAILED, Nervix.Disposition.NOT_LEADER, Nervix.Disposition.TRANSACTION_DETACHED, Nervix.Disposition.TRANSACTION_TAKEN_OVER, Nervix.Disposition.OUTCOME_UNKNOWN, Nervix.Disposition.EXECUTION_REFERENCE_CONFLICT, Nervix.Disposition.EXECUTION_REFERENCE_EXPIRED, Nervix.Disposition.PREVIEW_STALE, Nervix.Disposition.USER_NOT_FOUND, Nervix.Disposition.PASSWORD_TOO_SHORT, Nervix.Disposition.PASSWORD_TOO_LONG
+            Nervix.Disposition.COMPLETED, Nervix.Disposition.FAILED, Nervix.Disposition.NOT_LEADER, Nervix.Disposition.TRANSACTION_DETACHED, Nervix.Disposition.TRANSACTION_TAKEN_OVER, Nervix.Disposition.OUTCOME_UNKNOWN, Nervix.Disposition.EXECUTION_REFERENCE_CONFLICT, Nervix.Disposition.EXECUTION_REFERENCE_EXPIRED, Nervix.Disposition.PREVIEW_STALE, Nervix.Disposition.USER_NOT_FOUND, Nervix.Disposition.PASSWORD_TOO_SHORT, Nervix.Disposition.PASSWORD_TOO_LONG, Nervix.Disposition.UNCHANGED, Nervix.Disposition.USER_ACCESS_SELF_TARGET, Nervix.Disposition.LAST_ENABLED_USER
         }, Nervix.Disposition.values());
         assertEquals(1, Nervix.Disposition.COMPLETED.code());
         assertEquals(2, Nervix.Disposition.FAILED.code());
@@ -189,6 +189,15 @@ public final class VocabularyTests {
         assertEquals(10, Nervix.Disposition.USER_NOT_FOUND.code());
         assertEquals(11, Nervix.Disposition.PASSWORD_TOO_SHORT.code());
         assertEquals(12, Nervix.Disposition.PASSWORD_TOO_LONG.code());
+        assertEquals(13, Nervix.Disposition.UNCHANGED.code());
+        assertEquals(14, Nervix.Disposition.USER_ACCESS_SELF_TARGET.code());
+        assertEquals(15, Nervix.Disposition.LAST_ENABLED_USER.code());
+
+        assertArrayEquals(new Nervix.UserAccessStatus[] {
+            Nervix.UserAccessStatus.ENABLED, Nervix.UserAccessStatus.DISABLED
+        }, Nervix.UserAccessStatus.values());
+        assertEquals(1, Nervix.UserAccessStatus.ENABLED.code());
+        assertEquals(2, Nervix.UserAccessStatus.DISABLED.code());
 
         assertArrayEquals(new Nervix.UploadFailure[] {
             Nervix.UploadFailure.INVALID_STREAM, Nervix.UploadFailure.RESOURCE_NOT_DECLARED, Nervix.UploadFailure.SIZE_MISMATCH, Nervix.UploadFailure.QUOTA_EXCEEDED, Nervix.UploadFailure.INSTALLATION_FAILED, Nervix.UploadFailure.IDENTITY_CONFLICT

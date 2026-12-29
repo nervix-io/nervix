@@ -3300,7 +3300,7 @@ return one typed `CommandOutcome.user_inspection` (`UserInspection` wrapping a r
 `UserInspectionBody` union) independently of the requested `FORMAT TEXT` or `FORMAT JSON` message:
 
 - `UserDirectoryPage`: the applied `revision`, strictly ascending `users` (`UserDirectoryEntry` with
-  canonical `name` and required `UserAccessStatus`, currently `Enabled`), and optional `next_after`
+  canonical `name` and required `UserAccessStatus`, `Enabled` or `Disabled`), and optional `next_after`
   matching the last entry of a non-empty page when more entries remain.
 - `CurrentUserInspection`: the authenticated session's own canonical `current_user`, kept distinct
   from any inspected target name.

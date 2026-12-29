@@ -71,6 +71,9 @@ static const char *disposition_name(nx_disposition disposition) {
     case NX_DISPOSITION_USER_NOT_FOUND: return "user_not_found";
     case NX_DISPOSITION_PASSWORD_TOO_SHORT: return "password_too_short";
     case NX_DISPOSITION_PASSWORD_TOO_LONG: return "password_too_long";
+    case NX_DISPOSITION_UNCHANGED: return "unchanged";
+    case NX_DISPOSITION_USER_ACCESS_SELF_TARGET: return "user_access_self_target";
+    case NX_DISPOSITION_LAST_ENABLED_USER: return "last_enabled_user";
     }
     fail("unknown disposition");
     return NULL;
