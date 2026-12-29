@@ -101,6 +101,10 @@ pub enum OptionValue {
     Name(ExternalNameDeclaration),
     /// An expression evaluated for every record.
     Expression,
+    /// A required STRING expression evaluated as the destination's document identity.
+    DocumentId,
+    /// A keyword that describes the entity and has no separate value to alter.
+    Marker,
     /// `{ '<name>' = <expression>, … }`: named expressions.
     Mapping,
     /// `{ '<name>' = '<value>' | CLIENT SECRET '<key>', … }`: named string literals, or the secret

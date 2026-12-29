@@ -114,6 +114,7 @@ pub(super) fn submitted_bytes(world: &ScenarioWorld, batch: &str) -> usize {
 
 enum SubmissionState {
     Native(NativeSubmission),
+    AwaitingRawCredit(PendingRawCredit),
     Raw {
         session: String,
         request: RequestId,
@@ -123,12 +124,23 @@ enum SubmissionState {
     CreditRefused(Answered),
 }
 
+/// A raw session has asked to send a batch and can make other requests while waiting for credit.
+#[derive(Clone)]
+struct PendingRawCredit {
+    session: String,
+    producer: ProducerId,
+    request: RequestId,
+    body: Bytes,
+}
+
 /// How a raw batch uses credit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreditUse {
     /// It asks for credit for its exact bytes and is sent once that is granted, as every client
     /// does.
     Exact,
+    /// Ask for exact credit and let the scenario do other work before waiting to send the batch.
+    DeferredExact,
     /// It is sent naming a credit the server never granted: the request that opened its producer.
     NeverGranted,
     /// It asks for credit for one byte less than it carries and is sent once that is granted.
@@ -983,9 +995,8 @@ async fn submit(
     };
     let (submission, bytes) = match world.scenario_producer(&producer) {
         ScenarioProducer::Native(native) => {
-            assert_eq!(
-                credit_use,
-                CreditUse::Exact,
+            assert!(
+                matches!(credit_use, CreditUse::Exact | CreditUse::DeferredExact),
                 "producer '{producer}' speaks through the Rust client, which uses credit only as \
                  the protocol says"
             );
@@ -1062,7 +1073,7 @@ async fn submit_raw(
 ) -> SubmissionState {
     let length = u64::try_from(body.len()).expect("a batch's length fits u64");
     let asked = match credit_use {
-        CreditUse::Exact => Some(length),
+        CreditUse::Exact | CreditUse::DeferredExact => Some(length),
         CreditUse::OneByteShort => Some(
             length
                 .checked_sub(1)
@@ -1070,49 +1081,81 @@ async fn submit_raw(
         ),
         CreditUse::NeverGranted => None,
     };
-    let credit = match asked {
-        None => ProducerCreditId::requested_by(producer.open_request()),
-        Some(asked) => {
-            let bytes =
-                NonZeroU64::new(asked).expect("a batch asks for credit for at least a byte");
-            let request = ClientRequest::ProducerCredit(ProducerCreditRequest { producer, bytes });
-            let request = raw.send(request).await.unwrap_or_else(|error| {
-                panic!("the credit for batch '{batch}' could not be asked for: {error}")
-            });
-            let reply = raw
-                .reply(request, PRODUCER_EXPECTATION_TIMEOUT)
-                .await
-                .unwrap_or_else(|error| panic!("the credit for batch '{batch}': {error}"));
-            let ReplyBody::ProducerCredit(outcome) = reply.body else {
-                panic!(
-                    "the credit for batch '{batch}' was answered with {:?}",
-                    reply.body
-                );
-            };
-            let refusal = match outcome.disposition {
-                ProducerCreditDisposition::Granted => None,
-                ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::ProducerEnded) => {
-                    Some(ClientSubmissionRefusal::ProducerEnded)
-                }
-                ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::BatchTooLarge) => {
-                    Some(ClientSubmissionRefusal::InvalidBatch(
-                        ClientBatchDefect::TooLarge,
-                    ))
-                }
-            };
-            if let Some(refusal) = refusal {
-                let outcome = ObservedOutcome::from_wire(
-                    ClientSubmissionOutcome::NotAdmitted(refusal),
-                    outcome.message,
-                );
-                return SubmissionState::CreditRefused(Answered {
-                    outcome,
-                    at: reply.arrived_at,
-                });
-            }
-            ProducerCreditId::requested_by(request)
-        }
+    let Some(asked) = asked else {
+        let credit = ProducerCreditId::requested_by(producer.open_request());
+        return send_raw_batch(raw, session, producer, credit, batch, body).await;
     };
+    let bytes = NonZeroU64::new(asked).expect("a batch asks for credit for at least a byte");
+    let request = ClientRequest::ProducerCredit(ProducerCreditRequest { producer, bytes });
+    let request = raw.send(request).await.unwrap_or_else(|error| {
+        panic!("the credit for batch '{batch}' could not be asked for: {error}")
+    });
+    let pending = PendingRawCredit {
+        session,
+        producer,
+        request,
+        body,
+    };
+    if credit_use == CreditUse::DeferredExact {
+        return SubmissionState::AwaitingRawCredit(pending);
+    }
+    send_after_raw_credit(raw, batch, pending).await
+}
+
+async fn send_after_raw_credit(
+    raw: &mut RawProducerSession,
+    batch: &str,
+    pending: PendingRawCredit,
+) -> SubmissionState {
+    let reply = raw
+        .reply(pending.request, PRODUCER_EXPECTATION_TIMEOUT)
+        .await
+        .unwrap_or_else(|error| panic!("the credit for batch '{batch}': {error}"));
+    let ReplyBody::ProducerCredit(outcome) = reply.body else {
+        panic!(
+            "the credit for batch '{batch}' was answered with {:?}",
+            reply.body
+        );
+    };
+    let refusal = match outcome.disposition {
+        ProducerCreditDisposition::Granted => None,
+        ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::ProducerEnded) => {
+            Some(ClientSubmissionRefusal::ProducerEnded)
+        }
+        ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::BatchTooLarge) => Some(
+            ClientSubmissionRefusal::InvalidBatch(ClientBatchDefect::TooLarge),
+        ),
+    };
+    if let Some(refusal) = refusal {
+        let outcome = ObservedOutcome::from_wire(
+            ClientSubmissionOutcome::NotAdmitted(refusal),
+            outcome.message,
+        );
+        return SubmissionState::CreditRefused(Answered {
+            outcome,
+            at: reply.arrived_at,
+        });
+    }
+    let credit = ProducerCreditId::requested_by(pending.request);
+    send_raw_batch(
+        raw,
+        pending.session,
+        pending.producer,
+        credit,
+        batch,
+        pending.body,
+    )
+    .await
+}
+
+async fn send_raw_batch(
+    raw: &mut RawProducerSession,
+    session: String,
+    producer: ProducerId,
+    credit: ProducerCreditId,
+    batch: &str,
+    body: Bytes,
+) -> SubmissionState {
     let request = ClientRequest::SubmitBatch(SubmitBatchRequest {
         producer,
         credit,
@@ -1188,6 +1231,16 @@ async fn when_producer_submits_sequential_rows(
         CreditUse::Exact,
     )
     .await;
+}
+
+#[when(expr = "producer {string} starts submitting batch {string} with rows")]
+async fn when_producer_starts_submitting_rows(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    #[step] step: &Step,
+) {
+    submit_rows(world, producer, batch, step, CreditUse::DeferredExact).await;
 }
 
 #[when(expr = "producer {string} submits batch {string} with {int} zero-divisor rows")]
@@ -1464,7 +1517,10 @@ async fn then_batch_remains_pending(world: &mut ScenarioWorld, batch: String, du
                 "batch '{batch}' completed before application ACK"
             );
         }
-        SubmissionState::Raw { session, request } => {
+        SubmissionState::Raw { session, request }
+        | SubmissionState::AwaitingRawCredit(PendingRawCredit {
+            session, request, ..
+        }) => {
             let raw = world
                 .producers
                 .sessions
@@ -1472,7 +1528,7 @@ async fn then_batch_remains_pending(world: &mut ScenarioWorld, batch: String, du
                 .unwrap_or_else(|| panic!("WebSocket session '{session}' is not connected"));
             assert!(
                 raw.reply(*request, duration).await.is_err(),
-                "batch '{batch}' completed before application ACK"
+                "batch '{batch}' advanced during the pending window"
             );
         }
         SubmissionState::CreditRefused(answered) => {
@@ -1514,6 +1570,14 @@ async fn answered(world: &mut ScenarioWorld, batch: &str) -> Answered {
         .submissions
         .get_mut(batch)
         .unwrap_or_else(|| panic!("batch '{batch}' was never submitted"));
+    if let SubmissionState::AwaitingRawCredit(pending) = &submission.state {
+        let raw = world
+            .producers
+            .sessions
+            .get_mut(&pending.session)
+            .unwrap_or_else(|| panic!("WebSocket session '{}' is not connected", pending.session));
+        submission.state = send_after_raw_credit(raw, batch, pending.clone()).await;
+    }
     match &mut submission.state {
         SubmissionState::Native(native) => {
             if let Some(answered) = &native.answered {
@@ -1548,6 +1612,7 @@ async fn answered(world: &mut ScenarioWorld, batch: &str) -> Answered {
             }
         }
         SubmissionState::CreditRefused(answered) => answered.clone(),
+        SubmissionState::AwaitingRawCredit(_) => unreachable!("the credit request was answered"),
     }
 }
 

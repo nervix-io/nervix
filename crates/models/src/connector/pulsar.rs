@@ -410,8 +410,9 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "messages the broker sends each partition consumer under its flow-permit \
                     window, in the driver's channels before the receiver queue; the driver asks \
-                    for more once fewer than half its permits remain, and one batch entry can \
-                    exceed the window",
+                    for more once fewer than half its permits remain, stops sending flow permits \
+                    while paused for a rate limit (leaving at most permits already granted before \
+                    the pause in flight), and one batch entry can exceed the window",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("a flow-permit window of 1000 messages"),
                 overflow: BufferOverflow::Backpressure,
@@ -612,10 +613,18 @@ impl IngestorDeclaration for PulsarTopicIngestor {
             DeclaredDelivery::ACK_PARALLEL,
         ],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // The broker sends only what the consumer's permits ask for, so a receive the host does not
-        // make holds the topic back.
+        // The consumer pauses flow permits while waiting and asks the broker to redeliver the
+        // returned unacknowledged messages, advancing the consumer epoch on FAILOVER and EXCLUSIVE
+        // subscriptions so accepted messages acknowledged before the request are not repeated.
         rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
-            returns: crate::RateLimitReturn::BudgetedRead,
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "the consumer pauses flow permits so the broker sends no more messages \
+                            while waiting, asks the broker to redeliver the returned \
+                            unacknowledged message ids in one request per topic, and on FAILOVER \
+                            or EXCLUSIVE subscriptions advances the consumer epoch and discards \
+                            stale prefetched deliveries so accepted messages acknowledged before \
+                            the request are not repeated",
+            },
         },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",

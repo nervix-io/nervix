@@ -233,16 +233,17 @@ fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
              cannot go back to its sender",
         ),
         (
-            "CREATE PULSAR TOPIC INGESTOR p FROM broker TOPIC 't' SUBSCRIPTION 's' PROVISIONED \
-             TYPE SHARED MODE NO ACK RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 PAUSE ON \
-             QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
-            "PULSAR TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
+            "CREATE NATS STREAM INGESTOR n FROM broker STREAM 's' CONSUMER 'c' MODE ACK \
+             SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF \
+             payload.bytes PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING codec TO events \
+             UNPARAMETRIZED FLUSH IMMEDIATE;",
+            "NATS STREAM ingestors cannot return a read message yet, so a measured RATE LIMIT \
              clause cannot use PAUSE",
         ),
         (
-            "ALTER PULSAR TOPIC INGESTOR p SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
+            "ALTER NATS STREAM INGESTOR n SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
              PAUSE;",
-            "PULSAR TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
+            "NATS STREAM ingestors cannot return a read message yet, so a measured RATE LIMIT \
              clause cannot use PAUSE",
         ),
     ] {
@@ -359,6 +360,12 @@ fn completion_walks_a_clause_keyword_by_keyword() {
     assert_offers_exactly(
         "CREATE PULSAR TOPIC INGESTOR limited FROM broker TOPIC 'orders' SUBSCRIPTION 'readers' \
          PROVISIONED TYPE SHARED MODE NO ACK RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 ",
+        &["PAUSE", "SKIP"],
+    );
+    assert_offers_exactly(
+        "CREATE NATS STREAM INGESTOR limited FROM broker STREAM 'orders' CONSUMER 'readers' MODE \
+         ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF \
+         payload.bytes PER 1s BURST 10 ",
         &["SKIP"],
     );
     assert_offers_exactly(
@@ -477,6 +484,28 @@ fn kafka_accepts_measured_pause_in_create_and_alter() {
         nervix_models::RateLimitBehavior::Pause
     );
     assert!(limits.clauses()[0].measure.is_some());
+}
+
+#[test]
+fn sqs_accepts_measured_pause_in_create_and_alter() {
+    let created = "CREATE SQS QUEUE INGESTOR limited FROM sqs_main QUEUE 'orders' MODE ACK \
+                   SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 1KiB OF \
+                   payload.bytes PER 1s BURST 2KiB PAUSE ON QUIESCE SUSPEND DECODE USING codec TO \
+                   events UNPARAMETRIZED FLUSH IMMEDIATE;";
+    let parsed = parse_statement(created).expect("SQS accepts measured PAUSE on CREATE");
+    assert_reads_back_canonically(&parsed);
+    let limits = rate_limits(created);
+    assert_eq!(limits.clauses().len(), 1);
+    assert_eq!(
+        limits.clauses()[0].behavior,
+        nervix_models::RateLimitBehavior::Pause
+    );
+    assert!(limits.clauses()[0].measure.is_some());
+
+    let altered = "ALTER SQS QUEUE INGESTOR limited SET RATE LIMIT 1KiB OF payload.bytes PER 1s \
+                   BURST 2KiB PAUSE;";
+    let parsed_alter = parse_statement(altered).expect("SQS accepts measured PAUSE on ALTER");
+    assert_reads_back_canonically(&parsed_alter);
 }
 
 #[test]

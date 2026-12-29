@@ -77,6 +77,8 @@ Feature: Remote relay delivery while the room for transfers is full
     Given Kafka is running
     And the production sticky scheduler is configured
     And node-2 starts with execution-data-memory-bytes = 1MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-2 starts with execution-relay-encoded-bytes = 192KiB
     And node-2 starts with execution-relay-decoded-bytes = 192KiB
     And node-2 starts with execution-relay-scratch-bytes = 96KiB
@@ -278,6 +280,8 @@ Feature: Remote relay delivery while the room for transfers is full
     Given Kafka is running
     And the production sticky scheduler is configured
     And node-1 starts with execution-data-memory-bytes = 1MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-1 starts with execution-transfer-extra-bytes = 192KiB
     And node-1 starts with interconnect-bulk-receive-window = 16KiB
     And node-1 starts with interconnect-bulk-chunk-bytes = 16KiB
@@ -363,6 +367,8 @@ Feature: Remote relay delivery while the room for transfers is full
     Given Kafka is running
     And the production sticky scheduler is configured
     And node-1 starts with execution-data-memory-bytes = 1MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-1 starts with execution-transfer-extra-bytes = 192KiB
     And node-1 starts with interconnect-bulk-receive-window = 16KiB
     And node-1 starts with interconnect-bulk-chunk-bytes = 16KiB
