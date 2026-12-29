@@ -1867,7 +1867,9 @@ async fn a_pause_buffer_replays_a_retained_payload_above_half_of_data_without_se
         },
     );
     let (_shutdown_tx, shutdown) = watch::channel(false);
-    let mut host = fixture.host(quiesce.clone(), shutdown, WAITING_INTAKE).await;
+    let mut host = fixture
+        .host(quiesce.clone(), shutdown, WAITING_INTAKE)
+        .await;
 
     let mut payload = br#"{"user_id":19}"#.to_vec();
     payload.resize(40 * 1024, b' ');
@@ -1943,11 +1945,8 @@ async fn a_retained_arriving_answer_dispatched_after_pause_ends_releases_its_pre
     payload_bytes.resize(40 * 1024, b' ');
     let count = host.held_payloads.hold(payload_bytes.len().arch_into());
     let payload = BufferedIngestPayload::batch(
-        vec![(
-            payload_bytes,
-            BufferedIngestMetadata::without_headers(),
-        )],
-        actual_utc_now(),
+        vec![(payload_bytes, BufferedIngestMetadata::without_headers())],
+        Timestamp::from_unix_nanos(1),
     )
     .counted_by(count);
 

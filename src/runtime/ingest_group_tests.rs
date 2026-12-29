@@ -3164,7 +3164,9 @@ async fn a_multi_payload_schemaful_batch_above_data_yields_group_full_before_wai
     let mut collector = decoding_collector().held_in(runtime.executor());
     let mut decoding = BatchDecoding::new(
         &codec,
-        payloads.iter().map(|bytes| BatchPayload::Lent(bytes.as_slice())),
+        payloads
+            .iter()
+            .map(|bytes| BatchPayload::Lent(bytes.as_slice())),
         1_024,
         RefusedPayloadBytes::Discard,
     )
@@ -3331,7 +3333,9 @@ async fn an_unfolding_batch_above_data_yields_group_full_before_waiting() {
     let mut collector = decoding_collector().held_in(runtime.executor());
     let mut decoding = BatchDecoding::new(
         &codec,
-        payloads.iter().map(|bytes| BatchPayload::Lent(bytes.as_slice())),
+        payloads
+            .iter()
+            .map(|bytes| BatchPayload::Lent(bytes.as_slice())),
         1_024,
         RefusedPayloadBytes::Discard,
     )

@@ -605,8 +605,8 @@ impl ArrivingDecoding {
         refused_bytes: RefusedPayloadBytes,
         line: &nervix_execution::HeldLine,
     ) -> Result<Self, Report<CodecError>> {
-        let decoding =
-            PayloadDecoding::arriving(codec, PieceHistory::default(), limit)?.held_in(Some(line.clone()));
+        let decoding = PayloadDecoding::arriving(codec, PieceHistory::default(), limit)?
+            .held_in(Some(line.clone()));
         Ok(Self {
             codec: codec.clone(),
             decoding: Some(decoding),

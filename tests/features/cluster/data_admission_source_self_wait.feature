@@ -90,11 +90,11 @@ Feature: A source never waits for room in Data that its own read holds
       """
 
     Examples:
-      | cluster_size | delivery       | mode                                                                       |
-      | 1            | unacknowledged | MODE NO ACK                                                                |
-      | 3            | unacknowledged | MODE NO ACK                                                                |
-      | 1            | sequential     | MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s       |
-      | 3            | sequential     | MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s       |
+      | cluster_size | delivery       | mode                                                                                         |
+      | 1            | unacknowledged | MODE NO ACK                                                                                  |
+      | 3            | unacknowledged | MODE NO ACK                                                                                  |
+      | 1            | sequential     | MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s                         |
+      | 3            | sequential     | MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s                         |
       | 1            | parallel       | MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s |
       | 3            | parallel       | MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s |
 
