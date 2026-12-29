@@ -11,7 +11,7 @@ use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName, DomainPace,
     DomainStartPoint, DomainStatus, DomainTimeRate, EntityLabelPolicy, EntityLabels, ResourceName,
-    Timestamp, UserName,
+    Timestamp, UserAccessStatus, UserName,
 };
 
 use crate::{
@@ -19,8 +19,8 @@ use crate::{
     section::{ArchiveRecord, RecordKind, decode_record, encode_record},
     wire::{
         ClockMappingWire, DeclaredResourceWire, DomainWire, NodeNameWire, PaceWire,
-        PublishedVersionWire, ResourceVersionWire, StartPointWire, StatusWire, UserWire, UsersWire,
-        VersionStateWire,
+        PublishedVersionWire, ResourceVersionWire, StartPointWire, StatusWire,
+        UserAccessStatusWire, UserWire, UsersWire, VersionStateWire,
     },
 };
 
@@ -31,12 +31,14 @@ pub struct UsersRecord {
     pub label_policy: EntityLabelPolicy,
 }
 
-/// One user and its complete typed credential. The password itself is never stored.
+/// One user and its complete typed credential and access status. The password itself is never
+/// stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRecord {
     pub name: UserName,
     pub password_credential: nervix_models::PasswordCredential,
     pub labels: EntityLabels,
+    pub status: UserAccessStatus,
 }
 
 /// A domain's lifecycle, clock and resource catalog.
@@ -115,7 +117,7 @@ impl ArchiveRecord for UsersRecord {
             reason = "the record header fences the one supported users record shape"
         )
     )]
-    const VERSION: u16 = 3;
+    const VERSION: u16 = 4;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         let wire = UsersWire {
@@ -127,6 +129,10 @@ impl ArchiveRecord for UsersRecord {
                     name: user.name.as_str().to_string(),
                     password_credential: user.password_credential.clone(),
                     labels: user.labels.clone(),
+                    status: match user.status {
+                        UserAccessStatus::Enabled => UserAccessStatusWire::Enabled,
+                        UserAccessStatus::Disabled => UserAccessStatusWire::Disabled,
+                    },
                 })
                 .collect(),
         };
@@ -146,10 +152,15 @@ impl ArchiveRecord for UsersRecord {
             user.labels
                 .validate(&wire.label_policy.limits)
                 .change_context_lazy(|| invalid_value(path, "user labels"))?;
+            let status = match user.status {
+                UserAccessStatusWire::Enabled => UserAccessStatus::Enabled,
+                UserAccessStatusWire::Disabled => UserAccessStatus::Disabled,
+            };
             users.push(UserRecord {
                 name,
                 password_credential: user.password_credential,
                 labels: user.labels,
+                status,
             });
         }
         Ok(Self {

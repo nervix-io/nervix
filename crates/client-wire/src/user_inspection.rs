@@ -28,6 +28,7 @@ use crate::{
 
 wire_enum!(ALL_USER_ACCESS_STATUSES: UserAccessStatus => wire::UserAccessStatus {
     Enabled,
+    Disabled,
 });
 
 wire_enum!(ALL_USER_INSPECTION_REFUSALS: UserInspectionRefusal => wire::UserInspectionRefusal {

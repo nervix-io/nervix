@@ -222,9 +222,12 @@ func newReference() string {
 
 var dispositions = map[session.CommandDisposition]string{
 	session.CommandDispositionCommandCompleted:           "completed",
+	session.CommandDispositionCommandUnchanged:           "unchanged",
 	session.CommandDispositionRequestFailed:              "failed",
 	session.CommandDispositionUserNotFound:               "user_not_found",
 	session.CommandDispositionPasswordProfileRefused:     "password_profile_refused",
+	session.CommandDispositionUserAccessSelfTarget:       "user_access_self_target",
+	session.CommandDispositionLastEnabledUser:            "last_enabled_user",
 	session.CommandDispositionLeaderRedirect:             "not_leader",
 	session.CommandDispositionTransactionDetached:        "transaction_detached",
 	session.CommandDispositionTransactionTakenOver:       "transaction_taken_over",

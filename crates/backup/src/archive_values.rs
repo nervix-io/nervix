@@ -208,6 +208,10 @@ impl<'a> Values<'a> {
                     .assured("indexed synthetic user names are valid"),
                 password_credential: self.0.password_credential(),
                 labels: self.0.entity_labels(),
+                status: self.0.entropy().pick([
+                    nervix_models::UserAccessStatus::Enabled,
+                    nervix_models::UserAccessStatus::Disabled,
+                ]),
             });
         }
         UsersRecord {
