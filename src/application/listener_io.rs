@@ -73,7 +73,7 @@ impl<IO: AsyncRead + Unpin> RefusedTransport<IO> {
 #[derive(Clone)]
 pub(in crate::application) struct OwedAnswers(watch::Sender<usize>);
 impl OwedAnswers {
-    #[cfg(test)]
+    #[cfg(all(test, not(any(feature = "loom", feature = "deloxide"))))]
     pub(super) fn for_test() -> Self {
         Self(watch::channel(0).0)
     }
