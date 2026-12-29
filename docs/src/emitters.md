@@ -55,6 +55,8 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
   FROM <relays> [COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]]
   [INSTANCES <count> | INSTANCES PER PARTITION]
   [ATTACHED | DETACHED]
+  [USING MATERIALIZED STATE <relay> <policy> [, ...]]
+  [MEMORY REQUEST <bytes>]
   TO <reference> [<LOCATOR> '<external name>'] [<entity options>]
     MODE <entity publishing policy>
     <ENCODE USING codec | VALUES {...} | WITHOUT BODY>
@@ -77,7 +79,9 @@ Database conflict clauses follow `VALUES`.
 
 The optional `INSTANCES` clause follows the complete `FROM` list and its collection policy, and the
 optional input acknowledgement clause follows it, before materialized-state dependencies and `TO`.
-Omitting the acknowledgement clause selects `ATTACHED`.
+Omitting the acknowledgement clause selects `ATTACHED`. `MEMORY REQUEST` stands right before `TO`. It
+says how much memory one instance normally uses, which Nervix
+[plans with](memory-planning.md#write-down-what-you-expect) and never enforces.
 Canonical Plexus and `SHOW CREATE EMITTER` always write the mode explicitly in that position.
 `ALTER <CONNECTOR> <ENTITY> EMITTER ... SET ATTACHED | SET DETACHED` changes the same input contract.
 The head keeps the emitter's connector and entity while that operation changes its body property;
@@ -1571,6 +1575,8 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <emitter>
   | SET DETACHED
   | SET INSTANCES <count>
   | SET INSTANCES PER PARTITION
+  | SET MEMORY REQUEST <bytes>
+  | DROP MEMORY REQUEST
   | SET ON LOST IN FLIGHT RESEND | ASSUME DELIVERED | FAIL
   | SET BATCH MAX MESSAGES <n> MAX SIZE <bytes>
   | DROP BATCH
@@ -1645,7 +1651,8 @@ validate atomically against the complete candidate graph.
 `ALTER FROM ... SET WHERE` adds or replaces that source's predicate; `ALTER FROM ... DROP WHERE`
 fails when the source has no predicate.
 
-Changing only `FLUSH` is a `DYNAMIC` update. The live emitter keeps its pending Arrow batches,
+Changing only the `MEMORY REQUEST` touches nothing that runs. Changing only `FLUSH` is a `DYNAMIC`
+update. The live emitter keeps its pending Arrow batches,
 installs the new cadence, and receives a force-flush kick, so buffered output is neither discarded
 nor re-encoded. Source-predicate, destination, option, publishing-mode, client, codec, envelope,
 construction, collection, batching, attachment, instance and error arm changes use `ENTITY_PAUSE`:
@@ -5375,23 +5382,13 @@ ACK boundary. Record-level expression and construction errors, and a row too lar
 Parquet file, are attributed through the error arms before staging. See [ACK Semantics And Effective
 Delivery](#ack-semantics-and-effective-delivery) for attachment and fan-out behavior.
 
-A commit holds the rows it reads back in memory until it has written them into data files, so it
-charges them to the node's bulk memory class, which holds 32 MiB. It reads the staged batches back
-in groups, each the run of consecutive staged batches the class can hold together, whichever
-staging files hold them. Before it reads a group it charges every Arrow IPC byte of the group's
-staged batches, and once their rows are in data files it returns the charge before it reads the
-next group; the data files of every group are appended in the one catalog commit. When the class has
-no room for a group's charge now, the commit waits for it in the class's queue, holding nothing of
-the class: the previous group's charge ended with its data files. It keeps its staged rows and their
-acknowledgements while it waits, and `DESCRIBE EMITTER` shows `Iceberg commit waits for room in the
-bulk memory class for <bytes> staged bytes` as the emitter's transient status until the charge is
-granted. A staged batch holds one input carrier's mapped rows, or one bounded segment of them when
-`BATCH` is declared. Without `BATCH` it can be larger than the class when a route on the same node
-flushes batches above 32 MiB. Such a batch is read alone once the whole class is free, charged with
-the whole class: that is every byte of it the class can account for, and it leaves no room for other
-bulk work beside the read. Until then `DESCRIBE EMITTER` shows `Iceberg commit waits for the whole
-bulk memory class of <capacity> bytes for a staged batch of <bytes> bytes`. Only a class closed
-because the node stops fails the commit, which the emitter retries on its declared retry policy.
+A commit holds the rows it reads back until they are in data files. It takes consecutive staged
+batches that fit Data and the Emitting Extra, admits their exact stored size before each read
+and gives back the charge before reading the next group. One catalog commit appends all groups'
+data files. While a group waits, `DESCRIBE EMITTER` reports `Iceberg commit waits for emitting
+memory for <bytes> staged bytes`. If a single batch cannot fit, the commit reports its requested
+size and the node's capacity. The staged batch and its acknowledgements remain available for
+a retry.
 
 #### Iceberg data files
 

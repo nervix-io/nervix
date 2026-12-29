@@ -106,6 +106,7 @@ fn model_kind_completion_labels_roundtrip() {
 fn relay_alter_applies_operations_in_order_and_is_atomic() {
     let mut relay = CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: named("events"),
         schema: named("event_v1"),
         buffer: nonzero!(1usize),
@@ -160,6 +161,7 @@ fn relay_alter_applies_operations_in_order_and_is_atomic() {
 fn relay_alter_reports_each_typed_error() {
     let relay = CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: named("events"),
         schema: named("event"),
         buffer: nonzero!(1usize),
@@ -257,6 +259,7 @@ fn ingestor_alter_applies_operations_in_order_and_is_atomic() {
     };
     let mut ingestor = CreateIngestor {
         labels: Default::default(),
+        memory_request: None,
         name: named("event_source"),
         output_routes: ProcessorOutputs::new(vec![route.clone()]),
         input: crate::IngestorInput::Transport(crate::TransportIngestorInput {
@@ -352,6 +355,7 @@ fn ingestor_alter_reports_name_ambiguity_and_last_route_errors() {
     let route = ProcessorOutput::new(named("events"));
     let base = CreateIngestor {
         labels: Default::default(),
+        memory_request: None,
         name: named("event_source"),
         output_routes: ProcessorOutputs::new(vec![route.clone()]),
         input: crate::IngestorInput::Transport(crate::TransportIngestorInput {
@@ -421,9 +425,48 @@ fn ingestor_alter_reports_name_ambiguity_and_last_route_errors() {
 }
 
 #[test]
+fn ingestor_alter_sets_and_drops_the_memory_it_is_planned_with() {
+    let base = CreateIngestor {
+        labels: Default::default(),
+        memory_request: None,
+        name: named("event_source"),
+        output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("events"))]),
+        input: crate::IngestorInput::Transport(crate::TransportIngestorInput {
+            source: http_endpoint("ingress").into(),
+            codec: named("event_codec"),
+        }),
+        timestamp_source: None,
+        error_arms: crate::ErrorArms::NONE,
+        filter_where: None,
+    };
+    let request = crate::MemoryRequest::new(nonzero_ext::nonzero!(1_048_576u64));
+    let mut ingestor = base.clone();
+    for (alteration, expected) in [
+        (
+            crate::MemoryRequestAlteration::Set { request },
+            Some(request),
+        ),
+        (crate::MemoryRequestAlteration::Drop, None),
+        (crate::MemoryRequestAlteration::Drop, None),
+    ] {
+        ingestor
+            .apply_alter(&AlterIngestor {
+                ingestor: named("event_source"),
+                alteration: http_endpoint_alteration(vec![
+                    AlterIngestorOperation::AlterMemoryRequest { alteration }.into(),
+                ]),
+            })
+            .expect("a memory request can always be set and dropped");
+        assert_eq!(ingestor.memory_request, expected, "{alteration}");
+    }
+    assert_eq!(ingestor, base);
+}
+
+#[test]
 fn ingestor_alter_applies_only_under_the_head_of_the_stored_pair() {
     let base = CreateIngestor {
         labels: Default::default(),
+        memory_request: None,
         name: named("event_source"),
         output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("events"))]),
         input: crate::IngestorInput::Transport(crate::TransportIngestorInput {
@@ -514,6 +557,7 @@ fn client_producer_alter_sets_its_source_and_honors_only_suspension() {
     };
     let base = CreateIngestor {
         labels: Default::default(),
+        memory_request: None,
         name: named("orders_in"),
         output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("orders"))]),
         input: crate::IngestorInput::Client(ClientProducerIngestor {
@@ -576,6 +620,7 @@ fn generator_alter_is_ordered_atomic_and_reports_route_errors() {
     let route = ProcessorOutput::new(named("outgoing"));
     let mut generator = CreateGenerator {
         labels: Default::default(),
+        memory_request: None,
         name: named("synth"),
         materialized_relay: named("state"),
         parametrized_by: NodeParametrization::unparametrized(),
@@ -680,6 +725,123 @@ fn generator_alter_is_ordered_atomic_and_reports_route_errors() {
             relay: named("outgoing")
         }
     );
+}
+
+/// The statement that creates `model` with the versions of the resources it names.
+fn creation(model: crate::Model) -> crate::Statement {
+    let requested = model
+        .try_map_resource_versions(|_, version| {
+            Ok::<_, std::convert::Infallible>(crate::RequestedResourceVersion::Number(version))
+        })
+        .assured("asking for an exact version cannot fail");
+    crate::Statement::Create(crate::CreateStatement::new(Box::new(requested), false))
+}
+
+#[test]
+fn only_a_statement_that_can_give_a_server_more_to_hold_can_add_memory() {
+    let relay: crate::RelayName = named("orders");
+    let placement = CreatePlacement::new(
+        named("corridor"),
+        vec![named("ingest")],
+        vec![named("emit")],
+        PlacementPolicy::PreferColocation,
+        None,
+    )
+    .assured("the test placement names both sides");
+    let schema = crate::CreateSchema {
+        labels: crate::EntityLabels::default(),
+        name: named("order"),
+        fields: Vec::new(),
+    };
+    let parametrizer = crate::CreateParametrizer {
+        labels: crate::EntityLabels::default(),
+        name: named("by_tenant"),
+        schema: named("tenant"),
+        ttl: "1h".to_string(),
+        partitions: crate::ParametrizerPartitions::ONE,
+        max_branches: nonzero!(100u64),
+    };
+    for adds in [
+        creation(crate::Model::Placement(placement)),
+        creation(crate::Model::Parametrizer(parametrizer)),
+        crate::Statement::AlterRelay(AlterRelay {
+            relay: relay.clone(),
+            operations: Vec::new(),
+        }),
+        crate::Statement::AlterParametrizer(crate::AlterParametrizer {
+            parametrizer: named("by_tenant"),
+            operations: Vec::new(),
+        }),
+        crate::Statement::AlterPlacement(AlterPlacement {
+            placement: named("corridor"),
+            operations: Vec::new(),
+        }),
+    ] {
+        assert!(adds.can_add_memory(), "{adds:?}");
+    }
+    for adds_nothing in [
+        creation(crate::Model::Schema(schema)),
+        crate::Statement::AlterSchema(crate::AlterSchema {
+            schema: named("order"),
+            operations: Vec::new(),
+        }),
+        crate::Statement::Drop(crate::DropModel {
+            kind: ModelKind::Relay,
+            name: crate::ModelName::from(&relay),
+        }),
+        label_edit(ModelKind::Relay, &relay),
+    ] {
+        assert!(!adds_nothing.can_add_memory(), "{adds_nothing:?}");
+    }
+}
+
+/// The statement that drops the label `owner` of a Model.
+fn label_edit(kind: ModelKind, name: &crate::RelayName) -> crate::Statement {
+    crate::Statement::MutateEntityLabels(crate::MutateEntityLabels {
+        entity: crate::EntityLabelTarget::Model(crate::NodeRef::new(
+            kind,
+            crate::ModelName::from(name),
+        )),
+        mutation: crate::EntityLabelMutation::try_from(vec![crate::LabelEdit {
+            key: crate::LabelKey::try_from("owner".to_string())
+                .assured("the test label is an accepted literal"),
+            change: crate::LabelChange::Drop,
+        }])
+        .assured("the test edit changes one label"),
+    })
+}
+
+#[test]
+fn every_change_of_a_model_but_one_of_its_labels_asks_placement() {
+    let relay: crate::RelayName = named("orders");
+    for asks in [
+        crate::Statement::Drop(crate::DropModel {
+            kind: ModelKind::Placement,
+            name: named("corridor"),
+        }),
+        crate::Statement::Drop(crate::DropModel {
+            kind: ModelKind::Relay,
+            name: crate::ModelName::from(&relay),
+        }),
+        crate::Statement::AlterSchema(crate::AlterSchema {
+            schema: named("order"),
+            operations: Vec::new(),
+        }),
+    ] {
+        assert!(asks.asks_placement(), "{asks:?}");
+    }
+    for leaves_every_unit in [
+        label_edit(ModelKind::Relay, &relay),
+        crate::Statement::CreateResource(crate::CreateStatement::new(
+            crate::CreateResource {
+                labels: crate::EntityLabels::default(),
+                identifier: named("notes"),
+            },
+            false,
+        )),
+    ] {
+        assert!(!leaves_every_unit.asks_placement(), "{leaves_every_unit:?}");
+    }
 }
 
 #[test]

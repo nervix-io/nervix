@@ -477,11 +477,11 @@ mod subscription_predicate;
 mod test_fixtures;
 
 pub(crate) use backup_state::{
-    BackupBranchLifecycleEntry, BackupCut, BackupKafkaPartitionOffset, CapturedBranchState,
-    CapturedBranchStateKind, CapturedDomainState, CapturedGuestSave, CapturedMaterializedRelay,
-    CapturedMaterializedState, CapturedNativeMetadata, CapturedStoredMaterializedRelay,
-    RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState,
-    write_restored_branch_lifecycle, write_restored_kafka_offsets,
+    BackupBranchLifecycleEntry, BackupCut, BackupKafkaPartitionOffset, BackupStateCaptureError,
+    CapturedBranchState, CapturedBranchStateKind, CapturedDomainState, CapturedGuestSave,
+    CapturedMaterializedRelay, CapturedMaterializedState, CapturedNativeMetadata,
+    CapturedStoredMaterializedRelay, RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES,
+    RestoredRuntimeState, write_restored_branch_lifecycle, write_restored_kafka_offsets,
 };
 use branch_aggregated_state::{
     BranchAggregatedRuntimeStateSnapshot, ReplicatedBranchAggregatedState,
@@ -535,7 +535,6 @@ use deduplicator::{
 };
 pub(crate) use deduplicator_archive::{
     ArchivedDeduplicatorKeys, CapturedDeduplicatorKeyspace, DeduplicatorArchiveError,
-    restored_keyspace_bytes,
 };
 use domain_clock::{
     DomainCadenceOccurrence, DomainCadenceStart, DomainStopping, LogicalDeadline, PausedUnits,
@@ -664,8 +663,7 @@ use lookup_hash_map::{
     compile_lookup_hash_map_calls, rewrite_lookup_hash_map_program,
 };
 pub(crate) use materialized_snapshot::{
-    MaterializedGeneration, MaterializedGenerationRecord, materialized_columns_frame,
-    materialized_container_header, materialized_identity_section,
+    IdentitySection, MaterializedGeneration, MaterializedGenerationRecord, SealedContainer,
 };
 use materialized_snapshot::{
     RestoredMaterializedSnapshot, SealedSource, empty_sealed_container, inspect_sealed_container,
@@ -784,10 +782,14 @@ use scheduled_node::{
     ScheduledNodePlacement, ScheduledNodeTask,
 };
 pub(in crate::runtime) use shared_clients::SharedClientError;
-use snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
 pub(crate) use snapshot_staging::{
-    SnapshotStagingError, StagedArtifact, StagedArtifactReader, StagedSnapshotWriter,
+    CountedOutput, EncodedPart, EncodingDestination, InOrder, LateParts, LatePartsOutput,
+    MeasuredOutput, Measuring, PieceOutput, SnapshotStaging, SnapshotStagingError, StagedArtifact,
+    StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader, StagedDestination,
+    StagedSnapshotWriter, StagedVolume, StagedVolumeWriter, StagingClaim, StagingNeed,
+    StagingReservation, VolumePart,
 };
+use snapshot_staging::{SnapshotStagingLimits, StagingAttempt};
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
@@ -799,7 +801,9 @@ pub(in crate::runtime) use state_store::{
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
     ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
     StateAuthorityError, StateCapability, StateIdentityError, StateRebinding,
-    StateReplicationRoles, StoredStateIssue, copies::HeldCopy, generation::CheckpointMetadata,
+    StateReplicationRoles, StoredStateIssue,
+    copies::{CopySelection, HeldCopy},
+    generation::CheckpointMetadata,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
@@ -901,8 +905,8 @@ use window_accumulator::{
     RetainedWindowRows, WindowAccumulator, WindowAccumulatorPlan, WindowArgumentColumns, WindowRow,
 };
 pub(crate) use window_archive::{
-    ArchivedRows, ArchivedWindow, CapturedWindow, PendingArguments, WindowAccumulatorState,
-    WindowArchiveError, WindowCheckpointBuilder, WindowDelayedRemoval,
+    ArchivedRows, ArchivedWindow, CapturedWindow, WindowAccumulatorState, WindowArchiveError,
+    WindowArgumentsBuilder, WindowCheckpointBuilder, WindowConversion, WindowDelayedRemoval,
 };
 use window_processor::{
     WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
@@ -1221,7 +1225,9 @@ pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{
     CheckpointLineageHandle, PersistedRuntimeStateEntry, RuntimePersistenceError,
-    RuntimeStatePlacement, staging_signals::RestoreStagingWork,
+    RuntimeStatePlacement,
+    restored_uploads::{RestoredUploadIdentity, UploadStart},
+    staging_signals::RestoreStagingWork,
 };
 pub(crate) use subscription_interests::{
     AdvertisedSubscriptionInterest, SubscriptionInterestIndex,

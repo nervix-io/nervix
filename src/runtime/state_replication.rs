@@ -19,7 +19,6 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_execution::MemoryClass;
 use nervix_interconnect::{BranchCheckpointCursor, StateSnapshotEnvelope};
 
 use super::{
@@ -62,7 +61,7 @@ enum RestorableLifecycleOrigin {
 }
 
 /// A copy a transfer left, read whole for the unit starting on this node, and the
-/// `restore_metadata` charge of its exact length that covers it until the unit has decoded it.
+/// Data charge of its exact length that covers it until the unit has decoded it.
 #[derive(Debug)]
 pub(in crate::runtime) struct ResumedCopy {
     entry: PersistedRuntimeStateEntry,
@@ -1883,7 +1882,7 @@ impl Runtime {
     }
 
     /// The copy of `placement` this node's store selects, whoever left it there, read whole under
-    /// one `restore_metadata` charge of its exact length, which the caller holds while the unit
+    /// one Data charge of its exact length, which the caller holds while the unit
     /// decodes the copy. The charge waits for room while holding nothing of the class, and covers
     /// exactly the copy read: when another copy replaced the one described while the charge
     /// waited, the charge is given back and taken again for that copy. `None` when the store
@@ -1906,7 +1905,7 @@ impl Runtime {
             let charge = self
                 .inner
                 .executor
-                .reserve(MemoryClass::RestoreMetadata, length.max(1))
+                .reserve(nervix_execution::DataKind::Quiesce, length.max(1))
                 .await
                 .change_context(RuntimePersistenceError::StorageAdmission)?;
             let Some(selected) = store.selected_copy(placement)? else {
@@ -1920,7 +1919,7 @@ impl Runtime {
     }
 
     /// Refuse to prepare `length` bytes of `placement` for this node to take over when its whole
-    /// `restore_metadata` pool is smaller: the unit decodes its copy whole when it starts here, so
+    /// Data and the Quiesce Extra together are smaller. The unit decodes its copy whole when it starts here, so
     /// it could never run. The refusal names this node and both sizes and comes before the move
     /// commits. A materialized relay restores from its sealed pieces and needs no such room.
     pub(super) fn refuse_unrestorable_copy(
@@ -1934,9 +1933,7 @@ impl Runtime {
         let capacity = self
             .inner
             .executor
-            .snapshot()
-            .restore_metadata_memory
-            .capacity_bytes;
+            .budget_capacity(nervix_execution::DataKind::Quiesce);
         if length <= capacity {
             return Ok(());
         }
@@ -1955,7 +1952,7 @@ impl Runtime {
     }
 
     /// Read all of `copy`, a copy of `placement` this node's store holds, into one buffer under
-    /// one `restore_metadata` charge of its exact length, waiting for room while holding nothing
+    /// one Data charge of its exact length, waiting for room while holding nothing
     /// of the class.
     pub(super) async fn read_prepared_copy(
         &self,
@@ -1973,7 +1970,7 @@ impl Runtime {
         let charge = self
             .inner
             .executor
-            .reserve(MemoryClass::RestoreMetadata, copy.length().max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, copy.length().max(1))
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         store.read_held_copy(placement, copy, charge).await
@@ -2557,7 +2554,7 @@ impl Runtime {
             .inner
             .executor
             .reserve(
-                nervix_execution::MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 crate::runtime::RESTORE_STATE_WORKING_BYTES,
             )
             .await
@@ -2584,7 +2581,7 @@ impl Runtime {
 
     /// Opens `source`, the sealed rows of `placement`, and keeps the state built from them until
     /// the unit's relay publishes it. The opening takes the container's state-read share before it
-    /// charges any section it reads to the bulk class, and it waits for both.
+    /// admits the sections it reads against Data.
     pub(in crate::runtime) async fn install_materialized_stream_restore(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2719,7 +2716,7 @@ impl Runtime {
                 let placement = placement.clone();
                 let charge = executor
                     .reserve(
-                        nervix_execution::MemoryClass::Bulk,
+                        nervix_execution::DataKind::Quiesce,
                         RuntimeStateStore::bounded_snapshot_working_bytes(limit)?,
                     )
                     .await

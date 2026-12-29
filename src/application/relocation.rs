@@ -859,6 +859,7 @@ mod tests {
         NodeSchedule::new(
             Model::Junction(CreateJunction {
                 labels: Default::default(),
+                memory_request: None,
                 name: JunctionName::from(&identifier),
                 from: nervix_models::ProcessorInputs::new(Vec::new(), Vec::new()),
                 output_routes: nervix_models::ProcessorOutputs::new(Vec::new()),

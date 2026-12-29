@@ -673,25 +673,37 @@ future never loses the batch or its outcome: `pending_submissions()` lists every
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
 
-When a submitted batch has both successes and failures, `ProducerOutcome::Rows` gives the original
-row count and an ordered list of the rows that failed or were interrupted. Indices start at zero.
-Every row absent from that list completed. If row 7 of a 20-row batch fails, the list has one entry
-with index 6. A failed row carries its typed cause and a bounded message. An interrupted row has
-an unknown outcome and may already have effects. An entirely successful batch returns
-`ProducerOutcome::Completed`.
+When a submitted batch has noncompleted rows, `ProducerOutcome::Rows` gives the original row count
+and an ordered list of those rows. Indices start at zero. Every row absent from that list
+completed. If row 7 of a 20-row batch fails or is throttled, the list has one entry with index 6.
+`ClientRowResult::Rejected` and `ClientRowResult::AckTimedOut` carry a bounded message.
+`ClientRowResult::Interrupted` has an unknown outcome and may already have effects.
+`ClientRowResult::Throttled { retry_after }` reports a row dropped by a `RATE LIMIT … SKIP` clause
+together with the clause's wait duration. `ClientRowResult::NotTaken` reports a row that never
+entered the graph because a `RATE LIMIT … PAUSE` clause stopped admission and the producer ended
+(for example after a domain `STOP` or contract change) before the client could finish sending the
+remaining rows. An entirely successful batch returns `ProducerOutcome::Completed`.
 
-The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
-and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
-declared backoff. When the attachment ends first, because the session was lost, the ingestor moved
-to another node or its node stopped, the producer sends the batch on its next attachment. The client
-restores the session for such a batch by itself, without another call, and this wait has no limit of
-its own. `NotAdmitted` therefore reports a batch the server cannot take as it is, `InvalidBatch` or
-`CreditExceeded`, or a batch whose producer ended before the server took it, `ProducerEnded`: the
-application closed or dropped the producer, it needs a new open, the client knows no server to
-restore the session on, or a fatal failure of the client ended the session, which the outcome's
-message then names. The client never replays a batch that failed or whose outcome is unknown. A
-batch that was sent when the session ended, also through a fatal failure, is reported as
-`OutcomeUnknown` with `SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether
+The producer keeps a batch—and any `NotTaken` suffix returned by `RATE LIMIT … PAUSE`—until the
+server admits it. While admission is suspended (including during a rate-limit pause) the batch or
+continuation waits, and once admission opens again the client asks for fresh credit and sends the
+`NotTaken` suffix ahead of any later batch of that producer so later batches never overtake paused
+rows. A batch the server refused as `Suspended`, `Busy` or `Draining` is sent again after the
+ingestor's declared backoff (or immediately when admission reopens after a suspension). When the
+attachment ends first, because the session was lost, the ingestor moved to another node or its node
+stopped, the producer restores its attachment automatically and sends the batch or its held
+`NotTaken` suffix on the next attachment. If a domain `STOP` or contract change ends the producer
+while a `NotTaken` suffix is still held, `send` and `rejoin` resolve with `ProducerOutcome::Rows`
+naming the unaccepted rows as `NotTaken` (and accepted rows absent as completed) so the application
+can reopen after `START` and resend only those rows. The client restores the session for held work
+by itself, without another call, and this wait has no limit of its own. `NotAdmitted` therefore
+reports a batch the server cannot take as it is, `InvalidBatch` or `CreditExceeded`, or a batch
+whose producer ended before any row was accepted, `ProducerEnded`: the application closed or dropped
+the producer, it needs a new open, the client knows no server to restore the session on, or a fatal
+failure of the client ended the session, which the outcome's message then names. The client never
+replays a batch that failed, was throttled, or whose outcome is unknown. A batch that was sent when
+the session ended, also through a fatal failure, is reported as `OutcomeUnknown` with
+`SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether
 batches are admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the
 server's reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only
 when the domain generation, endpoint contract, schema, policy and credit grant still match.
@@ -899,6 +911,35 @@ runs sends it again as it does any command, which starts it anew, its `CANCEL AF
 Reports](client-session-protocol.md#sync-reports) describes every ending and every wait, and [Saving
 A Domain On Request](domains-and-time.md#saving-a-domain-on-request) the statement.
 
+## Read Memory Warnings
+
+`CommandOutcome::memory_warnings` says what the servers lack of the memory planned for a change that
+was made. It is present after a `COMMIT`, or a statement that changes a graph on its own, whose plan does
+not fit or cannot be told to fit yet, and `None` for every other command. The outcome is `Completed` all
+the same ([When Nervix Warns](memory-planning.md#when-nervix-warns)).
+
+`MemoryWarnings` has three lists:
+
+- `shortfalls` holds a `ServerShortfall` for each server that lacks the room. It carries the `MemoryRoom`
+  the server had, with the `MemoryRoomBound` that left it and the figures the server could not read, and a
+  `NodeShortfall` for each graph node the change adds there. `planned` adds those up and `short_by` takes
+  the room from the sum. `NodeShortfall::elsewhere` names another server that has the room.
+- `awaiting` holds an `AwaitingMemory` for each graph node whose input has not reported how many
+  partitions it has, with what is planned for all of them together.
+- `crowded` holds a `CrowdedParametrizer` for each parametrizer whose input has more partitions than its
+  `MAX BRANCHES`.
+
+A figure is a `PlannedMemory`: `Exactly` that many bytes, or `AtLeast` that many when something it counts
+has no size limit. Its `PlanBasis` says whether it stands on the graph node's `MEMORY REQUEST` or on the
+most its declared limits let it hold.
+
+The whole plan behind the warnings is in the inspection: `DESCRIBE TRANSACTION` returns a
+`MemoryAssessment` with every graph node the transaction adds or changes, what each one holds, and each
+server's room, as [Inspecting A Transaction](#inspecting-a-transaction) shows.
+
+A restore warns for each domain it creates. `RestoredDomain::memory_warnings` gives the warnings of one
+domain, for an applied restore and for a dry run alike.
+
 ## Transaction Handles And Attach
 
 `SHOW LABELS ON <entity> FORMAT TEXT|JSON` also returns
@@ -996,6 +1037,13 @@ does not paginate or truncate a large report, so callers that inspect transactio
 operations or large affected graphs should budget for one response proportional to the expanded
 report. A successful result always includes all operations, execution steps, topology, and recorded
 outcomes.
+
+`TransactionImpactReport::memory` holds what the transaction is planned to add to the memory of the
+servers: a `NodeMemoryPlan` for each graph node, with its limits, its branches and the servers of its
+units, and the room of every server. Each figure is a method of the plan, so
+`MemoryAssessment::planned_for` a server and `MemoryAssessment::warnings` always agree with the parts
+they add up. It is `None` while no step changes a graph. [Planning Memory For A
+Graph](./memory-planning.md) explains the figures.
 
 `CommandOutcome::transaction` keeps describing this session's own binding, so inspecting another
 transaction by id changes neither `transaction_status()` nor the selected domain. An inspection

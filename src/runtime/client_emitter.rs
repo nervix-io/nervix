@@ -26,7 +26,6 @@ use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 use ahash::HashMap;
 use bytes::Bytes;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_models::{
     AckWindow, DomainName, EmitterName, ModelKind, RelayName, SchemaField, Timestamp,
 };
@@ -111,8 +110,7 @@ pub(crate) enum ClientEmitterAnswer {
 pub(crate) enum ClientEmitterRefusal {
     Closed,
     SchemaMismatch,
-    /// The window cannot hold the payload, or the payload is larger than this node's whole bulk
-    /// pool and so can never be retained here.
+    /// The window cannot hold the payload.
     InvalidWindow,
     StaleReference,
     WrongConsumer,
@@ -122,8 +120,6 @@ pub(crate) enum ClientEmitterRefusal {
 pub(crate) struct ClientEmitterEndpoint {
     commands: mpsc::UnboundedSender<Command>,
     description: ClientEmitterDescription,
-    /// Charges each retained payload to the `bulk` pool until its application result.
-    executor: Executor,
     series: ClientEmitterSeries,
 }
 
@@ -259,7 +255,6 @@ impl ClientEmitterEndpoint {
         domain: &DomainName,
         emitter: &EmitterName,
         description: ClientEmitterDescription,
-        executor: Executor,
         series: ClientEmitterSeries,
         clock: DomainClock,
     ) -> Self {
@@ -268,18 +263,13 @@ impl ClientEmitterEndpoint {
             domain = domain.as_str(),
             emitter = emitter.as_str()
         );
-        Self::new_with_references(description, executor, series, uuid_v7, true, span, clock)
+        Self::new_with_references(description, series, uuid_v7, true, span, clock)
     }
 
     #[cfg(test)]
-    pub(crate) fn new(
-        description: ClientEmitterDescription,
-        executor: Executor,
-        series: ClientEmitterSeries,
-    ) -> Self {
+    pub(crate) fn new(description: ClientEmitterDescription, series: ClientEmitterSeries) -> Self {
         Self::new_on(
             description,
-            executor,
             series,
             super::test_domain_clock(&super::domain("test")),
         )
@@ -289,13 +279,11 @@ impl ClientEmitterEndpoint {
     #[cfg(test)]
     pub(crate) fn new_on(
         description: ClientEmitterDescription,
-        executor: Executor,
         series: ClientEmitterSeries,
         clock: DomainClock,
     ) -> Self {
         Self::new_with_references(
             description,
-            executor,
             series,
             uuid_v7,
             true,
@@ -306,7 +294,6 @@ impl ClientEmitterEndpoint {
 
     fn new_with_references<R>(
         description: ClientEmitterDescription,
-        executor: Executor,
         series: ClientEmitterSeries,
         references: R,
         deadline_wakes: bool,
@@ -345,7 +332,6 @@ impl ClientEmitterEndpoint {
         Self {
             commands,
             description,
-            executor,
             series,
         }
     }
@@ -399,8 +385,8 @@ impl ClientEmitterEndpoint {
         })
     }
 
-    /// Keeps the exact prepared payload alive until the application ACKs or rejects it. Dropping
-    /// this future cancels the delivery and revokes its current attempt.
+    /// Shares the prepared payload already counted by the emitter until the application ACKs or
+    /// rejects it. Dropping this future cancels the delivery and revokes its current attempt.
     pub(crate) async fn publish(
         &self,
         payload: ClientEmitterPayload,
@@ -413,17 +399,6 @@ impl ClientEmitterEndpoint {
         if bytes.get() > self.description.maximum_payload_bytes {
             return Err(ClientEmitterRefusal::InvalidWindow);
         }
-        // The payload is retained until its application result, and waits for room in the bulk
-        // pool while the pool is full, which holds back the emitter and the graph feeding it.
-        let reservation = match self.executor.reserve(MemoryClass::Bulk, bytes.get()).await {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                return Err(match error.current_context() {
-                    AdmissionError::BudgetClosed { .. } => ClientEmitterRefusal::Closed,
-                    _ => ClientEmitterRefusal::InvalidWindow,
-                });
-            }
-        };
         let (reply, result) = oneshot::channel();
         let identity = payload.identity;
         let mut guard = PublishGuard {
@@ -432,11 +407,7 @@ impl ClientEmitterEndpoint {
             armed: true,
         };
         self.commands
-            .send(Command::Publish {
-                payload,
-                reservation,
-                reply,
-            })
+            .send(Command::Publish { payload, reply })
             .map_err(|_| ClientEmitterRefusal::Closed)?;
         let outcome = result.await.map_err(|_| ClientEmitterRefusal::Closed)?;
         guard.armed = false;
@@ -548,7 +519,6 @@ enum Command {
     },
     Publish {
         payload: ClientEmitterPayload,
-        reservation: Reservation,
         reply: oneshot::Sender<ClientEmitterResult>,
     },
     Cancel(Uuid),
@@ -602,8 +572,6 @@ enum DeliveryPhase {
 struct RetainedDelivery {
     payload: ClientEmitterPayload,
     sequence: u64,
-    /// The payload's `bulk` charge, released with the delivery.
-    _reservation: Reservation,
     reply: oneshot::Sender<ClientEmitterResult>,
     phase: DeliveryPhase,
     retries: u32,
@@ -738,11 +706,7 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
                 }
             }
             Command::Lifecycle => {}
-            Command::Publish {
-                payload,
-                reservation,
-                reply,
-            } => {
+            Command::Publish { payload, reply } => {
                 let identity = payload.identity;
                 if self.deliveries.contains_key(&identity) {
                     return false;
@@ -758,7 +722,6 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
                     RetainedDelivery {
                         payload,
                         sequence,
-                        _reservation: reservation,
                         reply,
                         phase: DeliveryPhase::Pending {
                             due: Instant::now(),
@@ -1303,7 +1266,6 @@ mod tests {
     async fn consumers_require_the_exact_output_contract_and_a_window_that_holds_one_payload() {
         let endpoint = ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(2)),
-            Executor::default(),
             series(),
         );
         let mut different = fields();
@@ -1413,7 +1375,6 @@ mod tests {
         for (stop, clock) in clocks {
             let endpoint = ClientEmitterEndpoint::new_on(
                 description(AckWindow::Sequential, Duration::from_secs(2)),
-                Executor::default(),
                 series(),
                 clock,
             );
@@ -1436,7 +1397,6 @@ mod tests {
     async fn a_running_domain_keeps_a_delivery_until_a_consumer_takes_it() {
         let endpoint = Arc::new(ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(2)),
-            Executor::default(),
             series(),
         ));
         let publisher = nervix_primitives::task::spawn({
@@ -1474,16 +1434,14 @@ mod tests {
     }
 
     /// `GIVE UP AFTER 0s` never offers a delivery again: the consumer's first request to receive it
-    /// again gives it up, its reservation returns, and the emitter learns how the attempt ended.
+    /// again gives it up and the emitter learns how the attempt ended.
     #[nervix_primitives::test]
     async fn a_zero_limit_gives_a_delivery_up_at_its_first_failed_attempt() {
-        let executor = Executor::default();
         let endpoint = Arc::new(ClientEmitterEndpoint::new(
             ClientEmitterDescription {
                 give_up_after: Some(Duration::ZERO),
                 ..description(AckWindow::Sequential, Duration::from_secs(2))
             },
-            executor.clone(),
             series(),
         ));
         let mut consumer = endpoint
@@ -1515,11 +1473,6 @@ mod tests {
                 ClientAttemptFailure::AskedToRetry
             ))
         );
-        assert_eq!(
-            executor.memory(MemoryClass::Bulk).reserved_bytes,
-            0,
-            "a given-up delivery returns its reservation"
-        );
         assert!(
             offered_now(&mut consumer).await.is_none(),
             "a given-up delivery is offered no more, and the consumer that asked for it again \
@@ -1540,7 +1493,6 @@ mod tests {
                 give_up_after: Some(limit),
                 ..description(AckWindow::Sequential, Duration::from_secs(2))
             },
-            Executor::default(),
             series(),
         ));
         let mut consumer = endpoint
@@ -1604,7 +1556,6 @@ mod tests {
     async fn rejecting_a_live_attempt_returns_the_application_reason_to_the_source() {
         let endpoint = ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(2)),
-            Executor::default(),
             series(),
         );
         let mut consumer = endpoint
@@ -1664,10 +1615,8 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn a_retry_revokes_the_first_worker_and_keeps_the_payload_until_ack() {
-        let executor = Executor::default();
         let endpoint = ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(2)),
-            executor.clone(),
             series(),
         );
         let credit = NonZeroU64::new(1024).assured("literal credit");
@@ -1699,10 +1648,6 @@ mod tests {
                 .expect("first attempt arrives")
                 .expect("consumer stays open");
         assert_eq!(attempt.payload.identity, identity);
-        assert_eq!(
-            executor.memory(MemoryClass::Bulk).reserved_bytes,
-            u64::try_from(attempt.payload.body.len()).assured("test payload length fits in u64")
-        );
         first
             .answer(attempt.reference, ClientEmitterAnswer::Retry)
             .await
@@ -1729,7 +1674,6 @@ mod tests {
             producer.await.expect("publisher runs"),
             Ok(ClientEmitterResult::Acknowledged)
         );
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
         second
             .answer(replacement.reference, ClientEmitterAnswer::Ack)
             .await
@@ -1740,7 +1684,6 @@ mod tests {
     async fn sequential_output_blocks_only_its_own_source_and_branch() {
         let endpoint = Arc::new(ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(2)),
-            Executor::default(),
             series(),
         ));
         let credit = NonZeroU64::new(1024).assured("literal credit");
@@ -1812,7 +1755,6 @@ mod tests {
     async fn sequential_output_assigns_distinct_branches_independently() {
         let endpoint = Arc::new(ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(2)),
-            Executor::default(),
             series(),
         ));
         let credit = NonZeroU64::new(1024).assured("literal credit");
@@ -1885,7 +1827,6 @@ mod tests {
                 },
                 Duration::from_millis(500),
             ),
-            Executor::default(),
             series(),
         ));
         let credit = NonZeroU64::new(1024).assured("literal credit");
@@ -2003,7 +1944,6 @@ mod tests {
                 },
                 Duration::from_secs(2),
             ),
-            Executor::default(),
             series(),
         ));
         let credit = NonZeroU64::new(1024).assured("literal credit");
@@ -2091,7 +2031,6 @@ mod tests {
                 give_up_after: Some(Duration::ZERO),
                 ..description(AckWindow::Sequential, Duration::from_secs(2))
             },
-            Executor::default(),
             series(),
         );
         let idle = endpoint
@@ -2133,10 +2072,8 @@ mod tests {
     /// and it stays attached.
     #[nervix_primitives::test]
     async fn a_cancelled_attempt_leaves_the_line_of_a_consumer_that_never_reads() {
-        let executor = Executor::default();
         let endpoint = ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(30)),
-            executor.clone(),
             series(),
         );
         let mut idle = endpoint
@@ -2155,16 +2092,12 @@ mod tests {
                 ..test_payload()
             });
             let mut publishing = std::pin::pin!(publishing);
-            // The first poll charges the payload and hands it to the owner.
+            // The first poll hands the prepared payload to the owner.
             assert!(futures_util::poll!(&mut publishing).is_pending());
             assert_eq!(
                 idle.answer(Uuid::nil(), ClientEmitterAnswer::Ack).await,
                 Err(ClientEmitterRefusal::StaleReference),
                 "a round trip through the owner, which assigned the attempt meanwhile"
-            );
-            assert_eq!(
-                executor.memory(MemoryClass::Bulk).reserved_bytes,
-                u64::try_from(body.len()).assured("test payload length fits in u64")
             );
         }
 
@@ -2172,7 +2105,6 @@ mod tests {
             offered_now(&mut idle).await.is_none(),
             "the cancelled attempt is not offered"
         );
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
         assert!(
             body.is_unique(),
             "the cancelled attempt left the consumer's line with its bytes"
@@ -2189,7 +2121,6 @@ mod tests {
     async fn an_explicit_retry_offers_the_batch_again_without_ending_its_consumer() {
         let endpoint = Arc::new(ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(30)),
-            Executor::default(),
             series(),
         ));
         let mut consumer = endpoint
@@ -2245,7 +2176,6 @@ mod tests {
         let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, emitter.clone());
         let endpoint = Arc::new(ClientEmitterEndpoint::new(
             description(AckWindow::Sequential, Duration::from_secs(2)),
-            Executor::default(),
             series(),
         ));
         runtime.inner.client_emitters.insert(key.clone(), endpoint);

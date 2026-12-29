@@ -845,6 +845,8 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (stopped !== null) lines.push(...stopReportLines(stopped));
   const changed = outcome.stateChange();
   if (changed !== null) lines.push(...stateChangeLines(changed));
+  const warnings = outcome.memoryWarnings();
+  if (warnings !== null) lines.push(...memoryWarningLines(warnings));
   const status = outcome.clusterStatus();
   if (status !== null) lines.push(...clusterStatusLines(status));
   const synced = outcome.syncReport();
@@ -881,6 +883,8 @@ function restoreReportLines(report: wire.RestoreReport): string[] {
     lines.push(
       `RESTORE_DOMAIN source=${domain.source()} domain=${domain.domain()} resource_versions=${domain.resourceVersions()} models=${domain.models()} planned_models=${planned}`,
     );
+    const warnings = domain.appliedMemoryWarnings();
+    if (warnings !== null) lines.push(...memoryWarningLines(warnings));
   }
   for (let index = 0; index < report.stepsLength(); index += 1) {
     const step = member(report.steps(index));
@@ -1175,6 +1179,84 @@ function syncReportLines(report: wire.SyncReport): string[] {
   return lines;
 }
 
+/** Renders one control group as its hierarchy and its path. */
+function controlGroupText(group: wire.ControlGroup): string {
+  return `${wire.NodeControlGroupHierarchy[member(group.hierarchy())]}:${text(bytesOf((encoding) => group.path(encoding)))}`;
+}
+
+/** Renders what bounds the room of a server. */
+function memoryRoomBoundText(room: wire.MemoryRoom): string {
+  switch (room.boundType()) {
+    case wire.MemoryRoomBound.DataRoom:
+      return 'data';
+    case wire.MemoryRoomBound.AvailableRamRoom:
+      return 'available_ram';
+    case wire.MemoryRoomBound.ControlGroupRoom: {
+      const bound = member(room.bound(new wire.ControlGroupRoom()) as wire.ControlGroupRoom | null);
+      return controlGroupText(member(bound.group()));
+    }
+    default:
+      throw new Error(`undeclared bound of a memory room ${room.boundType()}`);
+  }
+}
+
+/** Renders a figure that a server could not read. */
+function memoryFigureText(missing: wire.MissingMemoryFigure): string {
+  switch (missing.figureType()) {
+    case wire.MemoryFigure.AvailableRamFigure:
+      return 'available_ram';
+    case wire.MemoryFigure.ControlGroupsFigure:
+      return 'control_groups';
+    case wire.MemoryFigure.ControlGroupFigure: {
+      const figure = member(missing.figure(new wire.ControlGroupFigure()) as wire.ControlGroupFigure | null);
+      return `${wire.ControlGroupFigureKind[member(figure.kind())]}:${controlGroupText(member(figure.group()))}`;
+    }
+    default:
+      throw new Error(`undeclared memory figure ${missing.figureType()}`);
+  }
+}
+
+/** Renders a figure of a plan: its bytes, and whether more can be needed. */
+function plannedMemoryText(planned: wire.PlannedMemory | null): string {
+  const figure = member(planned);
+  return `planned=${figure.knownBytes()} at_least=${figure.atLeast()}`;
+}
+
+/** Renders what a change is planned to need that its servers lack, and what is not known yet. */
+function memoryWarningLines(warnings: wire.MemoryWarnings): string[] {
+  const lines: string[] = [];
+  for (let index = 0; index < warnings.shortfallsLength(); index += 1) {
+    const shortfall = member(warnings.shortfalls(index));
+    const room = member(shortfall.room());
+    lines.push(`MEMORY_SHORT server=${shortfall.server()} room=${room.bytes()} bound=${memoryRoomBoundText(room)}`);
+    for (let position = 0; position < room.missingLength(); position += 1) {
+      const missing = member(room.missing(position));
+      lines.push(
+        `MEMORY_ROOM_MISSING figure=${memoryFigureText(missing)} reason=${wire.NodeUnmeasuredReason[member(missing.reason())]}`,
+      );
+    }
+    for (let position = 0; position < shortfall.nodesLength(); position += 1) {
+      const node = member(shortfall.nodes(position));
+      lines.push(
+        `MEMORY_SHORT_NODE entity=${entityText(member(node.node()))} units=${node.units()} ${plannedMemoryText(node.planned())} basis=${wire.PlanBasis[member(node.basis())]} elsewhere=${node.elsewhere() ?? 'none'}`,
+      );
+    }
+  }
+  for (let index = 0; index < warnings.awaitingLength(); index += 1) {
+    const awaiting = member(warnings.awaiting(index));
+    lines.push(
+      `MEMORY_AWAITING entity=${entityText(member(awaiting.node()))} ${plannedMemoryText(awaiting.planned())} basis=${wire.PlanBasis[member(awaiting.basis())]}`,
+    );
+  }
+  for (let index = 0; index < warnings.crowdedLength(); index += 1) {
+    const crowded = member(warnings.crowded(index));
+    lines.push(
+      `MEMORY_CROWDED parametrizer=${crowded.parametrizer()} partitions=${crowded.partitions()} max_branches=${crowded.maxBranches()}`,
+    );
+  }
+  return lines;
+}
+
 /** Renders one frame of a resource upload stream. */
 function uploadLines(frame: Uint8Array): string[] {
   const message = wire.UploadMessage.getRootAsUploadMessage(frameBuffer(frame, 'NXUM'));
@@ -1442,13 +1524,23 @@ function submissionRowsLines(id: bigint, part: wire.SubmissionRowsPart): string[
     const entry = member(part.incomplete(index));
     const result = member(entry.result());
     const message = bytesOf((encoding) => entry.message(encoding));
-    const causes = ['ack_timed_out', 'rejected', 'interrupted'];
+    const retryAfter = entry.retryAfterNanos();
+    const causes = ['ack_timed_out', 'rejected', 'interrupted', 'throttled', 'not_taken'];
+    const emptyMessageRequired = result === wire.SubmissionRowResult.Interrupted
+      || result === wire.SubmissionRowResult.Throttled
+      || result === wire.SubmissionRowResult.NotTaken;
+    const isThrottled = result === wire.SubmissionRowResult.Throttled;
     if (entry.row() <= previous || entry.row() >= part.rowCount() || causes[result] === undefined
-        || message.length > 256 || (result === wire.SubmissionRowResult.Interrupted && message.length !== 0)) {
+        || message.length > 256 || (emptyMessageRequired && message.length !== 0)
+        || (isThrottled ? (retryAfter === null || retryAfter < 0n) : retryAfter !== null)) {
       throw new Error('invalid submission row entry');
     }
     previous = entry.row();
-    lines.push(`ROW ${entry.row()} ${causes[result]} message=${text(message)}`);
+    if (retryAfter !== null) {
+      lines.push(`ROW ${entry.row()} ${causes[result]} retry_after_nanos=${retryAfter} message=${text(message)}`);
+    } else {
+      lines.push(`ROW ${entry.row()} ${causes[result]} message=${text(message)}`);
+    }
   }
   return lines;
 }

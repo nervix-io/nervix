@@ -505,14 +505,13 @@ aggregated by dimensions whose value sets are fixed: `class`, `semaphore`, `dire
 identifier.
 
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
-or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
-`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
+or `bulk` — and the execution class on admission series — `management`, `commands`, `state_read`, `state_read_cache` and `credentials` for memory.
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `transfer`,
 `snapshot`, `consensus`, `discovery`, `liveness`, `progress`, `drain`, `admission`,
 `cancellation`, `acknowledgements`, `state_claim`, `state_forget`, `branch_claim`,
-`branch_publication` or `branch_table`.
+`branch_publication`, `branch_table` or `staging_room`.
 
 Transport pools:
 
@@ -536,7 +535,9 @@ Transport pools:
 - `nervix_interconnect_held_requests_total` and `nervix_interconnect_held_request_seconds_total`:
   typed requests whose answer the answering node holds until it would change, by `operation` and,
   for the count, `outcome`: the [completion exchanges](./interconnect.md#application-progress) a
-  node keeps open for its waiting barriers. Their round trip includes the hold, so they never enter
+  node keeps open for its waiting barriers, and, as `staging_room`, a backup's waits for [staging
+  room](./backup-and-restore-architecture.md#how-a-backup-takes-room) on another node. Their round
+  trip includes the hold, so they never enter
   the latency series above; the seconds are how long the exchanges were open
 - `nervix_interconnect_bulk_bytes_total`: bytes carried by streamed bodies, by `class` and
   `direction`. This rises while a transfer is running, so it reads as bulk progress
@@ -628,6 +629,10 @@ lifetimes when a broker stops answering.
   units of that graph node on the server. Each graph node retaining part of the same input
   reports that allocation independently. The server reports its physical bytes once in
   `nervix_held_memory_bytes`.
+- `nervix_graph_node_memory_request_bytes`, `nervix_graph_node_planned_branches`,
+  `nervix_graph_node_planned_memory_bytes`, `nervix_graph_node_maximum_memory_bytes` and
+  `nervix_domain_memory_planned_bytes`: what the units on this server are
+  [planned to hold](#planned-memory), before and beside what they hold.
 - `nervix_data_limit_bytes`: Data, the limit on `nervix_held_memory_bytes` for every request
   without an extra. What it leaves is one bound of the server's
   [memory room](#memory-room-of-the-server).
@@ -689,7 +694,7 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `scheduling`, `health`, `runtime_state_retry` and `restore_staging_memory_retry`. The default
+  `scheduling`, `health`, and `runtime_state_retry`. The default
   values are respectively 1, 1, 0.5 and 1 seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
   and restore staging maintenance follow changes and due instants. When an operation has a failure
   retry delay, it arms that delay only while a retry is owed. Resource replication has a separate
@@ -777,6 +782,44 @@ them in `DESCRIBE CLUSTER` and `SHOW NODES`.
 No label carries a control group's path or the reason a figure is missing. `DESCRIBE CLUSTER` and
 `SHOW NODES` give both.
 
+## Planned Memory
+
+Each server exposes what is [planned](memory-planning.md) for the units it runs. The figures follow
+from the committed statements and the placement, never from what a unit holds: a stopped domain keeps
+its series, and a branch that starts or ends changes none. They are worked out for each scrape, so a
+unit that left the server is absent from its next one. `physical_node_id` is the scraped node, and
+`memory_class` is `host`, because no figure of another class is planned yet.
+
+- `nervix_graph_node_memory_request_bytes{domain,kind,node,physical_node_id,memory_class}`: the
+  `MEMORY REQUEST` of one running copy. A graph node that writes none has no sample.
+- `nervix_graph_node_planned_branches{domain,kind,node,partition,instance,physical_node_id,parametrizer}`:
+  how many branches of `parametrizer` the unit is planned for, its share of `MAX BRANCHES`. A graph
+  node without branches has no sample.
+- `nervix_graph_node_planned_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,basis,coverage}`:
+  what is planned for the unit. `basis` is `request` where a `MEMORY REQUEST` gives the figure and
+  `maximum` where it is the most the unit can hold.
+- `nervix_graph_node_maximum_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,coverage}`:
+  the most the unit can hold, also where a request replaces it in the plan.
+- `nervix_domain_memory_planned_bytes{domain,physical_node_id,memory_class,coverage}`: what is planned
+  for all units of the domain on the server.
+
+`kind` and `node` name the graph node, and `partition` and `instance` the unit, with `-` where a unit
+has none. `coverage` is `complete`, or `partial` where something the figure should cover has no size
+limit. `DESCRIBE DOMAIN` names what that is. A graph node whose input has not reported its partitions
+yet has no units and so no series.
+
+To compare a server's plans with its room, add up the domains and leave the labels that can change
+aside:
+
+```text
+sum by (physical_node_id) (nervix_domain_memory_planned_bytes)
+min by (physical_node_id) (nervix_physical_memory_room_bytes)
+```
+
+The room already lacks what the graphs hold now, so the two are no before and after of one figure: the
+planned bytes say what the server's graphs may come to hold in all, and the room how much more the
+server can take today.
+
 ## Restore Staging Metrics
 
 Every node publishes its restore checkpoint maintenance as it runs. After each sweep that completes,
@@ -790,8 +833,8 @@ reclaimed: what completed sweeps removed, the released and purged chunk sets it 
 sweep, and the chunk sets a newer checkpoint replaced, which its header switch removed. Archive
 retention publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this
 node retains for a restore to read or resume, at its last pass. Backups have no metric family of
-their own: their transfers appear in the interconnection series and their conversions in the `bulk`
-and `restore_metadata` memory classes. [Backup And
+their own. Their transfers appear in the interconnection series, and their memory appears in
+`nervix_held_memory_bytes` and the Data admission series. [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) defines each series.
 
 <a id="connector-interactions"></a>
@@ -1145,12 +1188,12 @@ unit whose ingestor writes no `RATE LIMIT` has none of them.
 
 | Family | Type | Meaning |
 | --- | --- | --- |
-| `nervix_ingestor_rate_limit_paused_total` | Counter | Every time the unit paused its source because a `RATE LIMIT … PAUSE` allowance had no room, either before a read or after returning excess read messages. A pause counts as it starts, so a long one is visible while it lasts. |
-| `nervix_ingestor_rate_limit_returned_total` | Counter | Read messages returned unconsumed to the transport after a `RATE LIMIT … PAUSE` clause refused a message in the batch. |
-| `nervix_ingestor_rate_limit_throttled_total` | Counter | Already-read payloads and submitted client batches consumed as `THROTTLED` errors when a `RATE LIMIT … SKIP` allowance had no room. |
+| `nervix_ingestor_rate_limit_paused_total` | Counter | Every time the unit paused its source (or suspended client-producer admission) because a `RATE LIMIT … PAUSE` allowance had no room, either before a read or after returning excess read messages or answering rows not taken. A pause counts as it starts, so a long one is visible while it lasts. |
+| `nervix_ingestor_rate_limit_returned_total` | Counter | Read messages returned unconsumed to the transport, or client-producer rows answered `NotTaken`, after a `RATE LIMIT … PAUSE` clause refused a message or row in the batch. |
+| `nervix_ingestor_rate_limit_throttled_total` | Counter | Already-read payloads and client-producer rows consumed as `THROTTLED` errors when a `RATE LIMIT … SKIP` allowance had no room. |
 | `nervix_ingestor_rate_limit_pause_seconds_total` | Counter | The seconds those pauses lasted on the node's physical clock, added as each ends, a pause that a quiesce change or a stop ended included. |
-| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
-| `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads consumed because a clause's measure failed on them, reported the same way. |
+| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads or client-producer rows consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
+| `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads or client-producer rows consumed because a clause's measure failed on them, reported the same way. |
 
 `DESCRIBE INGESTOR` writes each of the unit's clauses as a `rate limit:` line after its `mode:`
 line with its `PAUSE` or `SKIP` word, and, in its `source:` section, the six values under their
@@ -1188,6 +1231,11 @@ node's `physical_node`, so the traffic another node observed is in that node's a
 `input_output` section aggregates ingestor and emitter metrics. Its `processed`
 section aggregates metrics for all runtime nodes in the domain, including
 processing nodes.
+
+Its memory sections cover the whole cluster, whichever node answers. `memory plan:` lists what each
+graph node is planned to hold, and `memory now:` the live branches of each parametrizer and the memory
+of each server that runs a part of the domain. [Read The Plan](memory-planning.md#read-the-plan)
+explains both.
 
 `DESCRIBE EMITTER` reports a `status:` of `OK`, `WAITING`, or `ERROR`, with a `detail:` line
 explaining anything other than ordinary operation. `WAITING` means the emitter is healthy but holds

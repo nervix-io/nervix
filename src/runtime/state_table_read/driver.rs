@@ -468,7 +468,7 @@ struct ChunkBranch {
 impl<S: StateTableSource> Chunk<S> {
     fn empty(executor: &Executor) -> Self {
         Self {
-            memory: executor.charge_nothing(MemoryClass::Bulk),
+            memory: executor.charge_nothing(MemoryClass::Commands),
             branches: Vec::new(),
             rows: Vec::new(),
             bytes: 0,
@@ -842,7 +842,11 @@ impl<S: StateTableSource> Examination<'_, S> {
         let charging = self.examined.charging();
         // The columns a condition reads repeat values of the rows and of their keys.
         let memory = charging
-            .reserve(self.executor, MemoryClass::Bulk, self.chunk.bytes.max(1))
+            .reserve(
+                self.executor,
+                MemoryClass::Commands,
+                self.chunk.bytes.max(1),
+            )
             .await?;
         let Some(memory) = memory else {
             return Ok(None);
@@ -885,7 +889,7 @@ impl<S: StateTableSource> Examination<'_, S> {
         let memory = charging
             .reserve(
                 self.executor,
-                MemoryClass::Bulk,
+                MemoryClass::Commands,
                 key.position_bytes().max(1),
             )
             .await?;

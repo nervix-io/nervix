@@ -167,6 +167,7 @@ mod continuation_secret;
 mod describe_output;
 mod domain_clock;
 mod domain_lifecycle;
+mod domain_memory;
 mod domain_start;
 mod domain_stop;
 mod domain_sync;
@@ -192,6 +193,7 @@ mod maintenance;
 mod member_probes;
 mod member_runs;
 mod membership_reconciliation;
+mod memory_report;
 mod model_mutation;
 mod model_validation;
 mod node_detection;
@@ -929,10 +931,6 @@ impl Application {
         drop(storage_keys.keys);
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
-        let restore_staging_memory_retry = settings
-            .operational
-            .control_plane
-            .restore_staging_memory_retry_interval();
         let mut background_tasks = Vec::new();
         // The node's failure detection, once initialization has started it: the one background task
         // that outlives the others, until the runtime has stopped.
@@ -1172,9 +1170,8 @@ impl Application {
                 resource_upload_executions: Default::default(),
                 resource_replication_executions: DashMap::with_hasher(RandomState::new()),
                 retained_backups: Default::default(),
-                captured_backup_sections: DashMap::with_hasher(RandomState::new()),
+                coordinated_captures: Default::default(),
                 backup_stage_additions: watch::channel(0).0,
-                restored_state_uploads: DashMap::with_hasher(RandomState::new()),
                 restore_archives: Default::default(),
                 continuations: crate::state_inspection_cursor::ContinuationSeal::new(
                     consensus.proposer().local_node_id().clone(),
@@ -1937,7 +1934,7 @@ impl Application {
                     let archive_bytes = reader.archive_bytes();
                     let chunks = stream::unfold(Some(reader), |reader| async move {
                         let mut reader = reader?;
-                        match reader.next_chunk().await {
+                        match reader.next_chunk_for(nervix_execution::DataKind::Transfer).await {
                             Ok(Some(chunk)) => Some((Ok(chunk), Some(reader))),
                             Ok(None) => None,
                             Err(error) => Some((Err(StreamHandlerError::with_cause(error)), None)),
@@ -2104,6 +2101,8 @@ impl Application {
                 async move { node_memory.answer().await }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
+
+        service.register_branch_count_handler()?;
 
         let describe_lookup_service = service.clone();
         interconnect
@@ -2387,7 +2386,6 @@ impl Application {
             maintenance::run_restore_staging_maintenance(
                 restore_maintenance_service,
                 restore_maintenance_shutdown,
-                restore_staging_memory_retry,
             )
             .await;
         }));

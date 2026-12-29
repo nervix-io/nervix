@@ -114,6 +114,7 @@ pub(in crate::runtime) fn followed_relay() -> NodeSchedule {
     NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("tenant_events"),
             schema: named("event"),
             buffer: nonzero!(2usize),

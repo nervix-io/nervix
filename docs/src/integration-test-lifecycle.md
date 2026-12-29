@@ -120,9 +120,9 @@ answers during retirement, observes occupied connector permits, delivers through
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
-whole-bulk-class case sends a small two-row batch and expands both strings in the emitter after
-relay transfer. Its one-byte collection threshold releases that whole batch, and its assertions
-retain the large staged-byte charge, blocked commit and exact rows after admission is released.
+large-commit case sends a small two-row batch and expands both strings in the emitter after relay
+transfer. The scenario holds Emitting room after staging, observes the pending admission, and
+checks the exact rows after releasing the hold.
 
 A scenario retaining a background command across a leadership transfer awaits its terminal
 outcome after releasing the held owner, while its peers can still answer it. The successor's
@@ -843,7 +843,7 @@ phase accounts for every retention example within the selection's workload budge
 
 The [diagnostic lane](#diagnostic-lane) also selects the ordinary `@restore_installation`,
 `@client_ingestor_alter_drain`, `@memory_pressure_pause`, `@client_io_03_consumer_restore`,
-`@client_io_03_generation`, `@udf_column_builder`, `@vhost_tls_rebinding` and
+`@client_io_03_generation`, `@udf_column_builder`, `@vhost_tls_rebinding`, `@staging_room` and
 `@inferencer_branch_batches` scenarios and the local `@deadlock_reports`
 inspection/export/triage workflow. They exercise
 the blocking applied-state guard through interrupted checkpoint staging, complete publication and
@@ -851,7 +851,8 @@ runtime handle clearing, including a delayed coordinator after leadership transf
 successor's START, the memory-pressure pause of starting and running ingestors, Rust client
 consumers restored after a cluster restart and closed by a domain stop, a Roto function's column
 builder, the HTTPS listener's TLS configuration as a VHOST's bundle is rebound under HTTPS
-ingestion, and a batched inferencer's ONNX session across interleaved branches. The report tool is
+ingestion, the staging area's locks as backups, restores and a node's last saves meet a full area,
+and a batched inferencer's ONNX session across interleaved branches. The report tool is
 an ordinary local executable, even when the scenario process
 selects order analysis. Potential findings remain recorded without ending the process; any
 unreviewed workload finding prevents diagnostic qualification. Real server children and the
@@ -871,16 +872,12 @@ then polls within the step's single deadline until the class can admit the 176-b
 call. It reports both last observations on timeout and allows the retirement reservation of a live
 Kafka consumer. This assertion preserves the ingestor's existing readiness and error deadlines.
 
-The measured restore and backup steps sample each node's public bulk and restore-metadata
-executor gauges every 20 milliseconds while the ordinary CLI runs. They also record the harness
-process's jemalloc allocated and resident bytes. The executor measurements separate the fixed
-checkpoint I/O and publication grant from retained archive descriptions, typed native values and
-planning allocations. Process measurements include every in-process node, dependency fixture and
-harness allocation; isolated one-node and three-node runs provide attributable comparisons.
-Sampled peaks are observations, not continuous maxima, and allocator resident bytes exclude
-mappings outside jemalloc. The scenarios also compare bulk refusal counters before and after each
-restore, and a measured backup's check compares them and every node's sampled bulk peak with that
-node's published bulk budget.
+Measured restore and backup steps sample each node's held graph memory, Data, the extras, and
+admission refusals every 20 milliseconds while the CLI runs. The sampler retains the baseline
+and sampled peak for each node and records the harness process's jemalloc allocated and resident
+bytes. Process measurements include the in-process nodes, fixtures and harness, so an isolated
+one-node or three-node run gives an attributable comparison. The sampler checks each node's
+refusal counter and compares its observed peak with its Data limit plus the extras.
 The large-native-metadata oracle stops the cluster after public restore and exact replay, then
 opens each node's database through the production snapshot reader. It compares every lifecycle
 key, timestamp, incarnation, revision and Kafka topic/partition/offset on primary and replica
@@ -907,7 +904,7 @@ reached 77 of 80 inputs at the former 30-second bound, while the exact same bina
 inputs and preserved every branch in the focused four-case replay. This condition ends as soon as
 the exact expected count is observed; it retains the complete output, state and branch assertions.
 
-The deduplicator keyspace and window fixture above the bulk budget posts its payments through an
+The fixture for a large deduplicator keyspace and window posts its payments through an
 acknowledged HTTP endpoint, `MODE ACK MAX 8 ACK TIMEOUT 60s` with `ON QUIESCE REJECT RETRY AFTER
 1s`, and repeats a payment the endpoint answers with 503 until it answers 200 with a completed
 outcome, for at most 300 seconds per payment. Under `MODE NO ACK` the endpoint answers 202 before
@@ -934,7 +931,7 @@ first. The slow busy relay outline uses it to post 20 metrics one at a time whil
 waits three seconds, so the relay needs a minute to deliver them. An unacknowledged post of the
 same rows finishes within seconds and leaves most of them queued past the console's wait.
 
-The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
+The fixture for large guest saves feeds its WASM processor from a Kafka ingestor in
 `MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
 writes and replica copies of earlier saves share the runner's CPU, memory and disk with the input
 that follows them, so every wait after published input is bounded at 300 seconds. A sent total
@@ -1938,7 +1935,7 @@ The harness keeps these boundaries explicit.
   and complete report. A scenario whose subject is what a restore did, rather than how the
   protocol answered one stream, learns the restore's outcome through that probe: the deduplicator
   and window conversions refused for room, the idle lifetime of restored materialized branches,
-  and the resume of materialized generations larger than the bulk budget. In a cluster of more
+  and the resume of materialized generations larger than Data. In a cluster of more
   than one node a single stream can be answered `OutcomeUnknown` with cause `LeadershipLost`
   without any election, when a loaded runner delays the heartbeats that confirm the leader's lease
   as it records the outcome; a single-node leader is its own quorum, and its lease never lapses. A
@@ -4854,7 +4851,7 @@ with the lane instrumenting workspace crates only and running 55 scenario exampl
 once. The first run in which both selections passed, on 2026-10-06 with 97 and 105 workloads and
 49 scenario runs, took 30m27s and 23m18s in the lane's step. The six scenario runs and seven
 conformance checks added between those runs fit inside their variation. A `deloxide-order` run
-that included the one-node restore of a deduplicator keyspace and a window above the bulk budget,
+that included the one-node restore of a deduplicator keyspace and a window above 32 MiB,
 together with its three-node example, took 21m47s in the lane's step with 107 workloads and 51
 scenario runs before those six scenario runs and seven conformance checks were added. The table
 predates the four remote ACK examples and the order-mode per-example process split, so its

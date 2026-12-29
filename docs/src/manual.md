@@ -15,6 +15,7 @@ Use it for:
 - understanding the currently supported transport integrations, including Kafka and Pulsar
 - defining schemas, resources, relays, ingestors, processors, and emitters
 - planning branch capacity from the documented cost structure and current signals
+- seeing how much memory a graph is planned to hold before you commit it
 - working with sessions and the Rust client
 - following end-to-end examples
 

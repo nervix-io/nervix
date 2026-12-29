@@ -804,6 +804,7 @@ mod tests {
         let junction = ScheduledNode::new(
             Model::Junction(CreateJunction {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("route_events"),
                 from: ProcessorInputs::single(named(input)),
                 output_routes: ProcessorOutputs::new(vec![

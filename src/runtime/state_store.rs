@@ -19,7 +19,7 @@ use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 pub(crate) use nervix_interconnect::{RuntimeState, RuntimeStateKind, StateSchema};
 use nervix_models::{
     BranchKeyFingerprint, CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation,
@@ -51,6 +51,8 @@ mod maintenance;
 #[cfg(test)]
 mod power_failure;
 mod preparation_records;
+pub(super) mod restored_uploads;
+mod saves;
 mod shared_snapshot;
 pub(super) mod staging_signals;
 
@@ -887,6 +889,8 @@ pub(crate) enum RuntimePersistenceError {
     },
     #[error("restore storage work was cancelled between bounded units")]
     Cancelled,
+    #[error("the upload of this restored checkpoint is not in progress on this node")]
+    RestoredUploadNotInProgress,
     #[error("failed to read the restore checkpoint stream")]
     RestoreRead,
     #[error("failed to open runtime state keyspace")]
@@ -1023,6 +1027,8 @@ pub(in crate::runtime) struct RuntimeStateStore {
     /// What the unpublished restore namespaces held when they were last measured, kept while that
     /// stays exact. Read and changed only under the installation barrier.
     restore_staging_usage: maintenance::StagedUsageMeasurement,
+    /// The checkpoint each domain's restore uploads into this store now.
+    restored_uploads: restored_uploads::RestoredUploads,
     handoff_preparations: Keyspace,
     handoff_activations: Keyspace,
     forced_recovery_preparations: Keyspace,
@@ -1150,22 +1156,6 @@ impl LatestSnapshotWriter {
             payload,
         )
         .map(|_| ())
-    }
-
-    /// Write `entry` as the latest snapshot of `placement` whatever revision the placement held
-    /// before. Only state that moved into a placement holding no live state is written this way:
-    /// a revision the placement kept from an earlier lifetime of its key is not newer than it.
-    fn replace_latest_snapshot(
-        &self,
-        placement: &RuntimeStatePlacement,
-        entry: &PersistedRuntimeStateEntry,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        self.with_installation(|| {
-            let namespace = self.active_namespace(&self.db.snapshot(), &placement.domain)?;
-            let placement_key = namespace.key(placement)?;
-            let current = self.selected(&self.db.snapshot(), &placement_key)?;
-            self.select_payload(&placement_key, current, entry.clone())
-        })
     }
 
     fn write_latest_snapshot_in_line(
@@ -1742,6 +1732,7 @@ impl RuntimeStateStore {
             checkpoint_chunks,
             restore_staging_max_bytes,
             restore_staging_usage: maintenance::StagedUsageMeasurement::default(),
+            restored_uploads: restored_uploads::RestoredUploads::default(),
             handoff_preparations,
             handoff_activations,
             forced_recovery_preparations,
@@ -2567,7 +2558,7 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let installed = self

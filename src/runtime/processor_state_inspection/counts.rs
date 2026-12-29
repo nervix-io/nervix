@@ -62,7 +62,7 @@ impl Runtime {
                 continue;
             };
             let memory = executor
-                .reserve_admission(MemoryClass::Bulk)
+                .reserve_admission(MemoryClass::Commands)
                 .await
                 .change_context(ProcessorStatePageError::Admission)?;
             let form = CpuForm::for_items(held.entry_count(), CpuSemaphore::Control);

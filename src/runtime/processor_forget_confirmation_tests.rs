@@ -238,8 +238,21 @@ impl Holder {
         })
     }
 
+    /// Keep the save waiting even when forgetting the branch releases its resident Data. Charge
+    /// Completion first so those bytes return there, leaving Quiesce full until the test releases it.
+    fn hold_save_room(&self) -> (nervix_execution::Reservation, HeldQuiesceMemory) {
+        use nervix_execution::DataKind;
+
+        let executor = &self.unit.executor;
+        let data = executor.data_memory().available_bytes(DataKind::Source);
+        let completion = executor
+            .try_reserve(DataKind::Completion, data + 1024 * 1024)
+            .expect("the holder can fill Data and one MiB of Completion Extra");
+        (completion, HeldQuiesceMemory::hold(executor))
+    }
+
     /// Waits until a save of the holder's list waits for room beside `memory`.
-    async fn until_a_save_waits(&self, memory: &HeldBulkMemory) {
+    async fn until_a_save_waits(&self, memory: &HeldQuiesceMemory) {
         timeout(WAIT, async {
             while !memory.has_waiter() {
                 sleep(Duration::from_millis(5)).await;
@@ -371,7 +384,7 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
             PartitionClaimOutcome::Released { .. }
         ))
     ));
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let (completion, memory) = holder.hold_save_room();
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
 
@@ -399,7 +412,7 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
     );
     assert_eq!(holder.unit.counts(), holding(2));
 
-    memory.release();
+    drop((completion, memory));
     assert_eq!(
         answer_of(forgotten).await,
         Ok(PartitionTransitionAnswer::Forgotten)
@@ -496,7 +509,7 @@ async fn a_holders_own_snapshot_confirms_a_forget_whose_save_finds_no_memory() {
     let holder = Holder::start(Duration::from_millis(200)).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let memory = HeldQuiesceMemory::hold(&holder.unit.executor);
     assert_eq!(
         answer_of(holder.forget(&[&beta])).await,
         Ok(PartitionTransitionAnswer::Forgotten)
@@ -514,7 +527,7 @@ async fn a_holder_that_crashes_before_its_save_brings_the_key_back_and_is_asked_
     let holder = Holder::start(SNAPSHOTS_LATER).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let (completion, memory) = holder.hold_save_room();
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
 
@@ -523,7 +536,7 @@ async fn a_holder_that_crashes_before_its_save_brings_the_key_back_and_is_asked_
         answer_of(forgotten).await,
         Err(RemoteOperationFailure::NotReady { .. })
     ));
-    memory.release();
+    drop((completion, memory));
     assert_eq!(unit.stored(), named_branches(&[&beta, &zeta, &gamma]));
 
     let restarted = Holder::run(unit).await;
@@ -578,7 +591,7 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
     let holder = Holder::run(unit).await;
     assert_eq!(holder.runs().await, named_branches(&[&gamma]));
 
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let memory = HeldQuiesceMemory::hold(&holder.unit.executor);
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
     assert!(

@@ -83,7 +83,7 @@ assignments, each inferencer's state declaration, with its state schema, `INITIA
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_a455ba5cd108479d_` consensus namespace identifies the current Model layout before decoding.
+The `raft_48a9adf2e035c2e0_` consensus namespace identifies the current Model layout before decoding.
 The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus, and the
 emitter generator covers `PROMETHEUS EXPOSITION EMITTER` with `COUNTER`, `GAUGE`, and `HISTOGRAM`
 (explicit `BUCKETS`) families, `LABELS`, and `MAX SERIES`. The Model archive and canonical Plexus properties compare the complete
@@ -126,7 +126,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_a455ba5cd108479d_` consensus namespace identifies the
+and the `raft_48a9adf2e035c2e0_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -134,11 +134,13 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_a455ba5cd108479d_` namespace and `ClusterState` encoding 121
+`raft_48a9adf2e035c2e0_` namespace and `ClusterState` encoding 126
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
-each completed drop step, the drop report and the stop report a command's stored result keeps,
+each completed drop step, the drop report, the stop report and the memory warnings a command's stored
+result keeps, the `MEMORY REQUEST` of a graph node's Model and the `ALTER` that sets or drops it, the
+memory planned for each step of a transaction report,
 labels on domains, logical resources and users and
 the one label edit, setting and removing keys, that administrative label commands and transaction
 statements store, each node's control-plane cadences, fatal shutdown deadline,

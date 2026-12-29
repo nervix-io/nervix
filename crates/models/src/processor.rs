@@ -215,6 +215,9 @@ impl ProcessorOutputs {
 )]
 pub struct CreateReingestor {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: ReingestorName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
@@ -275,6 +278,7 @@ impl CreateReingestor {
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
             error_arms: &mut self.error_arms,
+            memory_request: &mut self.memory_request,
             rejection: PhantomData,
         }
     }
@@ -516,6 +520,9 @@ pub struct DescribeWasmProcessor {
 )]
 pub struct CreateWasmProcessor<Version = u64> {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: WasmProcessorName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
@@ -789,6 +796,9 @@ impl InferencerTensorDimension {
 )]
 pub struct CreateJunction {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: JunctionName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
@@ -851,6 +861,7 @@ impl CreateJunction {
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
             error_arms: &mut self.error_arms,
+            memory_request: &mut self.memory_request,
             rejection: PhantomData,
         }
     }
@@ -974,6 +985,9 @@ impl CorrelatorSide {
 )]
 pub struct CreateDeduplicator {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: DeduplicatorName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
@@ -1059,6 +1073,7 @@ impl CreateDeduplicator {
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
             error_arms: &mut self.error_arms,
+            memory_request: &mut self.memory_request,
             rejection: PhantomData,
         }
     }
@@ -1069,6 +1084,9 @@ impl CreateDeduplicator {
 )]
 pub struct CreateCorrelator {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: CorrelatorName,
     pub left: ProcessorInputs,
     pub right: ProcessorInputs,
@@ -1130,6 +1148,9 @@ pub enum CorrelationTimeoutAction {
 )]
 pub struct CreateReorderer {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: ReordererName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
@@ -1215,6 +1236,7 @@ impl CreateReorderer {
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
             error_arms: &mut self.error_arms,
+            memory_request: &mut self.memory_request,
             rejection: PhantomData,
         }
     }
@@ -1282,6 +1304,10 @@ pub enum AlterProcessorOperation {
     AlterErrorArms {
         alteration: crate::ErrorArmsAlteration,
     },
+    /// `SET MEMORY REQUEST <bytes>` or `DROP MEMORY REQUEST`.
+    AlterMemoryRequest {
+        alteration: crate::MemoryRequestAlteration,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1325,6 +1351,7 @@ struct ProcessorAlterTarget<'a, E> {
     filter_where: &'a mut Option<crate::Expression>,
     materialized_state: &'a mut Vec<crate::MaterializedStateDependency>,
     error_arms: &'a mut ErrorArms,
+    memory_request: &'a mut Option<crate::MemoryRequest>,
     rejection: PhantomData<E>,
 }
 
@@ -1393,6 +1420,10 @@ where
             }
             AlterProcessorOperation::AlterErrorArms { alteration } => {
                 self.alter_error_arms(alteration)
+            }
+            AlterProcessorOperation::AlterMemoryRequest { alteration } => {
+                *self.memory_request = alteration.request();
+                Ok(())
             }
         }
     }
@@ -1606,7 +1637,7 @@ where
     }
 }
 
-/// One change an `ALTER` makes to the error arms of a processor whose other parts no `ALTER`
+/// One change an `ALTER` makes to the error arms of a processor whose construction no `ALTER`
 /// changes: a window processor, a correlator, an inferencer or a WASM processor.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -1625,7 +1656,21 @@ pub enum AlterErrorArmsOperation {
     },
 }
 
-/// Why a processor whose only alterable parts are its error arms does not take an alteration.
+/// One change an `ALTER` makes to a processor that uses host memory alone and whose construction no
+/// `ALTER` changes: a window processor, a correlator or a WASM processor. An inferencer is none of
+/// them, because its memory lies on the devices its models run on.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum AlterHostProcessorOperation {
+    ErrorArms(AlterErrorArmsOperation),
+    /// `SET MEMORY REQUEST <bytes>` or `DROP MEMORY REQUEST`.
+    AlterMemoryRequest {
+        alteration: crate::MemoryRequestAlteration,
+    },
+}
+
+/// Why a processor whose construction no `ALTER` changes does not take an alteration.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AlterErrorArmsError {
     #[error(
@@ -1655,16 +1700,6 @@ struct ErrorArmsAlterTarget<'a> {
 }
 
 impl ErrorArmsAlterTarget<'_> {
-    fn apply_all(
-        mut self,
-        operations: &[AlterErrorArmsOperation],
-    ) -> error_stack::Result<(), AlterErrorArmsError> {
-        for operation in operations {
-            self.apply(operation)?;
-        }
-        Ok(())
-    }
-
     fn apply(
         &mut self,
         operation: &AlterErrorArmsOperation,
@@ -1727,8 +1762,8 @@ fn ensure_altered_name(
     }))
 }
 
-macro_rules! error_arms_alteration {
-    ($(#[$doc:meta])* $alter:ident { $field:ident: $name:ty }, $create:ident $(<$version:ident>)?, $kind:expr) => {
+macro_rules! fixed_processor_alteration {
+    ($(#[$doc:meta])* $alter:ident { $field:ident: $name:ty, $operation:ty }, $create:ident $(<$version:ident>)?, $kind:expr) => {
         $(#[$doc])*
         #[derive(
             Debug,
@@ -1743,7 +1778,7 @@ macro_rules! error_arms_alteration {
         )]
         pub struct $alter {
             pub $field: $name,
-            pub operations: Vec<AlterErrorArmsOperation>,
+            pub operations: Vec<$operation>,
         }
 
         impl$(<$version: Clone>)? $create$(<$version>)? {
@@ -1759,56 +1794,101 @@ macro_rules! error_arms_alteration {
                     crate::ModelName::from(&alter.$field),
                 )?;
                 let mut candidate = self.clone();
-                ErrorArmsAlterTarget {
-                    output_routes: &mut candidate.output_routes,
-                    error_arms: &mut candidate.error_arms,
+                for operation in &alter.operations {
+                    candidate.apply_alter_operation(operation)?;
                 }
-                .apply_all(&alter.operations)?;
                 *self = candidate;
                 Ok(())
+            }
+
+            fn error_arms_alter_target(&mut self) -> ErrorArmsAlterTarget<'_> {
+                ErrorArmsAlterTarget {
+                    output_routes: &mut self.output_routes,
+                    error_arms: &mut self.error_arms,
+                }
             }
         }
     };
 }
 
-error_arms_alteration!(
+macro_rules! host_processor_alteration {
+    ($create:ident $(<$version:ident>)?) => {
+        impl$(<$version: Clone>)? $create$(<$version>)? {
+            fn apply_alter_operation(
+                &mut self,
+                operation: &AlterHostProcessorOperation,
+            ) -> error_stack::Result<(), AlterErrorArmsError> {
+                match operation {
+                    AlterHostProcessorOperation::ErrorArms(operation) => {
+                        self.error_arms_alter_target().apply(operation)
+                    }
+                    AlterHostProcessorOperation::AlterMemoryRequest { alteration } => {
+                        self.memory_request = alteration.request();
+                        Ok(())
+                    }
+                }
+            }
+        }
+    };
+}
+
+fixed_processor_alteration!(
     /// `ALTER WINDOW PROCESSOR <name> <operation>, …`.
     AlterWindowProcessor {
-        window_processor: WindowProcessorName
+        window_processor: WindowProcessorName,
+        AlterHostProcessorOperation
     },
     CreateWindowProcessor,
     crate::ModelKind::WindowProcessor
 );
-error_arms_alteration!(
+host_processor_alteration!(CreateWindowProcessor);
+fixed_processor_alteration!(
     /// `ALTER CORRELATOR <name> <operation>, …`.
     AlterCorrelator {
-        correlator: CorrelatorName
+        correlator: CorrelatorName,
+        AlterHostProcessorOperation
     },
     CreateCorrelator,
     crate::ModelKind::Correlator
 );
-error_arms_alteration!(
+host_processor_alteration!(CreateCorrelator);
+fixed_processor_alteration!(
     /// `ALTER INFERENCER <name> <operation>, …`.
     AlterInferencer {
-        inferencer: InferencerName
+        inferencer: InferencerName,
+        AlterErrorArmsOperation
     },
     CreateInferencer<Version>,
     crate::ModelKind::Inferencer
 );
-error_arms_alteration!(
+fixed_processor_alteration!(
     /// `ALTER WASM PROCESSOR <name> <operation>, …`.
     AlterWasmProcessor {
-        wasm_processor: WasmProcessorName
+        wasm_processor: WasmProcessorName,
+        AlterHostProcessorOperation
     },
     CreateWasmProcessor<Version>,
     crate::ModelKind::WasmProcessor
 );
+host_processor_alteration!(CreateWasmProcessor<Version>);
+
+impl<Version: Clone> CreateInferencer<Version> {
+    fn apply_alter_operation(
+        &mut self,
+        operation: &AlterErrorArmsOperation,
+    ) -> error_stack::Result<(), AlterErrorArmsError> {
+        self.error_arms_alter_target().apply(operation)
+    }
+}
 
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct CreateWindowProcessor {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: WindowProcessorName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
@@ -1828,11 +1908,12 @@ pub struct CreateWindowProcessor {
 
 impl CreateWindowProcessor {
     /// The part of this definition that gives the rows a window retains their meaning: everything
-    /// but its labels and its error arms. An arm decides what becomes of an error, so two
-    /// definitions that differ only there go on from each other's state.
+    /// but its labels, its memory request and its error arms. An arm decides what becomes of an
+    /// error, so two definitions that differ only there go on from each other's state.
     pub fn state_definition(&self) -> Self {
         let mut definition = self.clone();
         definition.labels = crate::EntityLabels::default();
+        definition.memory_request = None;
         definition.error_arms = ErrorArms::NONE;
         for route in &mut definition.output_routes.routes {
             route.error_arms = ErrorArms::NONE;

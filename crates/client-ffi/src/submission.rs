@@ -140,6 +140,24 @@ pub unsafe extern "C" fn nx_submission_outcome_row(
 }
 
 /// # Safety
+/// `outcome` is a live submission outcome and `retry_after_nanos` is writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_submission_outcome_row_retry_after(
+    outcome: *const SubmissionOutcome,
+    position: usize,
+    retry_after_nanos: *mut i64,
+) -> *mut Failure {
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_cause(outcome, retry_after_nanos, |outcome| {
+                outcome.row_retry_after_nanos(position)
+            })
+        })
+    })
+}
+
+/// # Safety
 ///
 /// `outcome` is a live submission outcome; a non-null `uncertainty` is writable.
 #[unsafe(no_mangle)]

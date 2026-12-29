@@ -426,7 +426,7 @@ async fn a_sync_waits_until_the_unit_has_brought_its_branches_back() {
     let unit = TwoWindows::new(executor.clone());
     unit.leave_branches().await;
     let left = unit.stored_list();
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let processor = unit.start();
 
     let mut answer = ask(&processor).await;
@@ -506,7 +506,7 @@ async fn a_unit_that_ends_before_its_branches_are_back_leaves_a_sync_without_an_
     let unit = TwoWindows::new(executor.clone());
     unit.leave_branches().await;
     let left = unit.stored_list();
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let processor = unit.start();
 
     let answer = ask(&processor).await;

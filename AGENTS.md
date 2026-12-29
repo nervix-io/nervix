@@ -523,8 +523,8 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   continuation for a short page) and never reruns an operation within an allowance. Release all
   holdings before admitting a larger or newly known size, such as from a descriptor naming
   bodies. Synchronous work that outgrows its charge reruns via `Executor::run_growing`.
-  Take state-read and restore metadata classes before bulk and before opening the bulk stream.
-  Charge what survives later waits to the first class taken. Derive sizes from actual work
+  Give the stream's Transfer charges back before waiting for Data to decode a staged copy.
+  Account for retained inputs when admitting the next working set. Derive sizes from actual work
   (such as lengths supplied before bytes) and the spending owner's charge rule. Keep derived
   invariants executable and use bounded units and backpressure when size is unknown.
   [Panics and recovery](#panics-and-recovery)
@@ -685,6 +685,11 @@ own contract.
 - Resource catalog, upload installation and replication, version resolution, binding validation,
   classification, pinning and loading, `REBIND RESOURCE` and HTTPS certificate installation.
   [Resource Versions And Bindings](docs/src/resource-versions.md)
+- What each graph node can hold by the limits its graph declares, `MEMORY REQUEST`, how branches and
+  units multiply both, their part in choosing a server, the warnings of a change that does not fit,
+  and where the plan is shown. [Planning Memory For A Graph](docs/src/memory-planning.md) The order
+  of all placement inputs belongs in [Placement Policies](docs/src/placement.md#memory-for-new-units)
+  and the room of a server in [Sizing A Node](docs/src/sizing.md#how-much-room-a-server-has).
 - Guest save contents, the save that completes a callback and the acknowledgements it holds, the
   save's copies on disk and replicas, generations and what advances them, ownership fencing and
   forced recovery, coordinated, guest-requested and rejected-state resets, save/restore/reset ABI
@@ -1223,14 +1228,22 @@ in the same change.
   back on that stream while other streams, including messages that free memory, can progress. The
   node sets no limit of its own on the largest delivery.
 - **First placement.** The scheduler applies the placement rules to choose a physical server,
-  even before runtime measurements exist. Multiply each declared per-instance request by the
-  partition's share of the parametrizer's `MAX BRANCHES`, which is the parametrizer's total across
-  its partitions; the parametrizer's total request is the per-instance request times
-  `MAX BRANCHES`, whatever its partition count. Unparametrized work contributes
-  one instance, and a shared allocation counts once on its physical target. An omitted optional
-  request stays unspecified. The calculation is for placement only. Report the planning request
-  with the branch maximum used, alongside the live branch count and measured memory. If the known
-  requirements fit and the request alone exceeds available memory, report a request-shortfall warning.
+  even before runtime measurements exist. Plan memory for every graph node from what its graph
+  declares: each declared limit times the copies of what it limits, with the partition's share of
+  the parametrizer's `MAX BRANCHES`, which is the parametrizer's total across its partitions.
+  Unparametrized work contributes one instance, and a shared allocation counts once on its physical
+  target. Where nothing limits what a graph node holds, its figure is a lower bound that names what
+  has no limit, never an invented number. A written per-instance request replaces that maximum in
+  the plan, multiplied by the same share; the parametrizer's total request is the per-instance
+  request times `MAX BRANCHES`, whatever its partition count. An omitted request stays unspecified
+  and leaves the calculated maximum. The plan is for placement only: it reserves nothing and refuses
+  no change. A request may part a graph node from what it reads; a calculated maximum only decides
+  between servers that suit the graph node alike. Report the planned figure with its basis and the
+  branch maximum used, alongside the live branch count and measured memory. If the known
+  requirements fit and the planned figure alone exceeds the room of its server, report a shortfall
+  warning. One pure calculation owns every figure
+  ([Planning Memory For A Graph](docs/src/memory-planning.md#how-it-works)): a change that adds a
+  clause that limits memory, or something a graph node holds, gives it its case there.
 - **CPU and blocking calls.** There are no worker classes or CPU priorities. Work that can yield
   runs cooperatively on the async workers. Work that consumes CPU and cannot yield uses
   `spawn_blocking` behind the data-path semaphore, the password semaphore, or the control
@@ -1261,7 +1274,6 @@ apply throughout the transition.
 | Current mechanism | Removed by |
 | --- | --- |
 | The `state_read` and `state_read_cache` pools | [Node Memory 06](https://app.clickup.com/t/86bd821t8) |
-| The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |

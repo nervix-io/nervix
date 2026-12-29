@@ -311,6 +311,20 @@ it, absent where the value has none. A partition's unit is spelled as a unit of 
 partition no server ran has an absent owner, never an empty name. The same properties and owner
 tests that cover the drop and stop reports cover it.
 
+`Outcome::memory_warnings()` supplies the retained warnings of a change that was made although its
+planned memory does not fit, or cannot be told to fit yet. Every native binding exposes the same facts:
+each server that lacks the room with that room, its bound and whether it is complete, what is planned
+there and the shortfall; each graph node behind it with its kind and name, its units, its figure, what the
+figure stands on and another server with the room; each graph node whose partitions are not known; and
+each parametrizer with more partitions than its limit. A figure is a full-width number of bytes beside
+whether it is only a lower bound, never one without the other. The sums a server's entry shows are
+derived in the shared host runtime from the vocabulary's own arithmetic, so no binding adds bytes up. A
+command without a warning has absent warnings, never empty ones, and an absent control group or other
+server is absent in the host's own way. The registered host property rebuilds the complete warnings from
+the views, the JVM and Python properties read them back through JNI and pyo3, and the Ruby and C owner
+tests read every bound and basis. The bindings expose no transaction inspection, so the plan behind a
+warning is in the text of `DESCRIBE TRANSACTION` there.
+
 `Outcome::state_inspection()` supplies the existing owned `Inspection`. Its state is the
 verified `StateInspection`, and its cached JSON is that envelope's lossless serialization.
 Bindings retain this owner for flat `Table` (`StateTablePage`: table name, returned row count,
@@ -542,7 +556,7 @@ Installation stays in the recipes: no test runs Cargo, a compiler or a package m
 | --- | --- | --- |
 | Host suite | One library behaves as its guide documents, in its host's idiom: values and typed failures, refused subscription and clock restorations with cause/message/wait and subsequent recovery, context managers, try-with-resources and blocks, `__repr__`, `toString` and `inspect`, equality and hashing, optional values, threads and cancellation from another thread, lifetimes under collection, packaging, and a reference to every public member | How another runtime reads the protocol, conversions of generated values, and whether a referenced member's whole behaviour is asserted |
 | Conformance probe | Every runtime prints one expected report on one and three nodes: typed rows and operation outcomes for every runtime, the independent Go and TypeScript clients included, and attached clocks, generations and producer and consumer exchange for every binding host | The library surface and host idioms beyond that report |
-| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop, stop, state change and sync report views with their Python and Java projections | Behaviour against a cluster |
+| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop, stop, state change and sync report and memory warning views with their Python and Java projections | Behaviour against a cluster |
 | Binding owner test | What a live cluster cannot provoke on demand, such as a domain-removed clock end or a settlement whose answer was lost | That an application reaches it through the published API in a separate process |
 
 ### Limits Of The Suites
@@ -564,7 +578,9 @@ builds; no package registry or asynchronous adapter is involved.
 
 All four binding crates reuse one Rust session state machine and one host failure classifier.
 Native host objects and borrowed views keep their storage alive under the ownership rules above.
-They preserve the Rust client's correlation, recovery, typed values and explicit uncertainty.
+They preserve the Rust client's correlation, recovery, per-row `RATE LIMIT … PAUSE` continuation
+and `Throttled`/`NotTaken` row results (with `retry_after_nanos` for `Throttled`), typed values,
+and explicit uncertainty.
 
 The surface is blocking. Asyncio, Ruby fiber-scheduler and Java virtual-thread adapters are not
 provided. GC timing is not a close deadline. Cancellation is not rollback, restoration is not
