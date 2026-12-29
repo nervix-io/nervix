@@ -1,5 +1,7 @@
 //! Receive memory through the production socket, budget wait and message ownership.
 
+use meticulous::OptionExt as _;
+
 use super::*;
 
 fn socket<S>(stream: S, executor: Executor) -> EndpointWebsocket<S> {
@@ -18,7 +20,7 @@ fn socket<S>(stream: S, executor: Executor) -> EndpointWebsocket<S> {
     )
 }
 
-#[cfg(not(any(feature = "shuttle", feature = "loom", feature = "deloxide")))]
+#[cfg(not(feature = "shuttle"))]
 #[nervix_primitives::test(start_paused = true)]
 async fn websocket_fragment_memory_wait_keeps_its_deadline_and_returns_excess_room() {
     use std::time::Duration;
@@ -55,18 +57,20 @@ async fn websocket_fragment_memory_wait_keeps_its_deadline_and_returns_excess_ro
         .await
         .assured("a ping can follow the fragment");
 
-    let mut receiving = Box::pin(server.receive(Some(&deadline)));
-    let mut expired = Box::pin(deadline.expired());
-    assert!(futures_util::poll!(receiving.as_mut()).is_pending());
-    assert_eq!(executor.data_memory().waiting_of(DataKind::Source), 1);
-    assert_eq!(executor.data_memory().total_bytes, data);
-    advance(Duration::from_secs(2)).await;
-    assert!(futures_util::poll!(expired.as_mut()).is_pending());
-    drop(filling);
-    let ping = receiving
-        .await
-        .assured("the socket goes on")
-        .assured("the ping arrives");
+    let mut expired = std::pin::pin!(deadline.expired());
+    let ping = {
+        let mut receiving = std::pin::pin!(server.receive(Some(&deadline)));
+        assert!(futures_util::poll!(receiving.as_mut()).is_pending());
+        assert_eq!(executor.data_memory().waiting_of(DataKind::Source), 1);
+        assert_eq!(executor.data_memory().total_bytes, data);
+        advance(Duration::from_secs(2)).await;
+        assert!(futures_util::poll!(expired.as_mut()).is_pending());
+        drop(filling);
+        receiving
+            .await
+            .assured("the socket goes on")
+            .assured("the ping arrives")
+    };
     assert_eq!(ping.message, Message::Ping(vec![7]));
     assert_eq!(
         executor.data_memory().total_bytes,
@@ -99,7 +103,7 @@ async fn websocket_fragment_memory_wait_keeps_its_deadline_and_returns_excess_ro
     let _elapsed = expired.await;
 }
 
-#[cfg(not(any(feature = "shuttle", feature = "loom", feature = "deloxide")))]
+#[cfg(not(feature = "shuttle"))]
 #[nervix_primitives::test]
 async fn a_websocket_reply_uses_its_full_write_queue_allowance() {
     use futures_util::StreamExt as _;

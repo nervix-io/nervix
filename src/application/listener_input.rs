@@ -434,14 +434,6 @@ impl InputGuard {
         Some(body)
     }
 
-    /// Set up a retained copy directly in a read-admission test.
-    #[cfg(test)]
-    fn record_copy(&self, bytes: u64) {
-        if let Some(active) = self.accounting.ledger.lock().active.as_mut() {
-            active.copied = bytes;
-        }
-    }
-
     fn take(&self) -> Reservation {
         self.accounting
             .ledger
@@ -1078,16 +1070,6 @@ mod tests {
         }
     }
 
-    async fn intake_returns_to_zero(executor: &Executor) {
-        timeout(std::time::Duration::from_secs(30), async {
-            while executor.data_memory().total_bytes != 0 {
-                nervix_primitives::task::yield_now().await;
-            }
-        })
-        .await
-        .assured("every body charge returns once its owner, or the worker holding it, ends");
-    }
-
     /// A body larger than one read buffer moves on its connection's own task, in cooperative
     /// units, so it grows while every data-path permit is held.
     #[nervix_primitives::test]
@@ -1279,8 +1261,8 @@ mod tests {
             .assured("other input holds one MiB");
         let deadline = InputDeadline::start(Duration::from_secs(1), None);
         let share = 2 * 1024 * 1024;
-        let mut admission = Box::pin(accounting.begin(&executor, &deadline, share));
-        let mut expired = Box::pin(deadline.clock.expired());
+        let mut admission = std::pin::pin!(accounting.begin(&executor, &deadline, share));
+        let mut expired = std::pin::pin!(deadline.clock.expired());
         assert!(futures_util::poll!(admission.as_mut()).is_pending());
         assert_eq!(executor.data_memory().total_bytes, held.bytes());
         nervix_primitives::time::advance(Duration::from_secs(2)).await;
@@ -1321,11 +1303,14 @@ mod tests {
     async fn a_read_the_class_could_never_hold_beside_its_input_and_copy_is_refused_at_once() {
         let executor = data_of(ubyte::ByteUnit::Mebibyte(4));
         let accounting = InputAccounting::new(ListenerSettings::default());
-        let guard = admitted(&accounting, &executor);
-        let copy = executor
-            .try_reserve(DataKind::Source, 2 * 1024 * 1024)
+        let deadline = InputDeadline::start(Duration::from_secs(30), None);
+        let guard = accounting
+            .begin(&executor, &deadline, 2 * 1024 * 1024)
+            .await
             .assured("the body's copy fits beside the read scratch");
-        guard.record_copy(copy.bytes());
+        let copy = guard
+            .take_body_share()
+            .assured("the admitted copy is retained");
         let window = ReadAllocation {
             start: 0,
             end: 1048576,

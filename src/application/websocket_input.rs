@@ -18,7 +18,7 @@ use std::{
 };
 
 use arch_into::ArchInto as _;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_connector_websockets::{WebsocketSessionMessage, WebsocketSessionTransport};
 use nervix_execution::{AdmissionError, DataKind, Executor, HeldLine, Reservation};
 use nervix_models::HeldMemoryHolder;
@@ -276,5 +276,5 @@ fn polled<T>(value: Poll<io::Result<T>>) -> io::Result<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "loom", feature = "deloxide"))))]
 mod tests;
