@@ -54,6 +54,7 @@ use crate::{
         decode_branch_lru_snapshot,
         deduplicator::decode_deduplicator_snapshot,
         domain,
+        entity_swap::DeferredSwapWork,
         entity_swap_restore::EntitySwapJournal,
         install_test_domain_revision, install_unpaced_test_domain, named, nonzero_capacity, picked,
         processor_branch_task::UnitCheckpointPurpose,
@@ -529,12 +530,12 @@ impl CheckedServer {
         self.runtime.install_state_identities(&revision);
         self.runtime
             .rebind_reassigned_nodes(
-                &self.domain,
                 &revision,
                 std::slice::from_ref(&self.unit.node),
                 Some(&self.name),
                 &BTreeSet::new(),
                 &mut EntitySwapJournal::new(None),
+                &mut DeferredSwapWork::default(),
             )
             .await
             .expect("the server takes the unit's new assignment");

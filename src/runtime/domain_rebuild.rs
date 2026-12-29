@@ -425,10 +425,16 @@ impl Runtime {
             }
         }
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
-        Box::pin(self.stop_domain_ingestors(
+        let unit_stop = if revision.is_none() {
+            IngestorUnitStop::Dropped
+        } else {
+            IngestorUnitStop::Retained
+        };
+        Box::pin(self.stop_domain_ingestors_for(
             domain,
             self.domain_route_stop(domain),
             self.graceful_task_stop(),
+            unit_stop,
         ))
         .await;
         // What the replaced inputs leave at their brokers is retired here, best-effort: what an
@@ -891,7 +897,8 @@ impl Runtime {
                             relay.partitioning,
                             self.domain_ack_root_tracker(domain),
                         )
-                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts),
+                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts)
+                        .with_domain_clock(domain_clock.clone()),
                     ),
                 )
             })

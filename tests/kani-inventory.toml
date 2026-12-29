@@ -893,3 +893,15 @@ solver = "cadical"
 source = "crates/rate-limit/src/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 6
+
+[[proof]]
+assumptions = "the caller measures the UTF-8 byte length of an explicitly supplied string"
+bound = "every addressable string byte length"
+harness = "kani_proofs::only_nonempty_ids_through_the_exact_byte_limit_are_admitted"
+id = "elasticsearch-document-id-byte-limit"
+invariant = "a supplied ID is admitted exactly when it holds 1 to 512 UTF-8 bytes"
+package = "nervix-connector-elasticsearch-declarations"
+solver = "cadical"
+source = "crates/connectors/elasticsearch/declarations/src/lib.rs"
+timeout_seconds = 45
+witnesses = 3

@@ -108,6 +108,7 @@ pub struct HttpClientConfig<'a> {
     label: &'static str,
     dns: &'a DnsResolver,
     policy: &'a nervix_tls::OutwardTlsPolicy,
+    connect_deadline: Option<ConfiguredDeadline>,
 }
 
 /// The one proxy a client declares with its `proxy` key. Every request the client sends travels
@@ -197,12 +198,19 @@ impl<'a> HttpClientConfig<'a> {
             label,
             dns,
             policy,
+            connect_deadline: None,
         }
     }
 
     /// Reads an optional proxy URL through `key`, which the connector's schema declares.
     pub fn with_proxy(mut self, key: &'static ClientConfigKey) -> Self {
         self.proxy_key = Some(key);
+        self
+    }
+
+    /// Bounds DNS, connection establishment and TLS negotiation as one wait.
+    pub fn with_connect_deadline(mut self, deadline: ConfiguredDeadline) -> Self {
+        self.connect_deadline = Some(deadline);
         self
     }
 
@@ -269,12 +277,22 @@ impl<'a> HttpClientConfig<'a> {
         // Reqwest's default policy sends a request again after an HTTP/2 refusal, `REFUSED_STREAM`
         // or a graceful `GOAWAY`, on a schedule the connector never sees. The refusal is the
         // attempt's failure instead, which the connector's own retry policy paces.
-        let windows = Http2Windows::read(self.reader, self.label)?;
         let mut builder = HttpClient::builder()
             .dns_resolver(self.dns.clone())
-            .retry(reqwest::retry::never())
-            .http2_initial_stream_window_size(windows.stream)
-            .http2_initial_connection_window_size(windows.connection);
+            .retry(reqwest::retry::never());
+        if self
+            .reader
+            .declared_shared_key(&ClientConfigKey::HTTP2_STREAM_WINDOW)
+            .is_some()
+        {
+            let windows = Http2Windows::read(self.reader, self.label)?;
+            builder = builder
+                .http2_initial_stream_window_size(windows.stream)
+                .http2_initial_connection_window_size(windows.connection);
+        }
+        if let Some(connect) = self.connect_deadline {
+            builder = builder.connect_timeout(connect.bound());
+        }
         let timeout = ConfiguredDeadline::timeout(self.reader)
             .change_context(HttpClientConfigError::InvalidTimeout { label: self.label })?;
         match (deadline, timeout) {

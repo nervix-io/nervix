@@ -251,6 +251,7 @@ mod describe_summary;
 mod domain_clock_attachment;
 mod domain_resume;
 mod domain_sync;
+mod elasticsearch_emission;
 mod emitter_destinations;
 mod emitter_finish;
 mod emitter_lifecycle;
@@ -593,6 +594,7 @@ struct ScenarioWorld {
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
     postgres_fixture_observations: Option<postgres_fixtures::Observations>,
     postgres_fixture_connection: Option<postgres_fixtures::ConnectionEstablishment>,
+    elasticsearch_emission: Option<elasticsearch_emission::ElasticsearchIndex>,
     scenario_admission: Option<ScenarioAdmission>,
     /// Publishes which phase this scenario is in for as long as its world lives, so a reader of
     /// the registry sees the work in flight rather than the last work that finished.
@@ -11723,6 +11725,23 @@ async fn then_sqs_queue_eventually_has_messages_in_flight(
         .wait_for_sqs_messages_in_flight(&queue, in_flight)
         .await
         .expect("the SQS queue did not reach the expected count of messages in flight");
+}
+
+#[then(
+    expr = "SQS queue {string} eventually has {int} visible messages and {int} messages in flight"
+)]
+async fn then_sqs_queue_eventually_has_visible_and_in_flight(
+    world: &mut ScenarioWorld,
+    queue: String,
+    visible: u64,
+    in_flight: u64,
+) {
+    let queue = expand_placeholders(world, &queue);
+    world
+        .cluster()
+        .wait_for_sqs_queue_counts(&queue, visible, in_flight)
+        .await
+        .expect("the SQS queue did not reach the expected visible and in-flight counts");
 }
 
 #[then(expr = "SQS queue {string} eventually holds no messages")]
@@ -35113,6 +35132,33 @@ async fn given_sqs_queue_exists_with_visibility_timeout(
         .expect("failed to declare sqs queue");
 }
 
+#[given(
+    expr = "SQS queue {string} exists with dead-letter queue {string}, max receive count {int}, \
+            and visibility timeout {string}"
+)]
+async fn given_sqs_queue_exists_with_dead_letter(
+    world: &mut ScenarioWorld,
+    queue: String,
+    dead_letter_queue: String,
+    max_receive_count: u32,
+    visibility_timeout: String,
+) {
+    let queue = expand_placeholders(world, &queue);
+    let dead_letter_queue = expand_placeholders(world, &dead_letter_queue);
+    let visibility_timeout =
+        parse_duration_text(&visibility_timeout).expect("the visibility timeout is a duration");
+    world
+        .cluster()
+        .ensure_sqs_queue_with_dead_letter(
+            &queue,
+            &dead_letter_queue,
+            max_receive_count,
+            visibility_timeout,
+        )
+        .await
+        .expect("failed to declare sqs queue with dead-letter policy");
+}
+
 #[given(expr = "TLS SQS queue {string} exists")]
 async fn given_tls_sqs_queue_exists(world: &mut ScenarioWorld, queue: String) {
     let queue = expand_placeholders(world, &queue);
@@ -37079,6 +37125,30 @@ async fn when_pulsar_message_is_published(
         .expect("failed to publish pulsar message");
 }
 
+#[when(expr = "these Pulsar messages are rapidly published to topic {string}")]
+async fn when_these_pulsar_messages_are_rapidly_published(
+    world: &mut ScenarioWorld,
+    topic: String,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let payloads = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    assert!(
+        !payloads.is_empty(),
+        "at least one Pulsar payload is required"
+    );
+    world
+        .cluster()
+        .publish_pulsar_payloads(&topic, &payloads)
+        .await
+        .expect("failed to publish pulsar messages");
+}
+
 #[when(expr = "authenticated Pulsar message is published to topic {string}")]
 async fn when_authenticated_pulsar_message_is_published(
     world: &mut ScenarioWorld,
@@ -37265,6 +37335,30 @@ async fn when_sqs_messages_are_published(
         .publish_sqs_messages(&queue, &payloads)
         .await
         .expect("the SQS service accepts each explicitly published message");
+}
+
+/// Sends every message of the step's JSON array in order to FIFO `queue` under `group`.
+#[when(expr = "SQS FIFO messages are published to queue {string} in group {string}")]
+async fn when_sqs_fifo_messages_are_published(
+    world: &mut ScenarioWorld,
+    queue: String,
+    group: String,
+    #[step] step: &Step,
+) {
+    let queue = expand_placeholders(world, &queue);
+    let group = expand_placeholders(world, &group);
+    let payload = expand_placeholders(world, docstring(step));
+    let messages: Vec<serde_json::Value> =
+        serde_json::from_str(&payload).expect("the fixture lists messages as a JSON array");
+    let mut payloads = Vec::with_capacity(messages.len());
+    for message in messages {
+        payloads.push(message.to_string());
+    }
+    world
+        .cluster()
+        .publish_sqs_fifo_messages(&queue, &group, &payloads)
+        .await
+        .expect("the SQS service accepts each explicitly published FIFO message");
 }
 
 #[when(expr = "TLS SQS message is published to queue {string}")]
@@ -42154,13 +42248,17 @@ async fn receive_expected_fragment_sets(
     unmatched: UnmatchedPayloads,
     lower_bound: Option<delivery_lower_bounds::DeliveryLowerBound>,
 ) -> Vec<String> {
+    let mut remaining =
+        match common::fragment_sets::ExpectedFragmentSets::new(expected_fragment_sets) {
+            Ok(remaining) => remaining,
+            Err(error) => panic!("{error}"),
+        };
     let duration = parse_duration_text(duration).expect("step duration must be a valid duration");
     let session = world
         .active_session
         .as_mut()
         .expect("an active session with subscription must exist");
     let deadline = Instant::now() + duration;
-    let mut remaining = expected_fragment_sets;
     let mut observed = Vec::new();
     let mut matched = Vec::new();
     let mut early_deliveries = lower_bound.map(delivery_lower_bounds::EarlyDeliveries::new);
@@ -42171,7 +42269,7 @@ async fn receive_expected_fragment_sets(
             now < deadline,
             "timed out waiting for subscription payload fragment sets. expected remaining {:?}, \
              observed {:?}",
-            remaining,
+            remaining.remaining(),
             observed
         );
         let wait = deadline.saturating_duration_since(now);
@@ -42183,28 +42281,27 @@ async fn receive_expected_fragment_sets(
                 panic!(
                     "timed out waiting for subscription payload fragment sets. expected remaining \
                      {:?}, observed {:?}",
-                    remaining, observed
+                    remaining.remaining(),
+                    observed
                 )
             });
         let payload = event.payload;
         observed.push(payload.clone());
         world.last_subscription_payload = Some(payload.clone());
 
-        let position = remaining
-            .iter()
-            .position(|fragments| fragments.iter().all(|fragment| payload.contains(fragment)));
-        match (position, unmatched) {
-            (Some(index), _) => {
+        let outcome = remaining.take_match(&payload);
+        match (outcome, unmatched) {
+            (common::fragment_sets::MatchResult::Matched, _) => {
                 if let Some(early_deliveries) = early_deliveries.as_mut() {
                     early_deliveries.check(&payload);
                 }
-                remaining.remove(index);
                 matched.push(payload);
             }
-            (None, UnmatchedPayloads::Skip) => {}
-            (None, UnmatchedPayloads::Fail) => panic!(
+            (common::fragment_sets::MatchResult::Unmatched, UnmatchedPayloads::Skip) => {}
+            (common::fragment_sets::MatchResult::Unmatched, UnmatchedPayloads::Fail) => panic!(
                 "subscription payload {payload:?} matches no expected fragment set. expected \
-                 remaining {remaining:?}, observed {observed:?}"
+                 remaining {:?}, observed {observed:?}",
+                remaining.remaining()
             ),
         }
     }
@@ -47158,6 +47255,10 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                     Some(fixture) => fixture.shutdown().await,
                     None => Ok(()),
                 };
+                let elasticsearch_cleanup = match world.elasticsearch_emission.take() {
+                    Some(index) => index.close().await,
+                    None => Ok(()),
+                };
                 world.enter_phase(
                     ScenarioPhase::Finished,
                     &format!("body={body} {cluster_cleanup}"),
@@ -47165,6 +47266,8 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.scenario_admission = None;
                 mongodb_unlock.assured("scenario cleanup releases the isolated MongoDB write lock");
                 mongodb_cleanup.assured("scenario cleanup stops the isolated MongoDB server");
+                elasticsearch_cleanup
+                    .assured("scenario cleanup releases the Elasticsearch index and keys");
                 if let Some(cleanup) = websocket_handoff_cleanup {
                     cleanup.assured(
                         "the responsive WebSocket handoff peer is checked after all other cleanup",

@@ -1386,6 +1386,13 @@
           "run": ["late-switch", "--nodes", "3"]
         },
         {
+          "id": "failed-swap",
+          "shard": 7,
+          "budget_minutes": 10,
+          "note": "a chaos reproduction of Branch Ownership 33; budget estimated before the first CI measurement",
+          "run": ["failed-swap", "--nodes", "3"]
+        },
+        {
           "id": "database-failure-consensus-volume",
           "shard": 12,
           "budget_minutes": 20,

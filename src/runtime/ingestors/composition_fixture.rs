@@ -29,10 +29,8 @@ use nervix_models::{
 };
 use nervix_rate_limit::Quota;
 
-#[cfg(feature = "shuttle")]
-use super::super::domain_stop::StopTeardown;
 use super::{
-    super::*,
+    super::{domain_stop::StopTeardown, *},
     IngestorStartError,
     composition::{
         BrokerLoop, ComposedUnit, IngestorComposition, NoClient, PacedLoop, PolledIngestor,
@@ -526,6 +524,13 @@ impl ComposingNode {
         }
     }
 
+    /// Drops the fixture's ingestor, ending its running copy without waiting for state replicas.
+    pub(super) async fn drop_copy(&self) {
+        self.runtime
+            .end_dropped_ingestor(&self.domain, &self.ingestor().name)
+            .await;
+    }
+
     /// Holds the running copy's intake for at most `period`, as a change of its ingestor does before
     /// it stops that copy.
     pub(super) async fn hold(&self, period: Duration) -> UnitHold {
@@ -596,7 +601,6 @@ impl ComposingNode {
     /// Has the next teardown of the fixture's domain be that of the enforced stop that just ended
     /// it. The domain's clock runs on here, although the ending stops it, so that a payload which
     /// reads the clock later meets the stop itself instead of being refused for want of a clock.
-    #[cfg(feature = "shuttle")]
     pub(super) fn end_by_an_enforced_stop(&self) {
         let mut domain = self
             .runtime
@@ -608,6 +612,20 @@ impl ComposingNode {
             start_version: domain.start_version,
             enforced: true,
         });
+        domain.stop_enforced = true;
+    }
+
+    /// Marks the fixture's domain as having already ended by an enforced stop whose report was
+    /// committed, as a returning node observes it when it reconnects.
+    pub(super) fn end_by_an_enforced_stop_after_report(&self) {
+        let mut domain = self
+            .runtime
+            .inner
+            .domains
+            .get_mut(&self.domain)
+            .assured("the fixture installs its domain");
+        domain.stop_teardown = None;
+        domain.stop_enforced = true;
     }
 
     /// Takes every free place of the route's channel, so the route takes no row until the places
@@ -876,6 +894,15 @@ impl UnitOffsets {
             &elsewhere,
             &named(LOCAL_NODE),
         );
+    }
+
+    /// Makes [`LOCAL_NODE`] forget every history of the offsets' unit, as happens when a schedule
+    /// no longer declares a dropped ingestor.
+    pub(super) fn forget_history(&self) {
+        let elsewhere = PlannedClusterRevision::of(&ClusterSchedule::default())
+            .assured("a schedule without a domain is complete");
+        self.runtime
+            .install_checkpoint_lineages(&BTreeMap::new(), &elsewhere, &named(LOCAL_NODE));
     }
 
     /// Makes [`LOCAL_NODE`] learn of a schedule that keeps the offsets' unit and has no node for it.

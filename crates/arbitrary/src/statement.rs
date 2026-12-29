@@ -430,6 +430,12 @@ impl Arbitrary<'_> {
             ),
             nervix_models::ClusterParameterChange::HttpHeaderBytes(self.entropy.between(1..=256)),
             nervix_models::ClusterParameterChange::HttpHeaderFields(self.entropy.between(1..=256)),
+            nervix_models::ClusterParameterChange::EndpointWebsocketMaxMessageBytes(
+                self.entropy.between(1..=256),
+            ),
+            nervix_models::ClusterParameterChange::EndpointWebsocketMaxFrameBytes(
+                self.entropy.between(1..=256),
+            ),
             nervix_models::ClusterParameterChange::ClientBatchRows(self.entropy.between(1..=256)),
         ];
         nervix_models::AlterCluster {

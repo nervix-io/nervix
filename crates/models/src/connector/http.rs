@@ -493,7 +493,7 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                     read buffers included",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting("execution-data-memory-bytes"),
-                overflow: BufferOverflow::RefuseRequest,
+                overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
@@ -1460,7 +1460,7 @@ mod tests {
             intake.bound,
             BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting("execution-data-memory-bytes"),
-                overflow: BufferOverflow::RefuseRequest,
+                overflow: BufferOverflow::Backpressure,
             }
         );
         assert_eq!(

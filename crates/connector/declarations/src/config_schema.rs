@@ -580,6 +580,8 @@ pub enum ClientConfigValue {
     /// RFC 9113 section 6.9.1 admits.
     Http2WindowBytes,
     Url(&'static [&'static str]),
+    /// A scheme, a host and an optional nonzero port, without credentials, path, query or fragment.
+    Origin(&'static [&'static str]),
     /// A URL with one of these schemes that names a host and a nonzero port and nothing else: no
     /// credentials, path, query or fragment.
     HostPortUrl(&'static [&'static str]),
@@ -610,6 +612,7 @@ impl ClientConfigValue {
             | (Self::DriverAddress, Self::DriverAddress)
             | (Self::HostPort, Self::HostPort) => true,
             (Self::Url(left), Self::Url(right))
+            | (Self::Origin(left), Self::Origin(right))
             | (Self::HostPortUrl(left), Self::HostPortUrl(right))
             | (Self::Choice(left), Self::Choice(right)) => const_str_slice_eq(left, right),
             (Self::DriverUrl(left), Self::DriverUrl(right)) => left.const_eq(right),
@@ -636,6 +639,7 @@ impl ClientConfigValue {
                 "whole seconds from 1000 through 32767000 milliseconds"
             }
             Self::Url(_) => "URL",
+            Self::Origin(_) => "origin URL with only a scheme, host and optional port",
             Self::HostPortUrl(_) => "URL naming only a host and a port",
             Self::DriverAddress => "driver address, including its delegated query options",
             Self::DriverUrl(_) => {
@@ -729,9 +733,9 @@ impl ClientConfigValue {
                     return Err(Report::new(invalid()));
                 }
             }
-            Self::Url(_) | Self::HostPortUrl(_) => {
+            Self::Url(_) | Self::Origin(_) | Self::HostPortUrl(_) => {
                 let parsed = Url::parse(value).change_context(invalid())?;
-                if !self.admits_url(&parsed) {
+                if !self.admits_url(value, &parsed) {
                     return Err(Report::new(invalid()));
                 }
             }
@@ -761,16 +765,22 @@ impl ClientConfigValue {
         Ok(())
     }
 
-    /// Whether a parsed `address` has one of this kind's schemes and the parts the kind requires: a
-    /// host for a URL, and only a host and a nonzero port for a host-and-port URL. No other kind
-    /// admits a URL.
-    fn admits_url(self, address: &Url) -> bool {
+    /// Whether the scheme and address fit this URL kind. An origin also checks the written value
+    /// for extra parts the URL parser can normalize away.
+    fn admits_url(self, written: &str, address: &Url) -> bool {
         match self {
             Self::Url(schemes) => {
                 schemes.contains(&address.scheme()) && address.host_str().is_some()
             }
             Self::HostPortUrl(schemes) => {
-                schemes.contains(&address.scheme()) && Self::names_only_host_and_port(address)
+                schemes.contains(&address.scheme())
+                    && address.port().is_some()
+                    && Self::names_only_origin(address)
+            }
+            Self::Origin(schemes) => {
+                schemes.contains(&address.scheme())
+                    && Self::names_only_origin(address)
+                    && Self::writes_only_origin(written)
             }
             Self::String
             | Self::PercentEncodedHeaders
@@ -791,11 +801,23 @@ impl ClientConfigValue {
         }
     }
 
-    /// Whether `address` names a host and a nonzero port and nothing else: no credentials, no path
+    /// URL normalization can remove an empty user-info field and path dot segments. Require the
+    /// written origin to contain only an authority and, optionally, the root slash.
+    fn writes_only_origin(value: &str) -> bool {
+        let Some((_, authority)) = value.split_once("://") else {
+            return false;
+        };
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        !authority.is_empty()
+            && !authority.contains(['/', '\\', '@', '?', '#'])
+            && !value.chars().any(char::is_whitespace)
+    }
+
+    /// Whether `address` names a host and optional nonzero port and nothing else: no credentials, no path
     /// beyond the root, no query and no fragment.
-    fn names_only_host_and_port(address: &Url) -> bool {
+    fn names_only_origin(address: &Url) -> bool {
         let names_host = matches!(address.host_str(), Some(host) if !host.is_empty());
-        let names_port = matches!(address.port(), Some(port) if port != 0);
+        let names_port = address.port() != Some(0);
         let names_root = matches!(address.path(), "" | "/");
         let names_credentials = !address.username().is_empty() || address.password().is_some();
         let names_query_or_fragment = address.query().is_some() || address.fragment().is_some();
@@ -817,7 +839,11 @@ impl ClientConfigValue {
     fn address_is_confidential(self, value: &str) -> bool {
         if !matches!(
             self,
-            Self::Url(_) | Self::HostPortUrl(_) | Self::DriverAddress | Self::DriverUrl(_)
+            Self::Url(_)
+                | Self::Origin(_)
+                | Self::HostPortUrl(_)
+                | Self::DriverAddress
+                | Self::DriverUrl(_)
         ) {
             return false;
         }
