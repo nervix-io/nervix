@@ -487,6 +487,28 @@ fn kafka_accepts_measured_pause_in_create_and_alter() {
 }
 
 #[test]
+fn sqs_accepts_measured_pause_in_create_and_alter() {
+    let created = "CREATE SQS QUEUE INGESTOR limited FROM sqs_main QUEUE 'orders' MODE ACK \
+                   SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 1KiB OF \
+                   payload.bytes PER 1s BURST 2KiB PAUSE ON QUIESCE SUSPEND DECODE USING codec TO \
+                   events UNPARAMETRIZED FLUSH IMMEDIATE;";
+    let parsed = parse_statement(created).expect("SQS accepts measured PAUSE on CREATE");
+    assert_reads_back_canonically(&parsed);
+    let limits = rate_limits(created);
+    assert_eq!(limits.clauses().len(), 1);
+    assert_eq!(
+        limits.clauses()[0].behavior,
+        nervix_models::RateLimitBehavior::Pause
+    );
+    assert!(limits.clauses()[0].measure.is_some());
+
+    let altered = "ALTER SQS QUEUE INGESTOR limited SET RATE LIMIT 1KiB OF payload.bytes PER 1s \
+                   BURST 2KiB PAUSE;";
+    let parsed_alter = parse_statement(altered).expect("SQS accepts measured PAUSE on ALTER");
+    assert_reads_back_canonically(&parsed_alter);
+}
+
+#[test]
 fn a_paced_entity_refuses_the_alterations_by_name() {
     for operation in ["SET RATE LIMIT 10 PER 1s BURST 10 PAUSE", "DROP RATE LIMIT"] {
         let statement = format!("ALTER PROMETHEUS QUERY INGESTOR intake {operation};");
