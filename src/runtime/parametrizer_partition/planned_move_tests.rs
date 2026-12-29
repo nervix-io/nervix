@@ -1056,6 +1056,7 @@ impl NextOwner {
                         }
                         PartitionTransitionRequest::Locate { .. }
                         | PartitionTransitionRequest::CatalogShard { .. }
+                        | PartitionTransitionRequest::ClaimStatus { .. }
                         | PartitionTransitionRequest::Takeover { .. } => {
                             panic!("a declared count says which partition holds a key")
                         }

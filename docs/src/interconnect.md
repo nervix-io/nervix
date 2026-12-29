@@ -161,7 +161,7 @@ The standard pool layout is:
 | Pool | Primary traffic | Outbound connections per peer | Streams per connection | Readiness |
 | --- | --- | ---: | ---: | --- |
 | Management | Membership, health, consensus control, clock progress, relay progress and outcomes | 1 | 64 | Preconnected |
-| Commands | Control-plane and runtime requests | 1 | 129 | Preconnected |
+| Commands | Control-plane and runtime requests | 1 | 133 | Preconnected |
 | Replication | Consensus log entries, runtime-state descriptions and acknowledgements, ownership handoff control | 1 | 8 | Preconnected |
 | Relay | Arrow record batches | 2 | 64 each | Preconnected |
 | Bulk | Resources, runtime checkpoints and snapshots, consensus snapshots | 1 | 4 | On demand |
@@ -734,6 +734,10 @@ branch-key positions, its end with its counts, failed branches and visited key p
 tables that a run and its end say the statement had confirmed, with the name of the unit's task that
 this holds for, and the start of the holding unit that a claimed key's release names.
 
+The fingerprint also covers the `MEMORY REQUEST` a graph node's Model and the `ALTER` statements a
+transaction keeps can carry, the memory planned for each step of a transaction report, and the memory
+warnings a command's stored result keeps.
+
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
 retained in transactions, with their committed acceptance limits. It identifies the combined label,
 inferencer-description, state table page, listener-capability, licensing stop-gate, licensing
@@ -775,7 +779,9 @@ wire fingerprint fences that request shape during connection setup. The fingerpr
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
 It also covers the node memory observation: the `describe_node_memory` request and the reading
 that answers it, the run that took it, what the node's graphs hold and what bounds the room for more
-([Node Memory Observation](#node-memory-observation)), and the
+([Node Memory Observation](#node-memory-observation)), the `count_branches` request with the domain it
+names, and the answer with the branches of each partition the asked node owns and the epoch it owns
+them in ([Live Branch Counts](#live-branch-counts)), and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
 those executing ([Awaited Client Endpoints](#awaited-client-endpoints)). It covers the
 `materialized_units_awaited` request with the materialized relay units it names, what the asking
@@ -872,20 +878,21 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
-key, whose answer can name the partition that key was given to before, the forget of several, and
-the question whether a partition has got a key that was given to it, the
-[joint streams](#joint-streams) that two of those requests travel on, with their numbered requests,
-withdrawals and answers, the mark of a listed branch checkpoint that its owner waits for, the
-`branch_publication` request with the revision a change follows and its answer with the revision a
-follower holds, the question by which a follower has its branch table confirmed, with the revision
-it holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
-entity gate's drain with the hold it asks about, each step of a paused domain's with the revision
-that paused it, the processors whose state its change ends and what a node also reads while the
-domain's units rest, each step of a domain stop's with the revision at which the stop began, a
-stop's report, each step of a backup cut's, a drop's report, the delivery of the records an
-ingestor's hold waits for, a unit's sync with how the node owns the unit and the level it names,
-and a unit's copy with its marks, with their readings and answers. It also covers the states a
-forced recovery reports it reset, among them those [no replica
+key, whose answer can name the partition that key was given to before, the forget of several, the
+question whether a partition has got a key that was given to it, and the `ClaimStatus` takeover
+check (`PartitionKeyTakeover::Taken`, `Claiming`, or `Absent`) answered from a claimant unit's
+reads channel, the [joint streams](#joint-streams) that two of those requests travel on, with their
+numbered requests, withdrawals and answers, the mark of a listed branch checkpoint that its owner
+waits for, the `branch_publication` request with the revision a change follows and its answer with
+the revision a follower holds, the question by which a follower has its branch table confirmed,
+with the revision it holds, and the [drain exchange](#drain-exchange)'s questions of every kind,
+each step of an entity gate's drain with the hold it asks about, each step of a paused domain's
+with the revision that paused it, the processors whose state its change ends and what a node also
+reads while the domain's units rest, each step of a domain stop's with the revision at which the
+stop began, a stop's report, each step of a backup cut's, a drop's report, the delivery of the
+records an ingestor's hold waits for, a unit's sync with how the node owns the unit and the level
+it names, and a unit's copy with its marks, with their readings and answers. It also covers the
+states a forced recovery reports it reset, among them those [no replica
 keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause, in the committed
 schedule's ownership transitions and in a destination's answer to the recovery's preparation. Peers
 must match it exactly.
@@ -971,7 +978,7 @@ The primary payload limits are:
 | Relay grant request, which describes every row of its batch | 32 MiB | `--execution-relay-encoded-bytes` of the sender and of the receiver; a batch with more rows than either describes at once travels in parts, as [Remote Relay Delivery](#remote-relay-delivery) describes |
 | Decoded relay batch | 32 MiB | `--execution-relay-decoded-bytes`, 1/96 of the node's memory at most 32 MiB; a receiver announces `--interconnect-relay-decoded-bytes`, which defaults to it |
 | Relay decode scratch space | 16 MiB | `--execution-relay-scratch-bytes`, 1/192 of the node's memory at most 16 MiB |
-| Bulk transfer chunk | 64 KiB | `--execution-bulk-chunk-bytes`, one 512th of the bulk pool at most 64 KiB; a receiver announces `--interconnect-bulk-chunk-bytes`, which defaults to it |
+| Bulk transfer chunk | 64 KiB | `--execution-bulk-chunk-bytes`, 64 KiB by default; a receiver announces `--interconnect-bulk-chunk-bytes`, which defaults to it |
 | Snapshot section | 8 MiB | fixed |
 
 A sender uses each receiver's announced bound from its committed capabilities, so nodes with
@@ -1000,17 +1007,12 @@ chunk limit; the receiver independently rejects a larger frame. This operation b
 a joining node to receive a consensus snapshot before its own claim commits. HTTP/2's actual
 stream and connection credit continues to govern progress and backpressure.
 
-A bulk connection grants more, on the side that opened it and receives its responses. Each of its
-four streams gets the bulk receive window, 1 MiB by default (the `interconnect-bulk-receive-window`
-node capability), and the connection gets room for all four at once. A sender moves at most one
-window of a response per round trip, and on a loaded node every round trip waits for several
-scheduled tasks on both sides. With a 64 KiB window a 40 MiB guest save needs 640 round trips; with
-1 MiB it needs 40. The window is never advertised without backing: every stream on a bulk
-connection, its binding exchange included, reserves one window from the `bulk_window` memory class
-before its request leaves, and returns it when the stream ends. A bulk request waits for a window,
-within its own deadline, while every window is held; a binding exchange waits within the
-connection's setup deadline. The other pools keep the windows above, and the request bodies a bulk
-connection carries toward its peer arrive under that peer's 64 KiB windows.
+A bulk connection grants more, on the side that opened it and receives its responses. Each stream gets the bulk receive window, 1 MiB by default. The connection window holds one
+window for each configured transfer slot. A 40 MiB guest save needs 40 round trips with the
+default window. The receiver reserves the window and working buffers in Data or the Transfer
+Extra before it sends a request. The binding exchange backs its window under its existing setup
+deadline. New receive windows leave room in the Transfer Extra for an already-open response to
+make progress. A stream reuses its buffer after the reader drops the current chunk.
 
 ## Traffic And Resource Isolation
 
@@ -1040,11 +1042,12 @@ budgets bound what crosses the wire, and each lane's 2 slots come strictly from 
 active stream plus one replacement while the previous closes.
 
 Some commands are answered only after the node that answers them has sent a command of its own. The
-Commands connection therefore isolates each dependency tier in its own joint-stream lane (6 lanes,
-2 slots each = 12 outbound stream slots total):
+Commands connection therefore isolates each dependency tier in its own joint-stream lane (7 lanes,
+2 slots each = 14 outbound stream slots total):
 
 | Lane | Subquota | Reserved slots | What its answer may wait for |
 | --- | --- | ---: | --- |
+| Room for a backup in a node's [staging area](./backup-and-restore-architecture.md#staging-room) | `staging_room` | 2 | Whoever holds that room now: saves, copies, restores and other backups, which may need any command below |
 | Claims on a processor's or a relay's state | `state_claim` | 2 | For a processor's release, the branch's last work: room in the next relay for its output, which a reingestor there makes only after its own placement or activity report |
 | Forgets after a claim | `state_forget` | 2 | A save on the node that answers |
 | Shared commands, among them branch placements, activity reports and a follower's question about its branch table | `shared` | 2 | A claim of the partition's owner on another partition, and what the owner tells its followers |
@@ -1052,8 +1055,9 @@ Commands connection therefore isolates each dependency tier in its own joint-str
 | What a partition's owner tells its followers | `branch_publication` | 2 | The pages of the owner's complete table |
 | Branch-table pages | `branch_table` | 2 | Nothing |
 
-Apart from the two commands named below, a command waits only for commands further down this table,
-never for one of its own kind or above it. Their waits therefore cannot form a circle, however many
+Apart from the three commands named below, a command waits only for commands further down this
+table, never for one of its own kind or above it. Their waits therefore cannot form a circle,
+however many
 placements are in motion. The save a forget waits for takes part in no circle either: it waits for
 its node's own memory and store, never for a command. Each tier has its own joint stream, so no
 number of waiting requests in one tier can crowd out requests in another tier or block a second
@@ -1062,8 +1066,12 @@ Units](#awaited-materialized-units) and [Awaited Partition Holdings](#awaited-pa
 send no command before they answer: their owners wait only for what their own node announces, so
 they share the `shared` commands lane.
 
-Two commands wait for more than that, and neither can keep a stream from what it waits for:
+Three commands wait for more than that, and none of them can keep a stream from what it waits for:
 
+- A request for a backup's staging room can wait for another backup, which waits for its own room on
+  a further node. Every backup asks the nodes in the order of their names, so each of them waits
+  only for a node behind those it already has room on, and no circle forms. Because `staging_room`
+  is a joint stream, waiting reservations leave the lane open for other backups while they wait.
 - A stopping node asks its leader to drain it. The answer comes once the drain has ended, and the
   drain can use every kind of command above. Because `shared` is a joint stream, the waiting drain
   request leaves the lane open for every other shared command while it waits.
@@ -1095,10 +1103,11 @@ the joint stream carrying ownership handoff, forced recovery, and replication-cl
 The bulk connection reserves 4 slots for its 2 joint-stream lanes (`shared` and `snapshot`, 2 slots
 each) plus a memory-derived number of `transfer` slots for concurrent streamed bulk transfers
 (resource archives, runtime state checkpoints, Kafka offsets, backup section fetches, state table
-pages, and WASM inspection streams): `min(BulkWindow / interconnect-bulk-receive-window,
-MAX_HTTP2_WINDOW_BYTES / interconnect-bulk-receive-window)` (at least 1, verified at bind time).
-Small typed Bulk and Raft snapshot RPCs therefore never wait behind large transfers, and transfer
-concurrency follows the receive-window memory the node actually backs instead of a fixed number.
+pages, and WASM inspection streams). The smaller of the node's Transfer ceiling (Data plus
+Transfer Extra) and the HTTP/2 connection window limit determines how many receive windows fit.
+The slot count also respects the stream semaphore's limit and is at least one. Opening a transfer
+still waits for the memory that backs its window. Small typed Bulk and Raft snapshot RPCs have
+their own lanes.
 Relay bodies and relay grant requests share the Relay pool's capacity (64 streams per connection;
 lane-driven relay sizing belongs to Node Memory 16).
 
@@ -1122,8 +1131,8 @@ demanded.
 
 An [offer of a partition key](data-plane-concurrency.md#keys-whose-records-never-arrive) travels on
 the `shared` management lane until the receiving unit has installed the key or given it up. A node
-has one offer under way per domain, and the claim an offer starts uses the Commands and Bulk pools,
-so held offers never interfere with their own claims. A key whose encoded offer exceeds the
+has one offer under way per domain. The claim it starts uses the command and bulk connection
+pools, so held offers never interfere with their own claims. A key whose encoded offer exceeds the
 management payload bound is not offered; it moves with its next record.
 
 These isolated lanes mean that ordinary management traffic cannot consume the capacity required to
@@ -1206,8 +1215,10 @@ Memory and CPU execution are isolated by class:
 
 The total interconnect memory budget is 272 MiB. Reservations cannot borrow from another class. The
 bulk receive windows are a class of their own because an open bulk stream charges the chunks its
-reader takes to Bulk. A stream waiting for a window therefore never holds the room an open stream's
-next chunk needs, and an open stream needs nothing more from the window class to finish. A full
+reader copies out of it to Bulk. A stream waiting for a window therefore never holds the room an
+open stream's next chunk needs, and an open stream needs nothing more from the window class to
+finish. A reader that only passes a chunk on, as one does that writes it to a file, takes it as it
+lies in the window and charges nothing for it. A full
 window class delays new bulk streams and never stalls one already running. Sixteen default windows
 fit, as many as the resource and snapshot transfers a node admits outbound at once. The
 Data holds two worst-case operations, each consisting of a 32 MiB encoded body, a 32 MiB
@@ -3253,8 +3264,9 @@ Consensus separates traffic according to the progress it protects:
   and other small control exchanges use management capacity
 - each leader-to-follower log uses one ordered duplex stream on the replication pool
 - runtime-state descriptions, catalog listings, acknowledgements and ownership handoff control use
-  the remaining replication capacity; checkpoint bodies use the bulk pool's Snapshot subquota
-- consensus snapshots use the snapshot reservation on the bulk pool
+  the remaining replication capacity
+- streamed runtime checkpoint bodies use the bulk connection's `transfer` slots
+- consensus snapshots use the bulk connection's `snapshot` lane
 
 The ordered append stream can keep multiple batches in flight while preserving follower order. Its
 consensus-level window bounds a follower to 16 outstanding batches and 16 MiB of unacknowledged log
@@ -3320,14 +3332,14 @@ Cut](./backup-and-restore-architecture.md#the-live-cut)).
 
 Resource archives and runtime-state snapshots use streamed bulk responses with an exact declared
 length. Consensus snapshots use bounded begin, chunk, and finish operations on the same isolated
-bulk class. Receivers stage and validate the owning artifact while releasing HTTP/2 credit chunk by
-chunk. The whole transfer may exceed the 32 MiB bulk-memory budget because only bounded chunks and
-the active decoded section are resident at once. At most one bulk receive window of a response is in
-flight toward its receiver, backed by that stream's window reservation.
+bulk connection. Receivers stage and validate the artifact while releasing HTTP/2 credit chunk by
+chunk. At most one receive window of a response is in flight toward its receiver. The stream's
+Transfer reservation backs that window and the buffers it uses to handle a chunk.
 [Resource Versions And Bindings](./resource-versions.md#publication-and-transfer) defines when a
 node fetches a resource archive and how it verifies and records the fetched version.
 
-Backup state capture uses typed drain, capture, inventory, and fetch operations.
+Backup state capture uses typed drain, staging room, capture, inventory, fetch and release
+operations.
 Inference backup capture uses the inferencer descriptor and tensor-value inventory kinds. Their
 archive paths are typed at assembly; the descriptor precedes its raw values and binds their exact
 length and digest. Restore uses the existing streamed installation inventory and authority for both
@@ -3349,32 +3361,41 @@ receiver waits for its state machine to apply that revision, with no bound of it
 cut's budget bounds the whole capture, installs its current runtime plan, and rechecks the sending
 leader before it captures. A closed applied-state authority refuses the capture; a follower that
 is still applying the cut does not produce an archive from earlier state.
+A capture request never waits for disk room, because the domain may be paused while it is answered.
+An owner that cannot stage its share within the room it promised the backup, or within what its
+staging area has free, answers that it has no room now and keeps nothing. The coordinator then gives
+back what every node keeps for the backup, and asks one node after another for the room it needs
+with `backup_reserve_capture_room`. That command alone waits for room, on slots of its own, before
+the next domain is paused. [How A Backup Takes
+Room](./backup-and-restore-architecture.md#how-a-backup-takes-room) owns the steps.
 A captured section is fetched over a
 bulk response on the pool's shared stream and admission: the inventory declares its path, length,
-content kind and digest, and the leader stages and verifies the stream before adding it to the
-archive. The owner keeps a staged section only for the coordinator process that requested it and
-serves it once in 1 MiB reads. When the coordinator's fetch of a domain's sections ends, whether or
-not it completed, the coordinator asks each owner whose inventory it read to release whatever its
-coordination still has staged there with `backup_release_captured_sections`, a Management-class
-request that waits for the owner for as long as the owner lives. A `WITHOUT PAUSE` capture sends it
-to every owner it asked before it asks them again, and when it fails. A stage that request does not
-reach, such as one an owner staged before another owner's quiesced capture failed, is released by
-the owner's [archive retention](./backup-and-restore-architecture.md#archive-retention) as soon as
-the coordinator's run ends, as membership and the interconnect decide, or at the instant the full
-`COMMAND_RETRY_VALIDITY` has passed since staging, after which no retry of the command could fetch
-it. One owner's inventory of a
+content kind and digest, and the leader writes the stream into the archive's files and verifies it.
+The leader takes the room of an owner's whole share before it opens the first of these streams, so
+no stream waits for disk room. The owner keeps a staged section only for the coordinator process
+that requested it and serves it in 1 MiB reads. When the coordinator's fetch of a domain's sections
+ends, whether or not it completed, the coordinator asks each owner whose inventory it read to
+release that domain's sections with `backup_release_captured_sections`, a Management-class request
+that waits for the owner for as long as the owner lives. A `WITHOUT PAUSE` capture sends it to every
+owner it asked before it asks them again. A backup that ends, or that has to ask for more room,
+sends it to every node it reached, and the node then gives back everything it keeps for that backup,
+its promised room included. A stage that request does not reach is released by the owner's [archive
+retention](./backup-and-restore-architecture.md#archive-retention) as soon as the coordinator's run
+ends, as membership and the interconnect decide, or at the instant the full `COMMAND_RETRY_VALIDITY`
+has passed since staging, after which no retry of the command could fetch it. One owner's inventory
+of a
 domain's capture is one management reply, at most 68 KiB.
-The fetch stream authenticates that process identity before its handler can consume the stage; a
-partitioned or cancelled fetch leaves any unconsumed stage available until expiry.
+The fetch stream authenticates that process identity before its handler reads the stage. A
+partitioned or cancelled fetch leaves the stage where it is, and a read under way keeps the owner's
+file until it ends, even when the coordinator releases it meanwhile.
 An owner streams each branch lifecycle and Kafka offset section from the cut's database snapshot
-into its staged file under a `restore_metadata` conversion charge and the staged writer's output
-buffer of one resolved bulk chunk, charged to `bulk`, so the
+into its staged file under a Data conversion charge and the staged writer's output
+buffer of one configured bulk chunk, covered by the capture's Data admission, so the
 inventory declares a section's exact length and digest without the owner holding the section
 whole. It also checks a WASM save's scheduled generation before opening that save, then streams
-its raw bytes from the same snapshot into a staged section under an independent
-`restore_metadata` charge and a bulk charge of two 64 KiB buffers beside the staged writer's output
-buffer. A save newer than the stored checkpoint is streamed from the memory that holds it, under the
-bulk charge alone, because nothing is decoded. The save that is read supplies the descriptor's
+its raw bytes from the same snapshot into a staged section. The capture admits two 64 KiB buffers
+beside the staged writer's output buffer and any room the database read needs. A save newer than
+the stored checkpoint is streamed from the memory that already holds it. The save that is read supplies the descriptor's
 revision. An interruption fails the capture before its inventory is published, and the
 coordinator can retry with a new cut. Materialized inventories distinguish archive descriptors,
 scalar identity groups and Arrow column groups. Their bounded sections are staged from a fresh
@@ -3385,21 +3406,13 @@ A backup section opening waits for stream capacity on the coordinator and owner 
 the owner is live. The owner keeps the staged section available until the request is admitted.
 Membership departure ends a pending opening.
 Completed backup and materialized-state response streams release their request admission and
-connection-stream permits before local file verification or Arrow decoding.
-Materialized metadata and Arrow decoders refuse additional bulk scratch without queueing while
-their encoded input holds a charge in that pool. Refusal releases the local input and preserves
-its typed admission cause; a generator retries a complete read on its next occurrence. No stream
-or request permit survives for that retry.
-Staging file creation, writes and finalization also refuse additional Bulk admission without
-queueing. A received chunk is released on a refused write, so a charge already waiting for those
-bytes can finish. Captured
-checkpoint readers apply the same rule while retaining their working set or a decoded identity
-group. These refusals preserve the underlying admission cause and publish no partial snapshot.
+connection-stream permits before local file verification or Arrow decoding. Staging writes use
+the already admitted chunks. A materialized decoder admits an encoded section and its decoding
+scratch together, and a short working share is returned before waiting for a larger one.
 
 The coordinator streams native lifecycle and Kafka metadata into quota-owned files before
-installation. It retains the verified description's separate `restore_metadata` preparation
-charge through conversion, while buffered file I/O reserves 2 MiB of bulk memory. Complete
-encoded records are never copied into a local request or retained for remote transmission.
+installation. It admits the verified description and the conversion's working room together in
+Data. Buffered file I/O uses that room. Complete encoded records stay on disk during installation.
 Native checkpoints and guest saves share the file source and bounded chunk path. See [Restore
 Intake And Preparation](./backup-and-restore-architecture.md#restore-intake-and-preparation) for
 preparation admission and [Backup And Restore](./backup-and-restore.md#limits) for its limits.
@@ -3408,14 +3421,16 @@ Restore state installation uses the snapshot bulk subquota after the stopped-dom
 published. The leader admits a replicated installation authority carrying its identity and term,
 the restore execution, mutation lease revision and installation generation. Every request carries
 that authority. A receiver waits for its generation to apply and authenticates the sending leader.
-A begin request declares placement, length and digest; chunks are ordered and at most 64 KiB;
-finish verifies the staged file, then reads it directly inside an ordinary blocking job that
-reserves 2 MiB and stages bounded checkpoint chunks into an invisible installation namespace.
-It retains the upload's disk-quota owner through that job. There is no full checkpoint buffer or nested
-staged-reader reservation. Incomplete transfers expire under the node's staging quota.
+A begin request declares placement, length and digest, and the receiver checks the length against
+its restore staging allowance before it takes a byte. Chunks are ordered and at most 64 KiB, and the
+receiver writes each one into an invisible installation namespace of its state store as it arrives.
+Finish checks the length and digest of what was written and records the checkpoint as staged. So a
+receiver holds one chunk at a time and takes no room in its staging area. A domain has at most one
+transfer in progress on a node: a newer begin ends the one before it. The end of the coordinator's
+run ends a transfer too, and the store then reclaims its chunks.
 Materialized restoration first converts archive-owned identities and exact-schema Arrow sections
-to a staged native sealed file. That file uses these same begin/chunk/finish requests, preserving
-its revision and branch generation.
+to a native sealed container, whole or in pieces. The container uses these same begin/chunk/finish
+requests, preserving its revision and branch generation.
 For a stopped domain, owner capture selects materialized checkpoint readers from the same database
 snapshot as the other captured state. Each reader retains its selected namespace and chunks until
 bounded identity conversion and raw Arrow staging finish. Running and paused domains use fresh generation
@@ -3440,8 +3455,8 @@ The domain's replicated start gate is released only after all nodes acknowledge 
 `RESUME` activates its archived lifecycle in that same completion effect; delayed coordinators
 are refused once the domain is running. The transfer authority remains independent of the
 archived domain start generation and the relay checkpoint revision.
-The seeded transport checks stream six 6 MiB sections, above the default 32 MiB bulk budget,
-through capture fetch and ordered state installation after link repair. A second check restarts
+The seeded transport checks stream six 6 MiB sections in bounded chunks through capture fetch and
+ordered state installation after link repair. A second check restarts
 the receiving process after the first 64 KiB install chunk: its replacement refuses an incomplete
 finish and publishes only after a complete new 36 MiB transfer. The handlers retain counts and
 digests; these checks qualify the authenticated transport, while the public restore scenarios
@@ -3466,11 +3481,11 @@ archive paths. These properties supply wire and mapping evidence; the transport 
 public scenarios retain the authentication, fencing and recovery evidence described above. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md) for their domains and commands.
 
-A restore's installation requests use the Bulk pool's `snapshot` joint-stream lane. A backup's
-capture fetches, runtime checkpoint fetches, and resource archive fetches all draw on the Bulk
-pool's memory-derived `transfer` stream slots instead, so restore installations and small snapshot
-descriptions never wait behind long-running byte transfers, and concurrent transfers scale with the
-receive-window memory the node backs. A completed fetch releases its stream before the coordinator
+A restore's installation requests use the bulk transport's `snapshot` joint-stream lane. Backup
+capture fetches, runtime checkpoint fetches, and resource archive fetches use the `transfer` stream
+slots. Restore installations and small snapshot descriptions can proceed while those streams are
+busy. Each receive window is backed against the node's total before the request leaves, and a state
+copy can use the Transfer Extra even while Data is full. A completed fetch releases its stream before the coordinator
 verifies and stages what it received, and every installation action is one request on the `snapshot`
 lane.
 Staging and publication run on the blocking runtime. Authority is checked inside
@@ -3653,8 +3668,8 @@ only once the last one has arrived and the stream's declared length, received le
 match, in one assignment-fenced installation that is durable before its acknowledgement; a cut or
 corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
 Only a node that decodes a copy, to run its unit after a takeover or to project or apply it,
-reserves the copy's exact size from `restore_metadata`, once, before it reads the copy, and holds
-nothing of the class while it waits. A destination whose whole `restore_metadata` pool is smaller
+reserves the copy's exact size from Data, once, before it reads the copy, and holds
+nothing of the class while it waits. A destination whose whole Data pool is smaller
 than a checkpoint it would have to decode refuses to prepare the move, naming itself and both sizes,
 before anything commits. An ingestor layout handoff captures each preceding unit once. Later
 projection requests carry that frozen cut's descriptors; the source verifies their scope, revision,
@@ -3814,18 +3829,21 @@ it lost ([Window Acknowledgements And
 Recovery](./processors.md#window-acknowledgements-and-recovery)). Its
 revision, row count, and branch incarnation are checked across the sections before restoration;
 the ownership handoff and replica installation fences still govern whether the checkpoint can be
-installed. A section that exceeds its bulk limit or disagrees with the container fails to open.
-Sealing also refuses a container that cannot fit the available bulk memory reservation, instead
-of waiting for a reservation larger than that budget.
+installed. A section that exceeds its snapshot-section limit or disagrees with the container fails
+to open. Sealing stages one bounded group at a time. It waits for its working memory and refuses
+an individual reservation that can never fit.
 
-Materialized relay snapshots seal to quota-owned files one bounded identity/Arrow group at a
-time. Descriptions retain the file's exact length, digest and revision; fetch responses open an
-independent reader and release each bounded chunk before the next. The sealed cache retains no
-whole-container byte allocation. Local periodic persistence writes the same container as 64 KiB
-segments, synchronizes data before replacing the header, and retains the namespace selected
-before executor admission. Neither path requires a reservation proportional to container length.
-The synchronous ownership-handoff metadata boundary still admits its resident checkpoint entry
-against the bulk budget; exceeding that admission is a typed checkpoint refusal.
+Materialized relay snapshots are sealed one bounded identity/Arrow group at a time. When the node's
+[staging area](./backup-and-restore-architecture.md#staging-room) has room for the whole container
+now, the container goes to a file there. Otherwise a save writes it straight into the state store,
+and the node keeps the rows it was sealed from until the relay saves newer ones. A description holds
+the container's exact length, digest and revision, never its bytes. A fetch response reads the file
+while the node keeps one and otherwise seals the kept rows again, which gives the same bytes, and it
+releases each bounded chunk before the next. Local periodic persistence writes the same container as
+64 KiB segments, synchronizes data before replacing the header, and retains the namespace selected
+before executor admission. An ownership handoff saves the relay the same way and describes the copy
+its store then holds. No path requires a reservation proportional to container length, and neither a
+save nor an answer to another node waits for staging room.
 
 Kafka offset replica catch-up first asks `describe_kafka_offsets` on the Commands pool whether
 the owner's revision advanced. Its typed answer distinguishes an unchanged revision, a newer
@@ -3835,14 +3853,15 @@ subquota, and waits for its chunks for as long as the owner and its connection l
 Its native checkpoint retains the optional applied-start generation beside every offset and topic
 schedule, so promotion does not reapply an explicit start.
 The owner retains the admitted offset topology and reads its conservative revision before the
-offset slots, encodes the current native checkpoint directly into a quota-owned staging file, and
-sends a forty-byte revision/digest header followed by chunks of at most 64 KiB. The declared
-response length bounds the complete native payload. Encoding scratch and native conversion use
-the separate `restore_metadata` admission; bounded file I/O and transport use Bulk. Neither the
-replication message limit nor the bulk memory ceiling bounds the whole checkpoint's length.
-The receiver stages bounded chunks, releases the response stream at EOF, verifies exact length
-and digest, and decodes current archived entries directly into a new table under admitted CPU
-work. Cancellation is checked between file blocks and native entries. Only complete conversion
+offset slots. It encodes a staged file when the area has room now. With full staging, it captures
+the offset positions once and encodes them directly into the state store's chunks. Each path uses
+Quiesce for local encoding and Transfer for bounded file reads and delivery. It sends a 48-byte
+header with the revision's lineage and number and the digest, followed by the payload. The
+declared response length covers the whole native checkpoint. The receiver takes staging room for the declared length before it reads the
+payload. Without room now, it gives the stream back, waits for the room while it holds no stream,
+and asks again. It stages bounded chunks, releases the response stream at EOF, verifies exact length
+and digest, and decodes current archived entries directly into a new table under admitted CPU work.
+Cancellation is checked between file blocks and native entries. Only complete conversion
 reaches the replica's assignment-token installation barrier; a promoted or replaced assignment
 rejects a delayed transfer. The replica acknowledges its installed revision afterward. A Kafka
 commit or reset waits for that acknowledgement without a deadline of its own, so a replica that
@@ -3893,13 +3912,13 @@ opens the replacement, again each time the producer replaces it, and each step w
 the owner lives. This is
 neither an absent dependency nor a general execution failure: `REQUIRED WAIT`, `REQUIRED SKIP`
 and defaults still apply to the state actually read. Other refusals and transport, length, digest
-or decoding failures remain errors. An opened stream retains its exact artifact as before; the
-owner retains no history on behalf of descriptions that may never be fetched. Successful reads
+or decoding failures remain errors. An opened stream retains the exact file or rows it answers from;
+the owner retains no history on behalf of descriptions that may never be fetched. Successful reads
 add no round trip, timer, clock read or retained allocation. The current wire fingerprint fences
 this typed refusal together with the rest of the interconnect contract.
 
-Runtime-state message properties use the production bounded encoder and decoder on each
-request's Commands, Replication or Bulk class. The `runtime-state-replication-wire` target checks
+Runtime-state message properties use the production bounded encoder and decoder for each
+request's command, replication or bulk transport. The `runtime-state-replication-wire` target checks
 complete request and response values, including every state kind, schema and WASM generation,
 model kind, checkpoint read kind, ordered listing, full-width counters, checkpoint length and
 digest, forced-recovery round identity, and each remote-operation refusal and subject. Branch floats are compared by their bits,
@@ -4088,7 +4107,7 @@ shared subquota. The opening request names the authenticated serving node, domai
 schema fields, granted window and the largest delivery chunk the serving node takes in one frame.
 The owner checks the peer identity and attaches to its local emitter endpoint before replying
 `Opened` with the endpoint description or `Refused` with a typed cause. Neither node reserves
-memory for the window. The owner charges each delivery to its `bulk` pool when its emitter prepares
+memory for the window. The owner charges each delivery as Emitting work when its emitter prepares
 it, until the application settles it. The serving node sets nothing aside: it sends `Fetch` to ask
 for one delivery, and asks for the next only once its client took the last one. It therefore holds
 at most one delivery its client has not read, outside every pool, at most the emitter's batch
@@ -4873,10 +4892,8 @@ semaphore waits, reactor delay, and consensus retention show whether pressure or
 execution, or the protocol using it. A connection attempt that could not resolve its peer's
 advertised host is counted with reason `resolution`, and one that ended in a prerequisite refusal
 with reason `prerequisite`, apart from setup, handshake, capacity, and closed failures, so a DNS
-outage and a node that cannot run beside its peer are each visible as themselves. The
-`bulk_window` class of the execution memory series counts the bulk receive windows a node backs:
-its reserved bytes are one window for every bulk stream the node has open, and its reservation
-count grows with every bulk stream it opens.
+outage and a node that cannot run beside its peer are each visible as themselves. Bulk receive windows and their buffers count in `nervix_held_memory_bytes`. When they take the
+node past Data, they also contribute to `nervix_data_extra_used_bytes{extra="transfer"}`.
 
 A draining outbound connection logs the peer, traffic class and pool slot at debug level when it
 waits for leases. Each blocked subquota names its outstanding leases, such as discovery on a
@@ -4889,13 +4906,14 @@ delivery and application progress reports, and `drain` counts drain-exchange ope
 request counts, outcomes and latency can be evaluated independently. Operation `branch_publication`
 counts what partition owners tell their followers, `branch_table` the pages followers read,
 `branch_claim` the claims of one partition's owner on another, `state_claim` the claims on a
-processor's or a relay's state, and `state_forget` the post-claim forgets, each apart from the
-shared placements, activity reports and questions about a branch table. Operation `transfer` counts
-streamed bulk transfers in flight on the Bulk pool. A request on a [joint stream](#joint-streams)
-counts there while the stream itself counts as one leased stream however many requests wait on it.
-Only typed requests are counted in request latency series; a streamed response, such as a backup
-section fetch, appears in `nervix_interconnect_pending_operations{operation="transfer"}` and the
-bulk-transfer byte series. A client
+processor's or a relay's state, `state_forget` the post-claim forgets, and `staging_room` the
+requests for a backup's staging room, each apart from the shared placements, activity reports and
+questions about a branch table. Operation `transfer` counts streamed transfers in flight on the
+bulk connection. A request on a [joint stream](#joint-streams) counts there while the stream itself
+counts as one leased stream however many requests wait on it. The request latency series counts
+typed requests. A streamed response, such as a backup section fetch, appears in
+`nervix_interconnect_pending_operations{operation="transfer"}` and the bulk-transfer byte series. A
+client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart
 from local ones.
@@ -4984,6 +5002,39 @@ The request and its answer are part of the [wire contract](#wire-contract-and-pa
 another wire contract is refused at join, so a cluster moves to this observation through a
 coordinated stop and start with every node on the same version, never a rolling restart.
 
+[Memory planning](memory-planning.md) asks for the same readings. `COMMIT` of a change that can give a
+server more to hold, `DESCRIBE TRANSACTION`, `RESTORE` and its dry run ask every live node at once
+before they choose servers and check what fits. So does the leader when an input reports its partitions
+for the first time or reports another number of them. `DESCRIBE DOMAIN` asks only the nodes that run a
+part of the domain. Queueing a statement in a transaction asks nobody. All of them wait as described
+above, and a node that gives no reading is shown as a server whose room is not known. The readings are
+no part of a transaction's [preview
+identity](transaction-quiescence.md#coherent-preview-and-guarded-commit).
+
+## Live Branch Counts
+
+`DESCRIBE DOMAIN` shows how many branches live under each parametrizer beside its `MAX BRANCHES`. Only
+the owner of a partition knows how many branches the partition holds, so the node that answers the
+command counts those of the partitions it owns itself. At the same time it sends every other live node
+that owns a partition of the domain a `count_branches` request, in the Commands class.
+
+The asked node answers with each partition it owns: the parametrizer, the unit, the partition epoch it
+owns the partition in, and its branches. That counts the branches that take input and those that finish
+what they hold before they end. While nodes change over to another partition epoch, a node can own the
+same partition in both, and it answers for each. An answer names no branch key.
+
+The node that answers the command counts only the partition and the epoch the committed schedule names.
+It adds the partitions up, and says beside the sum how many partitions nobody counted and why: no
+server runs them, the server that runs them is not live or gave no answer, or it has yet to install
+them. The sum then reads `at least`. During a transition to fewer partitions a branch can briefly live
+in two partitions, so the sum can exceed `MAX BRANCHES`.
+
+The counts are taken when they are asked for. Gossip never carries them and no node publishes them on
+a timer. Counting takes the owner's lock once for each partition, as every other step of the owner
+does, and never waits for work of a branch. The request has no timer of its own: it ends with the
+peer's answer, or when the transport's liveness gives up on the peer. The `branch-counts-wire` Bolero
+target checks the request and every answer through the production typed-request codec.
+
 ## Cluster Parameter Observations
 
 The existing authenticated gossip exchange publishes a coherent `cluster_parameters` value: the
@@ -5034,10 +5085,9 @@ again without end. Without a later revision the owner's refusal stands, as `owne
 `not_ready`, and never as a stale continuation, because only the reader judges its token. An owner
 that finds everything as the read has it reads the page as [Data-Plane
 Concurrency](data-plane-concurrency.md#state-table-reads) describes and encodes its stream, both as
-one attempt within allowances of the state-read, restore metadata and bulk classes. The bulk share
-starts from the room the class has free, up to the most the page can take. A charge the page cannot
-begin without, and that its share has no room for, runs the attempt again within the share it
-needed, waited for while it holds nothing. With each row it takes, the page sets aside what the row
+one attempt. The owner bounds page scratch to twice the working set of one snapshot section and
+its transfer chunk. The page draws its own buffers from that bound. Any stored state it opens
+follows its state-read and Data admissions. With each row it takes, the page sets aside what the row
 adds to the reply: its place in the descriptor, the bytes of the body that will carry it, a bit for
 each of its values and list elements that can be null, that body's Arrow framing and the job that
 computes its digest. Once one row lacks a value, a body says of every row whether it has that value,
@@ -5078,7 +5128,7 @@ Then it admits everything the sections take on its node, each section's exact le
 decoder's charge, before it reads any of them. Each admission holds nothing charged while it waits
 for room. It may wait as long as the read's time limit, counted from when it begins to wait: the
 owner may have looked for rows until the reply's time was over, and what it found is not given up
-for memory that others hold only for a moment. A page the reader's whole bulk class could never hold
+for memory that others hold only for a moment. A page the reader's whole Commands class could never hold
 is refused at once as `reply_too_large`. One that finds no room in that time counts as a page that
 has looked at nothing, so the reply ends with what it has. Receiving and decoding then draw only on
 that memory: the stream copies its bytes straight into it in exact lengths, every digest is verified
@@ -5091,7 +5141,7 @@ row lies behind. A page that breaks one of these rules is malformed, and the rea
 The reader names one end for everything the page waits for before it has looked at anything: a free
 stream to the owner, memory to write the request in, memory at the owner to read it in, and whatever
 the page itself waits for there. It builds the request only once it has the stream, so the request
-carries the time that is left by then. Say other work holds all of the owner's bulk memory for a
+carries the time that is left by then. Say other work holds all of the owner's Commands memory for a
 minute. The owner then cannot even read the request, and still gives it back in time, because that
 answer needs no memory.
 
@@ -5244,9 +5294,8 @@ relationship checks applied before publication and at receipt.
 
 ## WASM State Page Operation
 
-`stream_wasm_state_page` opens a process-targeted duplex stream on the Bulk class (`transfer`
-subquota), keeping the `command_bytes` frame limit so page framing stays unchanged while inspection
-streams draw on Bulk's memory-derived transfer capacity rather than Commands. It names the
+`stream_wasm_state_page` opens a process-targeted duplex stream on the Bulk transport's `transfer`
+subquota. The `command_bytes` limit bounds its frames. It names the
 domain, the WASM processor, one execution unit, the committed control revision the coordinator
 planned the read at, the resolved branch selector, the key of the last entry an earlier page
 returned, entry, section and byte limits, the remaining time and the exact owner process. The

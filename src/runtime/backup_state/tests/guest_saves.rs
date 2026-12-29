@@ -1,6 +1,7 @@
 //! Which save of each guest a backup cut archives, and when it reads it.
 
 use futures_util::FutureExt as _;
+use nervix_execution::MemoryClass;
 
 use super::*;
 use crate::runtime::{string_branch_key, test_fixtures::counting_guest::CountingGuest};

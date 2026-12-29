@@ -76,13 +76,15 @@ impl From<ClientBatchDefect> for BatchDefect {
     }
 }
 
-/// The result of an admitted row that did not complete, with stable values for hosts.
+/// The result of a submitted row that did not complete, with stable values for hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum SubmissionRowResult {
     AckTimedOut = 1,
     Rejected = 2,
     Interrupted = 3,
+    Throttled = 4,
+    NotTaken = 5,
 }
 
 /// A typed row result read from its owning submission outcome.
@@ -91,24 +93,32 @@ pub struct SubmissionRow<'a> {
     pub row: u32,
     pub result: SubmissionRowResult,
     pub message: &'a str,
+    pub retry_after_nanos: Option<i64>,
 }
 
 impl<'a> From<&'a ClientRowOutcome> for SubmissionRow<'a> {
     fn from(entry: &'a ClientRowOutcome) -> Self {
-        let (result, message) = match &entry.result {
+        let (result, message, retry_after_nanos) = match &entry.result {
             ClientRowResult::Failed { failure, message } => {
                 let result = match failure {
                     ClientProcessingFailure::AckTimedOut => SubmissionRowResult::AckTimedOut,
                     ClientProcessingFailure::Rejected => SubmissionRowResult::Rejected,
                 };
-                (result, message.as_str())
+                (result, message.as_str(), None)
             }
-            ClientRowResult::Interrupted => (SubmissionRowResult::Interrupted, ""),
+            ClientRowResult::Interrupted => (SubmissionRowResult::Interrupted, "", None),
+            ClientRowResult::Throttled { retry_after } => (
+                SubmissionRowResult::Throttled,
+                "",
+                Some(retry_after.nanoseconds()),
+            ),
+            ClientRowResult::NotTaken => (SubmissionRowResult::NotTaken, "", None),
         };
         Self {
             row: entry.row,
             result,
             message,
+            retry_after_nanos,
         }
     }
 }
@@ -230,6 +240,17 @@ impl SubmissionOutcome {
             )
         })?;
         Ok(SubmissionRow::from(entry))
+    }
+
+    /// The wait duration in nanoseconds for a `Throttled` row at `position`.
+    pub fn row_retry_after_nanos(&self, position: usize) -> Result<i64, Failure> {
+        let row = self.row(position)?;
+        row.retry_after_nanos.ok_or_else(|| {
+            Failure::new(
+                FailureKind::Type,
+                format!("a {:?} row outcome carries no retry_after", row.result),
+            )
+        })
     }
 
     pub fn uncertainty(&self) -> Result<Uncertainty, Failure> {

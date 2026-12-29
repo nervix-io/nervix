@@ -19,6 +19,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
     let processor = NodeSchedule::new(
         Model::WasmProcessor(CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: WasmProcessorName::parse("guest")?,
             from: ProcessorInputs::single(RelayName::parse("input")?),
             output_routes: ProcessorOutputs::single(RelayName::parse("output")?),

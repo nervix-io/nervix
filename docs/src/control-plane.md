@@ -998,13 +998,14 @@ drain can reach zero while their branch tasks remain paused.
 ## Restoring A Backup
 
 Before admission, restore verification measures the manifest and obtains a separate retained
-`restore_metadata` reservation for archive descriptions, parsing, planning copies and native
-conversion scratch. The default per-node ceiling is 2 GiB; raw resources and guest saves stay on
+Data reservation for archive descriptions, parsing, planning copies and native
+conversion scratch. Its ceiling is the node's configured Data limit. Raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
 retain until they finish, including cancellation. Parsing and the pure restore planner run behind
-the node's control semaphore. Native checkpoints stream into quota-owned files and use the same
-bounded installation path as guest saves. The ordinary bulk budget stays at 32 MiB, with fixed
-2 MiB conversion I/O and installation jobs. [Restore Intake And
+the node's control semaphore. Native checkpoints are converted in the staging room the restore was
+promised before it read its archive, and use the same bounded installation path as guest saves. The
+description and conversion buffers are admitted together in Data. Installation uses fixed
+2 MiB storage jobs. [Restore Intake And
 Preparation](backup-and-restore-architecture.md#restore-intake-and-preparation) owns the preparation
 estimate, and [Backup And Restore](backup-and-restore.md#limits) its allocation limits.
 
@@ -1155,6 +1156,8 @@ in its unit until the row of its key is there.
 Every phase stays in force until the whole hold has drained, so what a phase froze stays frozen until
 the whole hold freezes it. A frozen unit holds nothing, so it answers each force flush at once,
 without releasing anything: a later step of the same hold can need the domain's next flush, which
+starts only once every participant answered the one before.
+A move without such a relay or entity closes everything at once.
 
 When failover or reconciliation leaves an active consumer unit assigned to no node because every
 remaining node is cordoned or stopping (`owner=-`), the committed schedule still records that unit
@@ -1162,8 +1165,6 @@ as unplaced rather than dropped. Each relay owner that feeds an unplaced consume
 fan-out for that unit through backpressure (releasing its hand-on permits while waiting so the
 later schedule update that places or drops the unit installs cleanly) and resumes delivering the
 held batches automatically as soon as placement is restored.
-starts only once every participant answered the one before.
-A move without such a relay or entity closes everything at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
 moved entity, a relay the hold fences, or an entity that writes rows into such a relay, in any of
@@ -1212,6 +1213,13 @@ count, because that reader stays where it is. A slow emitter beside a moved wind
 only when its own queue is full, so that the relay cannot hand on what the window still needs. A relay
 that moves itself is no exception: a reader's queue stays on the reader's node, and what the relay's
 next owner sends there joins it behind what is already in it.
+
+A model change that moves units, and neither replaces nor drops an entity, takes this hold alone, so
+it waits for no more than `RELOCATE` does. A new placement rule is such a change. A change that also
+replaces an entity holds the moved units in its own pause first, because rows they still have may have
+to pass a relay that the pause closes. A change that also drops one does the same, because a dropped
+reader ends with the rows it has queued. That pause empties every relay it closes for all of the
+relay's readers.
 
 When one cluster node runs every moved unit, every fenced relay and everything that writes into one,
 no row can arrive from elsewhere, so the coordinator asks the second question alone. The wait for the

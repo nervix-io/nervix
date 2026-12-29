@@ -14,7 +14,6 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
-use nervix_execution::Executor;
 use nervix_models::{AckWindow, FieldName, ParseAsType};
 
 use super::*;
@@ -224,7 +223,6 @@ async fn a_local_consumer_ended_at_its_ack_timeout_leaves_its_client_nothing_to_
             retry_max_backoff: Duration::from_millis(8),
             give_up_after: Some(Duration::ZERO),
         },
-        Executor::default(),
         crate::metrics::RuntimeMetrics::default().client_emitter_series(
             &DomainName::parse("test").assured("literal domain name"),
             &EmitterName::parse("output").assured("literal emitter name"),

@@ -16,6 +16,9 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+mod branch_counts;
+#[cfg(test)]
+mod branch_counts_tests;
 mod changes;
 mod confirmation;
 pub(super) mod copy_home;

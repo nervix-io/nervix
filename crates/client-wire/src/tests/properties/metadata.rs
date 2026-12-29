@@ -135,6 +135,11 @@ impl WireValues<'_> {
                 } else {
                     None
                 },
+                applied_memory_warnings: if self.arbitrary.entropy().flag() {
+                    Some(self.arbitrary.memory_warnings())
+                } else {
+                    None
+                },
             }],
             users: if self.arbitrary.entropy().flag() {
                 Some(RestoredUsers {
@@ -240,6 +245,9 @@ impl WireValues<'_> {
         }
         if self.arbitrary.entropy().flag() {
             command.state_change = Some(Box::new(self.arbitrary.state_change_report()));
+        }
+        if self.arbitrary.entropy().flag() {
+            command.memory_warnings = Some(Box::new(self.arbitrary.memory_warnings()));
         }
         if self.arbitrary.entropy().flag() {
             command.cluster_status = Some(Box::new(self.arbitrary.cluster_status()));

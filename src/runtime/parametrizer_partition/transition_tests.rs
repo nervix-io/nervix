@@ -187,6 +187,7 @@ pub(super) fn tenant_relay(
     NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named("event"),
             buffer: nonzero!(2usize),
@@ -355,6 +356,48 @@ impl Runtime {
             CheckpointLineage::new(1).into(),
         );
         self.install_test_partition_service(subject, Some(registry), owner)
+    }
+
+    /// Installs the service of `parametrizer`'s partition `transition.unit` in `domain` with an
+    /// active partition count transition, matching how production `install.rs` constructs a
+    /// partition service while a partition count change is open.
+    pub(in crate::runtime) fn install_test_owned_branch_partition_in_transition(
+        &self,
+        domain: &DomainName,
+        transition: UnitPartitionTransition,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: transition.parametrizer.clone(),
+            unit: transition.unit,
+            epoch: transition.epoch,
+        };
+        let registry = ParametrizerPartition::new(
+            subject.clone(),
+            Some(nonzero!(64usize)),
+            Duration::from_secs(3600),
+            Vec::new(),
+            tenant_order(),
+            CheckpointLineage::new(1).into(),
+        );
+        let former = self.views_before(&subject, Some(&transition));
+        let service = ParametrizerPartitionService::new(
+            subject.clone(),
+            Some(registry),
+            owner,
+            tenant_order(),
+            self.next_branch_place_request(),
+            self.test_partition_clock(&subject.domain),
+            ServiceOrigin {
+                partitioning: transition.current,
+                transition: Some(transition),
+                former,
+                ..ServiceOrigin::on(self, &subject)
+            },
+        );
+        self.install_partition_service(&service);
+        TestBranchPartition { service }
     }
 }
 
@@ -2690,6 +2733,7 @@ fn scheduled_with_kept(epoch: &ParametrizerPartitionEpoch, kept: &[Unit]) -> Sch
     let events = NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("tenant_events"),
             schema: named("event"),
             buffer: nonzero!(2usize),

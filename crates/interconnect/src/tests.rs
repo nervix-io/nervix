@@ -733,7 +733,7 @@ async fn resource_streams_leave_the_reserved_snapshot_slot_responsive() {
                 let executor = resource_executor.clone();
                 async move {
                     let chunk = executor
-                        .charge_owned(MemoryClass::Bulk, b"resource".to_vec())
+                        .charge_owned(MemoryClass::Commands, b"resource".to_vec())
                         .await
                         .map_err(StreamHandlerError::with_cause)?;
                     let chunks = futures_util::stream::once(async move {
@@ -756,7 +756,7 @@ async fn resource_streams_leave_the_reserved_snapshot_slot_responsive() {
             let executor = snapshot_executor.clone();
             async move {
                 let chunk = executor
-                    .charge_owned(MemoryClass::Bulk, b"snapshot".to_vec())
+                    .charge_owned(MemoryClass::Commands, b"snapshot".to_vec())
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok(StreamingResponse::new(
@@ -846,7 +846,7 @@ async fn a_held_snapshot_stream_leaves_a_backup_section_fetch_its_own_slot() {
                 let executor = snapshot_executor.clone();
                 async move {
                     let chunk = executor
-                        .charge_owned(MemoryClass::Bulk, b"snapshot".to_vec())
+                        .charge_owned(MemoryClass::Commands, b"snapshot".to_vec())
                         .await
                         .map_err(StreamHandlerError::with_cause)?;
                     let chunks = futures_util::stream::once(async move {
@@ -869,7 +869,7 @@ async fn a_held_snapshot_stream_leaves_a_backup_section_fetch_its_own_slot() {
             let executor = section_executor.clone();
             async move {
                 let chunk = executor
-                    .charge_owned(MemoryClass::Bulk, b"section".to_vec())
+                    .charge_owned(MemoryClass::Commands, b"section".to_vec())
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok(StreamingResponse::new(

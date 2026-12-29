@@ -549,7 +549,7 @@ impl StateTableSource for PendingTable {
         }
         let listing = limits
             .charging
-            .reserve(executor, MemoryClass::Bulk, listing)
+            .reserve(executor, MemoryClass::Commands, listing)
             .await?;
         Ok(match listing {
             Some(listing) => Opened::Held(PendingBranch {
@@ -694,7 +694,7 @@ impl StateTableSource for WaitingTable {
         let key_parts = self.key.agree(key_fields)?;
         let listing = limits
             .charging
-            .reserve(executor, MemoryClass::Bulk, listing_charge(&records)?)
+            .reserve(executor, MemoryClass::Commands, listing_charge(&records)?)
             .await?;
         Ok(match listing {
             Some(listing) => Opened::Held(WaitingBranch {

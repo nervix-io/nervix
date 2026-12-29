@@ -503,6 +503,14 @@ class ConnectorMatrixTests(unittest.TestCase):
     def test_rate_limit_text_states_where_the_declaration_takes_the_clause(self):
         self.assertEqual(
             matrix.rate_limit_text({
+                "class": "pause_and_skip_return", "pause": ["NO ACK"], "skip": ["NO ACK"],
+                "refused": [], "pause_refusal": None,
+                "return_guarantee": "seeks each partition back to its earliest returned record",
+            }),
+            "Accepts `PAUSE` in `NO ACK`; accepts `SKIP` in `NO ACK`. "
+            "Returns read messages on `PAUSE`: seeks each partition back to its earliest returned record.")
+        self.assertEqual(
+            matrix.rate_limit_text({
                 "class": "pause_and_skip", "pause": ["NO ACK"], "skip": ["NO ACK"],
                 "refused": [], "pause_refusal": None,
             }),

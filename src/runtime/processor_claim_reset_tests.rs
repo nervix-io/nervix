@@ -1370,13 +1370,13 @@ fn asks_again(report: &ClaimProgress, key: &BranchKey) -> bool {
 /// key, and the unit builds the branch once the reset let go of the key.
 #[nervix_primitives::test]
 async fn a_claimed_branch_that_waits_for_memory_gives_way_to_a_reset() {
-    let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
+    let unit = RepartitionedUnit::on(small_quiesce_executor(), SNAPSHOTS_LATER);
     let beta = tenant("beta");
     unit.store_crashed_unit(&beta).await;
     let mut claims = DrivenClaims::begin(&unit, unit.parts());
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
-    let held = HeldBulkMemory::hold(&unit.executor);
+    let held = HeldQuiesceMemory::hold(&unit.executor);
     let Some(install) = claims.progress(installed_claim(&beta, 4)).install else {
         panic!("a claim that brought its key's state asks for the key's branch");
     };

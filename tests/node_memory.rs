@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use cucumber::{then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::MemoryClass;
+use nervix_execution::{Charge, DataKind, Executor, MemoryClass};
 use nervix_models::{ClusterNodeName, parse_duration_text};
 use nervix_primitives::{
     task::{AbortOnDropHandle, spawn},
@@ -38,22 +38,29 @@ use crate::{
 #[derive(Debug)]
 pub(crate) struct WholeClassRequest {
     node: ClusterNodeName,
-    class: MemoryClass,
+    class: Charge,
     granted: AbortOnDropHandle<()>,
 }
 
-/// The class a step names by its executor name, written with hyphens.
-fn memory_class(name: &str) -> MemoryClass {
-    for class in [
-        MemoryClass::Bulk,
-        MemoryClass::StateRead,
-        MemoryClass::RestoreMetadata,
-    ] {
-        if class.as_str().replace('_', "-") == name {
-            return class;
-        }
+/// The reservation a scenario names.
+pub(crate) fn memory_class(name: &str) -> Charge {
+    match name {
+        "state-read" => MemoryClass::StateRead.into(),
+        "commands" => MemoryClass::Commands.into(),
+        "data" => DataKind::Source.into(),
+        "transfer" => DataKind::Transfer.into(),
+        "completion" => DataKind::Completion.into(),
+        "quiesce" => DataKind::Quiesce.into(),
+        "emitting" => DataKind::Emitting.into(),
+        _ => panic!("unknown memory reservation '{name}' in scenario"),
     }
-    panic!("a scenario holds bulk, state-read or restore-metadata memory, not '{name}'");
+}
+
+fn is_waiting(executor: &Executor, charge: Charge) -> bool {
+    match charge {
+        Charge::Class(class) => executor.memory(class).available_bytes() == 0,
+        Charge::Data(kind) => executor.data_memory().waiting_of(kind) != 0,
+    }
 }
 
 /// The node `node` names in a step, after its placeholders.
@@ -84,7 +91,7 @@ async fn until_a_charge_waits(
     let executor = world.fault_injection.executor_on(node);
     let memory = memory_class(class);
     timeout(bound, async {
-        while executor.memory(memory).available_bytes() != 0 {
+        while !is_waiting(&executor, memory) {
             nervix_primitives::task::consume_budget().await;
             sleep(Duration::from_millis(10)).await;
         }
@@ -104,14 +111,14 @@ async fn grant_whole_class(
     let bound = parse_duration_text(within).assured("the scenario names a valid bound");
     let executor = world.fault_injection.executor_on(node);
     let memory = memory_class(class);
-    let capacity = executor.memory(memory).capacity_bytes;
+    let capacity = executor.budget_capacity(memory);
     let granted = timeout(bound, executor.reserve(memory, capacity))
         .await
         .unwrap_or_else(|_| {
             panic!(
                 "'{node}' did not grant its whole {class} memory within {within}: other work \
                  holds {} bytes of it",
-                executor.memory(memory).reserved_bytes
+                executor.reserved(memory)
             )
         });
     let whole = granted.assured("a running node grants a charge of a whole class once it is free");
@@ -144,7 +151,7 @@ async fn when_whole_class_is_asked_for(world: &mut ScenarioWorld, class: String,
     let node = named_node(world, &node);
     let memory = memory_class(&class);
     let executor = world.fault_injection.executor_on(&node);
-    let capacity = executor.memory(memory).capacity_bytes;
+    let capacity = executor.budget_capacity(memory);
     let asking = executor.clone();
     let granted = AbortOnDropHandle::new(spawn(async move {
         let whole = asking
@@ -194,7 +201,7 @@ async fn then_whole_class_is_granted(
             panic!(
                 "'{node}' did not grant its whole {class} memory within {within}: other work \
                  holds part of it ({:?})",
-                executor.memory(request.class)
+                executor.reserved(request.class)
             )
         })
         .assured("the task that asks for the class does not panic");
@@ -230,7 +237,7 @@ async fn then_charge_waits_on_some_node(world: &mut ScenarioWorld, within: Strin
     timeout(bound, async {
         while executors
             .iter()
-            .all(|executor| executor.memory(memory).available_bytes() != 0)
+            .all(|executor| !is_waiting(executor, memory))
         {
             nervix_primitives::task::consume_budget().await;
             sleep(Duration::from_millis(10)).await;
@@ -249,6 +256,31 @@ async fn then_node_grants_whole_class(
 ) {
     let node = named_node(world, &node);
     grant_whole_class(world, &node, &class, &within).await;
+}
+
+#[then(expr = "within {string} every node has returned its {word} extra")]
+async fn every_node_returns_extra(world: &mut ScenarioWorld, within: String, kind: String) {
+    let extra = memory_class(&kind)
+        .data_kind()
+        .and_then(DataKind::extra)
+        .assured("the scenario names a kind with a Data extra");
+    let executors = world
+        .cluster()
+        .node_ids()
+        .into_iter()
+        .map(|node| world.fault_injection.executor_on(&node_name(&node)))
+        .collect::<Vec<_>>();
+    let bound = parse_duration_text(&within).assured("the scenario names a valid bound");
+    timeout(bound, async {
+        while executors
+            .iter()
+            .any(|executor| executor.data_memory().extra_used(extra) != 0)
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("a node still used the {kind} extra after {within}"));
 }
 
 /// Hold memory on the node the inspection client reads through, so work it does there for a read

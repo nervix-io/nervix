@@ -828,7 +828,7 @@ impl Runtime {
         let executor = self.executor();
         let wasm = executor
             .run_blocking(
-                executor.charge_nothing(nervix_execution::MemoryClass::Bulk),
+                executor.charge_nothing(nervix_execution::DataKind::Quiesce),
                 move |_charge, _cancellation| module.read_all(),
             )
             .await
@@ -1555,6 +1555,7 @@ mod tests {
         let scheduled = NodeSchedule::new(
             nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
                 labels: Default::default(),
+                memory_request: None,
                 name: nervix_models::WasmProcessorName::parse("sessionizer")
                     .expect("valid identifier"),
                 from: nervix_models::ProcessorInputs::single(
@@ -1596,6 +1597,7 @@ mod tests {
         let relay_node = |name: &str| {
             scheduled_model(nervix_models::Model::Relay(nervix_models::CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: RelayName::parse(name).expect("valid relay name"),
                 schema: schema.clone(),
                 buffer: nonzero!(2usize),

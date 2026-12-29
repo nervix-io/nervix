@@ -26,7 +26,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Instancing | single |  |
 | External partitions | No enumerable external partition set. |  |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |  |
-| RATE LIMIT | Accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Refuses `PAUSE` elsewhere: Its batches cannot be answered per row yet. |  |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: the server answers every unaccepted row as not taken and releases its credit immediately, leaving those rows with the client library to resend once admission opens. |  |
 | Metadata | metadata.user: STRING OPTIONAL |  |
 | Payload facts | payload.bytes: U64<br>payload.rows: U64 |  |
 | Every live node | no; scheduled owner |  |
@@ -108,7 +108,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Instancing | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) |  |
 | External partitions | Enumerable; native coordinate from metadata.partition |  |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |  |
-| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |  |
+| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: each assigned returned partition has been paused and sought back to its earliest returned record, consumer-group return floors hold that position across reassignments until a commit passes it, and no offset at or past the stop is stored or committed. |  |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.partition: I32 OPTIONAL<br>metadata.offset: I64 OPTIONAL<br>metadata.key: BYTES OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL<br>metadata.timestamp_type: STRING OPTIONAL<br>metadata.tombstone: BOOL OPTIONAL |  |
 | Payload facts | payload.bytes: U64 |  |
 | Every live node | no; scheduled owner |  |

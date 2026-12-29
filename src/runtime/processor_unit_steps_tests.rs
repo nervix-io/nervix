@@ -119,6 +119,7 @@ fn held_branch() -> HeldBranch {
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         },
         took,

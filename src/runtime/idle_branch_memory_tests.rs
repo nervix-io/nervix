@@ -420,7 +420,7 @@ async fn idle_junction_branch_task_allocation_is_bounded_and_counted() {
         )
         .await
         .expect("prepare")
-        .start(VecDeque::new());
+        .start(VecDeque::new(), None);
         let mut batch = event_batch(
             &planned.schema,
             i64::try_from(i).expect("i64"),

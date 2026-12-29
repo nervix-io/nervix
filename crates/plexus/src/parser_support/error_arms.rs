@@ -2,8 +2,8 @@
 //!
 //! Layer: language.
 //! - **Owns.** An arm's class words, condition, actions and ending, the list of arms a route or a
-//!   node writes, the positional and whole-list changes to one, and the operations of an `ALTER`
-//!   that changes only a processor's lists.
+//!   node writes, the positional and whole-list changes to one, and the operations that change the
+//!   lists of a processor whose construction no `ALTER` changes.
 //! - **Depends on.** Shared language tokens, the shared `SET` construction and `WHERE` grammars and
 //!   vocabulary models.
 //! - **Must not know.** Which statement holds a list, registry state or runtime execution.
@@ -80,9 +80,9 @@ pub(crate) fn error_arms_alteration<'src>() -> Grammar<'src, ErrorArmsAlteration
     choice((add.boxed(), drop.boxed(), replace.boxed(), set.boxed())).boxed()
 }
 
-/// One operation of an `ALTER` that changes only a processor's error arms: a change to its own
+/// One change to the error arms of a processor whose construction no `ALTER` changes: to its own
 /// list, or `ALTER ROUTE TO <relay> <change>` to the list of one of its routes.
-pub(crate) fn alter_error_arms_operation<'src>() -> Grammar<'src, AlterErrorArmsOperation> {
+pub(super) fn alter_error_arms_operation<'src>() -> Grammar<'src, AlterErrorArmsOperation> {
     let route = altered_route()
         .then(error_arms_alteration())
         .map(
@@ -96,7 +96,8 @@ pub(crate) fn alter_error_arms_operation<'src>() -> Grammar<'src, AlterErrorArms
     choice((route.boxed(), node.boxed())).boxed()
 }
 
-/// The operations of such an `ALTER`, at least one, separated as every `ALTER` separates them.
+/// The operations of an `ALTER` that changes nothing but error arms, at least one, separated as
+/// every `ALTER` separates them.
 pub(crate) fn alter_error_arms_operations<'src>() -> Grammar<'src, Vec<AlterErrorArmsOperation>> {
     alter_error_arms_operation()
         .separated_by(alter_op_separator())

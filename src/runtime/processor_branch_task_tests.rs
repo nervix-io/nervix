@@ -377,6 +377,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         continued_copy: None,
         wasm_generation: None,
         claimed: None,
+        claim_rest: None,
         claimed_copy: None,
     };
 
@@ -429,6 +430,7 @@ async fn waiting_branch_task_for_test(
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         },
         has_ended,
@@ -541,7 +543,7 @@ mod accepted_work_shuttle {
                 for end in [End::EnforcedStop, End::Removal] {
                     nervix_primitives::task::consume_budget().await;
                     let executor = single_worker_executor();
-                    let filled = FilledCpuPlace::fill_with_bulk_charge(
+                    let filled = FilledCpuPlace::fill_with_command_charge(
                         &executor,
                         nervix_execution::CpuSemaphore::DataPath,
                     )
@@ -582,7 +584,7 @@ mod accepted_work_shuttle {
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.data.total_bytes, 0);
-                    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.data_path.running, 0);
                     assert_eq!(snapshot.data_path.waiting, 0);
                     // The branch may be withdrawn after it was granted a permit but before it ran.
@@ -968,6 +970,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         }),
     );
@@ -1049,6 +1052,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         }),
     );
@@ -1480,8 +1484,11 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         context,
         identity,
         branch,
-        input,
-        branch_commands,
+        BranchTaskChannels {
+            input,
+            commands: branch_commands,
+            claim_rest: None,
+        },
         counters.clone(),
         ProcessorSnapshotTask {
             shutdown_tx: snapshot_shutdown,
@@ -1607,7 +1614,16 @@ async fn run_junction_branch(
         requests: None,
     };
     run_processor_branch_task(
-        context, identity, branch, input, commands, counters, snapshot,
+        context,
+        identity,
+        branch,
+        BranchTaskChannels {
+            input,
+            commands,
+            claim_rest: None,
+        },
+        counters,
+        snapshot,
     )
     .await;
 }
@@ -2284,7 +2300,7 @@ mod waiting_for_required_state {
                 )
                 .await
                 .expect("the junction branch builds")
-                .start(VecDeque::new()),
+                .start(VecDeque::new(), None),
                 runtime,
                 domain,
                 junction,

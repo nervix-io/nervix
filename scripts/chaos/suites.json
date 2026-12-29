@@ -419,6 +419,13 @@
           "run": ["moved-timers", "--nodes", "3"]
         },
         {
+          "id": "claimed-timers",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of a second partial window result after a key changed partition while its old partition moved; budget estimated before the first CI measurement",
+          "run": ["claimed-timers", "--nodes", "3"]
+        },
+        {
           "id": "paused-subscriber",
           "shard": 6,
           "budget_minutes": 12,
@@ -1073,6 +1080,13 @@
           "run": ["rate-limit-skip"]
         },
         {
+          "id": "rate-limit-pause",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "a Kafka reader with counting and bytes PAUSE clauses through planned STOP/START, RELOCATE, ALTER and owner crash",
+          "run": ["rate-limit-pause"]
+        },
+        {
           "id": "stopped-poll-1",
           "shard": 6,
           "budget_minutes": 10,
@@ -1163,6 +1177,13 @@
           "run": ["crowded-links"]
         },
         {
+          "id": "binding-rate-limit-pause",
+          "shard": 10,
+          "budget_minutes": 15,
+          "note": "Python binding producer against CLIENT PRODUCER RATE LIMIT PAUSE across owner stop, planned relocate and owner crash; budget estimated before the first CI measurement",
+          "run": ["binding-rate-limit-pause"]
+        },
+        {
           "id": "stopped-owner",
           "shard": 17,
           "budget_minutes": 12,
@@ -1209,6 +1230,20 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
           "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
+          "id": "full-staging-1",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "one node restarts in order while a materialized relay's saves wait for room in its snapshot staging area",
+          "run": ["full-staging", "--nodes", "1"]
+        },
+        {
+          "id": "full-staging-3",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "lookups of another node and an orderly restart while a materialized relay's saves wait for room in its node's snapshot staging area",
+          "run": ["full-staging", "--nodes", "3"]
         },
         {
           "id": "moved-branch-holder-crash",

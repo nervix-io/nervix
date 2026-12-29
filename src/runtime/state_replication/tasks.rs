@@ -582,7 +582,7 @@ impl Runtime {
         &self,
         state: &PublishedBranchState,
         snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &nervix_execution::Executor,
         reporter: &R,
     ) -> AskedBranchSave {
@@ -638,7 +638,7 @@ impl Runtime {
     async fn write_published_branch_state(
         &self,
         state: &PublishedBranchState,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &nervix_execution::Executor,
     ) -> RuntimeStateResult<Option<u64>> {
         self.inner
@@ -655,7 +655,7 @@ impl Runtime {
     pub(super) async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         reporter: &R,
     ) -> bool {
         self.wait_for_slow_last_write(state.placement()).await;
@@ -686,7 +686,7 @@ impl Runtime {
     async fn persist_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &nervix_execution::Executor,
         reporter: &R,
     ) -> bool {
@@ -764,35 +764,20 @@ impl Runtime {
                                 &checkpointed.identifier,
                             )
                             .await;
-                        let last_persisted = state.last_persisted_revision();
                         let rows = state.read().rows_lineage();
-                        let sealed = state
+                        let saved = state
                             .read()
-                            .seal_held_after(
+                            .save_held_after(
+                                &store,
                                 executor,
                                 &runtime.inner.snapshot_staging,
-                                Some(last_persisted),
+                                Some(state.last_persisted_revision()),
+                                CopySelection::Newer,
                             )
-                            .await;
-                        let sealed = match sealed {
-                            Ok(Some(sealed)) => sealed,
-                            Ok(None) => return Ok(()),
-                            Err(error) => {
-                                return Err(
-                                    error.change_context(RuntimePersistenceError::EncodeState)
-                                );
-                            }
-                        };
-                        let revision = nervix_models::CheckpointRevision::new(
-                            sealed.descriptor.lineage,
-                            sealed.descriptor.revision,
-                        );
-                        let materialized = state.read();
-                        let placement = materialized.placement().clone();
-                        store
-                            .publish_checkpoint_artifact(&placement, revision, sealed.artifact)
                             .await?;
-                        state.record_persisted(revision, rows);
+                        if let Some(revision) = saved {
+                            state.record_persisted(revision, rows);
+                        }
                         Ok::<(), Report<RuntimePersistenceError>>(())
                     };
                 loop {

@@ -21,8 +21,8 @@ use crate::{
         alter_op_separator, altered_route, completion_context, completion_tokens,
         domain_clock_period_lit, error_arms_alteration, flushed_explicit_processor_outputs,
         generator_name, generator_ref, if_not_exists_clause, into_parse_error, kw, kw_phrase3,
-        lex_input, node_parametrization, relay_in_role, relay_ref, suggest_from,
-        suggestions_from_errors, tok,
+        lex_input, memory_request, memory_request_alteration, node_parametrization, relay_in_role,
+        relay_ref, suggest_from, suggestions_from_errors, tok,
     },
 };
 
@@ -43,15 +43,20 @@ pub fn create_generator_parser<'src>()
             .then_ignore(kw(Identifier::Each))
             .then(domain_clock_period_lit())
             .then(node_parametrization())
+            .then(memory_request())
             .then(flushed_explicit_processor_outputs())
             .map(
                 |(
-                    ((((if_not_exists, name), materialized_relay), each), parametrized_by),
+                    (
+                        ((((if_not_exists, name), materialized_relay), each), parametrized_by),
+                        memory_request,
+                    ),
                     output_routes,
                 )| {
                     CreateStatement::new(
                         CreateGenerator {
                             labels: Default::default(),
+                            memory_request,
                             name,
                             materialized_relay,
                             parametrized_by,
@@ -101,6 +106,8 @@ pub fn alter_generator_parser<'src>()
                     alteration,
                 },
             );
+    let alter_memory_request = memory_request_alteration()
+        .map(|alteration| AlterGeneratorOperation::AlterMemoryRequest { alteration });
     let operation = choice((
         set_materialized_state,
         set_each,
@@ -109,6 +116,7 @@ pub fn alter_generator_parser<'src>()
         drop_route,
         replace_route,
         alter_route_error_arms,
+        alter_memory_request,
     ))
     .boxed();
 

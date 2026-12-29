@@ -388,6 +388,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-staging-room
         nervix-storage-keys
         nervix-tls
         nervix-scenarios
@@ -418,6 +419,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-staging-room \
         --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
@@ -519,6 +521,15 @@ test-memory-room *args: build-deps build-test-cli
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_room.feature {{ quote(args) }}
+
+# The memory a graph is planned to hold: the figure of every kind of graph node, a memory request and
+# its alterations, each partition's share of the branches, the server a figure chooses, the warning
+# of a change that does not fit, Kafka partitions that are reported late, and a restore.
+test-memory-planning *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_planning.feature {{ quote(args) }}
 
 # The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
 # a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
@@ -2190,7 +2201,7 @@ test-deadlock-probes features="deloxide" *args:
 # The packages whose `shuttle_` checks `test-shuttle` explores, as the Shuttle inventory lists them,
 # and whose test builds `shuttle-clippy-targets` lints. scripts/tests/test_shuttle_checks.py holds
 # this list to the inventory.
-shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-prometheus", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
+shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-prometheus", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-staging-room", "nervix-storage-keys"]
 
 # Explore every registered Shuttle check of a production owner, each in its own process: under the
 # exploration it declares, then under the uncontrolled-nondeterminism detector. The inventory in
@@ -3336,6 +3347,7 @@ test-coverage-binaries-targets: tests-deps
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-staging-room
         nervix-storage-keys
         nervix-tls
         nervix-scenarios
@@ -3386,6 +3398,7 @@ test-coverage-binaries-targets: tests-deps
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-staging-room \
         --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
@@ -3946,7 +3959,7 @@ coverage-backup-archives output="target/backup-archives.lcov": tests-deps
     cargo llvm-cov --no-report --features testing --package nervix-server --lib -- runtime::state_store::checkpoint_reader
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
         --input tests/features/cluster/backup_materialized.feature \
-        --name 'A resumed materialized cut preserves interleaved branches and generators through restart|Materialized generations larger than the bulk budget resume on every assigned owner and replica' \
+        --name 'A resumed materialized cut preserves interleaved branches and generators through restart|Materialized generations larger than Data restore every record and resume on every assigned owner and replica' \
         --retry 0
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} \
         --package nervix-backup --package nervix-plexus --package nervix-server
@@ -4885,11 +4898,11 @@ clippy_shuttle_connector_packages_3 := [
     "nervix-connector-websockets",
 ]
 
-clippy_shuttle_runtime_packages := ["nervix-tls", "nervix-client-core", "nervix-execution", "nervix-interconnect", "nervix-wasm", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
+clippy_shuttle_runtime_packages := ["nervix-tls", "nervix-client-core", "nervix-execution", "nervix-interconnect", "nervix-wasm", "nervix-rate-limit", "nervix-relay-channel", "nervix-staging-room", "nervix-storage-keys"]
 
 # Every package `test-shuttle` explores, in two lanes: the runtime and server, and the connectors.
 # scripts/tests/test_shuttle_checks.py holds the two to an exact partition of shuttle_test_packages.
-clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
+clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-staging-room", "nervix-storage-keys"]
 
 clippy_shuttle_test_packages_2 := [
     "nervix-connector",
@@ -4942,7 +4955,7 @@ clippy-lane-ordinary-foundation-2: *(clippy-target "ordinary-foundation-2" *clip
 [private]
 clippy-lane-ordinary-foundation-3: \
     *(clippy-target "ordinary-foundation-3" *clippy_foundation_packages_3 ["--all-features", "--all-targets"]) \
-    *(clippy-target "ordinary-foundation-3" *["nervix-execution", "nervix-model-harness", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys", "nervix-tls", "nervix-wasm"] ["--all-targets"]) \
+    *(clippy-target "ordinary-foundation-3" *["nervix-execution", "nervix-model-harness", "nervix-rate-limit", "nervix-relay-channel", "nervix-staging-room", "nervix-storage-keys", "nervix-tls", "nervix-wasm"] ["--all-targets"]) \
     (clippy-target "ordinary-foundation-3" "nervix-deadlock" ["--all-targets", "--features", "report-tool"])
 
 [private]
@@ -5956,6 +5969,11 @@ test-chaos-local-image:
 test-chaos-startup-status:
     exec bash scripts/chaos/tests/startup-status-self-test.sh
 
+# Check what a planned node stop records: nothing for a stop in order, a finding for one that ended
+# any other way, and the end of the run for one that did not take effect.
+test-chaos-node-stop:
+    exec bash scripts/chaos/tests/node-stop-self-test.sh
+
 # Verify fresh public requests in run-owned observation helpers, including input and failures.
 test-chaos-observation-helpers:
     exec bash scripts/chaos/tests/observation-helpers-self-test.sh
@@ -6219,6 +6237,12 @@ test-chaos-drained-expiry:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the full-staging option checks, its record generator, the placement it waits for, the reader of
+# the relay's rows, the rows and answers it expects and its strict verdict without the other external
+# harness checks.
+test-chaos-full-staging:
+    exec bash scripts/chaos/tests/full-staging-self-test.sh
+
 # Run the missed-move option checks, its record generator, the parts it gives the nodes, the moves it
 # waits for, the cuts it makes and the order in which it ends them, its expected results and its
 # strict verdict without the other external harness checks.
@@ -6337,6 +6361,11 @@ test-chaos-relocated-chain:
 # windows that fell due during a move and its strict verdict without the other external harness checks.
 test-chaos-moved-timers:
     exec bash scripts/chaos/tests/moved-timers-self-test.sh
+
+# Run the claimed-timers option checks, its load generator, its expected results and its strict
+# verdict without the other external harness checks.
+test-chaos-claimed-timers:
+    exec bash scripts/chaos/tests/claimed-timers-self-test.sh
 
 # Run the stopped-timers option checks, its load generator, its node placement, its target STOP
 # timing, its expected results, its count of windows due during round STOPs and its strict verdict

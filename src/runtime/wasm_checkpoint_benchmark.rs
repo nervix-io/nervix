@@ -25,7 +25,7 @@ use crate::{node_files::NodeFiles, runtime_schema::RuntimeValue};
 /// Branch guest states of one WASM processor, saved in memory and written to a state store of their
 /// own.
 pub struct WasmCheckpointBenchmark {
-    store: RuntimeStateStore,
+    store: Arc<RuntimeStateStore>,
     executor: Executor,
     staging: SnapshotStaging,
     branches: Vec<ReplicatedWasmProcessorState>,
@@ -46,13 +46,15 @@ impl WasmCheckpointBenchmark {
             .open()
             .assured("a fresh benchmark directory opens as a database");
         let executor = Executor::default();
-        let store = RuntimeStateStore::from_database(
-            database,
-            executor.clone(),
-            RestoreStagingMaxBytes::default_value(&()).as_u64(),
-            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
-        )
-        .assured("a fresh database opens as a runtime state store");
+        let store = Arc::new(
+            RuntimeStateStore::from_database(
+                database,
+                executor.clone(),
+                RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+            )
+            .assured("a fresh database opens as a runtime state store"),
+        );
         let staging = SnapshotStaging::new_for_node(
             directory.path().join("staging"),
             executor.clone(),

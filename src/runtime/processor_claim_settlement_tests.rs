@@ -56,7 +56,8 @@ use crate::runtime::{
     },
     test_fixtures::{
         FreezingMove, TestUnitFreeze, holder_start, install_test_domain_revision,
-        install_test_domain_status, place_test_units, small_bulk_executor, test_execution_revision,
+        install_test_domain_status, place_test_units, small_quiesce_executor,
+        test_execution_revision,
     },
 };
 
@@ -396,8 +397,8 @@ impl RepartitionedUnit {
     /// The room left in the bulk class of the unit's node.
     fn free_bulk_bytes(&self) -> u64 {
         self.executor
-            .memory(nervix_execution::MemoryClass::Bulk)
-            .available_bytes()
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Quiesce)
     }
 
     fn lifecycle_placement(&self) -> RuntimeStatePlacement {
@@ -805,9 +806,9 @@ impl RepartitionedUnit {
         &self,
         processor: &RunningProcessor,
         key: &BranchKey,
-    ) -> HeldBulkMemory {
+    ) -> HeldQuiesceMemory {
         // Nothing was stored for the key, so its branch installs without room in the bulk class.
-        let held = HeldBulkMemory::hold(&self.executor);
+        let held = HeldQuiesceMemory::hold(&self.executor);
         report(processor, installed_claim(key, 4)).await;
         timeout(WAIT, async {
             while !held.has_waiter() {
@@ -2318,7 +2319,7 @@ async fn a_unit_stores_a_lifecycle_too_large_for_a_claims_save_at_once() {
     /// The store takes no state of a branch whose key is much longer.
     const LONG_NAME: usize = 60_000;
 
-    let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
+    let unit = RepartitionedUnit::on(small_quiesce_executor(), SNAPSHOTS_LATER);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     // The count's change moves each of these keys from the holder to the claimant.
@@ -2396,7 +2397,7 @@ async fn a_units_own_snapshot_settles_a_claim_whose_save_finds_no_memory() {
         ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
     )
     .await;
-    let held = HeldBulkMemory::hold(&unit.executor);
+    let held = HeldQuiesceMemory::hold(&unit.executor);
     report(&processor, installed_claim(&beta, 4)).await;
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     assert_eq!(unit.stored(), named_branches(&[&beta]));

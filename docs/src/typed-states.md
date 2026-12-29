@@ -401,9 +401,11 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_ea1cbeb85dd24eac_` keyspaces and `ClusterState`
-metadata encoding 121 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
-kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
+Consensus's `raft_ba09b79225eb066e_` keyspaces and `ClusterState`
+metadata encoding 126 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+kept by a completed drop step, the drop report, the stop report and the memory warnings a command's stored result keeps,
+the `MEMORY REQUEST` a graph node's Model can carry with the `ALTER` that sets or drops it, the memory
+planned for each step of a transaction report,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
 inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, the `list_range` call that selects consecutive list items in their expressions, each node's control-plane cadences, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size and the server's RAM each node record's capacity claim carries, the permanent identifier of each GPU and hardware partition a node record lists with the memory it works in, interconnect capabilities

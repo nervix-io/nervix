@@ -39,12 +39,14 @@ use meticulous::OptionExt as _;
 use nervix_branches::{ClaimOrigin, inherited_copy_standing};
 use nervix_execution::CapacityWaits;
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, ReleasedBranch,
-    ReleasedCheckpoint, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionKeyTakeover, PartitionReleaseTime,
+    ReleasedBranch, ReleasedCheckpoint, ReleasedKey, RemoteOperationFailure,
+    RemoteOperationSubject,
 };
 use nervix_models::{
-    DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind, ModelName, NodeRef,
-    PartitionEpochNumber, Timestamp, Unit, WasmStateGeneration, WasmStateResetScope,
+    BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
+    ModelName, NodeRef, PartitionEpochNumber, Timestamp, Unit, WasmStateGeneration,
+    WasmStateResetScope,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, watch};
 use nervix_recovery::NoReceiver as _;
@@ -77,12 +79,14 @@ use super::{
     stored_revision::StoredRevision,
 };
 
-mod claim_fetch;
+mod checkpoint_transfer;
 mod key_handover;
 mod offered_claims;
-use claim_fetch::ProcessorKeyClaim;
+mod takeover_check;
+use checkpoint_transfer::{ProcessorKeyClaim, describe_released_checkpoints, forget_branch};
 pub(super) use offered_claims::TakenOffer;
 use offered_claims::{OfferedClaims, claim_step};
+use takeover_check::{RestedTakeoverChecks, TakeoverCheckContext};
 
 pub(super) use super::partition_key_offers::OfferedKey;
 
@@ -358,6 +362,13 @@ pub(super) enum ClaimProgress {
         install: ClaimedBranchInstall,
         built: Box<ClaimedBranchBuild>,
     },
+    /// A claimant unit answered whether it took over, is still claiming, or does not hold a
+    /// resting misplaced key asked of it.
+    CheckedTakeover {
+        claimant: Unit,
+        fingerprint: BranchKeyFingerprint,
+        status: PartitionKeyTakeover,
+    },
     /// The wait of a key for the unit that the key's branch belongs to ended.
     HandedOver(EndedHandover),
 }
@@ -372,7 +383,7 @@ impl ClaimProgress {
             | Self::Recorded { key, .. }
             | Self::HandedOver(EndedHandover { key, .. }) => Some(key),
             Self::Built { install, .. } => Some(&install.key),
-            Self::CatalogRead(_) | Self::Forgotten { .. } => None,
+            Self::CatalogRead(_) | Self::Forgotten { .. } | Self::CheckedTakeover { .. } => None,
         }
     }
 
@@ -395,6 +406,7 @@ impl ClaimProgress {
             | Self::CatalogRead(_)
             | Self::Recorded { .. }
             | Self::Forgotten { .. }
+            | Self::CheckedTakeover { .. }
             | Self::HandedOver(_) => false,
         }
     }
@@ -420,7 +432,8 @@ impl ClaimProgress {
             | Self::Forgotten { .. }
             | Self::CatalogRead(_)
             | Self::Recorded { .. }
-            | Self::Built { .. } => false,
+            | Self::Built { .. }
+            | Self::CheckedTakeover { .. } => false,
         }
     }
 }
@@ -466,6 +479,8 @@ pub(super) struct ProcessorPartitionMoves {
     may_owe_forgets: bool,
     /// The claims this unit began because a key's holder offered it.
     offers: OfferedClaims,
+    /// In-flight takeover checks sent to claimant units for resting misplaced branches.
+    takeovers: RestedTakeoverChecks,
     /// Whether the holder of a key this unit takes over keeps input of the key waiting. Until no
     /// claim is awaited any more, the forgets that follow a claim then travel as ones that input
     /// waits for.
@@ -563,6 +578,7 @@ impl ProcessorPartitionMoves {
             named_since,
             may_owe_forgets,
             offers: OfferedClaims::default(),
+            takeovers: RestedTakeoverChecks::default(),
             holder_waits: false,
             handovers,
             replaced: watch::channel(None).0,
@@ -601,9 +617,42 @@ impl ProcessorPartitionMoves {
         self.holdings.start()
     }
 
+    /// The partition epoch these moves belong to.
+    pub(super) fn epoch(&self) -> PartitionEpochNumber {
+        self.transition.epoch
+    }
+
     /// Whether the unit is finding or claiming `key`, so where the key's branch is settles soon.
     pub(super) fn is_moving(&self, key: &BranchKey) -> bool {
         self.claimant.is_moving(key)
+    }
+
+    /// Whether the unit is finding or claiming a key with `fingerprint`.
+    pub(super) fn is_moving_fingerprint(&self, fingerprint: BranchKeyFingerprint) -> bool {
+        self.claimant.is_moving_fingerprint(fingerprint)
+    }
+
+    /// Checks whether any resting misplaced branch in `parts` has been taken over by its
+    /// claimant unit, once every partition list decides.
+    pub(super) fn check_resting_misplaced(
+        &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        parts: &ProcessorParts,
+        lists: &super::branch_listing::UnitBranchLists<'_>,
+    ) {
+        let context = TakeoverCheckContext {
+            runtime,
+            domain,
+            template,
+            transition: &self.transition,
+            entity: &self.entity,
+            commands: &self.commands,
+            ended: &self.builds,
+        };
+        self.takeovers
+            .check_resting_misplaced(&context, parts, lists);
     }
 
     /// Whether the branch this unit has for `key` is its own, whatever other units have for the key.
@@ -662,6 +711,7 @@ impl ProcessorPartitionMoves {
             | ClaimProgress::Claimed { .. }
             | ClaimProgress::Recorded { .. }
             | ClaimProgress::Forgotten { .. }
+            | ClaimProgress::CheckedTakeover { .. }
             | ClaimProgress::HandedOver(_) => Some(claim),
         }
     }
@@ -802,7 +852,7 @@ impl ProcessorPartitionMoves {
         );
     }
 
-    fn publish(&self) {
+    pub(super) fn publish(&self) {
         self.holdings
             .publish(self.claimant.claiming(), self.claimant.waiting());
     }
@@ -873,6 +923,11 @@ impl ProcessorPartitionMoves {
         {
             if self.transition.needs_key_lookup() {
                 self.holdings.confirmed_here(&key);
+                if let Some(slot) = parts.get(&key)
+                    && let Some(task) = slot.live()
+                {
+                    task.wake_claim_rest();
+                }
                 self.publish();
             }
             return Some(input);
@@ -1411,6 +1466,40 @@ impl ProcessorPartitionMoves {
                     error = %format_args!("{error:#}"),
                     "partition forget failed for good; the holder keeps its copies of the keys"
                 );
+            }
+            ClaimProgress::CheckedTakeover {
+                claimant,
+                fingerprint,
+                status,
+            } => {
+                if let Some(parametrizer) = template.parametrizer.as_ref()
+                    && confirmation.every_list_decides()
+                {
+                    let lists = super::branch_listing::UnitBranchLists::new(
+                        runtime,
+                        domain,
+                        parametrizer,
+                        template.partition_transition.as_ref(),
+                        confirmation,
+                    );
+                    let check_context = TakeoverCheckContext {
+                        runtime,
+                        domain,
+                        template,
+                        transition: &self.transition,
+                        entity: &self.entity,
+                        commands: &self.commands,
+                        ended: &self.builds,
+                    };
+                    self.takeovers.apply_checked(
+                        &check_context,
+                        parts,
+                        &lists,
+                        claimant,
+                        fingerprint,
+                        status,
+                    );
+                }
             }
         }
         ClaimProgressOutcome { released, install }
@@ -2027,7 +2116,7 @@ fn install_built_branch(
         &context.domain,
         &ModelName::from(&template.owner.node.identifier),
     );
-    let task = prepared.start(VecDeque::new());
+    let task = prepared.start(VecDeque::new(), None);
     parts.install_claimed(
         &branch,
         incarnation,
@@ -2632,78 +2721,4 @@ async fn release_branch(
         claimed_copy: handoff.claimed_copy,
         start,
     })
-}
-
-async fn describe_released_checkpoints(
-    context: &ProcessorRuntimeContext,
-    template: &BranchTemplate,
-    key: &Option<BranchKey>,
-    wasm_generation: Option<WasmStateGeneration>,
-) -> Result<Vec<ReleasedCheckpoint>, RemoteOperationFailure> {
-    let runtime = &context.runtime_handle;
-    let processor = ModelName::from(&template.owner.node.identifier);
-    let subject = || {
-        RemoteOperationSubject::entity(&context.domain, template.owner.node.kind, processor.clone())
-    };
-    let placement = if template.owner.node.kind == ModelKind::WasmProcessor {
-        runtime.owner_wasm_state_placement_for_branch(
-            &context.domain,
-            processor.clone(),
-            template.owner.unit,
-            key.clone(),
-            wasm_generation,
-        )
-    } else {
-        runtime.owner_state_placement_for_unit(
-            &context.domain,
-            processor_state_kind(template.owner.node.kind),
-            template.owner.node.kind,
-            processor.clone(),
-            template.owner.unit,
-            key.clone(),
-        )
-    }
-    .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
-    let Some(admitted) = runtime.resolve_state_replication_request(&placement) else {
-        // A branch that never published state has nothing to move.
-        return Ok(Vec::new());
-    };
-    // The holder's live state is stored first when it is newer than its store, so the claimant
-    // reads the released revision from the holder's store.
-    if let Some(state) = &admitted.state {
-        state.offer_newest();
-    }
-    let source = runtime
-        .answer_state_sync_request(admitted, None)
-        .await
-        .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
-    let Some(source) = source else {
-        return Ok(Vec::new());
-    };
-    Ok(vec![ReleasedCheckpoint {
-        placement: placement.to_remote(),
-        snapshot: source.describe().await,
-    }])
-}
-
-/// Stops the branch of a key its claimant asked this unit to forget, which ran here again after a
-/// restart.
-async fn forget_branch(
-    context: &ProcessorRuntimeContext,
-    template: &BranchTemplate,
-    branch: &ChangingBranch,
-) {
-    let task = branch
-        .slot
-        .live()
-        .verified("a holder starts a forget's step only for a key whose branch runs");
-    stop_processor_branch_task(
-        &context.domain,
-        ModelName::from(&template.owner.node.identifier),
-        &branch.key,
-        task,
-        ProcessorBranchStopMode::Forget,
-        context.runtime_handle.graceful_task_stop(),
-    )
-    .await;
 }

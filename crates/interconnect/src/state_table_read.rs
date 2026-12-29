@@ -68,8 +68,8 @@ pub struct ReadStateTablePage {
     pub max_rows: NonZeroU64,
     /// The hard byte bound for the encoded bodies.
     pub max_bytes: u32,
-    /// The encoded bodies the reader's currently free bulk memory can hold with their decoding
-    /// charge. This limits optional rows. The first row is still eligible for admission.
+    /// The encoded bodies that fit beside their decoding charge within the reader's page limit.
+    /// This limits optional rows. The first row is still eligible for admission.
     pub preferred_body_bytes: u32,
     /// How long the owner may go on examining rows once it has something to answer with, from when
     /// the request arrives. It then answers with what it found, so the reader waits for that answer

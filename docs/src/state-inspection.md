@@ -580,9 +580,9 @@ the continuation and for the message, and its transfer bound for the whole reply
 keeps every body of a page within its snapshot section bound, a WASM page within one Commands
 payload, and a guest render within the processor's guest limits and the host's guest buffer.
 
-A read takes the memory it needs from the bounded executor's classes, and a full class holds it
-back; a full class never refuses it. An owner reads and encodes a page within allowances of the
-state-read, restore metadata and bulk classes, taken in that order while it holds nothing of them.
+A table page uses bounded scratch on its owner, based on the snapshot-section limit. Stored
+state it opens has its own State Read and Data admissions. The reader uses Commands for a
+received page's transport and decoding buffers.
 Every step of a page that cannot yield and is larger than an inline job waits for the control
 permit, on the owner and on the reader, so a read never waits behind the data work whose state it
 reads, even while every data-path permit is held. Only a condition that calls a user-defined
@@ -1162,13 +1162,13 @@ doesn't ask again. Only two things have it ask again: another task runs the unit
 unit's node has learned since that a table may lack a branch.
 
 A page keeps the published keys of its branches alive while it judges them, up to 1,024 branches at a
-time, and waits for room in the bulk memory class for the batches of the condition. A branch whose
+time, and waits for room in Commands for the batches of the condition. A branch whose
 rows do not fit into one batch is judged in several. A wait for memory has no time limit, and only
 the statement waits.
 
 An `UPDATE` computes and stores the corrected records of a page chunk by chunk. A chunk has at most
 1,024 records and 64 KiB of the fields its `SET` list reads, or one record that is larger alone. The
-values of one chunk wait for a permit for processor time and for room in the bulk memory class, again
+values of one chunk wait for a permit for processor time and for room against Data as Completion work, again
 without a time limit. Each corrected record has its new values in memory of their own and shares the
 values the list did not set with the record it was computed from, which goes once nothing reads it
 any more. The state holds the corrected record as it holds one that arrived. A larger one adds to the

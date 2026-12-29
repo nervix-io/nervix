@@ -127,6 +127,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "CLIENT PRODUCER INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A client producer with PAUSE keeps rows over the limit with the client library and delivers all 20 once in order on <cluster_size> nodes" },
+]
+
+[[capability]]
 capability = "metadata.user"
 entity = "CLIENT PRODUCER INGESTOR"
 scenarios = [
@@ -445,6 +452,14 @@ capability = "OFFSET BY DOMAIN"
 entity = "KAFKA TOPIC INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/domain_kafka_pacing.feature", scenario = "Domain-owned Kafka offsets reset on START AT NOW" },
+]
+
+[[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "KAFKA TOPIC INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Kafka ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every record once in order" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Kafka ingestor honors a measured bytes PAUSE clause across delivery and offset modes without losing or throttling records" },
 ]
 
 [[capability]]

@@ -137,6 +137,15 @@ module RubySuite
           NX::OwnershipStateComponent::ICEBERG_STAGED_ROWS => 13,
           NX::OwnershipStateComponent::RATE_LIMIT_ALLOWANCES => 14,
         },
+        NX::PlanBasis => {
+          NX::PlanBasis::REQUEST => 1,
+          NX::PlanBasis::MAXIMUM => 2,
+        },
+        NX::MemoryRoomBound => {
+          NX::MemoryRoomBound::DATA => 1,
+          NX::MemoryRoomBound::AVAILABLE_RAM => 2,
+          NX::MemoryRoomBound::CONTROL_GROUP => 3,
+        },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,
           NX::FailureKind::CONNECT => 2,
@@ -333,6 +342,8 @@ module RubySuite
           NX::SubmissionRowResult::ACK_TIMED_OUT => 1,
           NX::SubmissionRowResult::REJECTED => 2,
           NX::SubmissionRowResult::INTERRUPTED => 3,
+          NX::SubmissionRowResult::THROTTLED => 4,
+          NX::SubmissionRowResult::NOT_TAKEN => 5,
         },
         NX::Uncertainty => {
           NX::Uncertainty::OWNER_LOST => 2,

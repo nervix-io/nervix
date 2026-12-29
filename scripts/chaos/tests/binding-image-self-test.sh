@@ -37,7 +37,7 @@ if "${chaos_dir}/run-baseline.sh" --image fixture --binding-image fixture >"${te
     echo 'binding image self-test: accepted a binding image for a scenario without a client' >&2
     exit 1
 fi
-grep -Fq -- '--binding-image applies only to binding-endpoints crowded-links' "${temp}/rejection.txt"
+grep -Fq -- '--binding-image applies only to binding-endpoints crowded-links binding-rate-limit-pause' "${temp}/rejection.txt"
 for scenario in "${binding_image_scenarios[@]}"; do
     if "${chaos_dir}/run-baseline.sh" --scenario "${scenario}" --image fixture >"${temp}/rejection.txt" 2>&1; then
         echo "binding image self-test: accepted ${scenario} without a binding image" >&2

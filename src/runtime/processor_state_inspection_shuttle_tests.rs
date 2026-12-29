@@ -398,6 +398,7 @@ impl ModelBranch {
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         });
         let (batches, batch_requests) = mpsc::channel(1);

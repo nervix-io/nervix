@@ -387,6 +387,49 @@ impl Runtime {
         })
     }
 
+    /// The current-count partitions of `parametrizer` other than `transition.unit` whose published
+    /// view holds `key` in `incarnation`, or `None` if any view is not yet known. Used when an
+    /// inherited partition's moved holding unit checks whether another partition claimed a
+    /// restored branch.
+    pub(in crate::runtime) fn branch_partition_views_claimants_for_incarnation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<Vec<Unit>> {
+        let units = transition.current.units();
+        if units.is_empty() {
+            return None;
+        }
+        let mut claimants = Vec::new();
+        for unit in units {
+            if unit == transition.unit {
+                continue;
+            }
+            let subject = BranchPartitionSubject {
+                domain: domain.clone(),
+                parametrizer: parametrizer.clone(),
+                unit,
+                epoch: transition.epoch,
+            };
+            let service = self.branch_partition_service(&subject).ok()?;
+            let owner = self.branch_partition_owner(&subject).ok()?;
+            let view = service.view.load();
+            if view.owner.as_ref() != Some(&owner) {
+                return None;
+            }
+            if view
+                .entry(key)
+                .is_some_and(|entry| entry.incarnation == incarnation)
+            {
+                claimants.push(unit);
+            }
+        }
+        Some(claimants)
+    }
+
     /// Whether a published view of `parametrizer` under `transition` holds `key`'s branch in any
     /// incarnation, read as [`Self::branch_partition_views_hold_incarnation`] reads them. A
     /// materialized relay unit that holds a moved key's row deletes it only once no view does.

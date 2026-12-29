@@ -23,7 +23,7 @@ use std::ops::Range;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
@@ -67,9 +67,10 @@ impl ColumnarCheckpointIndex {
         let header_limit = limits.snapshot_header_bytes.as_u64();
         let identity_limit = limits.snapshot_record_bytes.as_u64();
         let column_limit = limits.snapshot_section_bytes.as_u64();
+        let kind = executor.working_data_kind(nervix_execution::DataKind::Completion);
         let working = executor
             .reserve(
-                MemoryClass::Bulk,
+                kind,
                 header_limit
                     .checked_mul(4)
                     .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?,
@@ -100,7 +101,7 @@ impl ColumnarCheckpointIndex {
                 .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
             let mut memory = inspecting
                 .try_reserve(
-                    MemoryClass::RestoreMetadata,
+                    kind,
                     u64::try_from(metadata)
                         .map_err(MaterializedSnapshotError::decoding)?
                         .max(1),
@@ -228,7 +229,10 @@ impl ColumnarCheckpointIndex {
             .checked_add(u64::try_from(row_bytes).map_err(MaterializedSnapshotError::decoding)?)
             .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
         let memory = executor
-            .reserve(MemoryClass::RestoreMetadata, retained.max(1))
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Completion),
+                retained.max(1),
+            )
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         let mut rows = Vec::with_capacity(range.len());

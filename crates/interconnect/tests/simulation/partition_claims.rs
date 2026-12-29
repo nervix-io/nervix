@@ -297,6 +297,11 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 },
                                             )
                                         }
+                                        PartitionTransitionRequest::ClaimStatus { .. } => {
+                                            PartitionTransitionAnswer::ClaimStatus(
+                                                nervix_interconnect::PartitionKeyTakeover::Absent,
+                                            )
+                                        }
                                         PartitionTransitionRequest::Takeover { .. } => {
                                             panic!("a holder asks this of its claimant")
                                         }

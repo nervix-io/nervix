@@ -87,7 +87,7 @@ impl HeldPermits {
             let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
             releases.push(release);
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+                .try_reserve(MemoryClass::Commands, ADMISSION_TOKEN_BYTES)
                 .expect("the test's bulk class has room for one byte per held job");
             let occupier = executor.clone();
             jobs.push(nervix_primitives::task::spawn(async move {

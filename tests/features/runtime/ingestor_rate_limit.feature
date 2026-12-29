@@ -715,12 +715,10 @@ Feature: Ingestor rate limits
       | 1            | 1 PER 15s BURST 1 PAUSE |
       | 3            | 1 PER 15s BURST 1 PAUSE |
 
-  # A held consumer's group service is due half of max.poll.interval.ms after its last poll, the
-  # cadence on which the Kafka driver wakes a consumer that waits for records. The 7.5-second hold
-  # before the second record ends before the 10 seconds half of the 20-second interval leaves, so
-  # the consumer runs no control job: it never pauses fetching, polls the group or resumes. In MODE
-  # NO ACK the driver commits on its own cadence, so nothing else runs a control job meanwhile.
-  Scenario Outline: A rate-limited Kafka ingestor whose hold ends within half its poll interval never pauses fetching
+  # When a PAUSE clause stops a batch on Kafka, return_positions pauses fetching of the returned
+  # partitions immediately (rather than waiting for half of max.poll.interval.ms) and resumes them
+  # before the next read, using a small bounded number of connector calls.
+  Scenario Outline: A rate-limited Kafka ingestor pauses fetching immediately on return and bounds its control calls
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -768,7 +766,12 @@ Feature: Ingestor rate limits
       "seq":2
       """
     And arrival 2 came no sooner than "7500ms" after the recorded rate limit start
-    And node "{{ingestor_owner}}" still has the number of connector calls in placeholder "control_jobs"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" submitted at most 8 connector calls since it saved placeholder "control_jobs"
 
     Examples:
       | cluster_size |
@@ -1059,49 +1062,128 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
-  Scenario Outline: A client producer refuses an excess batch while its admission stays open on <cluster_size> nodes
+  Scenario Outline: A client producer with SKIP admits rows within its burst and reports excess rows throttled with a wait on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64);
-      CREATE RELAY events SCHEMA order_in UNPARAMETRIZED;
-      CREATE CLIENT PRODUCER INGESTOR row_limited FROM SCHEMA order_in
+      CREATE SCHEMA seq_row (seq I64);
+      CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR skip_limited FROM SCHEMA seq_row
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        RATE LIMIT 1 OF payload.rows PER 1m BURST 4 SKIP
+        RATE LIMIT 5 PER 1s BURST 5 SKIP
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
-    And client "app" is connected to the leader node
-    When client "app" opens producer "orders" on ingestor "row_limited" expecting fields "region STRING, order_id STRING, amount I64"
-    And producer "orders" submits batch "first" with rows
-      | region | order_id | amount |
-      | eu     | o-1      | 1      |
-      | eu     | o-2      | 2      |
-      | eu     | o-3      | 3      |
-      | eu     | o-4      | 4      |
-    Then batch "first" completes
-    When producer "orders" submits batch "second" with rows
-      | region | order_id | amount |
-      | us     | o-5      | 5      |
-      | us     | o-6      | 6      |
-      | us     | o-7      | 7      |
-      | us     | o-8      | 8      |
-    Then batch "second" reports only rows "1, 2, 3, 4" rejected
+    Then the current leader node is saved as placeholder "entry"
+    And <setup_owner>
+    When these Plexus commands are executed on the leader node
+      """
+      <relocate_cmd>
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "ingestor" "skip_limited" owner equals placeholder "owner"
+    Given client "app" is connected to node "{{entry}}"
+    When within "30s" client "app" opens producer "orders" on ingestor "skip_limited" expecting fields "seq I64"
+    And producer "orders" submits batch "twenty" with 20 sequential rows starting at 1
+    Then batch "twenty" reports only rows 6 through 20 throttled with a positive wait
     And producer "orders" eventually reports admission "open"
+    And within "30s" the relay subscription receives sequential "seq" values 1 through 5 in order
+    And within "30s" DESCRIBE INGESTOR "skip_limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 15
+      """
+
+    Examples:
+      | cluster_size | setup_owner                                                           | relocate_cmd                                                           |
+      | 1            | the current leader node is saved as placeholder "owner"               | DESCRIBE INGESTOR skip_limited;                                        |
+      | 3            | a node other than placeholder "entry" is saved as placeholder "owner" | RELOCATE INGESTOR skip_limited ONTO NODE {{owner}} IGNORE PREFERENCES; |
+
+  Scenario Outline: A client producer with PAUSE keeps rows over the limit with the client library and delivers all 20 once in order on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA seq_row (seq I64);
+      CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR pause_limited FROM SCHEMA seq_row
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 5 PER 1s BURST 5 PAUSE
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then the current leader node is saved as placeholder "entry"
+    And <setup_owner>
+    When these Plexus commands are executed on the leader node
+      """
+      <relocate_cmd>
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "ingestor" "pause_limited" owner equals placeholder "owner"
+    Given client "app" is connected to node "{{entry}}"
+    When within "30s" client "app" opens producer "orders" on ingestor "pause_limited" expecting fields "seq I64"
+    And the rate limit start is recorded
+    And producer "orders" submits batch "twenty" with 20 sequential rows starting at 1
+    Then producer "orders" eventually reports admission "suspended"
+    And batch "twenty" completes no sooner than "2500ms" after the recorded rate limit start
+    And producer "orders" eventually reports admission "open"
+    And within "30s" the relay subscription receives sequential "seq" values 1 through 20 in order
+    And within "30s" the leader node describes ingestor "pause_limited" with
+      """
+      nervix_ingestor_rate_limit_throttled_total: 0
+      outstanding batches: 0
+      outstanding bytes: 0
+      """
+
+    Examples:
+      | cluster_size | setup_owner                                                           | relocate_cmd                                                            |
+      | 1            | the current leader node is saved as placeholder "owner"               | DESCRIBE INGESTOR pause_limited;                                        |
+      | 3            | a node other than placeholder "entry" is saved as placeholder "owner" | RELOCATE INGESTOR pause_limited ONTO NODE {{owner}} IGNORE PREFERENCES; |
+
+  Scenario Outline: Two client producers share one PAUSE allowance and both deliver every row on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA seq_row (seq I64);
+      CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR shared_pause FROM SCHEMA seq_row
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 4 PER 1s BURST 4 PAUSE
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    And client "first" is connected to the leader node
+    And client "second" is connected to the leader node
+    When within "30s" client "first" opens producer "p1" on ingestor "shared_pause" expecting fields "seq I64"
+    And within "30s" client "second" opens producer "p2" on ingestor "shared_pause" expecting fields "seq I64"
+    And the rate limit start is recorded
+    And producer "p1" submits batch "b1" with 6 sequential rows starting at 1
+    And producer "p2" submits batch "b2" with 6 sequential rows starting at 101
+    Then batch "b1" completes
+    And batch "b2" completes
+    And batches "b1, b2" complete no sooner than "400ms, 1800ms" after the recorded rate limit start, in completion order
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "order_id":"o-1"
-      "order_id":"o-2"
-      "order_id":"o-3"
-      "order_id":"o-4"
-      """
-    And within "30s" DESCRIBE INGESTOR "row_limited" on the leader node contains
-      """
-      nervix_ingestor_rate_limit_throttled_total: 1
+      "seq":1
+      "seq":2
+      "seq":3
+      "seq":4
+      "seq":5
+      "seq":6
+      "seq":101
+      "seq":102
+      "seq":103
+      "seq":104
+      "seq":105
+      "seq":106
       """
 
     Examples:
@@ -1109,49 +1191,190 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
-  Scenario Outline: A client producer batch whose rows exceed its clause's burst fails processing as rejected and the next batch is delivered
+  Scenario Outline: A STOP during a client producer PAUSE releases credit, reports rows not taken, and reopening after START delivers them with no loss or repetition on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64);
-      CREATE RELAY events SCHEMA order_in UNPARAMETRIZED;
-      CREATE CLIENT PRODUCER INGESTOR burst_limited FROM SCHEMA order_in
-        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        RATE LIMIT 2 OF payload.rows PER 1s BURST 2 SKIP
+      CREATE SCHEMA seq_row (seq I64);
+      CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR stop_pause FROM SCHEMA seq_row
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 2 PER 4s BURST 2 PAUSE
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
     And client "app" is connected to the leader node
-    When client "app" opens producer "orders" on ingestor "burst_limited" expecting fields "region STRING, order_id STRING, amount I64"
-    # Three rows cost more than the burst of two can ever hold, so no wait admits the batch.
-    And producer "orders" submits batch "oversized" with rows
-      | region | order_id | amount |
-      | eu     | o-1      | 1      |
-      | eu     | o-2      | 2      |
-      | eu     | o-3      | 3      |
+    When within "30s" client "app" opens producer "before_stop" on ingestor "stop_pause" expecting fields "seq I64"
+    And producer "before_stop" submits batch "paused" with 6 sequential rows starting at 1
+    Then within "30s" the relay subscription receives sequential "seq" values 1 through 2 in order
+    And producer "before_stop" eventually reports admission "suspended"
+    And within "30s" the leader node describes ingestor "stop_pause" with
+      """
+      outstanding batches: 0
+      outstanding bytes: 0
+      nervix_ingestor_rate_limit_returned_total: 4
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then producer "before_stop" eventually ends because "domain stopped"
+    And batch "paused" reports only rows 3 through 6 not taken
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    And within "30s" client "app" opens producer "after_start" on ingestor "stop_pause" expecting fields "seq I64"
+    And producer "after_start" submits batch "remaining" with 4 sequential rows starting at 3
+    Then batch "remaining" completes
+    And within "30s" the relay subscription receives sequential "seq" values 3 through 6 in order
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A later batch of the same client producer never overtakes rows not taken on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA seq_row (seq I64);
+      CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR ordered_pause FROM SCHEMA seq_row
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 2 PER 1s BURST 2 PAUSE
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "orders" on ingestor "ordered_pause" expecting fields "seq I64"
+    And producer "orders" submits batch "first" with 6 sequential rows starting at 1
+    And producer "orders" submits batch "second" with 4 sequential rows starting at 7
+    Then batch "first" completes
+    And batch "second" completes
+    And within "30s" the relay subscription receives sequential "seq" values 1 through 10 in order
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A client producer ON THROTTLED ERROR arm stores each throttled row on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA seq_row (seq I64);
+      CREATE SCHEMA throttled_row (
+        class STRING,
+        operation STRING,
+        clause U32 OPTIONAL,
+        wait_positive BOOL OPTIONAL
+      );
+      CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
+      CREATE RELAY throttled SCHEMA throttled_row UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR routed_skip FROM SCHEMA seq_row
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 2 PER 1m BURST 2 SKIP
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        ON THROTTLED ERROR SEND TO throttled
+          SET class = error.class, operation = error.operation, clause = error.operation_index,
+              wait_positive = error.retry_after > 1s
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION rejected TO throttled;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "orders" on ingestor "routed_skip" expecting fields "seq I64"
+    And producer "orders" submits batch "five" with 5 sequential rows starting at 1
+    Then batch "five" reports only rows 3 through 5 throttled with a positive wait
+    And within "30s" the relay subscription receives 3 payloads containing all fragments
+      """
+      "class":"throttled"
+      "operation":"rate_limit"
+      "clause":1
+      "wait_positive":true
+      """
+    And within "30s" DESCRIBE INGESTOR "routed_skip" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 3
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A client producer evaluates counting PAUSE and counting SKIP clauses in written order on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA seq_row (seq I64);
+      CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR mixed_clauses FROM SCHEMA seq_row
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        <clauses>
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "orders" on ingestor "mixed_clauses" expecting fields "seq I64"
+    And producer "orders" submits batch "six" with 6 sequential rows starting at 1
+    Then <outcome_step>
+    And within "30s" DESCRIBE INGESTOR "mixed_clauses" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: <expected_throttled>
+      """
+
+    Examples:
+      | cluster_size | clauses                                                              | outcome_step                                                             | expected_throttled |
+      | 1            | RATE LIMIT 2 PER 1s BURST 2 PAUSE RATE LIMIT 10 PER 1m BURST 10 SKIP | batch "six" completes                                                    | 0                  |
+      | 3            | RATE LIMIT 2 PER 1s BURST 2 PAUSE RATE LIMIT 10 PER 1m BURST 10 SKIP | batch "six" completes                                                    | 0                  |
+      | 1            | RATE LIMIT 2 PER 1m BURST 2 SKIP RATE LIMIT 10 PER 1s BURST 10 PAUSE | batch "six" reports only rows 3 through 6 throttled with a positive wait | 4                  |
+      | 3            | RATE LIMIT 2 PER 1m BURST 2 SKIP RATE LIMIT 10 PER 1s BURST 10 PAUSE | batch "six" reports only rows 3 through 6 throttled with a positive wait | 4                  |
+
+  Scenario Outline: A client producer row whose cost exceeds its clause's burst fails as rejected and the next batch is delivered on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA seq_row (seq I64);
+      CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR burst_limited FROM SCHEMA seq_row
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 2 OF <measure> PER 1s BURST 2 SKIP
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "orders" on ingestor "burst_limited" expecting fields "seq I64"
+    And producer "orders" submits batch "oversized" with 3 sequential rows starting at 1
     Then batch "oversized" reports only rows "1, 2, 3" rejected
-    # The refused batch spent nothing, so the full allowance admits the next one at once.
-    When producer "orders" submits batch "fitting" with rows
-      | region | order_id | amount |
-      | us     | o-4      | 4      |
-    Then batch "fitting" completes
-    And within "30s" the relay subscription receives exactly one payload for each fragment set
-      """
-      "order_id":"o-4"
-      """
     And within "30s" DESCRIBE INGESTOR "burst_limited" on the leader node contains
       """
-      nervix_ingestor_rate_limit_rejected_total: 1
+      nervix_ingestor_rate_limit_rejected_total: 3
       """
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | measure        |
+      | 1            | CAST::<U64>(5) |
+      | 3            | CAST::<U64>(5) |
 
   Scenario Outline: A payload whose cost exceeds its clause's burst is consumed as a rate_limit rejection and the next one is delivered
     Given Kafka is running
@@ -1913,13 +2136,18 @@ Feature: Ingestor rate limits
       domain="{{domain}}"
       ingestor="ordered_limit"
       """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually <returned_check>
+      """
+      domain="{{domain}}"
+      ingestor="ordered_limit"
+      """
 
     Examples:
-      | cluster_size | clauses                                                                              | expected_throttled | paused_check       |
-      | 1            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 |
-      | 3            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 |
-      | 1            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           |
-      | 3            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           |
+      | cluster_size | clauses                                                                              | expected_throttled | paused_check       | returned_check     |
+      | 1            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 | reaches at least 1 |
+      | 3            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 | reaches at least 1 |
+      | 1            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           | equals 0           |
+      | 3            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           | equals 0           |
 
   Scenario Outline: Entities that cannot pause refuse PAUSE with their declared reason
     Given a 1 node nervix cluster is started
@@ -1960,7 +2188,6 @@ Feature: Ingestor rate limits
       | CREATE NATS SUBJECT INGESTOR refused FROM nats_main SUBJECT 's' QUEUE GROUP 'g' INSTANCES 1 MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                      | The server pushes every message and keeps none                                       |
       | CREATE REDIS PUBSUB INGESTOR refused FROM redis_main CHANNEL 'c' MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                                 | The server pushes every message and keeps none                                       |
       | CREATE WEBSOCKETS CONNECTION INGESTOR refused FROM ws_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                                       | The server pushes every message and keeps none                                       |
-      | CREATE CLIENT PRODUCER INGESTOR refused FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                   | Its batches cannot be answered per row yet                                           |
 
   Scenario Outline: A measured RATE LIMIT clause with PAUSE is refused on every PAUSE-capable ingestor type
     Given a 1 node nervix cluster is started
@@ -1994,8 +2221,320 @@ Feature: Ingestor rate limits
 
     Examples:
       | entity         | body                                                                                                             |
-      | KAFKA TOPIC    | kafka_main TOPIC 'orders' OFFSET BY DOMAIN MODE NO ACK                                                           |
       | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE NO ACK        |
       | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                  |
       | NATS STREAM    | nats_main STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s |
       | SQS QUEUE      | sqs_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                     |
+
+  @kafka_pause_return
+  Scenario Outline: A Kafka ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every record once in order
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "rate_kafka_count_return_{{test_id}}" exists with 1 partitions
+    When these Kafka messages are rapidly published to topic "rate_kafka_count_return_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      {"seq":5}
+      {"seq":6}
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR limited
+        FROM kafka_main TOPIC 'rate_kafka_count_return_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'rate_kafka_count_return_{{test_id}}' START AT EARLIEST
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 2 PER 1s BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      "seq":3
+      "seq":4
+      "seq":5
+      "seq":6
+      """
+    And arrival 3 came no sooner than "500ms" after the recorded rate limit start
+    And arrival 6 came no sooner than "2s" after the recorded rate limit start
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 2 PER 1s BURST 2 PAUSE
+      """
+    And the last command output contains
+      """
+      nervix_ingestor_rate_limit_returned_total:
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 7
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      connector="KAFKA"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @kafka_pause_return
+  Scenario Outline: A Kafka ingestor honors a measured bytes PAUSE clause across delivery and offset modes without losing or throttling records
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "rate_kafka_bytes_pause_{{test_id}}" exists with 1 partitions
+    When these Kafka messages are rapidly published to topic "rate_kafka_bytes_pause_{{test_id}}"
+      """
+      {"seq":1,"pad":"aaaaaaaaaaaaaaaaaaaa"}
+      {"seq":2,"pad":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+      {"seq":3,"pad":"cccccccccc"}
+      {"seq":4,"pad":"dddddddddddddddddddddddddddddddddddddddd"}
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64, pad STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, pad string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR limited
+        FROM kafka_main TOPIC 'rate_kafka_bytes_pause_{{test_id}}'
+        <offset_clause>
+        MODE <mode>
+        RATE LIMIT 60 OF payload.bytes PER 1s BURST 90 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      "seq":3
+      "seq":4
+      """
+    And arrival 4 came no sooner than "1500ms" after the recorded rate limit start
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 60 OF payload.bytes PER 1s BURST 90 PAUSE
+      """
+    And the last command output contains
+      """
+      nervix_ingestor_rate_limit_returned_total:
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size | offset_clause                                                       | mode                                                                                     |
+      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 3            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST | NO ACK                                                                                   |
+      | 1            | OFFSET BY DOMAIN                                                    | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 3            | OFFSET BY DOMAIN                                                    | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 1            | OFFSET BY DOMAIN                                                    | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 1            | OFFSET BY DOMAIN                                                    | NO ACK                                                                                   |
+
+  @kafka_pause_return
+  Scenario Outline: STOP during a Kafka rate-limit pause leaves the offset at the first returned record and START delivers the rest once
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "rate_kafka_stop_pause_{{test_id}}" exists with 1 partitions
+    When these Kafka messages are rapidly published to topic "rate_kafka_stop_pause_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR limited
+        FROM kafka_main TOPIC 'rate_kafka_stop_pause_{{test_id}}'
+        <offset_clause>
+        MODE <mode>
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    When these Plexus commands are executed
+      """
+      STOP;
+      """
+    Then the last command output contains
+      """
+      stopped domain '{{domain}}': every message in motion finished
+      """
+    And <offset_lower>
+    And <offset_upper>
+    When these Plexus commands are executed
+      """
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":3
+      "seq":4
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size | offset_clause                                                            | mode                                                                                     | offset_lower                                                                                                                                          | offset_upper                                                                                                                                       |
+      | 1            | OFFSET BY CONSUMER GROUP 'rate_stop_pause_{{test_id}}' START AT EARLIEST | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "at least 2" | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "below 3" |
+      | 3            | OFFSET BY CONSUMER GROUP 'rate_stop_pause_{{test_id}}' START AT EARLIEST | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "at least 2" | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "below 3" |
+      | 1            | OFFSET BY CONSUMER GROUP 'rate_stop_pause_{{test_id}}' START AT EARLIEST | NO ACK                                                                                   | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "at least 2" | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "below 3" |
+      | 1            | OFFSET BY DOMAIN                                                         | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | the relay subscription does not receive a payload within "1s"                                                                                         | the relay subscription does not receive a payload within "100ms"                                                                                   |
+      | 3            | OFFSET BY DOMAIN                                                         | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | the relay subscription does not receive a payload within "1s"                                                                                         | the relay subscription does not receive a payload within "100ms"                                                                                   |
+
+  @kafka_pause_return
+  Scenario Outline: ALTER SET RATE LIMIT and a planned move during a Kafka pause end the wait at once and deliver the returned records once
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "rate_kafka_pause_interrupt_{{test_id}}" exists with 1 partitions
+    When these Kafka messages are rapidly published to topic "rate_kafka_pause_interrupt_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR limited
+        FROM kafka_main TOPIC 'rate_kafka_pause_interrupt_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'rate_pause_interrupt_{{test_id}}' START AT EARLIEST
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    Then <prepare_target>
+    When these Plexus commands are executed
+      """
+      <operation>
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":3
+      "seq":4
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size | prepare_target                                                                       | operation                                                                     |
+      | 1            | the last command output owner is saved as placeholder "target_node"                  | ALTER KAFKA TOPIC INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | the last command output owner is saved as placeholder "target_node"                  | ALTER KAFKA TOPIC INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node" | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;       |

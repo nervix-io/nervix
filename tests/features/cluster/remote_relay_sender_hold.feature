@@ -194,6 +194,7 @@ Feature: Remote relay senders held back while the room for transfers is full
     And the production sticky scheduler is configured
     And node-1 starts with execution-data-memory-bytes = 2MiB
     And node-1 starts with execution-transfer-extra-bytes = 256KiB
+    And node-1 starts with interconnect-bulk-receive-window = 64KiB
     And node-1 starts with execution-relay-encoded-bytes = 384KiB
     And node-1 starts with execution-relay-decoded-bytes = 384KiB
     And node-1 starts with execution-relay-scratch-bytes = 192KiB

@@ -569,13 +569,7 @@ impl Arbitrary<'_> {
 
     fn control_group_memory(&mut self) -> nervix_models::ControlGroupMemory {
         nervix_models::ControlGroupMemory {
-            group: nervix_models::ControlGroup {
-                hierarchy: self.entropy.pick([
-                    nervix_models::ControlGroupHierarchy::Unified,
-                    nervix_models::ControlGroupHierarchy::MemoryController,
-                ]),
-                path: self.string(),
-            },
+            group: self.control_group(),
             limit_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),
             used_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),
             file_cache_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),

@@ -38,6 +38,7 @@ Usage:
   just chaos run stopped-intake --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-rate-limit --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run rate-limit-skip --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run rate-limit-pause --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-poll --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--replaces KIND]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -54,6 +55,7 @@ Usage:
   just chaos run drained-expiry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3]
       [--fault cluster-restart|holder-crash|claimant-loss] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run full-staging --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-inherited-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -75,6 +77,7 @@ Usage:
   just chaos run moved-relay-order --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run claimed-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run unplaced-reader --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run prometheus-exposition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -189,7 +192,7 @@ restore-fault  One fault against a restore whose guest saves a delay on the lead
                judged by its traffic, and staging back to zero on every node (three-node)
                faults: leader-crash, leader-partition, owner-crash, reclamation-owner-crash
                (--fault, required)
-restore-volume  Three concurrent restores of an archive whose guest saves exceed the bulk budget,
+restore-volume  Three concurrent restores of an archive holding 40 MiB guest saves,
                 with each node's staging, storage and memory sampled every two seconds, every
                 restored domain compared with the archive, and staging back to zero (three-node)
 stale-follower  Offline follower, survivor log compaction and snapshot catch-up (three-node)
@@ -279,6 +282,7 @@ stopped-intake  A domain STOP while an unacknowledged Kafka source has read a pa
                 topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 stopped-rate-limit  An excess Kafka payload is refused at intake, and admitted orders survive a domain STOP.
 rate-limit-skip  A Kafka reader with a SKIP clause through planned STOP/START, ALTER and owner crash.
+rate-limit-pause  A Kafka reader with counting and bytes PAUSE clauses through planned STOP/START, RELOCATE, ALTER and owner crash.
 stopped-poll  A domain STOP while an unacknowledged Prometheus source still reads the answer to a
               poll, and nothing else is in motion, then a START, judged strictly: every sample exactly
               once, no error event, and a STOP answer that reports no cut
@@ -341,6 +345,10 @@ moved-branch  Branches that a partition count change moves to new partitions, an
               node and its volume before that partition told its replica of the branch by itself,
               judged by an exact result ledger, by the branches every partition says it holds and by
               the nodes a leader gave up without cause (one-node, three-node by default)
+full-staging  A materialized relay whose saved copies need more room than its node's snapshot staging
+              area has, lookups that read its rows, and a restart of that node in order, judged
+              strictly: the newest row of every branch still held, and every lookup answered once
+              with the newest row (one-node, three-node by default)
 missed-move  Branches that a partition count change moves while the node that keeps their windows is
              cut off from the cluster, and that node's return, judged by an exact result ledger
              (three-node)
@@ -412,6 +420,9 @@ relocated-chain  Planned moves while readings are on their way to a window: a co
                  flood, judged by the exact result ledger of each window (three-node)
 moved-timers  Planned moves of a window while its results fall due, one after another, judged by an
               exact result ledger: each result once, whichever server sends it (three-node)
+claimed-timers  Keys changing partition while their old window partitions move to another server
+                over shaped links, judged by an exact result ledger: each combined window once,
+                zero stale partial results, and every silent branch still emitting (three-node)
 unplaced-reader  Records arrive from acknowledged and unacknowledged Kafka sources while no node may
                  run the relay's emitter (survivors cordoned and emitter node stopped), then a node
                  is uncordoned and every record must arrive exactly once (three-node)
@@ -543,6 +554,11 @@ crowded-links  A client on another node confirms deliveries and submits batches 
                for what other servers send is taken, judged strictly: every confirmation and every
                submission answered, and every record exactly once (three-node)
                requires --binding-image of the product source revision
+binding-rate-limit-pause  The Python binding producer against a CLIENT PRODUCER INGESTOR with PAUSE
+                          through owner stop, planned relocate and owner crash, judged strictly:
+                          every row delivered, exactly once through planned operations and repeated
+                          only where resent after an unknown crash outcome (three-node)
+                          requires --binding-image of the product source revision
 crowded-sender  A small server sends a large batch to each of sixteen relays on another small server
                 at once over a link held to 32 Mbit/s, from an acknowledged and an unacknowledged Kafka
                 source, more than its memory for deliveries holds while the receiver takes two at a
@@ -604,7 +620,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | binding-rate-limit-pause | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
@@ -620,7 +636,7 @@ case "${command_name}" in
                 | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move | missed-rows)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            moved-timers | stopped-timers | unplaced-reader | prometheus-exposition)
+            moved-timers | claimed-timers | stopped-timers | unplaced-reader | prometheus-exposition)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

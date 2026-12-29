@@ -31,7 +31,7 @@ use std::{fmt::Debug, future::Future};
 
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, HeldBytes, HeldLine};
-use nervix_primitives::sync::{mpsc, oneshot};
+use nervix_primitives::sync::{Arc, mpsc, oneshot};
 
 use super::{
     ProcessorSnapshotRequest, RuntimeStateOperationError, RuntimeStatePlacement,
@@ -59,10 +59,13 @@ use super::{
 pub(super) trait BranchSnapshotCodec: Debug + Send + Sync + Sized + 'static {
     type Published: Debug + Send + Sync + 'static;
 
+    /// Writes the generation published after `after_lsm` and returns its revision, or nothing when
+    /// there is none. A generation too large to encode in memory goes through a file of `staging`
+    /// where that has room now, and otherwise straight into the store, so no save waits for room.
     fn persist_after(
         state: &ReplicatedBranchState<Self>,
         after_lsm: u64,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> impl Future<Output = RuntimeStateResult<Option<u64>>> + Send;
@@ -260,7 +263,7 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     )]
     pub(super) async fn persist_published(
         &self,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {

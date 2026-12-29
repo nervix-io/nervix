@@ -1444,7 +1444,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
         let store = open_store_on(&dir, executor.clone());
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 RuntimeStateStore::bounded_snapshot_working_bytes(limit)
                     .expect("bounded storage buffers"),
             )
@@ -1458,7 +1458,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
         );
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 RuntimeStateStore::bounded_snapshot_working_bytes(limit)
                     .expect("bounded storage buffers"),
             )

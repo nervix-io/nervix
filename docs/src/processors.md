@@ -59,7 +59,8 @@ selects `ATTACHED`; canonical Plexus and `SHOW CREATE` always write it explicitl
 position. The supported `ALTER ... SET ATTACHED | SET DETACHED` operations change the same mode.
 These operations are available on junctions, deduplicators, reorderers and reingestors. The
 `ALTER` of a window processor, correlator, inferencer or WASM processor changes only its
-[error arms](#altering-error-arms) and offers no `SET ATTACHED | SET DETACHED`. Their heads
+[error arms](#altering-error-arms) and, an inferencer excepted, its [memory request](#memory-request),
+and offers no `SET ATTACHED | SET DETACHED`. Their heads
 still select the node kind, and acknowledgement remains a body property; see the
 [statement-head contract](architecture.md#statement-heads-and-body-properties).
 
@@ -120,6 +121,24 @@ WASM guest holds. The processor's share of each is counted as done, the answer r
 kind, and the processor's stored state, a deduplicator's keys or a window's rows included, is
 removed on every node, so a processor created later under the same name starts empty. A window
 confirmed its rows as it admitted them, so a dropped window reports nothing it discarded.
+
+### Memory request
+
+Nervix [plans memory](memory-planning.md) for every processor, reingestor and generator from the
+limits its statement declares. The plan assumes the worst: every branch lives and every buffer is
+full. When you know what one branch normally uses, write it:
+
+```plexus,ignore
+MEMORY REQUEST <bytes>
+```
+
+The clause is the last one of the node itself, right before the node's own error arms and its first
+`TO`. The size is for one branch, or for the whole node when it is `UNPARAMETRIZED`, and must be
+greater than zero. It limits and reserves nothing. An inferencer takes no `MEMORY REQUEST`.
+
+`ALTER <kind> <name> SET MEMORY REQUEST <bytes>` writes or replaces it and `DROP MEMORY REQUEST`
+removes it, on every kind that takes one. Dropping one that is not written changes nothing. On its
+own the change is dynamic: it pauses, flushes, moves and rebuilds nothing.
 
 ### Partitioned processing
 
@@ -654,7 +673,7 @@ instead of reporting the branches it has not restored as empty.
 
 A continuation names the last row the read looked at by its route and its arrival number, which a
 row keeps for as long as it is held. The next reply goes on behind that row, whatever its branch has
-taken in or released since. The rows a reply returns are copied within the owner's bulk memory, and
+taken in or released since. The rows a reply returns are copied into the owner's bounded inspection page, and
 one that finds no room now is read next, as [Bounds And
 Memory](state-inspection.md#bounds-and-memory) describes for every table.
 
@@ -858,9 +877,9 @@ Panes are merged only from rows still in the active window and are rebuilt after
 Published branch snapshots share the retained Arrow input and argument columns, seal them in bounded
 sections, and rebuild the same sketches from those columns when ownership moves, a node recovers or
 a [backup](backup-and-restore.md) is restored. A window whose retained rows exceed one 8 MiB
-snapshot section persists through bounded pieces on quota-owned disk rather than in memory, so the
-window a node persists is bounded by its own `WIDTH` and `MAX STATE SIZE` and by the node's snapshot
-staging quota rather than by the bulk memory budget. Histogram delayed removals travel in bounded
+snapshot section persists section by section, through one staged file or, while the node's [staging
+area](backup-and-restore-architecture.md#staging-room) has no room, straight into the node's state
+store. The window's own `WIDTH` and `MAX STATE SIZE` bound the state it persists. Histogram delayed removals travel in bounded
 typed sections beside the columns. A restored window continues only under the archived window model
 and branch lifetime; otherwise it starts empty and the restore reports a warning.
 
@@ -983,8 +1002,7 @@ Two additional tables describe the window each selected branch has published, al
 branch, or one row for each accumulator of a branch. A continuation names a retained row by its
 `sequence` and an accumulator by its `structure`. The next reply goes on behind it, whatever the
 window has taken in or evicted since. Each table is read by a statement of its own, so two of them
-can show the same window at different moments. A row that finds no room in the owner's bulk memory
-now is read next, as [Bounds And Memory](state-inspection.md#bounds-and-memory) describes for every
+can show the same window at different moments. A row that does not fit the current page is read next, as [Bounds And Memory](state-inspection.md#bounds-and-memory) describes for every
 table. Read through another node, a single row whose encoded columns exceed the owner's snapshot
 section bound, 8 MiB, is refused as `reply_too_large`. Conditions, formats, owner routing and
 refusals follow the [shared inspection contract](state-inspection.md). While a node restores the
@@ -1373,7 +1391,7 @@ read a redacted field. There is no implicit leakage exception.
 
 `LIMIT` counts the table's rows, one for each branch, and a continuation names the last branch the
 read looked at. The next reply goes on behind that branch, whatever the inferencer has carried
-since. A record that finds no room in the owner's bulk memory now is read next, as [Bounds And
+since. A record that does not fit the current page is read next, as [Bounds And
 Memory](state-inspection.md#bounds-and-memory) describes for every table. While a node restores the
 branches it kept, a read of them is refused as `not_ready`. During repartitioning, the installed
 claimant or its holder supplies each key exactly once. `SHOW INFERENCER <name> STATE` leaves inference, publication cadence,
@@ -1701,11 +1719,11 @@ acknowledged.
 
 A correlator saves copies of the records it holds, so a pair can still form after the loss of the
 server that held one of its records. For example, an order of `acme` and an order of `beta` wait for
-their payments when their server is lost. With `RUNTIME_STATE_REPLICA_COUNT` of at least 1, another
-server has a copy and continues with both orders. Each payment pairs with its order when it arrives,
-and an order whose payment never comes gets its `ON CORRELATION TIMEOUT` action. The default is no
-replica: another server that takes over then starts without the orders, while a single server that
-crashed and runs again continues from the copy on its own disk.
+their payments when their server is lost. With `RUNTIME_STATE_REPLICA_COUNT` of at least 1, which is
+the default, another server has a copy and continues with both orders. Each payment pairs with its
+order when it arrives, and an order whose payment never comes gets its `ON CORRELATION TIMEOUT`
+action. Without a replica another server that takes over starts without the orders, while a single
+server that crashed and runs again continues from the copy on its own disk.
 
 Each branch saves its own copy, and only when what it holds changed. A replica is at most about one
 [`--runtime-state-publication-interval`](node-settings.md#data-plane-runtime-policy-and-capacity)
@@ -1913,8 +1931,9 @@ its inputs' `FROM ... WHERE` and its `FILTER WHERE`. Parametrization is set on e
 and replaced routes declare `PARAMETRIZED BY <parametrizer> SET ...` or `UNPARAMETRIZED` for their
 destination.
 
-Every reingestor change uses entity pause because inputs, route construction, attachment, and
-dependency changes affect its relay consumers or branch-entrypoint wiring. Nervix gates both old
+Every reingestor change, one of its [memory request](#memory-request) alone excepted, uses entity
+pause because inputs, route construction, attachment, and dependency changes affect its relay
+consumers or branch-entrypoint wiring. Nervix gates both old
 and desired input relays, force-flushes collected input, drains node work, stops only the affected
 reingestor tasks, rebuilds their branch entrypoints, and reconnects their relay consumers. Other
 domain nodes continue to run. A node that applies the change without that drain, as when it
@@ -1947,9 +1966,9 @@ execution snapshot taken after the materialized-state read.
 ### Altering Generators
 
 `ALTER GENERATOR` supports `SET MATERIALIZED STATE <relay>`, `SET EACH <duration>`,
-`SET PARAMETRIZED BY <parametrizer>`, `SET UNPARAMETRIZED`, the ordered `ADD ROUTE`, `DROP ROUTE`,
-and `REPLACE ROUTE` operations, and the [error arm](#altering-error-arms) changes of `ALTER ROUTE
-TO`:
+`SET PARAMETRIZED BY <parametrizer>`, `SET UNPARAMETRIZED`, `SET|DROP MEMORY REQUEST`, the ordered
+`ADD ROUTE`, `DROP ROUTE`, and `REPLACE ROUTE` operations, and the [error arm](#altering-error-arms)
+changes of `ALTER ROUTE TO`:
 
 ```plexus
 ALTER GENERATOR synth_notifications
@@ -1964,8 +1983,8 @@ Generator route bodies remain set-only and must contain at least one `SET` assig
 replace require a unique target when duplicate target relays exist, and the generator must retain
 at least one route.
 
-Every generator change uses entity pause. Nervix gates its old and desired materialized source
-relays, lets the old timed task force-flush pending route output, waits until that task reports
+Every generator change, one of its [memory request](#memory-request) alone excepted, uses entity
+pause. Nervix gates its old and desired materialized source relays, lets the old timed task force-flush pending route output, waits until that task reports
 quiescent, then replaces only that generator task from the published schedule. The gate has a
 deadline expiry backstop, so a failed control-plane operation cannot leave generation wedged. A node
 that applies the change without that drain, as when it retries a change that failed there, still
@@ -2169,15 +2188,21 @@ ALTER JUNCTION total_orders
 ```
 
 A window processor, a correlator, an inferencer and a WASM processor change only their arms through
-`ALTER`, which accepts exactly these operations:
+`ALTER`, and all but the inferencer their [memory request](#memory-request). Their `ALTER` accepts
+exactly these operations:
 
 ```plexus,ignore
 ALTER WINDOW PROCESSOR <name> <operation> [, ...];
 ALTER CORRELATOR <name> <operation> [, ...];
-ALTER INFERENCER <name> <operation> [, ...];
+ALTER INFERENCER <name> <arm operation> [, ...];
 ALTER WASM PROCESSOR <name> <operation> [, ...];
 
 <operation> ::=
+    <arm operation>
+  | SET MEMORY REQUEST <bytes>
+  | DROP MEMORY REQUEST
+
+<arm operation> ::=
     <error arm change>
   | ALTER ROUTE TO <relay> <error arm change>
 

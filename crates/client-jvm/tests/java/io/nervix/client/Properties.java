@@ -15,17 +15,22 @@ public final class Properties {
         try (submission) {
             var info = submission.info();
             if (info.result() != Nervix.SubmissionResult.ROW_OUTCOMES
-                    || info.rowCount() != 5 || info.incomplete().size() != 3) {
-                throw new AssertionError("the submission must carry the three noncompleted rows");
+                    || info.rowCount() != 7 || info.incomplete().size() != 5) {
+                throw new AssertionError("the submission must carry the five noncompleted rows");
             }
             var entries = info.incomplete();
             if (entries.get(0).row() != 0 || entries.get(0).result() != Nervix.SubmissionRowResult.REJECTED
-                    || entries.get(0).message().isEmpty()
+                    || entries.get(0).message().isEmpty() || entries.get(0).retryAfterNanos() != null
                     || entries.get(1).row() != 2 || entries.get(1).result() != Nervix.SubmissionRowResult.ACK_TIMED_OUT
-                    || entries.get(1).message().isEmpty()
+                    || entries.get(1).message().isEmpty() || entries.get(1).retryAfterNanos() != null
                     || entries.get(2).row() != 4 || entries.get(2).result() != Nervix.SubmissionRowResult.INTERRUPTED
-                    || !entries.get(2).message().isEmpty()) {
-                throw new AssertionError("the JVM must preserve each index, result and diagnostic");
+                    || !entries.get(2).message().isEmpty() || entries.get(2).retryAfterNanos() != null
+                    || entries.get(3).row() != 5 || entries.get(3).result() != Nervix.SubmissionRowResult.THROTTLED
+                    || !entries.get(3).message().isEmpty()
+                    || !Long.valueOf(250_000_000L).equals(entries.get(3).retryAfterNanos())
+                    || entries.get(4).row() != 6 || entries.get(4).result() != Nervix.SubmissionRowResult.NOT_TAKEN
+                    || !entries.get(4).message().isEmpty() || entries.get(4).retryAfterNanos() != null) {
+                throw new AssertionError("the JVM must preserve each index, result, retryAfterNanos and diagnostic");
             }
         }
     }
@@ -180,6 +185,33 @@ public final class Properties {
             text.append("failed ").append(failed.partition()).append(' ').append(branch).append(' ').append(failed.failure().code()).append('\n');
         }
         return text.append("not shown ").append(Long.toUnsignedString(changed.failedBranchesNotShown())).append('\n').toString();
+    }
+    /** Every fact of an outcome's memory warnings, read through the public records, in document order. */
+    public static String memoryWarnings(Nervix.Outcome outcome) {
+        Nervix.MemoryWarnings warnings;
+        try (outcome) {
+            warnings = outcome.memoryWarnings();
+        }
+        if (warnings == null) return "no warning\n";
+        var text = new StringBuilder("warned\n");
+        for (var shortfall : warnings.shortfalls()) {
+            text.append("server ").append(shortfall.server()).append(' ').append(planned(shortfall.planned())).append(' ').append(planned(shortfall.shortBy())).append('\n');
+            var room = shortfall.room();
+            text.append("room ").append(Long.toUnsignedString(room.bytes())).append(' ').append(room.bound().code()).append(' ').append(room.complete()).append(' ').append(room.controlGroup()).append('\n');
+            for (var node : shortfall.nodes()) {
+                text.append("node ").append(node.entityKind()).append(' ').append(node.entity()).append(' ').append(Long.toUnsignedString(node.units())).append(' ').append(planned(node.planned())).append(' ').append(node.basis().code()).append(' ').append(node.elsewhere()).append('\n');
+            }
+        }
+        for (var awaiting : warnings.awaiting()) {
+            text.append("awaiting ").append(awaiting.entityKind()).append(' ').append(awaiting.entity()).append(' ').append(planned(awaiting.planned())).append(' ').append(awaiting.basis().code()).append('\n');
+        }
+        for (var crowded : warnings.crowded()) {
+            text.append("crowded ").append(crowded.parametrizer()).append(' ').append(crowded.partitions()).append(' ').append(Long.toUnsignedString(crowded.maxBranches())).append('\n');
+        }
+        return text.toString();
+    }
+    private static String planned(Nervix.PlannedMemory planned) {
+        return Long.toUnsignedString(planned.bytes()) + ' ' + planned.atLeast();
     }
     /** A cluster status of a node that runs no graph and of one that does, read after their outcomes closed. */
     public static void clusterStatus(Nervix.Outcome refusing, Nervix.Outcome running) {

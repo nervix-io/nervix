@@ -13,9 +13,10 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP, a STOP, a change of state rows and a SYNC: what a dropped entity
- * discarded, how a stop ended and what it cut, what each partition changed, and how far each
- * partition of a domain came. Each test creates its own graph.
+ * The typed reports of a DROP, a STOP, a change of state rows and a SYNC, and the memory warnings of a
+ * change: what a dropped entity discarded, how a stop ended and what it cut, what each partition
+ * changed, how far each partition of a domain came, and what a change is planned to need that its
+ * servers lack. Each test creates its own graph.
  */
 @Tag("cluster")
 public final class CommandReportTests {
@@ -92,6 +93,80 @@ public final class CommandReportTests {
                 assertEquals(Nervix.StopEnding.ENFORCED_BY_OPERATOR, outcome.stopReport().ending());
                 assertEquals(outcome.executionReference(), outcome.stopReport().enforcingRequest());
             }
+        }
+    }
+
+    @Test
+    void memoryWarningsSayWhatAChangeNeedsThatItsServersLack() throws Exception {
+        var cluster = new Cluster();
+        String domain = cluster.domain + "_" + cluster.unique("memory");
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
+        }
+        try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
+            withoutMemoryWarnings(owner, cancel, "CREATE SCHEMA purchase ( customer STRING, amount I64 );");
+            // ANCHOR: memory_warnings
+            // No server has a pebibyte of room, so the change does not fit. It is made all the same.
+            Nervix.MemoryWarnings warnings;
+            try (var outcome = owner.command(
+                    "CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;", cancel)) {
+                assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition());
+                warnings = outcome.memoryWarnings();
+            }
+            assertNotNull(warnings);
+            assertEquals(1, warnings.shortfalls().size());
+            Nervix.ServerShortfall shortfall = warnings.shortfalls().getFirst();
+            // What it stands on is the request of the statement, not what the graph's limits allow, and
+            // no other server has the room either.
+            var requested = new Nervix.PlannedMemory(1L << 50, false);
+            assertEquals(List.of(
+                new Nervix.NodeShortfall("RELAY", "purchases", 1, requested, Nervix.PlanBasis.REQUEST, null)
+            ), shortfall.nodes());
+            Nervix.MemoryRoom room = shortfall.room();
+            assertEquals((1L << 50) - room.bytes(), shortfall.shortBy().bytes(), shortfall.server());
+            // ANCHOR_END: memory_warnings
+            assertEquals(requested, shortfall.planned());
+            assertFalse(shortfall.shortBy().atLeast());
+            assertEquals(room.bound() == Nervix.MemoryRoomBound.CONTROL_GROUP, room.controlGroup() != null);
+            assertEquals(List.of(), warnings.awaiting());
+            assertEquals(List.of(), warnings.crowded());
+
+            withoutMemoryWarnings(owner, cancel, "CREATE SCHEMA customer_key ( customer STRING );");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE PARAMETRIZER by_customer SCHEMA customer_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;");
+            withoutMemoryWarnings(owner, cancel, "CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };");
+            // The domain has not started, so no broker has said how many partitions the topic has.
+            try (var outcome = owner.command("""
+                    CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN
+                      INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
+                      DECODE USING order_codec MEMORY REQUEST 2MiB
+                      TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer
+                      FLUSH EACH 1s MAX BATCH SIZE 1MiB;""", cancel)) {
+                assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                warnings = outcome.memoryWarnings();
+            }
+            // The relay keeps one batch in each partition, and their number is not known.
+            assertEquals(new Nervix.MemoryWarnings(
+                List.of(),
+                List.of(
+                    new Nervix.AwaitingMemory("INGESTOR", "orders_in", new Nervix.PlannedMemory(6000L << 20, false), Nervix.PlanBasis.REQUEST),
+                    new Nervix.AwaitingMemory("RELAY", "orders", new Nervix.PlannedMemory(1L << 20, true), Nervix.PlanBasis.MAXIMUM)
+                ),
+                List.of()
+            ), warnings);
+        }
+    }
+
+    private static void withoutMemoryWarnings(Nervix.Session session, Nervix.Cancel cancel, String statement) {
+        try (var outcome = session.command(statement, cancel)) {
+            assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+            assertNull(outcome.memoryWarnings(), statement);
         }
     }
 

@@ -113,6 +113,15 @@ impl BranchTable {
         self.branches.get(key).cloned()
     }
 
+    /// How many branches the partition holds, those that drain included. One it released to another
+    /// partition lives on there.
+    pub(super) fn held(&self) -> usize {
+        self.branches
+            .len()
+            .checked_sub(self.released)
+            .verified("the released branches are counted among those in the table")
+    }
+
     /// Whether a claimant took the branch of `key` over, so that it only waits to be forgotten.
     pub(super) fn is_released(&self, key: &BranchKey) -> bool {
         self.released > 0

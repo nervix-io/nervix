@@ -6,7 +6,7 @@
 //!   HTTP/2 window bounds: the largest window, which the bulk window and the connection window
 //!   derived from it must fit, and the initial window of every connection, below which a
 //!   connection window bounds nothing.
-//! - **Depends on.** The vocabulary's setting classes and byte quantities, and the bulk pool's
+//! - **Depends on.** The vocabulary's setting classes and byte quantities, and the bulk connection's
 //!   stream partition.
 //! - **Must not know.** Command-line parsing, or the memory budget that backs each window.
 
@@ -20,7 +20,7 @@
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
-use nervix_execution::OperationLimits;
+use nervix_execution::{BulkChunkBytes as ExecutionBulkChunkBytes, OperationLimits, TransferExtra};
 use nervix_models::{NodeCapabilities, PeerReceiveBounds, Setting, SettingDefinition};
 use thiserror::Error;
 use ubyte::ByteUnit;
@@ -43,6 +43,22 @@ pub enum PeerReceiveSettingsError {
     Operation { setting: &'static str, maximum: u64 },
     #[error("the bulk receive window cannot be advertised")]
     Window,
+    #[error(
+        "{transfer_setting} ({allowance}) cannot back {window_setting} ({window}), \
+         {chunk_setting} ({chunk}), a {buffer}-byte storage buffer, and room for a \
+         {send_setting} chunk ({send}) when Data is full",
+        transfer_setting = TransferExtra::NAME,
+        window_setting = BulkReceiveWindow::NAME,
+        chunk_setting = BulkChunkBytes::NAME,
+        send_setting = ExecutionBulkChunkBytes::NAME,
+    )]
+    TransferWorkingSet {
+        allowance: ByteUnit,
+        window: ByteUnit,
+        chunk: ByteUnit,
+        buffer: u64,
+        send: ByteUnit,
+    },
 }
 
 /// Local requests retained until startup has resolved the executor's actual operation limits.
@@ -145,6 +161,32 @@ pub struct PeerReceiveSettings {
 }
 
 impl PeerReceiveSettings {
+    /// Check that an incoming copy can back its advertised window and one piece of data,
+    /// with room for a send while Data is full. Product startup includes the storage buffer.
+    pub fn validate_bulk_transfer_allowance(
+        &self,
+        allowance: ByteUnit,
+        send: ByteUnit,
+        buffer: u64,
+    ) -> Result<(), Report<PeerReceiveSettingsError>> {
+        let window = *self.bulk_window_bytes.value();
+        let chunk = *self.bulk_chunk_bytes.value();
+        if [window.as_u64(), chunk.as_u64(), buffer, send.as_u64()]
+            .into_iter()
+            .try_fold(allowance.as_u64(), u64::checked_sub)
+            .is_some()
+        {
+            return Ok(());
+        }
+        Err(Report::new(PeerReceiveSettingsError::TransferWorkingSet {
+            allowance,
+            window,
+            chunk,
+            buffer,
+            send,
+        }))
+    }
+
     pub fn resolve(
         relay: Option<ByteUnit>,
         decoded: Option<ByteUnit>,
@@ -230,9 +272,8 @@ pub enum BulkReceiveWindowError {
 /// at most one window of a response per round trip, and on a loaded node every round trip waits
 /// for several scheduled tasks on both sides, so a window of a few chunks paces a large response
 /// by round trips rather than by bandwidth. A bulk connection's concurrent transfer streams and
-/// connection receive window follow how many of these windows the node's `bulk_window` memory
-/// budget can back within HTTP/2's connection window limit, and each open stream backs its window
-/// with a reservation for as long as it is open.
+/// connection receive window follow how many windows fit the node's Data and transfer extra within
+/// HTTP/2's connection limit. An open stream backs its window with a transfer reservation.
 pub struct BulkReceiveWindow;
 
 impl SettingDefinition for BulkReceiveWindow {

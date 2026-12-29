@@ -341,6 +341,8 @@ pub(crate) enum RateLimitMeasureIssue {
     Nondeterministic,
     #[error("must compute an exact, non-null, non-sensitive U64")]
     Program,
+    #[error("{reason}")]
+    BatchPayloadField { reason: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
@@ -493,6 +495,8 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         emitter: nervix_models::EmitterName,
     },
+    #[error("cannot plan the memory of domain '{domain}'")]
+    MemoryPlan { domain: DomainName },
     #[error("{parameter} limit {maximum} is below {actual} required by resource {resource:?}")]
     ResourceParameterLimit {
         resource: nervix_models::ResourceId,

@@ -50,6 +50,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
@@ -58,6 +59,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("unique_events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
@@ -66,6 +68,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
             })),
             scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("deduplicate_events"),
                 from: ProcessorInputs::single(named("events")),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("unique_events")))
@@ -358,6 +361,7 @@ async fn a_materialized_relay_transition_needs_the_local_cluster_node() {
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("latest_events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
@@ -514,6 +518,7 @@ fn wasm_reset_nodes(processor: &ModelName) -> Vec<NodeSchedule> {
         })),
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("events"),
             schema: schema.clone(),
             buffer: nonzero!(2usize),
@@ -522,6 +527,7 @@ fn wasm_reset_nodes(processor: &ModelName) -> Vec<NodeSchedule> {
         })),
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("filtered"),
             schema,
             buffer: nonzero!(2usize),
@@ -531,6 +537,7 @@ fn wasm_reset_nodes(processor: &ModelName) -> Vec<NodeSchedule> {
         NodeSchedule::new(
             nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
                 labels: Default::default(),
+                memory_request: None,
                 name: named(processor.as_str()),
                 from: ProcessorInputs::single(named("events")),
                 output_routes: ProcessorOutputs::single(named("filtered")),
@@ -762,6 +769,7 @@ fn emitting_nodes() -> Vec<NodeSchedule> {
         })),
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("events"),
             schema: named("event"),
             buffer: nonzero!(2usize),
@@ -770,6 +778,7 @@ fn emitting_nodes() -> Vec<NodeSchedule> {
         })),
         scheduled_model(nervix_models::Model::Emitter(CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: nervix_models::EmitterInstances::ONE,
             name: named("audit"),
             from: ProcessorInputs::single(named("events")),
@@ -972,6 +981,7 @@ fn tenant_schema_and_relays(relays: &[&str]) -> Vec<NodeSchedule> {
     for relay in relays {
         nodes.push(scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(relay),
             schema: named("payload"),
             buffer: nonzero!(4usize),
@@ -988,6 +998,7 @@ fn reingesting_nodes() -> Vec<NodeSchedule> {
     nodes.push(scheduled_model(nervix_models::Model::Reingestor(
         CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("repartition"),
             from: ProcessorInputs::single(named("incoming")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("outgoing")))
@@ -1081,6 +1092,7 @@ async fn a_generator_swap_needs_the_installed_execution() {
     let mut nodes = tenant_schema_and_relays(&["generated"]);
     nodes.push(scheduled_model(nervix_models::Model::Relay(CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: named("notifications"),
         schema: named("payload"),
         buffer: nonzero!(4usize),
@@ -1090,6 +1102,7 @@ async fn a_generator_swap_needs_the_installed_execution() {
     nodes.push(scheduled_model(nervix_models::Model::Generator(
         CreateGenerator {
             labels: Default::default(),
+            memory_request: None,
             name: named("synth"),
             materialized_relay: named("notifications"),
             parametrized_by: NodeParametrization::unparametrized(),

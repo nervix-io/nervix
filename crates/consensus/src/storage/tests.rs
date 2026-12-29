@@ -1062,8 +1062,8 @@ async fn a_busy_consensus_storage_worker_holds_an_append_back_instead_of_failing
 async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> TestResult {
     let executor = Executor::default();
     let admission = WorkingSetAdmission::new(&executor)?;
-    let held = admission.admit(&executor, StorageCharge::Bulk).await?;
-    let waiting = admission.admit(&executor, StorageCharge::Bulk);
+    let held = admission.admit(&executor, StorageCharge::Snapshot).await?;
+    let waiting = admission.admit(&executor, StorageCharge::Snapshot);
     let mut waiting = std::pin::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     let commands = admission
@@ -1074,7 +1074,7 @@ async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> Test
     drop(held);
     drop(waiting.await?);
     assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     Ok(())
 }
 
@@ -1082,18 +1082,18 @@ async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> Test
 async fn a_bulk_working_set_waiter_leaves_room_for_snapshot_progress() -> TestResult {
     let executor = Executor::default();
     let admission = WorkingSetAdmission::new(&executor)?;
-    let held = admission.admit(&executor, StorageCharge::Bulk).await?;
-    let waiting = admission.admit(&executor, StorageCharge::Bulk);
+    let held = admission.admit(&executor, StorageCharge::Snapshot).await?;
+    let waiting = admission.admit(&executor, StorageCharge::Snapshot);
     let mut waiting = std::pin::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     let progress = executor
-        .try_reserve(MemoryClass::Bulk, 4096)
+        .try_reserve(nervix_execution::DataKind::Quiesce, 4096)
         .assured("a waiting storage working set leaves room for a snapshot chunk");
     drop(progress);
     drop(held);
     let next = waiting.await?;
     drop(next);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     Ok(())
 }
 
@@ -1656,9 +1656,9 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         ..OperationLimits::default()
     };
     let executor = Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            bulk: ByteUnit::Kibibyte(320),
-            ..MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            quiesce_extra: ByteUnit::Kibibyte(320),
+            ..ExecutionConfig::default().data
         },
         limits,
         ..ExecutionConfig::default()
@@ -1666,7 +1666,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
     let section_working_bytes = limits
         .snapshot_section_working_bytes()
         .ok_or("the fixture's snapshot working set must fit in u64")?;
-    let bulk_capacity = executor.snapshot().bulk_memory.capacity_bytes;
+    let bulk_capacity = executor.data_limits().quiesce_extra.as_u64();
     let mut source = Harness::with_executor(executor.clone()).await?;
     for index in 1..=RECORDS {
         source
@@ -1702,7 +1702,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
     .await
     .map_err(|_| "snapshot build did not reach its first storage boundary within 10 seconds")??;
     assert_eq!(
-        executor.snapshot().bulk_memory.reserved_bytes,
+        executor.data_memory().total_bytes,
         section_working_bytes,
         "one section write must hold exactly its configured working set"
     );
@@ -1804,7 +1804,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         concurrent_log_bytes,
         "entries appended while the generation seals must count toward the next snapshot"
     );
-    assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     Ok(())
 }
 
@@ -2308,6 +2308,7 @@ async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestR
                     restore: None,
                     drop_report: None,
                     stop_report: None,
+                    memory_warnings: None,
                 }),
             },
         )

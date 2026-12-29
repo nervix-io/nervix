@@ -43,6 +43,7 @@ fn state(status: DomainStatus, stop: Option<DomainStop>) -> DomainState {
 fn relay(name: &str, schema: &SchemaName) -> nervix_models::NodeSchedule {
     scheduled_model(nervix_models::Model::Relay(CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: named::<RelayName>(name),
         schema: schema.clone(),
         buffer: nonzero!(2usize),
@@ -78,6 +79,7 @@ fn schedule() -> ClusterSchedule {
             relay("forwarded", &schema),
             scheduled_model(nervix_models::Model::Junction(CreateJunction {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("forward"),
                 from: ProcessorInputs::single(named("events")),
                 output_routes: routes,

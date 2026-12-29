@@ -562,17 +562,64 @@ async fn a_wait_for_room_tells_the_owner_watching_it() {
 }
 
 #[nervix_primitives::test]
-async fn an_allowance_is_only_a_memory_class_s() {
+async fn splitting_and_reusing_a_transfer_allowance_keeps_its_backing_until_the_last_piece() {
     let executor = executor();
-    let share = try_take(&executor, DataKind::Completion, 100);
-    let refusal = executor
-        .allowance_of(share)
-        .expect_err("a share of the node's total cannot be an allowance");
+    let data = try_take(&executor, DataKind::Source, DATA);
+    let share = try_take(&executor, DataKind::Transfer, 100);
+    let operation = executor.allowance_of(share);
+    let charged = operation
+        .reserve(DataKind::Transfer, 60)
+        .await
+        .expect("fits the share");
+    let (first, second) = charged.split(10).expect("the charge holds both parts");
+    let mut joined = first
+        .merge(second)
+        .expect("both parts came from the same share");
+    joined
+        .grow_to(100)
+        .expect("the rest of the share is available");
+    drop(operation);
+    assert_eq!(executor.data_memory().total_bytes, DATA + 100);
+    drop(joined);
+    assert_eq!(executor.data_memory().total_bytes, DATA);
+    drop(data);
+}
+
+#[nervix_primitives::test]
+async fn a_waiting_receive_window_leaves_room_to_send_a_response_on_a_full_node() {
+    let executor = executor();
+    let _data = try_take(&executor, DataKind::Source, DATA);
+    let finishing = try_take(&executor, DataKind::Completion, EXTRA);
+    let mut other = std::pin::pin!(executor.reserve(DataKind::Completion, 1));
+    assert_waits(other.as_mut(), "Completion Extra is full").await;
+    let send_bytes = EXTRA / 4;
+    let window_bytes = EXTRA / 2;
+    let mut opening = std::pin::pin!(executor.reserve_transfer_receive(window_bytes, send_bytes));
+    let live = assert_granted(
+        opening.as_mut(),
+        "the first window opens while completion waits",
+    )
+    .await;
+    let mut waiting = std::pin::pin!(executor.reserve_transfer_receive(window_bytes, send_bytes));
+    assert_waits(
+        waiting.as_mut(),
+        "a second window would leave no room for a send",
+    )
+    .await;
+    let send = executor
+        .reserve(DataKind::Transfer, send_bytes)
+        .await
+        .expect("a pending window gives way to sending a response");
+    drop(send);
+    assert_waits(waiting.as_mut(), "the first window is still open").await;
+    drop(live);
+    let admitted = assert_granted(waiting.as_mut(), "closing the live window makes room").await;
+    assert_eq!(admitted.bytes(), window_bytes);
     assert_eq!(
-        *refusal.current_context(),
-        AdmissionError::NoAllowance {
-            charge: "data (completion)"
-        }
+        executor.data_memory().total_bytes,
+        DATA + EXTRA + window_bytes
     );
-    assert_eq!(executor.data_memory().total_bytes, 0);
+    assert_waits(other.as_mut(), "the receive is independent of completion").await;
+    drop(finishing);
+    drop(assert_granted(other.as_mut(), "the released completion room is granted").await);
 }

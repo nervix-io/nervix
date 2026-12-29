@@ -32,6 +32,8 @@
 mod checkpoint_reader;
 #[path = "materialized_container_memory.rs"]
 mod container_memory;
+#[path = "materialized_container_writer.rs"]
+mod container_writer;
 
 use std::{io::Read as _, ops::Range};
 
@@ -42,10 +44,12 @@ use arrow_schema::Schema as ArrowSchema;
 pub(crate) use checkpoint_reader::CapturedMaterializedCheckpoint;
 pub(in crate::runtime) use container_memory::ContainerOpening;
 use container_memory::{
-    GroupFill, GroupOpening, IdentityTally, SealedGroupLayout, column_decoding, column_encoding,
-    empty_section_length, header_bytes, identity_kept_bound, identity_kept_bytes,
+    GroupFill, GroupOpening, IdentityTally, SealedGroupBound, SealedGroupLayout, column_decoding,
+    column_encoding, empty_section_length, header_bytes, identity_kept_bound, identity_kept_bytes,
     identity_open_scratch,
 };
+pub(in crate::runtime) use container_writer::{ContainerParts, ContainerPlan, LaidOutGeneration};
+pub(crate) use container_writer::{IdentitySection, SealedContainer};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
@@ -61,9 +65,7 @@ use thiserror::Error;
 use super::snapshot_staging::StagedArtifactReader;
 use super::{
     BranchKey,
-    snapshot_staging::{
-        SnapshotStaging, StagedArtifact, StagedPieces, StagedPiecesMark, StagedSnapshot,
-    },
+    snapshot_staging::{StagedArtifact, StagedSnapshot},
 };
 use crate::runtime_schema::{
     ArrowBodyError, RowsLayout, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow,
@@ -324,7 +326,7 @@ pub(in crate::runtime) struct SealedSnapshotDescriptor {
 ///
 /// Structural validation stops here: it proves the magic, the header and every section frame are
 /// consistent and within their limits. Turning sections into rows is a separate step that needs
-/// the schema and the bulk budget.
+/// the schema and room for the decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SealedSnapshotSummary {
     pub(crate) revision: u64,
@@ -483,52 +485,6 @@ impl<'a> SliceCursor<'a> {
     }
 }
 
-impl SealedMaterializedSnapshot {
-    /// The handoff metadata boundary accepts an admitted resident entry. Large checkpoint
-    /// transfer and persistence use the artifact directly, independently of this memory bound.
-    pub(in crate::runtime) async fn into_persisted_entry(
-        self,
-        executor: &Executor,
-    ) -> Result<super::PersistedRuntimeStateEntry, Report<MaterializedSnapshotError>> {
-        let length = self.descriptor.length;
-        let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
-        // The payload and the one chunk it is read in at a time are one share of the bulk class,
-        // which the read waits for while holding nothing, so no chunk waits while the payload
-        // holds part of the class.
-        let share = length
-            .checked_add(chunk_bytes.min(length))
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
-        let bulk = executor
-            .reserve_allowance(MemoryClass::Bulk, share)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let _payload_charge = bulk
-            .reserve(MemoryClass::Bulk, length)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let mut reader = self
-            .artifact
-            .open_reader_with(&bulk)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        let mut payload = Vec::with_capacity(
-            usize::try_from(self.descriptor.length).map_err(MaterializedSnapshotError::encoding)?,
-        );
-        while let Some(chunk) = reader
-            .next_chunk(chunk_bytes)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?
-        {
-            payload.extend_from_slice(&chunk);
-        }
-        Ok(super::PersistedRuntimeStateEntry {
-            lineage: self.descriptor.lineage,
-            lsm: self.descriptor.revision,
-            payload,
-        })
-    }
-}
-
 impl MaterializedGeneration {
     pub(in crate::runtime) fn new(
         revision: u64,
@@ -581,46 +537,15 @@ impl MaterializedGeneration {
         &self.records
     }
 
-    /// Seal this generation into one container: a header, then a bounded identity record and a
-    /// bounded Arrow section for each group of records.
-    ///
-    /// The encoding runs behind the data-path semaphore and holds no mutation lock, so updates and
-    /// deletions continue against the live state while this immutable generation is written out.
-    pub(in crate::runtime) async fn seal(
-        &self,
-        executor: &Executor,
-        staging: &SnapshotStaging,
-    ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
-        let mut container =
-            SealedContainerPieces::new(staging, self.revision, self.branch_generation);
-        container.append_generation(executor, self).await?;
-        let artifact = container
-            .finish(executor)
-            .await?
-            .concatenate(executor)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        let artifact = Arc::new(artifact);
-        Ok(SealedMaterializedSnapshot {
-            descriptor: SealedSnapshotDescriptor {
-                length: artifact.length(),
-                digest: artifact.digest(),
-                lineage: nervix_models::CheckpointLineage::new(0),
-                revision: self.revision,
-                branch_generation: self.branch_generation,
-            },
-            artifact,
-        })
-    }
-
-    /// The bounded resident container a window checkpoint nests inside its own admitted payload.
-    /// Materialized relay persistence and transfer call `seal`, which retains a file instead.
+    /// The bounded resident container a window checkpoint nests inside its own admitted payload. A
+    /// relay's rows are saved and sent to other nodes as [`LaidOutGeneration`] writes them, one
+    /// part in memory at a time.
     pub(in crate::runtime) async fn encode_resident_container(
         &self,
         executor: &Executor,
     ) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
         let framing = empty_section_length(&self.schema)?;
-        let groups = self.groups(executor, framing)?;
+        let groups = self.groups(executor, framing)?.groups;
         let mut sections = Vec::new();
         for group in &groups {
             nervix_primitives::task::consume_budget().await;
@@ -648,7 +573,7 @@ impl MaterializedGeneration {
         &self,
         executor: &Executor,
         framing: u64,
-    ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
+    ) -> Result<RecordGroups, Report<MaterializedSnapshotError>> {
         self.groups_within(
             framing,
             executor.limits().snapshot_record_bytes.as_u64(),
@@ -677,7 +602,9 @@ impl MaterializedGeneration {
         section_limit: u64,
     ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
         let framing = empty_section_length(&self.schema)?;
-        self.groups_within(framing, identity_limit, section_limit)
+        Ok(self
+            .groups_within(framing, identity_limit, section_limit)?
+            .groups)
     }
 
     fn groups_within(
@@ -685,20 +612,24 @@ impl MaterializedGeneration {
         framing: u64,
         identity_limit: u64,
         section_limit: u64,
-    ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
-        let mut groups = Vec::new();
+    ) -> Result<RecordGroups, Report<MaterializedSnapshotError>> {
+        let mut grouped = RecordGroups {
+            groups: Vec::new(),
+            framed: 0,
+            working: 0,
+        };
         let mut start = 0;
         let mut fill = GroupFill::new(&self.schema, framing, identity_limit, section_limit)?;
         for (index, record) in self.records.iter().enumerate() {
-            if fill.add(record)? {
-                groups.push(start..index);
+            if let Some(bound) = fill.add(record)? {
+                grouped.push(start..index, bound)?;
                 start = index;
             }
         }
         if start < self.records.len() {
-            groups.push(start..self.records.len());
+            grouped.push(start..self.records.len(), fill.bound()?)?;
         }
-        Ok(groups)
+        Ok(grouped)
     }
 
     async fn seal_identities(
@@ -725,7 +656,10 @@ impl MaterializedGeneration {
             .checked_add(seal.section)
             .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
         let job = executor
-            .reserve(MemoryClass::Bulk, job.max(1))
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                job.max(1),
+            )
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         let records = Arc::clone(&self.records);
@@ -840,6 +774,30 @@ impl MaterializedGeneration {
     }
 }
 
+/// Records split into groups that each seal into one identity record and one Arrow section.
+struct RecordGroups {
+    groups: Vec<Range<usize>>,
+    /// The most bytes the framed sections of every group take together.
+    framed: u64,
+    working: u64,
+}
+
+impl RecordGroups {
+    fn push(
+        &mut self,
+        group: Range<usize>,
+        bound: SealedGroupBound,
+    ) -> Result<(), Report<MaterializedSnapshotError>> {
+        self.groups.push(group);
+        self.working = self.working.max(bound.working);
+        self.framed = self
+            .framed
+            .checked_add(bound.framed)
+            .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
+        Ok(())
+    }
+}
+
 /// Archives `identities` into `section`, giving rkyv's serializer an arena of `arena` bytes, which
 /// its one block holds when the identities' resolvers fit it, as the seal's charge counts.
 fn archive_identities(
@@ -863,200 +821,8 @@ fn archive_identities(
     Ok(writer.into_inner())
 }
 
-/// One sealed container staged group by group on quota-owned disk.
-///
-/// Each group's identity record and Arrow section are staged as soon as they are encoded, so their
-/// bulk charge ends there and the container never exists whole in memory. `finish` places the
-/// header, which counts every record and group, ahead of the groups.
-pub(in crate::runtime) struct SealedContainerPieces {
-    revision: u64,
-    branch_generation: u64,
-    records: u64,
-    groups: u32,
-    sections: StagedPieces,
-}
-
-/// What a container under assembly held at one moment: its counted records and groups, and where
-/// its staged sections ended.
-#[derive(Debug, Clone, Copy)]
-struct SealedContainerMark {
-    records: u64,
-    groups: u32,
-    sections: StagedPiecesMark,
-}
-
-impl SealedContainerPieces {
-    pub(in crate::runtime) fn new(
-        staging: &SnapshotStaging,
-        revision: u64,
-        branch_generation: u64,
-    ) -> Self {
-        Self {
-            revision,
-            branch_generation,
-            records: 0,
-            groups: 0,
-            sections: StagedPieces::new(staging.clone()),
-        }
-    }
-
-    /// Seal every bounded group of `generation` behind the groups already staged.
-    pub(in crate::runtime) async fn append_generation(
-        &mut self,
-        executor: &Executor,
-        generation: &MaterializedGeneration,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let framing = empty_section_length(&generation.schema)?;
-        for group in generation.groups(executor, framing)? {
-            nervix_primitives::task::consume_budget().await;
-            let identities = generation.seal_identities(executor, &group).await?;
-            self.stage_section(executor, identities).await?;
-            let columns = generation
-                .seal_framed_columns(executor, &group, framing)
-                .await?;
-            self.stage_section(executor, columns).await?;
-            self.count_group(group.len())?;
-        }
-        Ok(())
-    }
-
-    /// Append the records of `generation`, whose Arrow columns `columns` already holds as one
-    /// section of the generation's schema, such as a group read from an archive.
-    ///
-    /// The records stay one group, with `columns` as its section, when their identities fit one
-    /// identity record and `columns` fits one section. Otherwise they are sealed in bounded groups
-    /// of their own, whose columns are projected again.
-    ///
-    /// An append that fails stages nothing: the container is as it was before, so a caller the
-    /// node refused only for room can release what it holds and append the same records again.
-    pub(in crate::runtime) async fn append_encoded(
-        &mut self,
-        executor: &Executor,
-        generation: &MaterializedGeneration,
-        columns: ChargedBytes,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let mark = SealedContainerMark {
-            records: self.records,
-            groups: self.groups,
-            sections: self.sections.mark(),
-        };
-        let appended = self
-            .append_encoded_groups(executor, generation, columns)
-            .await;
-        if appended.is_err() {
-            self.records = mark.records;
-            self.groups = mark.groups;
-            self.sections.rewind(mark.sections);
-        }
-        appended
-    }
-
-    /// The groups [`Self::append_encoded`] stages, without its return to the state before a
-    /// failure.
-    async fn append_encoded_groups(
-        &mut self,
-        executor: &Executor,
-        generation: &MaterializedGeneration,
-        columns: ChargedBytes,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let records = generation.records.len();
-        if records == 0 {
-            return Ok(());
-        }
-        let identity_limit = executor.limits().snapshot_record_bytes.as_u64();
-        let section_limit = executor.limits().snapshot_section_bytes.as_u64();
-        // A count that does not fit a u64 is past every limit there is.
-        let mut identities = Some(IdentityTally::default());
-        for record in generation.records.iter() {
-            if let Some(tally) = &mut identities
-                && tally.add(&record.branch).is_err()
-            {
-                identities = None;
-            }
-        }
-        let columns_bytes: u64 = columns.len().arch_into();
-        let identity_bytes = match identities {
-            Some(tally) => tally.section().ok(),
-            None => None,
-        };
-        let fits = match identity_bytes {
-            Some(bytes) => bytes <= identity_limit && columns_bytes <= section_limit,
-            None => false,
-        };
-        if !fits {
-            return self.append_generation(executor, generation).await;
-        }
-        let identities = generation.seal_identities(executor, &(0..records)).await?;
-        self.stage_section(executor, identities).await?;
-        self.stage_section(
-            executor,
-            SealedSection {
-                kind: SealedSectionKind::RecordColumns,
-                bytes: columns,
-            },
-        )
-        .await?;
-        self.count_group(records)
-    }
-
-    /// Stage one section and the frame that names its kind and length.
-    async fn stage_section(
-        &mut self,
-        executor: &Executor,
-        section: SealedSection,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let frame = section_frame(section.kind, section.bytes.len())?;
-        // A frame is five bytes, staged at once. It takes no charge of its own: a wait for one
-        // would hold its section's charge while it waited.
-        let frame = ChargedBytes::from_owned(frame, executor.charge_nothing(MemoryClass::Bulk));
-        self.sections
-            .stage(frame)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        self.sections
-            .stage(section.bytes)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)
-    }
-
-    fn count_group(&mut self, records: usize) -> Result<(), Report<MaterializedSnapshotError>> {
-        let records: u64 = records.arch_into();
-        self.records = self.records.checked_add(records).ok_or_else(|| {
-            MaterializedSnapshotError::encoding("the snapshot record count is unaddressable")
-        })?;
-        self.groups = self
-            .groups
-            .checked_add(1)
-            .ok_or_else(|| MaterializedSnapshotError::encoding("too many snapshot groups"))?;
-        Ok(())
-    }
-
-    /// The header, followed by every staged group, in container order.
-    pub(in crate::runtime) async fn finish(
-        self,
-        executor: &Executor,
-    ) -> Result<StagedPieces, Report<MaterializedSnapshotError>> {
-        let header = materialized_container_header(
-            self.revision,
-            self.branch_generation,
-            self.records,
-            self.groups,
-        )?;
-        let header = executor
-            .charge_owned(MemoryClass::Bulk, header)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let mut pieces = self.sections;
-        pieces
-            .stage_first(header)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        Ok(pieces)
-    }
-}
-
 /// Native framing for a generation assembled from bounded external column sections.
-pub(crate) fn materialized_container_header(
+pub(in crate::runtime) fn materialized_container_header(
     revision: u64,
     branch_generation: u64,
     records: u64,
@@ -1077,7 +843,7 @@ pub(crate) fn materialized_container_header(
 }
 
 /// Convert bounded typed identities into their native record frame, without any payload rows.
-pub(crate) fn materialized_identity_section(
+pub(in crate::runtime) fn materialized_identity_section(
     identities: Vec<(nervix_models::RemoteBranchKey, RemoteRuntimeRecordMetadata)>,
 ) -> Result<Vec<u8>, Report<MaterializedSnapshotError>> {
     let identities = identities
@@ -1095,7 +861,9 @@ pub(crate) fn materialized_identity_section(
     Ok(bytes)
 }
 
-pub(crate) fn materialized_columns_frame(
+/// The frame of a column section, for tests that write a container by hand.
+#[cfg(test)]
+pub(in crate::runtime) fn materialized_columns_frame(
     length: usize,
 ) -> Result<Vec<u8>, Report<MaterializedSnapshotError>> {
     section_frame(SealedSectionKind::RecordColumns, length)
@@ -1259,9 +1027,9 @@ impl RestoredMaterializedSnapshot {
     /// held in memory by its owner, within `share`, the state-read memory its owner admitted for
     /// what `opening` says its rows keep.
     ///
-    /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
-    /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and
-    /// for bulk memory only while it holds none. An opening that needs more than its share is
+    /// Each section's bytes and its decoder's scratch take one bounded working reservation from
+    /// the node's total. The opening draws the restored rows from its admitted state-read share.
+    /// An opening that needs more than its share is
     /// refused as an admission failure rather than opened again.
     pub(in crate::runtime) async fn open_window(
         executor: &Executor,
@@ -1301,10 +1069,9 @@ impl RestoredMaterializedSnapshot {
     /// installation consumes the snapshot. An attempt takes one share of that class while it holds
     /// nothing of it, and draws each of those charges from the share without waiting. An attempt
     /// the share cannot cover gives everything back and opens the container again within the share
-    /// it needed. Each section's bytes and its decoder's scratch are one bulk charge, which the
-    /// open takes while it holds nothing else of the bulk class. So the open waits for room only
-    /// while it holds nothing of the class it waits for, and it fails only for a share larger than
-    /// the whole class.
+    /// it needed. Each section's bytes and its decoder's scratch take one bounded working
+    /// reservation, released when the section has been decoded. A save or restore using
+    /// Quiesce can use its extra room in the node's total.
     async fn open_sealed_relay(
         executor: &Executor,
         schema: &StdArc<ArrowSchema>,
@@ -1869,8 +1636,8 @@ impl<'a> SealedSource<'a> {
     }
 
     /// Open an already resident snapshot one bounded section at a time, charging each copied
-    /// section only while its decoder reads it. A persisted window container can exceed the bulk
-    /// budget without holding the whole container under that budget during restore.
+    /// section only while its decoder reads it. The container can span many sections, each of
+    /// which takes a separate working reservation during restore.
     pub(in crate::runtime) fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
         Self::Borrowed {
             bytes,
@@ -1921,7 +1688,10 @@ impl<'a> SealedSource<'a> {
                     .checked_add(super::RESTORE_STATE_WORKING_BYTES)
                     .ok_or_else(truncated)?;
                 let charge = executor
-                    .reserve(MemoryClass::Bulk, working)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        working,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 Self::read_stored(reader, executor, length, charge).await
@@ -1936,7 +1706,10 @@ impl<'a> SealedSource<'a> {
                 let slice = bytes.get(*offset..end).ok_or_else(truncated)?;
                 *offset = end;
                 executor
-                    .charge_owned(MemoryClass::Bulk, slice.to_vec())
+                    .charge_owned(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        slice.to_vec(),
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)
             }
@@ -2088,7 +1861,10 @@ impl<'a> SealedSource<'a> {
                 let slice = bytes.get(start..end).ok_or_else(truncated)?;
                 *offset = end;
                 let held = executor
-                    .reserve(MemoryClass::Bulk, charge(length.max(1))?)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        charge(length.max(1))?,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let (body, scratch) = held
@@ -2098,7 +1874,10 @@ impl<'a> SealedSource<'a> {
             }
             Self::Staged(staged) => {
                 let held = executor
-                    .reserve(MemoryClass::Bulk, charge(length.max(1))?)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        charge(length.max(1))?,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let (body, scratch) = held
@@ -2113,7 +1892,10 @@ impl<'a> SealedSource<'a> {
             #[cfg(test)]
             Self::Artifact { reader, .. } => {
                 let scratch = executor
-                    .reserve(MemoryClass::Bulk, scratch)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        scratch,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let bytes = reader
@@ -2130,7 +1912,10 @@ impl<'a> SealedSource<'a> {
                     .checked_add(super::RESTORE_STATE_WORKING_BYTES)
                     .ok_or_else(truncated)?;
                 let held = executor
-                    .reserve(MemoryClass::Bulk, charge(working)?)
+                    .reserve(
+                        executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                        charge(working)?,
+                    )
                     .await
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let (body, scratch) = held
@@ -2231,7 +2016,10 @@ async fn encode_resident_container(
     sections: Vec<SealedSection>,
 ) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
     let header_charge = executor
-        .reserve(MemoryClass::Bulk, header_bytes())
+        .reserve(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            header_bytes(),
+        )
         .await
         .change_context(MaterializedSnapshotError::Admission)?;
     let header = encode_header_within(executor, header, header_charge).await?;
@@ -2254,7 +2042,10 @@ async fn encode_resident_container(
         length = next;
     }
     let reservation = executor
-        .reserve(MemoryClass::Bulk, length)
+        .reserve(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            length,
+        )
         .await
         .change_context(MaterializedSnapshotError::Admission)?;
     // The copy runs on this task in cooperative units, yielding between them, so a container of
@@ -2318,7 +2109,7 @@ async fn encode_header_within(
 }
 
 /// Decode an archived value of `bytes`, behind the data-path semaphore above the inline size,
-/// drawing `scratch` bytes of room for it from the bulk share its caller's operation holds, which
+/// drawing `scratch` bytes of room for it from the caller's working reservation, which
 /// come back with the value. A share without room reports the shortfall its operation gives
 /// everything back for and waits on, never a wait behind the input it holds.
 pub(in crate::runtime) async fn decode_rkyv<T>(
@@ -2332,14 +2123,17 @@ where
         + RkyvDeserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     let scratch = executor
-        .try_reserve(MemoryClass::Bulk, scratch)
+        .try_reserve(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            scratch,
+        )
         .change_context(MaterializedSnapshotError::Admission)?;
     decode_rkyv_within(executor, bytes, scratch).await
 }
 
 /// Decode an archived value of `bytes`, behind the data-path semaphore above the inline size,
-/// under `scratch`, a bulk charge of the decoder's limit that its caller took together with the
-/// input, while it held nothing else of the class, and hand the charge back with the value.
+/// under `scratch`, a reservation for the decoder's limit that its caller took with the input.
+/// Hand the reservation back with the value.
 async fn decode_rkyv_within<T>(
     executor: &Executor,
     bytes: ChargedBytes,

@@ -443,7 +443,7 @@ impl StateTableSource for CarriedRecordTable {
         }
         let memory = limits
             .charging
-            .reserve(executor, MemoryClass::Bulk, self.publication_bytes)
+            .reserve(executor, MemoryClass::Commands, self.publication_bytes)
             .await?;
         let Some(memory) = memory else {
             return Ok(Opened::Full);

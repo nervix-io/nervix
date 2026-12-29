@@ -149,7 +149,7 @@ impl FollowedDecisions {
                         .verified("the container asks for a part at most once");
                     NodePart::Processor(ProcessorBranchPart {
                         slot: Arc::new(ProcessorBranchSlot::Live(
-                            prepared.start(std::collections::VecDeque::new()),
+                            prepared.start(std::collections::VecDeque::new(), None),
                         )),
                         key: branch.clone(),
                         last_activity: created_at,

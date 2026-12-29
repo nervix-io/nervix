@@ -96,6 +96,7 @@ impl PlayedSupervisor {
             continued_copy: None,
             claimed: None,
             wasm_generation: None,
+            claim_rest: None,
             claimed_copy: None,
         };
         self.parts.restored(

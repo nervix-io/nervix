@@ -1283,6 +1283,15 @@ fn write_offset_snapshot(
     }
 }
 
+/// The most one captured offset table takes as it is encoded.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KafkaOffsetBounds {
+    /// The encoded checkpoint.
+    pub(super) encoded: u64,
+    /// The native serializer's scratch beside it.
+    pub(super) scratch: u64,
+}
+
 impl CapturedKafkaOffsets {
     /// Encode exactly the retained partition topology used to calculate the allocation bound.
     pub(super) fn snapshot(
@@ -1344,9 +1353,61 @@ impl CapturedKafkaOffsets {
         })
     }
 
-    /// Reserve a checked upper bound for the artifact and for native serializer scratch. Neither
+    /// Bytes for a stable reading of the offsets when the encoder needs several passes.
+    pub(super) fn frozen_positions_bytes(&self) -> Option<u64> {
+        let count = self
+            .table
+            .topics
+            .values()
+            .try_fold(0_usize, |count, topic| count.checked_add(topic.len()))?;
+        Some(count.checked_mul(std::mem::size_of::<i64>())?.arch_into())
+    }
+
+    /// Reads each position once in the same order the checkpoint writer takes them.
+    pub(super) fn frozen_positions(
+        &self,
+        bytes: u64,
+        cancellation: &nervix_execution::Cancellation,
+    ) -> error_stack::Result<Vec<i64>, RuntimePersistenceError> {
+        let slot: u64 = std::mem::size_of::<i64>().arch_into();
+        let count = bytes / slot;
+        let count = usize::try_from(count).verified("the captured offsets already fit in memory");
+        let mut positions = Vec::with_capacity(count);
+        for offset in self.table.topics.values().flat_map(|topic| topic.values()) {
+            cancellation
+                .check()
+                .change_context(RuntimePersistenceError::Cancelled)?;
+            positions.push(offset.load(Ordering::SeqCst));
+        }
+        Ok(positions)
+    }
+
+    /// Encodes one set of positions through the current checkpoint format. Its captured topology
+    /// keeps the same topics and partitions throughout the save's measurement and write passes.
+    pub(super) fn write_frozen(
+        &self,
+        positions: &[i64],
+        writer: &mut dyn std::io::Write,
+        cancellation: &nervix_execution::Cancellation,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let offsets = KafkaOffsetEntries {
+            topics: self.table.topics.iter(),
+            partitions: None,
+            remaining: positions.len(),
+        }
+        .zip(positions.iter().copied())
+        .map(|((topic, partition, _), offset)| (topic, partition, offset));
+        write_offset_snapshot(
+            self.table.applied_start_generation,
+            offsets,
+            writer,
+            cancellation,
+        )
+    }
+
+    /// Checked upper bounds of the encoded checkpoint and of the native serializer's scratch. Neither
     /// depends on materializing all partition positions or encoded bytes in memory.
-    pub(super) fn bounds(&self) -> error_stack::Result<(u64, u64), RuntimePersistenceError> {
+    pub(super) fn bounds(&self) -> error_stack::Result<KafkaOffsetBounds, RuntimePersistenceError> {
         let overflow = || {
             Report::new(RuntimePersistenceError::NativeEncoding {
                 state: RuntimeStateKind::KafkaOffset,
@@ -1368,7 +1429,7 @@ impl CapturedKafkaOffsets {
                 .checked_add(count.checked_mul(128).ok_or_else(overflow)?)
                 .ok_or_else(overflow)?;
         }
-        Ok((encoded, scratch))
+        Ok(KafkaOffsetBounds { encoded, scratch })
     }
 
     pub(super) fn write(
@@ -1840,8 +1901,8 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn captured_kafka_offsets_stream_beyond_bulk_memory_with_every_position() {
-        use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
+    async fn captured_kafka_offsets_stream_beyond_quiesce_room_with_every_position() {
+        use nervix_execution::{ExecutionConfig, Executor};
 
         use crate::runtime::snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
 
@@ -1898,9 +1959,12 @@ mod tests {
             .capture_after(Some(checkpoint_revision(7)))
             .assured("the checkpoint advanced");
         let lsm = captured.lsm;
-        let (maximum, scratch) = captured.bounds().assured("the native encoding is bounded");
+        let KafkaOffsetBounds {
+            encoded: maximum,
+            scratch,
+        } = captured.bounds().assured("the native encoding is bounded");
         let mut config = ExecutionConfig::default();
-        config.budgets.bulk = ubyte::ByteUnit::Mebibyte(1);
+        config.data.quiesce_extra = ubyte::ByteUnit::Mebibyte(1);
         config.limits.snapshot_section_bytes = ubyte::ByteUnit::Kibibyte(64);
         let executor = Executor::new(config).assured("the small bulk budget is valid");
         let directory = tempfile::tempdir().assured("the staging directory opens");
@@ -1910,11 +1974,11 @@ mod tests {
             SnapshotStagingLimits::default(),
         );
         let metadata = executor
-            .reserve(MemoryClass::RestoreMetadata, scratch)
+            .reserve(nervix_execution::DataKind::Quiesce, scratch)
             .await
             .assured("serializer scratch is admitted separately");
         let working = executor
-            .reserve(MemoryClass::Bulk, 64 * 1024)
+            .reserve(nervix_execution::DataKind::Quiesce, 64 * 1024)
             .await
             .assured("bounded I/O is admitted");
         let artifact = staging
@@ -2126,7 +2190,7 @@ mod tests {
                     .capture_after(None)
                     .assured("a capture after no revision retains the table");
                 assert_eq!(captured.lsm, lsm);
-                let (maximum, _scratch) = captured
+                let bounds = captured
                     .bounds()
                     .assured("the checkpoint of a generated table is bounded");
                 let snapshot = captured
@@ -2141,7 +2205,7 @@ mod tests {
                 );
                 assert!(
                     u64::try_from(snapshot.payload.len()).assured("a checkpoint length fits u64")
-                        <= maximum
+                        <= bounds.encoded
                 );
                 let checks = native_entry_checks(&expected);
                 let refusing = arbitrary.entropy().positive_count(
@@ -2174,8 +2238,9 @@ mod tests {
                 let written_bytes =
                     u64::try_from(written.len()).assured("a checkpoint length fits u64");
                 assert!(
-                    written_bytes <= maximum,
-                    "{written_bytes} written bytes exceed the reserved {maximum}"
+                    written_bytes <= bounds.encoded,
+                    "{written_bytes} written bytes exceed the reserved {}",
+                    bounds.encoded
                 );
 
                 let checks = native_entry_checks(&expected);

@@ -186,6 +186,7 @@ mod tests {
     fn relay_model(name: &str, materialized: bool) -> Model {
         Model::Relay(CreateRelay {
             labels: EntityLabels::default(),
+            memory_request: None,
             name: RelayName::parse(name).assured("fixture relay name is valid"),
             schema: SchemaName::parse("row").assured("fixture schema name is valid"),
             buffer: nonzero!(64usize),
@@ -197,6 +198,7 @@ mod tests {
     fn deduplicator_model(name: &str) -> Model {
         Model::Deduplicator(CreateDeduplicator {
             labels: EntityLabels::default(),
+            memory_request: None,
             name: DeduplicatorName::parse(name).assured("fixture deduplicator name is valid"),
             from: ProcessorInputs::new(
                 vec![RelayName::parse("raw").assured("fixture relay name is valid")],

@@ -1839,6 +1839,49 @@ impl SessionServiceImpl {
         )
     }
 
+    /// The cluster node that a hard colocation group stays on while its work leaves
+    /// `unavailable_node_id`: the live one that runs all of its `members`. After a failure it is also
+    /// the one live node that runs some of them, if it is among `target_nodes` and so takes the rest.
+    ///
+    /// A change that commits between the loss of a node and its failover can add a member to the group
+    /// that was lost there. That member runs, so the others join it. To move it along would force it
+    /// off a live owner, which is asked for no state and refuses the rows still on their way to it.
+    fn node_a_group_stays_on<'a>(
+        members: &[&'a ScheduledUnit],
+        unavailable_node_id: &ClusterNodeName,
+        live_nodes: &BTreeSet<ClusterNodeName>,
+        target_nodes: &BTreeSet<ClusterNodeName>,
+        relocation: AssignmentRelocation,
+    ) -> Option<&'a ClusterNodeName> {
+        let mut runs_on = None;
+        let mut runs_every_member = true;
+        for member in members {
+            let Some(owner) = member.primary_node.as_ref() else {
+                runs_every_member = false;
+                continue;
+            };
+            if owner == unavailable_node_id || !live_nodes.contains(owner) {
+                runs_every_member = false;
+                continue;
+            }
+            match runs_on {
+                Some(other) if other != owner => return None,
+                Some(_) => {}
+                None => runs_on = Some(owner),
+            }
+        }
+        let runs_on = runs_on?;
+        if runs_every_member {
+            return Some(runs_on);
+        }
+        match relocation {
+            // A planned move takes every member along, and each of them hands its work over.
+            AssignmentRelocation::Planned => None,
+            AssignmentRelocation::Failure if target_nodes.contains(runs_on) => Some(runs_on),
+            AssignmentRelocation::Failure => None,
+        }
+    }
+
     fn relocate_placement_group_assignment(
         current: &mut ScheduledDomain,
         desired: &ScheduledDomain,
@@ -1863,18 +1906,14 @@ impl SessionServiceImpl {
             .iter()
             .map(|member| desired.placement.unit(member))
             .collect::<Option<Vec<_>>>()?;
-        let current_primary = current_units.first()?.primary_node.clone();
-        let preserved = current_primary
-            .as_ref()
-            .filter(|primary| {
-                *primary != unavailable_node_id
-                    && live_nodes.contains(*primary)
-                    && current_units.iter().all(|unit| {
-                        unit.primary_node.as_ref() == Some(*primary)
-                            && unit.assigned_nodes.contains(*primary)
-                    })
-            })
-            .cloned();
+        let preserved = Self::node_a_group_stays_on(
+            &current_units,
+            unavailable_node_id,
+            live_nodes,
+            target_nodes,
+            relocation,
+        )
+        .cloned();
         let desired_target = desired
             .placement
             .group_primary(group)
@@ -1916,7 +1955,9 @@ impl SessionServiceImpl {
                 None => target_nodes.first()?.clone(),
             },
         };
-        let primary_changed = current_primary.as_ref() != Some(&target);
+        let primary_changed = current_units
+            .iter()
+            .any(|unit| unit.primary_node.as_ref() != Some(&target));
         let promoted_replica = (primary_changed
             && replicated
                 .iter()

@@ -1,27 +1,136 @@
-//! The claimant side of fetching and installing a moved processor branch's checkpoints.
+//! Checkpoint description, fetch, lifetime verification, and installation for processor key
+//! claims during a partition transition.
 //!
 //! Layer: data plane.
-//!
-//! - **Owns.** Asking a holding unit to release a key's state, validating released WASM guest
-//!   lifetimes against the installed revision, streaming and installing released checkpoints under
-//!   the claimant's placement, ending an outdated local copy, and retiring moved branch state.
-//! - **Depends on.** The runtime's state store, checkpoint transfer, installed execution revision,
-//!   partition claim exchange and state placements.
-//! - **Must not know.** Branch task queues, unit step scheduling, Plexus text, transaction
-//!   planning or consensus.
+//! - **Owns.** Describing a released branch's checkpoints on the holder, fetching and installing
+//!   those checkpoints under the claimant's placements (including transient in-memory window state
+//!   copy when no disk store is configured), verifying WASM guest state generations against the
+//!   installed revision, and retiring moved branch state.
+//! - **Depends on.** `Runtime`, `PartitionClaimSubject`, `UnitPartitionTransition`, checkpoint
+//!   replication, and state placements.
+//! - **Must not know.** Plexus text, transaction planning, consensus, or when a transition
+//!   retires.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "each claimed key's checkpoint is described, fetched, verified, and installed \
+                  once per claim"
+    )
+)]
 
 use super::*;
+
+pub(super) async fn describe_released_checkpoints(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    key: &Option<BranchKey>,
+    wasm_generation: Option<WasmStateGeneration>,
+) -> Result<Vec<ReleasedCheckpoint>, RemoteOperationFailure> {
+    let runtime = &context.runtime_handle;
+    let processor = ModelName::from(&template.owner.node.identifier);
+    let subject = || {
+        RemoteOperationSubject::entity(&context.domain, template.owner.node.kind, processor.clone())
+    };
+    let placement = if template.owner.node.kind == ModelKind::WasmProcessor {
+        runtime.owner_wasm_state_placement_for_branch(
+            &context.domain,
+            processor.clone(),
+            template.owner.unit,
+            key.clone(),
+            wasm_generation,
+        )
+    } else {
+        runtime.owner_state_placement_for_unit(
+            &context.domain,
+            processor_state_kind(template.owner.node.kind),
+            template.owner.node.kind,
+            processor.clone(),
+            template.owner.unit,
+            key.clone(),
+        )
+    }
+    .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+    if runtime.inner.state_store.is_none() && template.owner.node.kind == ModelKind::WindowProcessor
+    {
+        let existing = runtime
+            .inner
+            .replicated_window_processor_states
+            .get(&placement)
+            .map(|state| state.clone());
+        let Some(existing) = existing else {
+            return Ok(Vec::new());
+        };
+        let snapshot = existing
+            .latest_snapshot(&runtime.inner.executor)
+            .await
+            .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+        let length = u64::try_from(snapshot.payload.len())
+            .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+        return Ok(vec![ReleasedCheckpoint {
+            placement: placement.to_remote(),
+            snapshot: nervix_interconnect::StateSnapshotEnvelope {
+                lineage: snapshot.lineage,
+                lsm: snapshot.lsm,
+                length,
+                digest: [0; 32],
+            },
+        }]);
+    }
+    let Some(admitted) = runtime.resolve_state_replication_request(&placement) else {
+        // A branch that never published state has nothing to move.
+        return Ok(Vec::new());
+    };
+    // The holder's live state is stored first when it is newer than its store, so the claimant
+    // reads the released revision from the holder's store.
+    if let Some(state) = &admitted.state {
+        state.offer_newest();
+    }
+    let source = runtime
+        .answer_state_sync_request(admitted, None)
+        .await
+        .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+    let Some(source) = source else {
+        return Ok(Vec::new());
+    };
+    Ok(vec![ReleasedCheckpoint {
+        placement: placement.to_remote(),
+        snapshot: source.describe().await,
+    }])
+}
 
 /// The generations of WASM guest state in the two units that a claim moves a key between, as one
 /// installed revision names them.
 struct ClaimedGuestGenerations {
     holder: nervix_models::WasmStateGenerations,
     claimant: WasmStateGeneration,
+}
+
+/// Stops the branch of a key its claimant asked this unit to forget, which ran here again after a
+/// restart.
+pub(super) async fn forget_branch(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    branch: &ChangingBranch,
+) {
+    let task = branch
+        .slot
+        .live()
+        .verified("a holder starts a forget's step only for a key whose branch runs");
+    stop_processor_branch_task(
+        &context.domain,
+        ModelName::from(&template.owner.node.identifier),
+        &branch.key,
+        task,
+        ProcessorBranchStopMode::Forget,
+        context.runtime_handle.graceful_task_stop(),
+    )
+    .await;
 }
 
 /// One processor key claim that [`Runtime::claim_processor_key`] runs.
@@ -37,7 +146,7 @@ pub(super) struct ProcessorKeyClaim<'a> {
 
 impl Runtime {
     /// Claims `key` for the claimant `subject` names, whose unit executes in `transition`: asks its
-    /// holder to release it at `time`, fetches each released checkpoint over the bulk pool and
+    /// holder to release it at `time`, fetches each released checkpoint over a bulk stream and
     /// installs it under the claimant's placement as that placement's newest revision. A branch that
     /// the holder's partition goes on with after all stays there, and the holder resumes it. `ended`,
     /// the end of the claimant's moves, ends a fetch that waits for a connection to the holder.
@@ -118,6 +227,29 @@ impl Runtime {
                 .change_context_lazy(|| PartitionClaimError::Install {
                     branch: BranchScope::from(&branch),
                 })?;
+            if self.inner.state_store.is_none() && state == RuntimeStateKind::WindowProcessor {
+                let existing = self
+                    .inner
+                    .replicated_window_processor_states
+                    .get(&holder_placement)
+                    .map(|state| state.clone());
+                let Some(existing) = existing else {
+                    continue;
+                };
+                let snapshot = existing
+                    .latest_snapshot(&self.inner.executor)
+                    .await
+                    .change_context_lazy(|| PartitionClaimError::Fetch {
+                        unit: subject.holder,
+                        branch: BranchScope::from(&branch),
+                    })?;
+                self.drop_retained_branch_state(&target);
+                self.resumed_window_processor_state(target, Some(snapshot))
+                    .change_context_lazy(|| PartitionClaimError::Install {
+                        branch: BranchScope::from(&branch),
+                    })?;
+                continue;
+            }
             if let RuntimeState::WasmProcessor {
                 generation: released,
                 ..
@@ -252,7 +384,7 @@ impl Runtime {
             {
                 return;
             }
-            super::super::partition_claims::revision_changed(revisions).await;
+            crate::runtime::partition_claims::revision_changed(revisions).await;
         }
     }
 
@@ -328,15 +460,15 @@ impl Runtime {
     /// installed state.
     pub(super) async fn install_claimed_checkpoint(
         &self,
-        received: super::super::state_store::copies::ReceivedCopy,
-    ) -> error_stack::Result<(), super::super::RuntimePersistenceError> {
+        received: crate::runtime::state_store::copies::ReceivedCopy,
+    ) -> error_stack::Result<(), crate::runtime::RuntimePersistenceError> {
         self.drop_retained_branch_state(received.placement());
         received.install_replacing().await
     }
 
     /// Withdraws the in-memory state this node retains for `placement` and its replication route,
     /// leaving the stored checkpoint, as evicting a branch does.
-    fn drop_retained_branch_state(&self, placement: &RuntimeStatePlacement) {
+    pub(super) fn drop_retained_branch_state(&self, placement: &RuntimeStatePlacement) {
         self.inner.state_replication_routing.retire(placement);
         self.inner.replicated_deduplicator_states.remove(placement);
         self.inner

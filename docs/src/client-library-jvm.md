@@ -249,6 +249,31 @@ Reports](client-session-protocol.md#sync-reports) describes every ending and eve
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:sync_report_cancelled}}
 ```
 
+### Read Memory Warnings
+
+`outcome.memoryWarnings()` returns a `MemoryWarnings` record after a change that Nervix made although
+the memory it is planned to need does not fit, or cannot be told yet, and `null` otherwise. The
+disposition is `COMPLETED` in both cases, so a program that ignores the warnings loses nothing but the
+advice ([When Nervix Warns](memory-planning.md#when-nervix-warns)).
+
+Each `ServerShortfall` names a `server()`, its `room()`, what the change is `planned()` to add to it and
+what it is `shortBy()`. Its `nodes()` are the graph nodes the change adds there: each `NodeShortfall`
+has the `entityKind()` as Plexus names it, the `entity()`, the `units()` the server gets, what they are
+`planned()` to hold together, the `basis()` of that figure, and `elsewhere()`, another server that has
+the room, or `null`. A `PlannedMemory` counts `bytes()`; with `atLeast()` true, something it counts has
+no size limit and the figure is a lower bound. A `MemoryRoom` says what `bound()` the room, with the
+`controlGroup()` when it was one, and is not `complete()` when the server could not read a figure its
+room depends on.
+
+`awaiting()` lists the graph nodes whose input has not reported how many partitions it has, with what
+is planned for all of them together. `crowded()` lists each `CrowdedParametrizer` whose input has more
+`partitions()` than its `maxBranches()`. The records are copies, so they outlive the outcome, and their
+bytes and counts keep unsigned bits.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:memory_warnings}}
+```
+
 ### Inspect Materialized State
 
 `Outcome.stateInspection()` returns an independently retained `Nervix.Inspection`, or `null` when
@@ -511,9 +536,12 @@ produced by other Arrow tooling.
 `rejoin` waits for the retained result and returns credit. `SubmissionInfo.result()` gives
 `COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `ROW_OUTCOMES` with typed row
 results, or `OUTCOME_UNKNOWN` with its uncertainty. For `ROW_OUTCOMES`, `rowCount()` gives the
-submitted count and `incomplete()` gives the indexed rows that failed or were interrupted. Indices
-start at zero. Rows absent from that list completed. A failure or unknown outcome can already have
-effects. Java represents causes absent from an outcome class as `null`.
+submitted count and `incomplete()` gives the indexed rows whose result is `ACK_TIMED_OUT`,
+`REJECTED`, `INTERRUPTED`, `THROTTLED` (carrying `retryAfterNanos()`), or `NOT_TAKEN` (when the
+producer ended while holding rows paused by `RATE LIMIT … PAUSE`; otherwise the producer keeps and
+resends paused rows ahead of later batches once admission opens). Indices start at zero. Rows
+absent from that list completed. A failure or unknown outcome can already have effects. Java
+represents causes absent from an outcome class as `null`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:rejoin}}
