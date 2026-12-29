@@ -115,18 +115,7 @@ pub const BULK_REPLY_ENVELOPE_BYTES: u64 = 512;
                   its fixed keys, result, status and shard counters"
     )
 )]
-pub const BULK_REPLY_ITEM_BYTES: u64 =
-    (MAX_INDEX_NAME_BYTES as u64 + MAX_DOCUMENT_ID_BYTES as u64) * 6 + 512;
-/// Reserve enough completion memory for every item before opening the exchange.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "derived from the projected envelope, item and response byte bounds"
-    )
-)]
-pub const MAX_BULK_REPLY_ITEMS: u64 =
-    (MAX_BULK_REPLY_BYTES - BULK_REPLY_ENVELOPE_BYTES) / BULK_REPLY_ITEM_BYTES;
+pub const BULK_REPLY_ITEM_BYTES: usize = (MAX_INDEX_NAME_BYTES + MAX_DOCUMENT_ID_BYTES) * 6 + 512;
 /// Bound the metadata used to verify a single provisioned index.
 #[cfg_attr(
     nervix_lint,

@@ -53,7 +53,7 @@ use nervix_connector::{
 };
 use nervix_connector_elasticsearch_declarations::{
     BULK_REPLY_ENVELOPE_BYTES, BULK_REPLY_ITEM_BYTES, ElasticsearchDeclarations, INDEX_WRITER,
-    MAX_BULK_REPLY_ITEMS, MAX_INDEX_METADATA_BYTES,
+    MAX_BULK_REPLY_BYTES, MAX_INDEX_METADATA_BYTES,
 };
 use nervix_execution::{BudgetedBuffer, ChargedBytes, DataKind};
 use nervix_models::{
@@ -130,7 +130,9 @@ impl EmitterConnector for ElasticsearchIndexEmitter {
             .change_context(EmitterOpenError::Initialize {
                 connector: CONNECTOR,
             })?;
-        let max_items = usize::try_from(MAX_BULK_REPLY_ITEMS)
+        let item_bytes: u64 = BULK_REPLY_ITEM_BYTES.arch_into();
+        let max_items = (MAX_BULK_REPLY_BYTES - BULK_REPLY_ENVELOPE_BYTES) / item_bytes;
+        let max_items = usize::try_from(max_items)
             .ok()
             .and_then(NonZeroUsize::new)
             .assured("the bulk reply limit holds a positive number of items");
@@ -397,7 +399,7 @@ impl ElasticsearchIndexEmitter {
             .min(self.limits.max_rows().get())
             .arch_into();
         let reply_bytes = reply_items
-            .checked_mul(BULK_REPLY_ITEM_BYTES)
+            .checked_mul(BULK_REPLY_ITEM_BYTES.arch_into())
             .and_then(|bytes| bytes.checked_add(BULK_REPLY_ENVELOPE_BYTES))
             .assured("the row divider bounds the maximum admitted reply");
         let Some(bytes) = count
