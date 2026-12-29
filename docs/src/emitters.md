@@ -69,7 +69,8 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
 The declared pairs are `CLIENT CONSUMER`, `HTTP REQUEST`, `KAFKA TOPIC`, `PULSAR TOPIC`,
 `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE`, `REDIS PUBSUB`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM`, `ZEROMQ PUSH`, `SQS QUEUE`,
 `SENTRY EVENT`, `SYSLOG COLLECTOR`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`,
-`CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION` and `ICEBERG TABLE`.
+`PROMETHEUS EXPOSITION`, `CLICKHOUSE TABLE`, `ELASTICSEARCH INDEX`, `POSTGRES TABLE`, `MYSQL TABLE`,
+`MONGODB COLLECTION`, `SNOWFLAKE TABLE` and `ICEBERG TABLE`.
 A client consumer uses `TO SCHEMA <schema> MODE ACK ...`, with native output in place of a codec.
 All other destinations name a configured client. An Iceberg destination names its storage client;
 Nervix resolves S3, GCS or Azure Blob from that client's kind. Its `NAMESPACE`, `LOCATION`, `CATALOG` and
@@ -94,7 +95,9 @@ MQTT publication topics and NATS publication subjects. Publication names contain
 subscription wildcards. Table names contain 1–128 ASCII letters, digits, `_`, `-`,
 `~` or `.`, with uppercase letters preserved. MongoDB collection names follow their own
 [namespace rule](#mongodb), including spaces and Unicode: `TABLE 'public.Orders'` and `COLLECTION 'Orders'`
-refer to those exact external names. Nervix references such as clients, schemas and codecs remain
+refer to those exact external names. Snowflake tables follow [Snowflake's own
+rule](#snowflake-client-settings): the name is one part, and a dot in it separates nothing.
+Nervix references such as clients, schemas and codecs remain
 bare identifiers. The [capability reference](connector-capabilities.md) gives each locator's rule.
 
 `DESCRIBE EMITTER` exposes the kind and reference on its `to:` line. Dataflow transport labels use
@@ -451,9 +454,9 @@ remains before the emitter gives up the oldest unit it retries, or `-` while no 
 
 Request/response emitters—SQS, Sentry, OTEL, HTTP, the databases, and Iceberg—do not take
 `ACK TIMEOUT`. Except for Iceberg, their client request timeout bounds the response. SQS clients
-expose that bound as the optional `timeout_ms` CONFIG key; Sentry, OTEL, ClickHouse and HTTP
-emitter clients require it. An Iceberg emitter's object-store client bounds each storage
-call with its own optional `timeout_ms`, while Nervix sets no deadline on its REST catalog
+expose that bound as the optional `timeout_ms` CONFIG key; Sentry, OTEL, ClickHouse, Elasticsearch,
+Snowflake and HTTP emitter clients require it. An Iceberg emitter's object-store client bounds each
+storage call with its own optional `timeout_ms`, while Nervix sets no deadline on its REST catalog
 requests, as [Iceberg retries](#iceberg-retries) describes. For every emitter, Nervix accounts for
 records individually wherever the transport exposes individual results: delivered records acknowledge
 upstream, definitively invalid records follow the error arms, and a retry resends only records
@@ -480,6 +483,7 @@ whether they are sent again, counted as delivered or failed.
 | ClickHouse TABLE | `ACK` with a required `ON LOST IN FLIGHT` action | A successful insert result. If an upload starts and the result is lost, the declared action settles that insert's rows. |
 | Postgres, MySQL | `ACK` | Successful insert/write result |
 | MongoDB | `ACK` | The server's answer that it applied the document, from a successful write or from a failed one, such as a write whose write concern the deployment could not satisfy |
+| Snowflake TABLE | `ACK` | Snowflake's answer that the insert added exactly the rows it was sent. After a lost answer the emitter asks about the same insert again, as [Lost Snowflake answers](#lost-snowflake-answers) describes |
 | Iceberg | `ACK` | Successful catalog commit |
 | HTTP | `ACK` | Complete successful response headers |
 | Client | `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | A current consumer attempt's explicit application ACK |
@@ -1238,7 +1242,7 @@ CREATE KAFKA TOPIC EMITTER kafka_notifications
 | Emitters | Clause |
 | --- | --- |
 | Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry, Syslog, OTEL, Iceberg | Optional |
-| ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB | Required: bounds each native insert or bulk write, including a singleton |
+| ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB, Snowflake | Required: bounds each native insert or bulk write, including a singleton |
 | Client consumers | Required: bounds each native Arrow IPC delivery |
 | HTTP | Unavailable: each request contains one source record |
 
@@ -1247,7 +1251,8 @@ A statement is rejected, naming the offending value, when:
 - `MAX MESSAGES` is zero, exceeds its representation, or exceeds the committed batch-count cap;
 - `MAX SIZE` is zero, fractional, written without a unit, or past the 64-bit byte range;
 - `MAX SIZE` is above 1 MiB on an SQS emitter, the largest SQS message Nervix sends;
-- the clause is absent on a ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB or client consumer emitter;
+- the clause is absent on a ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB, Snowflake or
+  client consumer emitter;
 - the clause is present on a Sentry emitter whose codec declares no `ON EMITTING BATCH`
   transformation, because one Sentry envelope carries at most one event and only that
   transformation can say where the members go;
@@ -1455,9 +1460,9 @@ it.
 
 ### Database writes
 
-ClickHouse, Postgres, MySQL and MongoDB write native rows rather than codec containers, so their
-emitters require the clause, including for a singleton write. A flush hands the emitter every run
-of rows from successive Arrow carriers of one source relay and branch, in the order the
+ClickHouse, Postgres, MySQL, MongoDB and Snowflake write native rows rather than codec containers,
+so their emitters require the clause, including for a singleton write. A flush hands the emitter
+every run of rows from successive Arrow carriers of one source relay and branch, in the order the
 emitter would have published them, and the emitter
 writes the run as inserts or bulk writes of at most `MAX MESSAGES` rows. Every source record stays
 one row or one document: an array or `VEC` value is one column value, never a set of rows, and no
@@ -1470,17 +1475,19 @@ destination schema changes.
 | Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement with native typed arrays and the table's column-type check | The statement text and the encoded parameters. These include the table name, mapped column names and types, values, and the slice bounds and strides used to reconstruct list values. Each parameter array includes its 20-byte header and a four-byte length per element |
 | MySQL | One multi-row `INSERT ... VALUES (...), (...)` statement | The statement text and every bound value as the binary protocol encodes it |
 | MongoDB | One unordered `insert_many`, or one unordered bulk write of upserts under `ON CONFLICT` | Each inserted document as the driver writes it, with the `_id` it adds to a document that has none, or each upsert's filter and update documents |
+| Snowflake | One `INSERT ... SELECT` statement of the SQL API with bound values and the condition that the table is still the one that was checked | The request's complete JSON body as UTF-8 text: the statement, its condition and every bound value |
 
 Everything around the measured payload is framing outside `MAX SIZE`: HTTP headers and the
-statement in the ClickHouse URL, each Postgres parameter's own length word and the protocol
-messages, the MySQL packet headers and the parameter types and null bitmap of its execute packet,
-and the command and operation fields around MongoDB documents, the fields the driver adds to every
-command, and the wire-protocol header. The measured size is exact, and a write of exactly
-`MAX SIZE` bytes is sent. A candidate that measures more is halved, and its first half is measured
-again while the rest returns to the front of the next candidate. A row whose own write still
-measures more follows the error arms with class `limit`, operation `encode`, and a message
-naming the limit, such as `POSTGRES TABLE insert of one row measures 1219 bytes, above MAX SIZE 600B`.
-The rows around it are written.
+statement in the ClickHouse URL, the HTTP headers of a Snowflake request, each Postgres parameter's
+own length word and the protocol messages, the MySQL packet headers and the parameter types and null
+bitmap of its execute packet, and the command and operation fields around MongoDB documents, the
+fields the driver adds to every command, and the wire-protocol header. The measured size is exact,
+and a write of exactly `MAX SIZE` bytes is sent. A candidate that measures more is halved, and its
+first half is measured again while the rest returns to the front of the next candidate. A row whose
+own write still measures more follows the error arms with class `limit`, operation `encode`, and a
+message naming the limit, such as
+`POSTGRES TABLE insert of one row measures 1219 bytes, above MAX SIZE 600B`. The rows around it are
+written.
 
 The destination's own limits bound every write too. A MySQL statement binds at most 65,535
 placeholders, so an insert carries at most as many rows as fit them: 13,107 rows of five mapped
@@ -1492,7 +1499,8 @@ MiB, so a row whose document exceeds it follows the error arms as a `destination
 `publish` error naming 16777216 bytes before any write, and the rows around it are written. MongoDB
 takes 100,000 writes in one command, more than `MAX MESSAGES` allows, and its driver divides a write
 larger than the `maxMessageSizeBytes` the server reports into several commands whose documents it
-still answers for one by one.
+still answers for one by one. A Snowflake insert holds at most 200,000 elements of one list column,
+and a row that has more by itself follows the error arms as a `destination_limit` `publish` error.
 
 A write that fails for a reason specific to its rows — a constraint, a value its column cannot
 hold, a packet the server refuses as too large — is written again one row at a time, so the rows
@@ -1505,7 +1513,9 @@ so a key repeated in one write is updated by its later row under `DO UPDATE` and
 row under `DO NOTHING`. A MongoDB write is unordered: one server applies its upserts in the order
 the write lists them, with the same result, while a sharded deployment may apply them in parallel.
 MongoDB names every document it rejects, so its healthy documents are delivered by the write itself
-without a row-by-row pass.
+without a row-by-row pass. A Snowflake insert that fails for such a reason is divided in halves
+instead, and each refused half again, so one bad row among 1,000 costs about 20 more inserts and
+not 1,000.
 
 A connection failure before a write starts leaves its rows pending for retry. When ClickHouse
 loses the result after an insert starts uploading, [its declared action](#clickhouse) settles only
@@ -1517,12 +1527,16 @@ before it stay delivered, so a retry can repeat a write that the destination alr
 conflict policy where duplicates matter. Where MongoDB answered for some documents of a write, the
 retry carries only the documents it left unresolved. That includes a write whose write concern the
 deployment could not satisfy. The documents the server applied stay applied and are delivered, as
-[MongoDB](#mongodb) describes.
+[MongoDB](#mongodb) describes. A Snowflake emitter keeps an insert without a clear answer whole and
+asks about that same insert again before it writes any other row, as [Lost Snowflake
+answers](#lost-snowflake-answers) describes.
 
 Each emitter writes a `BYTES` value in its native binary form. ClickHouse sends the octets in a
 `String`, Postgres binds a `bytea` parameter, MySQL binds the octets to a binary or blob column,
-and MongoDB sends generic BSON binary data. An `ARRAY` or `VEC` value is a native array in
-[ClickHouse](#clickhouse), [Postgres](#postgres), and MongoDB. MySQL binds it as a JSON array.
+and MongoDB sends generic BSON binary data. Snowflake's API takes octets only as hexadecimal text,
+which the insert turns back into a `BINARY` value. An `ARRAY` or `VEC` value is a native array in
+[ClickHouse](#clickhouse), [Postgres](#postgres), MongoDB and [Snowflake](#snowflake-values). MySQL
+binds it as a JSON array.
 A `BYTES` element keeps its original octets in a ClickHouse array or a PostgreSQL `bytea[]`. Inside
 the JSON text MySQL binds, a `BYTES` element is padded base64 text.
 
@@ -1713,9 +1727,9 @@ Bare fields, `message.field`, and `input.field` read the source row. Direct emit
 
 Nervix checks these mappings against the source schema during `CREATE` and `ALTER`, before opening
 the destination. Row-store emitters accept the scalar, array and vector types their stores declare.
-Each row store refuses `DURATION`, and Iceberg also refuses `U64`. The error names the mapped field
-and the reason. The [decimal column rules](#decimal-columns) cover both scalar fields and list
-elements.
+Each row store refuses `DURATION`. Iceberg also refuses `U64`, Elasticsearch `DECIMAL` and Snowflake
+`F32`. The error names the mapped field and the reason. The [decimal column rules](#decimal-columns)
+cover both scalar fields and list elements.
 
 OTEL fields require their documented exact types. For example, an I32 source field can supply
 `severity_number`, while the integer literal `9` is inferred as I64 and is refused for that field.
@@ -1764,6 +1778,11 @@ field's null.
 - **MongoDB.** BSON `Decimal128` holds types of up to 34 digits. It keeps the field's exponent, so
   a value of scale 2 retains both places in `19.90`. A field declared with more than 34 digits is
   refused at `CREATE` or `ALTER`.
+- **Snowflake.** A type of up to 38 digits, at most 37 of them after the point, can be mapped. The
+  column's `NUMBER(P, S)` decides which values fit. With `NUMBER(4, 1)`, `20.50` is stored as
+  `20.5`. A value such as `20.25` would round, and `1234.5` has too many whole digits. Nervix
+  refuses such a row before it writes and names the column. The same check applies to each element
+  of a list.
 - **Iceberg.** A type of up to 38 digits can be mapped. When the emitter opens the table, its
   decimal column must have the exact mapped precision and scale. A `DECIMAL<10, 2>` mapping needs
   a `decimal(10, 2)` column. The emitter reports a mismatch by column as a misconfiguration.
@@ -1974,6 +1993,8 @@ Transport-specific expectations:
   and TLS file keys with an `http://` endpoint are refused; see [OTEL](#otel).
 - `CLICKHOUSE`: use an `https://...` `addr` with mounted `tls_ca_file` and required positive
   `timeout_ms`; HTTP addresses refuse TLS file keys.
+- `SNOWFLAKE`: `endpoint` is always an `https://...` address. An optional `tls_ca_file` from the
+  client's own `MOUNT` adds a server trust root; see [Snowflake](#snowflake-client-settings).
 - `POSTGRES`: use `sslmode=verify-full` in the `addr` URL. It trusts the Mozilla roots its driver
   bundles, not the host's trust store, together with the certificates in `tls_ca_file`, and
   presents `tls_cert_file` with `tls_key_file` as its client certificate. `sslmode=disable` is the
@@ -2015,13 +2036,15 @@ own handshake. `handshake_timeout_ms` bounds the handshake of a connection a lis
 accepted, after which that connection is closed. Each value is a positive whole number of
 milliseconds.
 
-`HTTP`, `SENTRY`, `OTEL`, `SQS`, `CLICKHOUSE`, `NATS`, `ZEROMQ`, `SYSLOG` and the Iceberg
-emitter's object-store clients read `timeout_ms`; an `HTTP` request emitter's client requires it,
-and a `SYSLOG` emitter's client bounds writing and flushing each frame by it. A `NATS` client's
-`timeout_ms` bounds a Core NATS write: its hand-over to the client and the client's flush to its
-socket. A `NATS STREAM` emitter refuses a client that sets `timeout_ms`, because `ACK TIMEOUT` ends
-its stream lookup and its wait for each acknowledgement. A `RABBITMQ` client's `timeout_ms` bounds
-the round trip that ends a `NO ACK` write.
+`HTTP`, `SENTRY`, `OTEL`, `SQS`, `CLICKHOUSE`, `ELASTICSEARCH`, `SNOWFLAKE`, `NATS`, `ZEROMQ`,
+`SYSLOG` and the Iceberg emitter's object-store clients read `timeout_ms`; an `HTTP` request
+emitter's client requires it, and a `SYSLOG` emitter's client bounds writing and flushing each frame
+by it. A `NATS` client's `timeout_ms` bounds a Core NATS write: its hand-over to the client and the
+client's flush to its socket. A `NATS STREAM` emitter refuses a client that sets `timeout_ms`,
+because `ACK TIMEOUT` ends its stream lookup and its wait for each acknowledgement. A `RABBITMQ`
+client's `timeout_ms` bounds the round trip that ends a `NO ACK` write. A `SNOWFLAKE` client's
+`timeout_ms` bounds one statement: its submission, the wait until it has ended and its answer.
+`ELASTICSEARCH` and `SNOWFLAKE` clients require `connect_timeout_ms`.
 `RABBITMQ`, `REDIS`, `SYSLOG` and `ZEROMQ` clients read `connect_timeout_ms`, and allow 30 seconds
 when it is left out; a `REDIS` command pool also waits no longer than that to check out a
 connection. A `RABBITMQ` client's `connect_timeout_ms` covers resolving the broker, the address
@@ -4480,6 +4503,252 @@ configured loss action. `RESEND` can repeat an applied document with a server-ge
 `ASSUME DELIVERED` can leave an unapplied document missing. `FAIL` reports the uncertainty for
 that record.
 
+### Snowflake
+
+<!-- connector-matrix:emit-snowflake-table:start -->
+<!-- connector-matrix:emit-snowflake-table:end -->
+
+Use a Snowflake table emitter to add one row for each record to an existing Snowflake table. Nervix
+sends its statements to the [Snowflake SQL
+API](https://docs.snowflake.com/en/developer-guide/sql-api/index) over HTTPS. The emitter only
+appends: it never creates, alters, updates or deletes anything.
+
+```plexus
+CREATE SNOWFLAKE CLIENT readings_writer MAX REQUESTS 4
+  MOUNT writer_identity VERSION 1
+  CONFIG {
+    endpoint = 'https://example-test.snowflakecomputing.com',
+    database = 'LAB', schema = 'PUBLIC', warehouse = 'COMPUTE_WH', role = 'READINGS_WRITER',
+    token_file = '{{ writer_identity }}/pat',
+    connect_timeout_ms = 5000, status_interval_ms = 250
+  }
+  EMITTER { timeout_ms = 30000 };
+
+CREATE SNOWFLAKE TABLE EMITTER archive_readings
+  FROM readings
+  TO readings_writer TABLE 'Measurements'
+    MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
+    VALUES { 'Device' = input.device_id, 'Value' = input.temperature }
+  BATCH MAX MESSAGES 1000 MAX SIZE 512KiB
+  FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+```
+
+If device 7 sends 20 °C and then 21 °C, `Measurements` gets two rows. If the connection breaks
+before Snowflake answers, the emitter asks about that same insert again. It reports the rows as
+delivered only after Snowflake has confirmed them.
+
+#### Preparing Snowflake
+
+Nervix never creates a table, so create it first. Give the role that the client names only what it
+needs: `USAGE` on the database, the schema and the warehouse, `INSERT` on the table to add rows, and
+`REFERENCES` on the table to read its definition, which lets the role read no data.
+
+```sql
+CREATE TABLE LAB.PUBLIC."Measurements" ("Device" NUMBER(19, 0), "Value" NUMBER(6, 2));
+
+GRANT USAGE ON DATABASE LAB TO ROLE READINGS_WRITER;
+GRANT USAGE ON SCHEMA LAB.PUBLIC TO ROLE READINGS_WRITER;
+GRANT USAGE ON WAREHOUSE COMPUTE_WH TO ROLE READINGS_WRITER;
+GRANT INSERT, REFERENCES ON TABLE LAB.PUBLIC."Measurements" TO ROLE READINGS_WRITER;
+
+ALTER USER READINGS_SERVICE ADD PROGRAMMATIC ACCESS TOKEN NERVIX_WRITER
+  ROLE_RESTRICTION = 'READINGS_WRITER' DAYS_TO_EXPIRY = 90;
+```
+
+The client signs in with such a [programmatic access
+token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens). By default Snowflake
+accepts the token of a service user only if a network policy covers that user, so let the policy
+admit the addresses your Nervix nodes connect from.
+
+Save the token's secret alone in a file: one line of visible ASCII characters, at most 8 KiB, with
+or without a line break at its end. Upload the file as part of a resource. `token_file` must name a
+file in the resource the client itself mounts with `MOUNT`, so the token always comes from the
+resource version the client is pinned to. A statement cannot hold the token itself.
+
+A token expires after 15 days unless its creator sets another term, and Snowflake refuses it from
+then on. Replace it before that:
+
+1. Rotate the token in Snowflake. By default the old secret stays valid for another 24 hours.
+2. Upload the new secret as a new version of the resource.
+3. Bind that version: `REBIND RESOURCE writer_identity TO VERSION 2 FOR CLIENT readings_writer;`
+
+Nervix checks the new files before it switches, and goes on with the old ones if they cannot be
+used. The switch pauses the domain for a moment: the emitter first writes the rows it holds, still
+with the old token. If Snowflake already
+refuses that token while rows are waiting, the emitter cannot write them, and the rebind fails and
+changes nothing. In that case `STOP` the domain, rebind, and `START` it again. A source that waits
+for acknowledgements sends the unwritten rows once more.
+
+The client sends the token only to its own `endpoint` and follows no redirect. Inspection shows
+`token_file` as `********`, and no log, error or metric holds the token. A
+[backup](backup-and-restore.md) that includes resources does hold it, so protect such an archive
+like the token itself.
+
+#### Snowflake client settings
+
+A Snowflake client needs `MAX REQUESTS`, `MOUNT`, `CONFIG` and an `EMITTER` block.
+
+- `MAX REQUESTS` is how many statements the client runs at the same time on each node. An insert and
+  a check of the table each take one place until their work with Snowflake has ended. Emitters that
+  share the client get places in the order they asked for them.
+- `endpoint` is the account's HTTPS address: a host and an optional port, without a path, a user or
+  a query. If its certificate comes from an authority of your own, mount that authority's
+  certificate and name it in `tls_ca_file`. Nervix trusts it beside the Mozilla roots it ships and
+  the host's own trust store, and refuses a client whose file holds no certificate.
+- `connect_timeout_ms` bounds opening a connection: name resolution, TCP and TLS.
+- `timeout_ms` bounds one statement as a whole: opening a connection, sending the statement, waiting
+  until it has ended and reading the answer.
+- `status_interval_ms` is the pause between two questions about a statement that is still running.
+  Snowflake holds its answer back for up to 45 seconds and then only names the running statement, so
+  the emitter has to ask how it is doing. These pauses count in `timeout_ms`.
+
+Waiting for a place, or for memory on the node, counts in neither deadline. A statement that still
+runs when `timeout_ms` ends is cancelled. Asking for a cancellation does not prove one, so the
+emitter then asks how the statement ended, for at most another `timeout_ms`. These deadlines change
+nothing in Snowflake, whose own statement timeouts still apply.
+
+`database`, `schema`, `warehouse` and `role`, the `TABLE` name and each key of `VALUES` name one
+object **exactly as Snowflake stores it**, upper and lower case included. Snowflake stores a name in
+upper case when it was created without double quotes: after `CREATE TABLE measurements`, write
+`TABLE 'MEASUREMENTS'`. Add no double quotes of your own. A dot is part of the name and separates
+nothing, because the client already names the database and the schema.
+
+A name has 1 to 255 characters. Nervix refuses a name with a control character, with two double
+quotes in a row or with a backslash right before a double quote, because it could not write such a
+name into a statement unchanged. Keep `QUOTED_IDENTIFIERS_IGNORE_CASE` at its default, `FALSE`, for
+the token's user. With `TRUE`, [Snowflake reads every name in upper
+case](https://docs.snowflake.com/en/sql-reference/identifiers-syntax) and cannot find a table or
+column whose name has lower-case letters.
+
+#### Checking the Snowflake table
+
+The emitter reads the table's definition before its first insert, and again whenever an answer shows
+that the table or the setup has changed. It writes only if
+
+- the table is an ordinary table, and no view or external table;
+- each key of `VALUES` names a column that stores values and whose type takes the mapped one;
+- Snowflake can fill every column that `VALUES` leaves out: the column takes `NULL`, has a default
+  or is an identity column.
+
+Otherwise it writes nothing and names the first fault on the `misconfigured:` line of
+`DESCRIBE EMITTER`, such as
+`table 'Measurements' cannot be used as configured: it has no column 'Value'`. The rows wait, and
+their sources are held back. Once the table is repaired, the emitter goes on by itself at its next
+retry.
+
+Snowflake hides a table from a role without any privilege on it, so a missing grant can read as
+`table 'Measurements' does not exist`. A role that may see the table but not add rows to it passes
+the check. Its missing `INSERT` privilege shows when Snowflake refuses the first insert.
+
+The table can change between the check and an insert. Each insert therefore carries a condition that
+compares the table with what the check found: when its definition last changed, and the name, type
+and size of every column the insert writes. If anything differs, the insert adds no row, and the
+emitter checks the table and tries again. So when a column has become narrower in the meantime, a
+value that no longer fits is refused and never rounded. One gap remains: Snowflake [does not
+promise](https://docs.snowflake.com/en/sql-reference/info-schema) that the condition sees a change
+that runs at the very moment of the insert.
+
+#### Snowflake values
+
+| Plexus type | Snowflake column | What fits |
+| --- | --- | --- |
+| `BOOL` | `BOOLEAN` | Every value |
+| `I8` to `I64`, `U8` to `U64` | `NUMBER(p, 0)` | Integers of at most `p` digits. `U64` needs `NUMBER(20, 0)` for its whole range |
+| `DECIMAL< p, s >` | `NUMBER(p, s)` | Types of at most 38 digits, at most 37 of them after the point; see [Decimal columns](#decimal-columns) |
+| `F64` | `FLOAT` | Every value, including `NaN`, both infinities and `-0.0` |
+| `STRING` | `VARCHAR(n)` | At most `n` characters |
+| `BYTES` | `BINARY(n)` | At most `n` bytes |
+| `DATETIME` | `TIMESTAMP_LTZ(n)` | The same instant, with at most `n` digits after the second |
+| `VEC< T >`, `ARRAY< T, n >` | structured `ARRAY(T)` | At most 32 lists inside one another, with elements by the rules above |
+
+`F32` and `DURATION` are refused when the statement is created, in a list too. Convert such a value
+in `VALUES`, for example an `F32` with `CAST::< F64 >(input.ratio)`. A `TIMESTAMP_NTZ` or
+`TIMESTAMP_TZ` column is not supported, because a `DATETIME` has neither a local time nor an offset
+to store there.
+
+Nervix checks every value against its column before it sends anything. A value that does not fit is
+never rounded or cut. Its row alone gets a `validation` error of the `values` operation, such as
+`SNOWFLAKE TABLE VALUES column 'Note': the column takes at most 8 characters`, and the rows around
+it are written. The emitter reads the definition once more before it refuses a row, so a column you
+have just widened takes the value.
+
+A missing value becomes `NULL`. An empty text, an empty list and the text `null` stay what they are.
+
+An `ARRAY` or `VEC` field becomes a native structured array with one level for each of its own, and
+never text. The column must declare the type of its elements, as `ARRAY(NUMBER(19, 0))` and
+`ARRAY(ARRAY(FLOAT))` do, with or without `NOT NULL`. A plain `ARRAY` column does not say what it
+holds, so the emitter reports it as a misconfiguration. Snowflake does not document whether a
+structured array keeps `NaN`, an infinity or all nine digits of an instant. Nervix sends these
+values unchanged, but its tests have only seen a local service store them, not Snowflake.
+
+#### Snowflake batches
+
+One write is one `INSERT … SELECT` statement, which adds all of its rows or none. `BATCH MAX SIZE`
+measures the exact bytes of the request's JSON body: the statement with its condition, and every
+bound value.
+
+Two rules of Snowflake matter here:
+
+- It takes at most 200,000 rows in one `VALUES` list, and Nervix writes each element of a list as
+  such a row. An insert therefore holds at most 200,000 elements of one list column. A row that has
+  more by itself gets a `destination_limit` error.
+- It [recommends](https://docs.snowflake.com/en/user-guide/query-size-limits) at most 1 MB of text
+  for one statement, bound values included. A larger statement still runs, but Snowflake keeps only
+  the first 1 MB of its text. Nervix does not enforce this advice. A `MAX SIZE` of at most `1MB`
+  follows it.
+
+When Snowflake refuses an insert because of its data, it does not say which row it means. The
+emitter divides the insert in halves, and each refused half again, until only the rows that
+Snowflake really refuses are left. One such row among 1,000 costs about 20 more inserts. The refused
+rows follow the error arms, and all others are stored.
+
+#### Lost Snowflake answers
+
+A connection can break after Snowflake has received an insert and before its answer arrives. The
+emitter then cannot know whether the rows were stored. It keeps exactly these rows, and it asks
+about this same insert before it writes anything else:
+
+- If Snowflake had already named the statement, the emitter asks for the status of that statement.
+- Otherwise it sends the identical request again with the same request ID. Snowflake [does not
+  run](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests) a statement again
+  that has already succeeded under this ID.
+
+It goes on until an answer settles the insert or until `GIVE UP AFTER` passes. Rows given up this
+way may be in the table. Only an answer that states how many rows were added confirms them, and that
+number must be the number of rows sent. `nervix_emitter_records_unanswered_total` counts the rows of
+attempts without a clear answer. An `ALTER`, a `REBIND RESOURCE` and a move to another node wait
+until the insert is settled, so none of them repeats a row.
+
+A record can still be stored twice when
+
+- the node crashes, or the domain is stopped, while an insert has no clear answer, and the source
+  sends the record again;
+- Snowflake no longer knows the request ID. It does not document how long it remembers one;
+- the repeated request arrives while Snowflake still runs the first one. It does not document what
+  happens then;
+- an attached sibling emitter fails, or the acknowledgement to the source is lost, and the source
+  sends the record again.
+
+Where a second copy matters, give each record a key of its own at the ingestor, for example with
+`uuid_v7()`, and leave out repeated keys when you query the table. This emitter has no
+`ON CONFLICT`.
+
+#### Snowflake answers and outcomes
+
+| What the emitter met | Outcome | What the emitter does |
+| --- | --- | --- |
+| A table that does not exist, that the role may not see, or that cannot take the mapped values | Misconfigured | Keeps its rows, names the fault on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), and checks the table again from `BACKOFF`, increasing the delay up to its `RETRY POLICY`'s `MAX` |
+| An insert that a value makes fail: `100072` (a `NULL` for a column that takes none), `100078` (a text longer than its column), or SQLSTATE `22001`, `22003`, `22007`, `22008` or `22018` | Record rejection | Divides the insert as described above. A row refused alone gets a `refused` error of the `publish` operation, such as `SNOWFLAKE rejected record with 100072 (22000)` |
+| A request refused as too large, with HTTP status 413 | Record rejection | Divides the insert in the same way. A row refused alone gets a `destination_limit` error of the `publish` operation |
+| A refused sign-in or request, with HTTP status 400, 401, 403, 404, 405 or 415, such as for an expired or revoked token | Misconfigured | Keeps its rows, shows the refusal on its `misconfigured:` line, and tries again in the same way |
+| No active warehouse (`000606`), an object that does not exist or that the role may not use (`002003`, `002043` and every SQLSTATE of class `42`), a resource monitor that used up its quota (`090073`), no current database or schema (`090105`, `090106`), or a role or warehouse the user was not granted (`390186`, `390201`) | Misconfigured | The same |
+| A cancelled statement, a time limit of the account (every SQLSTATE of class `57`), or HTTP status 429, 500, 503 or 504 | Transient | Keeps its rows, shows the failure on its `transient error:` line, and tries again on its `RETRY POLICY`'s backoff. A `Retry-After` from Snowflake can extend the wait, up to `MAX` |
+| Any other answer, or none | Transient | The same. If Snowflake may have taken the insert, the emitter asks about that insert first |
+
+`error.external_code` is Snowflake's own code with the SQLSTATE in parentheses, such as
+`100072 (22000)`, or the HTTP status where the answer names no code. The text Snowflake adds to an
+error can quote values, so Nervix neither shows nor logs it.
+
 ### Postgres
 
 ```plexus
@@ -5821,7 +6090,8 @@ endpoint (`TO <endpoint>`), takes no client, no codec, no `MODE`, no `BATCH`, an
 
 `ENCODE USING <codec>` follows the emitter it encodes for, because whether a codec applies is a
 property of the emitter. Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS and Sentry publish an
-encoded payload and require it. ClickHouse, Postgres, MySQL, and MongoDB map columns with `VALUES`
+encoded payload and require it. ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB and Snowflake
+map columns or fields with `VALUES`
 and do not take a codec. OTEL maps signal fields and attributes with `VALUES` and takes no codec.
 Iceberg writes typed records and takes none. Prometheus exposition maps `VALUES` and `LABELS`
 directly and takes no codec.
@@ -5914,6 +6184,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | Postgres | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MongoDB | Retry after a write the server never answered, lost ACK, or attached sibling failure; a failed write concern adds none, since its retry carries only the documents the write left unresolved | Any failure after detached relay acceptance; a committed write can survive a crash before Nervix observes success; a document the server applied under a write concern it could not satisfy is delivered, and lost if the deployment later rolls the write back | `ON CONFLICT` |
+| Snowflake | Redelivery after a lost ACK or attached sibling failure. After a lost answer the emitter asks about the same insert again, which can add its rows a second time only where Snowflake no longer knows the request ID or still runs the first request; see [Lost Snowflake answers](#lost-snowflake-answers) | Any failure after detached relay acceptance; an insert can be in the table although the node crashed before it saw the answer | None; inserts append rows |
 | Iceberg | Redelivery after a lost ACK, an attached sibling failure, or an emitter that ended before a retry learned whether the catalog applied its commit; appends repeat rows | Crash before catalog commit loses staged work unless the attached ingestor redelivers; detached mode accepts that loss | None; appends are not idempotent |
 | Prometheus Exposition | Redelivery after a lost upstream ACK or attached sibling failure increments a counter again (gauges overwrite with the latest value); rows replayed after owner failover are counted on the new owner only | In-memory series are cleared on owner failover, node drain, `ALTER`, `DROP`, and domain `STOP`/`START` (counters reset to zero); detached mode does not hold upstream ACKs | Gauges overwrite the series value; counters are additive |
 
@@ -5934,9 +6205,9 @@ For Postgres, MySQL, and MongoDB, use `ON CONFLICT` against a stable key. This p
 at-least-once delivery attempts while making the resulting table or collection state
 effectively-once for that conflict contract.
 
-Iceberg appends are not idempotent. Deduplicate by the stable key at query time or in downstream
-compaction or `MERGE` work. Nervix does not isolate sibling-emitter retries by changing ACK mechanics.
-That is an [accepted tradeoff](#accepted-tradeoff-shared-retry).
+Iceberg and Snowflake appends are not idempotent. Deduplicate by the stable key at query time or in
+downstream compaction or `MERGE` work. Nervix does not isolate sibling-emitter retries by changing
+ACK mechanics. That is an [accepted tradeoff](#accepted-tradeoff-shared-retry).
 
 ### Accepted Tradeoff: Shared Retry
 

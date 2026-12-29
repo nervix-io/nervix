@@ -1021,9 +1021,7 @@ simd-json = { version = "0.19.0", features = ["known-key"] }
 simdutf8 = "0.1.5"
 socket2 = "0.6"
 sorted-vec = "0.8"
-sqlparser = { version = "0.64", default-features = false, features = [
-  "std",
-] }
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 sqlx = { version = "0.9", default-features = false, features = [
   "postgres",
   "runtime-tokio",

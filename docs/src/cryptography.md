@@ -233,8 +233,8 @@ provider's. Rustls's process default remains AWS-LC's default provider for SDKs 
 own configurations; its first-installation ownership stays unchanged.
 
 The governed shared-provider paths are HTTP requests, ClickHouse, Iceberg catalog/object storage,
-Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry and
-OTEL HTTP. Driver-owned TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ,
+Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry,
+OTEL HTTP, Elasticsearch and Snowflake. Driver-owned TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ,
 Postgres/MySQL pools, MongoDB, SQS/Smithy, the storage keys' AWS KMS client in `nervix-cli`
 (Smithy) and OTEL gRPC. Their existing AWS-LC/provider and driver filtering contracts remain in
 place; the cluster policy does not claim to govern them. The AWS KMS client, like SQS, projects the

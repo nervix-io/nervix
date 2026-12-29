@@ -2997,3 +2997,45 @@ entity = "ELASTICSEARCH INDEX EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "Elasticsearch applies the operation deadline and gives up a refused document" },
 ]
+
+[[capability]]
+capability = "BATCH"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_rows.feature", scenario = "Snowflake inserts carry as many rows as both BATCH limits allow on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "GIVE UP AFTER"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_outcomes.feature", scenario = "A Snowflake emitter gives up its rows once GIVE UP AFTER passes on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "MODE ACK"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_emission.feature", scenario = "Two device readings append two Snowflake rows" },
+]
+
+[[capability]]
+capability = "STALLED PEER connect_timeout_ms"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_outcomes.feature", scenario = "A Snowflake account that completes no secure connection is reported within connect_timeout_ms on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_outcomes.feature", scenario = "A Snowflake insert without an answer ends at timeout_ms and is asked about again on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "error.external_code"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_rows.feature", scenario = "A row Snowflake cannot keep is refused alone, also when the refusal gets lost, on <cluster_size> nodes" },
+]

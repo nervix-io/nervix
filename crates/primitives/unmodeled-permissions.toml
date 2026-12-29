@@ -116,10 +116,7 @@ path = "src/runtime/emitter_record_writes_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 
 [[permission]]
-items = [
-  "sync::atomic::AtomicBool",
-  "sync::atomic::Ordering",
-]
+items = ["sync::atomic::AtomicBool", "sync::atomic::Ordering"]
 limit = "Records observe which rows the destination took and which sources were acknowledged, and never synchronize them; the channels and tasks under test are modeled."
 owner = "The emitter row-write Shuttle checks."
 path = "src/runtime/emitter_row_writes_shuttle_tests.rs"

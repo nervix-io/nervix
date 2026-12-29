@@ -281,15 +281,22 @@ pub(crate) fn running() -> ScriptedReply {
 
 /// The answer that a statement failed.
 pub(crate) fn failed(code: &str, sql_state: &str) -> ScriptedReply {
-    ScriptedReply::json(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        json!({
-            "code": code,
-            "sqlState": sql_state,
-            "message": "a value of the row: secret-of-a-row",
-            "statementHandle": HANDLE,
-        }),
-    )
+    ScriptedReply::json(StatusCode::UNPROCESSABLE_ENTITY, failure(code, sql_state))
+}
+
+/// The answer that a statement failed, under the status of one that finished. Snowflake documents
+/// no such answer. The local service gives it to a repeated request whose statement had failed.
+pub(crate) fn failed_as_finished(code: &str, sql_state: &str) -> ScriptedReply {
+    ScriptedReply::json(StatusCode::OK, failure(code, sql_state))
+}
+
+fn failure(code: &str, sql_state: &str) -> Json {
+    json!({
+        "code": code,
+        "sqlState": sql_state,
+        "message": "a value of the row: secret-of-a-row",
+        "statementHandle": HANDLE,
+    })
 }
 
 /// The answer that refuses a request with `status` and, where there is one, `code`.

@@ -10,7 +10,10 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     sql_api::{AnswerError, Contradiction, ResultRows, StatementResult, Submission},
-    test_account::{HANDLE, Settings, TestAccount, cancelling, failed, inserted, refused, running},
+    test_account::{
+        HANDLE, Settings, TestAccount, cancelling, cells, failed, failed_as_finished, finished,
+        inserted, refused, running,
+    },
 };
 
 /// The number an insert states.
@@ -126,6 +129,28 @@ async fn a_failed_status_read_keeps_the_handle_for_the_next_attempt() {
     let failure = attempt.end.expect_err("the status is not known");
     assert_eq!(*failure.current_context(), RequestError::Interrupted);
     assert_eq!(attempt.known, handle());
+}
+
+/// Snowflake has the statement that an answer names, whatever else the answer leaves open.
+#[nervix_primitives::test]
+async fn an_answer_that_settles_nothing_still_names_its_statement() {
+    let uncounted = || finished(&["number of rows inserted"], &[cells(&["two"])]);
+    for replies in [
+        vec![failed_as_finished("100072", "22000")],
+        vec![running(), failed_as_finished("100072", "22000")],
+        vec![uncounted()],
+        vec![running(), uncounted()],
+    ] {
+        let attempt = attempt(replies, "30000").await;
+        let failure = attempt.end.expect_err("the answer settles nothing");
+        assert_eq!(*failure.current_context(), RequestError::NoOutcome);
+        assert_eq!(attempt.known, handle());
+    }
+    let nameless = ScriptedReply::raw_json(StatusCode::OK, "{}");
+    let attempt = attempt(vec![nameless], "30000").await;
+    let failure = attempt.end.expect_err("the answer settles nothing");
+    assert_eq!(*failure.current_context(), RequestError::NoOutcome);
+    assert_eq!(attempt.known, None);
 }
 
 #[nervix_primitives::test]

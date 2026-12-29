@@ -95,6 +95,34 @@ async fn an_unusable_trust_root_is_described_by_its_setting() {
 }
 
 #[nervix_primitives::test]
+async fn a_trust_root_is_checked_before_a_client_is_stored() {
+    let account = TestAccount::answering(Vec::new()).await;
+    let root = account.file("ca.pem");
+    let written = std::fs::read_to_string(&root).expect("the account wrote its root");
+    validate_client_configuration(&account.settings().0).expect("the file holds a certificate");
+    validate_client_configuration(&account.settings().without("tls_ca_file").0)
+        .expect("a client may trust the default roots alone");
+    // The token file is no certificate, and neither is an empty file.
+    for content in ["", TOKEN] {
+        std::fs::write(&root, content).expect("the file is writable");
+        let refused = validate_client_configuration(&account.settings().0)
+            .expect_err("the file holds no certificate");
+        assert_eq!(
+            refused.current_context().to_string(),
+            "client config key 'tls_ca_file' holds no certificate"
+        );
+    }
+    let (damaged, _) = written.split_at(written.len() / 2);
+    std::fs::write(&root, damaged).expect("the file is writable");
+    let refused =
+        validate_client_configuration(&account.settings().0).expect_err("the file is damaged");
+    assert_eq!(
+        refused.current_context().to_string(),
+        "invalid client config key 'tls_ca_file'"
+    );
+}
+
+#[nervix_primitives::test]
 async fn the_token_file_is_checked_before_a_client_is_stored() {
     let account = TestAccount::answering(Vec::new()).await;
     let settings = account.settings();

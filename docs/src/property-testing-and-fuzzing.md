@@ -883,7 +883,8 @@ Registered properties also hold behavioral contracts against independent referen
   every column shape, to the same reference.
 - **Encoded sizes.** The bounded writer, codec row and container encodings, emitter subdivision and
   packing, row request division, row preparations, retained retry payloads, SQS records and batch
-  requests, MQTT PUBLISH packets and Postgres inserts are checked against the final bytes, framing,
+  requests, MQTT PUBLISH packets, Postgres inserts and Snowflake requests are checked against the
+  final bytes, framing,
   headers and escaping included where the size contract includes them. Generated measures grow and
   shrink with a candidate, so no property assumes that a larger candidate encodes larger.
 

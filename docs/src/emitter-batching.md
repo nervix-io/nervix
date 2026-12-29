@@ -68,6 +68,8 @@ one payload.
 | `POSTGRES TABLE` | Required | One insert's statement text and encoded bound arrays |
 | `MYSQL TABLE` | Required | One insert's statement text and encoded bound values |
 | `MONGODB COLLECTION` | Required | The inserted documents or upsert filter/update documents of one write |
+| `ELASTICSEARCH INDEX` | Required | One bulk request's uncompressed JSON lines, two for each document |
+| `SNOWFLAKE TABLE` | Required | One insert's uncompressed JSON request, with the statement's text and every bound value |
 | `ICEBERG TABLE` | Optional | One complete Parquet data file |
 | `CLIENT CONSUMER` | Required | One Arrow IPC stream delivered to an application consumer |
 | `HTTP REQUEST` | Unavailable | One request per source record; collection and flush still apply |
@@ -200,7 +202,9 @@ Database, client, OTEL and Iceberg publications use their declared native repres
 than a codec array. The [database measurement table](./emitters.md#database-writes) defines the
 included statement, parameter and document bytes and the framing excluded from `MAX SIZE`.
 ClickHouse measures before LZ4 compression; Postgres includes encoded arrays; MySQL includes
-encoded values; MongoDB includes generated `_id` values where applicable. A value that is itself
+encoded values; MongoDB includes generated `_id` values where applicable. Snowflake measures the
+whole JSON body of a request before it is compressed, with the statement's names and its guard. A
+value that is itself
 an array remains one column or document field. No destination schema is rewritten for batching.
 
 Connector protocol limits apply in addition to the user's count and byte limits:
@@ -208,6 +212,9 @@ Connector protocol limits apply in addition to the user's count and byte limits:
 - MySQL narrows a write to at most 65,535 placeholders; Postgres refuses a declared size beyond
   its 1,073,741,822-byte protocol bound. MongoDB rejects a document beyond 16 MiB and its driver
   can divide a larger logical write into protocol commands.
+- Snowflake takes at most 200,000 rows in one `VALUES`, and every element of a list is one. A write
+  whose rows hold more elements than that in one list column is divided. A row that alone holds more
+  is rejected.
 - Kafka, MQTT, NATS, Pulsar and SQS count their documented metadata around the payload when checking
   destination limits. RabbitMQ's body limit is learned from the broker's refusal, which applies
   to every member. Syslog also checks transport framing constraints. The exact boundaries are in
@@ -269,7 +276,8 @@ MongoDB's identified successes are excluded even when the write concern was not 
 Some stores recognize a write they already took by an identity sent with it, and answer the second
 request with the outcome of the first. That helps only if the second request says exactly what the
 first one said. An emitter for such a store hands its rows over as **row writes**: the host gives
-each write a key, and keeps the write whole until its outcome is known.
+each write a key, and keeps the write whole until its outcome is known. `SNOWFLAKE TABLE` is such
+an emitter, and the key is the request ID it sends with the insert.
 
 For example, three rows arrive and go out as one write under key `A`. The connection breaks before
 the store answers, and two more rows arrive meanwhile. The next attempt sends key `A` again with

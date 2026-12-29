@@ -149,6 +149,9 @@ struct Said {
     result: SaidResult,
     /// Whether it writes `null` for what it leaves out.
     writes_nulls: bool,
+    /// Whether the answer about a finished statement holds the result. The API documents no answer
+    /// without one, and the local service gives it for a failure that is asked about again.
+    holds_result: bool,
 }
 
 struct SaidResult {
@@ -204,6 +207,7 @@ impl Said {
             sql_state: Self::code(entropy),
             result: SaidResult::generated(entropy),
             writes_nulls: entropy.flag(),
+            holds_result: entropy.byte() % 8 != 1,
         }
     }
 
@@ -234,7 +238,7 @@ impl Said {
             "createdOn": 1_620_151_693_299_i64,
             "statementStatusUrl": format!("/api/v2/statements/{SECRET}?requestId=1"),
         });
-        if self.status == 200 {
+        if self.status == 200 && self.holds_result {
             self.result.describe(&mut document);
         }
         if !self.writes_nulls {
@@ -260,6 +264,9 @@ impl Said {
                 if self.code.as_deref() == Some("391908") {
                     return Err(AnswerError::Contradictory(Contradiction::Incomplete));
                 }
+                if !self.holds_result {
+                    return Err(AnswerError::Contradictory(Contradiction::NoDescription));
+                }
                 Ok(Learned::Finished {
                     handle,
                     result: self.result.learned(),
@@ -274,6 +281,18 @@ impl Said {
             500 | 503 | 504 => Err(AnswerError::Unavailable { status, codes }),
             _ => Err(AnswerError::Undocumented { status }),
         }
+    }
+
+    /// The statement that can still be asked about after the answer turned out to be `error`: the
+    /// one it names where only what it says of the result is at fault.
+    fn unclear(&self, error: AnswerError) -> Unclear {
+        let statement = match &error {
+            AnswerError::Contradictory(
+                Contradiction::Incomplete | Contradiction::NoDescription,
+            ) => self.handle.clone(),
+            _ => None,
+        };
+        Unclear { error, statement }
     }
 
     /// What a request to end the statement learns from the answer.
@@ -511,6 +530,23 @@ enum Learned {
     Unknown,
 }
 
+/// What an answer that settles nothing leaves.
+#[derive(Debug, PartialEq, Eq)]
+struct Unclear {
+    error: AnswerError,
+    statement: Option<String>,
+}
+
+impl Unclear {
+    fn of(error: &error_stack::Report<AnswerError>) -> Self {
+        let named = error.downcast_ref::<StatementHandle>();
+        Self {
+            error: error.current_context().clone(),
+            statement: named.map(|named| named.as_str().to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct LearnedResult {
     columns: Vec<String>,
@@ -531,10 +567,10 @@ fn cells(rows: ResultRows<'_>) -> error_stack::Result<Vec<Cells>, AnswerError> {
     Ok(read)
 }
 
-fn learned(question: Question<'_>, status: StatusCode, body: &str) -> Result<Learned, AnswerError> {
+fn learned(question: Question<'_>, status: StatusCode, body: &str) -> Result<Learned, Unclear> {
     let answer = match StatementAnswer::read(question, status, body.as_bytes()) {
         Ok(answer) => answer,
-        Err(error) => return Err(error.current_context().clone()),
+        Err(error) => return Err(Unclear::of(&error)),
     };
     Ok(match answer {
         StatementAnswer::Finished(result) => Learned::Finished {
@@ -568,12 +604,12 @@ fn check(bytes: &[u8]) {
     let body = Writer::written(&said.document(), style);
     assert_eq!(
         learned(Question::Submission, status, &body),
-        said.meaning(false),
+        said.meaning(false).map_err(|error| said.unclear(error)),
         "{status} {body}"
     );
     assert_eq!(
         learned(Question::Status(&asked()), status, &body),
-        said.meaning(true),
+        said.meaning(true).map_err(|error| said.unclear(error)),
         "{status} {body}"
     );
     let cancellation = CancellationAnswer::read(status, body.as_bytes());
@@ -598,7 +634,8 @@ fn check(bytes: &[u8]) {
 
 /// Every answer the SQL API documents, written in any form JSON allows, means the same to each
 /// request as it says: what became of the statement, its result cell for cell, how many rows an
-/// insert wrote, or which kind of refusal it is.
+/// insert wrote, or which kind of refusal it is. One that says nothing clear about the result still
+/// says which statement can be asked about.
 #[test]
 fn bolero_every_documented_answer_is_read_as_what_it_says() {
     bolero::check!()
@@ -843,7 +880,18 @@ fn check_broken(bytes: &[u8]) {
         for question in [Question::Submission, Question::Status(&asked())] {
             match StatementAnswer::read(question, code, &body) {
                 Ok(answer) => check_claims(question, status, &body, &answer),
-                Err(error) => assert_shows_no_secret(&error),
+                Err(error) => {
+                    assert_shows_no_secret(&error);
+                    let Some(named) = Unclear::of(&error).statement else {
+                        continue;
+                    };
+                    assert_eq!(status, 200);
+                    let text = String::from_utf8_lossy(&body);
+                    let handle: Option<String> = Members::of(&text).get("statementHandle");
+                    assert_eq!(handle.as_ref(), Some(&named));
+                    let asks_status = matches!(question, Question::Status(_));
+                    assert!(!asks_status || named == ASKED);
+                }
             }
         }
         if let Err(error) = CancellationAnswer::read(code, &body) {

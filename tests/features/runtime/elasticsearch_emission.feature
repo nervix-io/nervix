@@ -84,7 +84,7 @@ Feature: Elasticsearch index emission
       UPLOAD RESOURCE es_identity VERSION "{{es_invalid_replacement}}";
       UPLOAD RESOURCE es_identity VERSION "{{es_valid_replacement}}";
       """
-    And these Plexus commands fail with "client config file key 'api_key_file' is not a readable file"
+    And these Plexus commands fail with "invalid client config key 'api_key_file'"
       """
       REBIND RESOURCE es_identity TO VERSION 2 FOR CLIENT writer;
       """

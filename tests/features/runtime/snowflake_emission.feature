@@ -193,6 +193,20 @@ Feature: Snowflake emission
       south | 8 | 19.00
       """
     And Snowflake received the unanswered insert again, unchanged and under its request ID
+    When endpoint request "equal to north 20" is posted on node "node-1" host "snowflake-{{test_id}}.example.com" path "/readings"
+      """
+      {"site":"north","device_id":7,"temperature":20}
+      """
+    Then endpoint request "equal to north 20" answers HTTP 200 with "completed" cause "none"
+    And the Snowflake table "Measurements" eventually holds exactly these rows of "Site, Device, Value"
+      """
+      north | 7 | 20.00
+      north | 7 | 20.00
+      north | 7 | 21.00
+      south | 8 | 18.00
+      south | 8 | 19.00
+      """
+    And Snowflake received the unanswered insert again, unchanged and under its request ID
 
     Examples:
       | cluster_size |
@@ -205,11 +219,11 @@ Feature: Snowflake emission
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And Snowflake table "Vibrations" exists with columns
-      | name    | type                   |
-      | Site    | VARCHAR(16) NOT NULL   |
-      | Device  | NUMBER(19,0) NOT NULL  |
-      | Axes    | ARRAY(FLOAT) NOT NULL  |
-      | Samples | ARRAY(NUMBER(19,0))    |
+      | name    | type                  |
+      | Site    | VARCHAR(16) NOT NULL  |
+      | Device  | NUMBER(19,0) NOT NULL |
+      | Axes    | ARRAY(FLOAT) NOT NULL |
+      | Samples | ARRAY(NUMBER(19,0))   |
     And the connection ends before the answer to the next Snowflake insert arrives
     And the leader node is configured with these Plexus commands
       """

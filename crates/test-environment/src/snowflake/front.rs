@@ -2,14 +2,15 @@
 //!
 //! - **Owns.** An in-process verified-TLS HTTP/1.1 server that passes each request to a running
 //!   [`SnowflakeService`] and its answer back, the record of what was asked, and what Fakesnow
-//!   leaves out of Snowflake's contract: the sign-in with one access token, the element types of
-//!   list columns in `DESCRIBE TABLE`, and an insert whose answer does not arrive at once.
+//!   leaves out of Snowflake's contract: the sign-in with an access token that can be revoked, the
+//!   element types of list columns in `DESCRIBE TABLE`, and an insert whose answer does not arrive
+//!   at once.
 //! - **Depends on.** `hyper`, `tokio-rustls`, `reqwest`, `serde_json`, and the scripted peer's
 //!   test certificates, captured requests and replies.
 //! - **Must not know.** Nervix product connectors, Docker containers or live Snowflake accounts.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, io,
     net::{Ipv4Addr, SocketAddr},
 };
@@ -26,6 +27,7 @@ use nervix_primitives::{
     net::{TcpListener, TcpStream},
     sync::{Arc, blocking::Mutex},
     task::{AbortOnDropHandle, JoinSet, consume_budget, spawn},
+    time::Instant,
 };
 use nervix_recovery::Discarded as _;
 use reqwest::{Certificate, Client, redirect::Policy};
@@ -129,6 +131,8 @@ pub enum FrontAnswer {
 pub struct FrontRequest {
     pub request: CapturedRequest,
     pub operation: SnowflakeOperation,
+    /// When the whole request had arrived.
+    pub received_at: Instant,
     /// `None` while the service works on the request or the front holds it.
     pub answer: Option<FrontAnswer>,
     /// How many rows the service said an insert appended, whether or not its answer left.
@@ -152,8 +156,9 @@ pub enum InsertIntervention {
 
 /// A recording HTTPS front before a running [`SnowflakeService`].
 ///
-/// It accepts one access token, shows the element types Fakesnow leaves out, and can keep an
-/// insert's answer from arriving at once. Every other answer is the service's own.
+/// It refuses every access token it was not told to accept, shows the element types Fakesnow leaves
+/// out, and can keep an insert's answer from arriving at once. Every other answer is the service's
+/// own.
 pub struct SnowflakeFront {
     address: SocketAddr,
     ca_pem: Vec<u8>,
@@ -203,32 +208,46 @@ impl SnowflakeFront {
         &self.ca_pem
     }
 
-    /// Accepts `token` from now on, and no other.
+    /// Accepts `token` from now on, beside those it accepts already.
     pub fn accept_token(&self, token: impl Into<String>) {
-        self.desk.state.lock().token = token.into();
+        self.desk.state.lock().tokens.insert(token.into());
     }
 
-    /// Shows `data_type` as the type of the list column `column` of `table` in `DESCRIBE TABLE`,
-    /// where Fakesnow shows only that the column holds a value of some type. `table` is written as
+    /// Refuses `token` from now on.
+    pub fn revoke_token(&self, token: &str) {
+        self.desk.state.lock().tokens.remove(token);
+    }
+
+    /// Shows the types in `columns`, by the name of their column, for the list columns of `table`
+    /// in `DESCRIBE TABLE`, where Fakesnow shows only that a column holds a value of some type.
+    /// They take the place of those shown for the table before. `table` is written as
     /// [`super::SnowflakeScope::qualified_table`] writes it.
-    pub fn describe_list_column(
+    pub fn describe_list_columns(
         &self,
         table: impl Into<String>,
-        column: impl Into<String>,
-        data_type: impl Into<String>,
+        columns: BTreeMap<String, String>,
     ) {
         self.desk
             .state
             .lock()
             .list_columns
-            .entry(table.into())
-            .or_default()
-            .insert(column.into(), data_type.into());
+            .insert(table.into(), columns);
     }
 
     /// Applies `intervention` to the next insert no earlier intervention takes.
     pub fn intervene_in_insert(&self, intervention: InsertIntervention) {
         self.desk.state.lock().interventions.push_back(intervention);
+    }
+
+    /// Takes every insert from now on without passing it on or answering it, until
+    /// [`Self::answer_inserts`]. Its connection stays open.
+    pub fn leave_inserts_unanswered(&self) {
+        self.desk.state.lock().inserts_unanswered = true;
+    }
+
+    /// Passes inserts on and answers them again. One that arrived before stays without an answer.
+    pub fn answer_inserts(&self) {
+        self.desk.state.lock().inserts_unanswered = false;
     }
 
     /// How many inserts the front still calls running.
@@ -271,12 +290,24 @@ enum RunningUntil {
 }
 
 struct FrontState {
-    token: String,
+    /// The access tokens a request may sign in with.
+    tokens: BTreeSet<String>,
     /// The type of each list column, by table and column.
     list_columns: BTreeMap<String, BTreeMap<String, String>>,
     interventions: VecDeque<InsertIntervention>,
+    inserts_unanswered: bool,
     running: BTreeMap<String, RunningInsert>,
     requests: Vec<FrontRequest>,
+}
+
+impl FrontState {
+    /// What happens to an insert that arrives now.
+    fn next_intervention(&mut self) -> Option<InsertIntervention> {
+        if self.inserts_unanswered {
+            return Some(InsertIntervention::Reply(ScriptedReply::Silence));
+        }
+        self.interventions.pop_front()
+    }
 }
 
 struct FrontDesk {
@@ -337,9 +368,10 @@ impl FrontDesk {
             service: Url::parse(service.origin()).map_err(io::Error::other)?,
             http,
             state: Mutex::new(FrontState {
-                token: service.synthetic_token().to_owned(),
+                tokens: BTreeSet::from([service.synthetic_token().to_owned()]),
                 list_columns: BTreeMap::new(),
                 interventions: VecDeque::new(),
+                inserts_unanswered: false,
                 running: BTreeMap::new(),
                 requests: Vec::new(),
             }),
@@ -388,6 +420,7 @@ impl FrontDesk {
         let request = FrontRequest {
             request: CapturedRequest::of(parts, body.to_vec()),
             operation,
+            received_at: Instant::now(),
             answer: None,
             appended_rows: None,
         };
@@ -398,9 +431,16 @@ impl FrontDesk {
     }
 
     fn accepts(&self, headers: &HeaderMap) -> bool {
-        let accepted = format!("Bearer {}", self.state.lock().token);
-        let presented = headers.get(header::AUTHORIZATION);
-        presented.is_some_and(|presented| presented.as_bytes() == accepted.as_bytes())
+        let Some(presented) = headers.get(header::AUTHORIZATION) else {
+            return false;
+        };
+        let Some(token) = presented.as_bytes().strip_prefix(b"Bearer ") else {
+            return false;
+        };
+        let Ok(token) = std::str::from_utf8(token) else {
+            return false;
+        };
+        self.state.lock().tokens.contains(token)
     }
 
     /// Answers the insert recorded at `position`, or says how it stays without an answer.
@@ -410,7 +450,7 @@ impl FrontDesk {
         body: Bytes,
         position: usize,
     ) -> Result<Response<Full<Bytes>>, FrontAnswer> {
-        let intervention = self.state.lock().interventions.pop_front();
+        let intervention = self.state.lock().next_intervention();
         let until = match intervention {
             None => return Ok(self.append(parts, body, position).await.map(Full::new)),
             Some(InsertIntervention::LoseAnswer) => {

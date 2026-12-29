@@ -914,6 +914,13 @@ The connection returns before the next insert or retry backoff. The MySQL public
 scenario exercises the real driver and database; these external asynchronous waits are outside
 Deloxide's tracked locks and the model checkers' coverage.
 
+A Snowflake emitter has at most one write open, and one of its client's request places for it. It
+always waits for the place before it waits for memory, so an emitter that waits for a place holds
+no memory that the emitters in front of it need. It gives both back together when the attempt
+ends. Both waits are asynchronous and outside Deloxide's tracked locks. The check of emitter row
+writes under [Protocols and their checks](#protocols-and-their-checks) drives the host's side of an
+attempt that is cut short, and public scenarios cover the turns that emitters of one client take.
+
 A MySQL pool keeps its `POOL SIZE MIN` with one keeper task, which the pool's handle stops. The
 keeper holds no lock and waits on no notification: after each `pool_maintenance_interval_ms`
 delay (one second by default), it reads the driver's count of established connections and, below
@@ -7501,6 +7508,11 @@ vocabulary's opaque iterator over at most two immutable table-name parts, with a
 across them. The boundary is
 borrowed string traversal; local SQL quoting callbacks retain their recurring-execution checks.
 Statement construction reaches no internal runtime acquisition.
+
+The Snowflake value readers carry one where they choose, by the run-time type of a mapped Arrow
+array, how its cells are read. The host's row writes carry one for the choice of the rows that a
+divided write keeps, and the reader of held memory for the iteration over the Arrow buffers a
+holder keeps. The callbacks themselves keep their recurring-execution checks.
 
 The list of a processor unit's running branches, which a count of its state asks for, carries a
 dispatch contract for the branch registry's opaque iterator over a unit's instances. The unit task

@@ -5,9 +5,10 @@ types are `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS`. Every client of those typ
 minimum and a maximum connection count as part of its definition.
 
 The four client types above use `POOL SIZE` to control connections. `HTTP` and `CLICKHOUSE`
-clients can limit active requests with [`MAX REQUESTS`](#limiting-active-requests). Other client
-types use their transport's connection policy. [ClickHouse connections](#clickhouse-connections)
-describes how a ClickHouse emitter reuses its connections.
+clients can limit active requests with [`MAX REQUESTS`](#limiting-active-requests), and
+`ELASTICSEARCH` and `SNOWFLAKE` clients must. Other client types use their transport's connection
+policy. [ClickHouse connections](#clickhouse-connections) describes how a ClickHouse emitter reuses
+its connections.
 
 ## Declaring the bounds
 
@@ -454,7 +455,7 @@ describes the client's keys.
 Set `MAX REQUESTS` on an `HTTP` or `CLICKHOUSE` client to limit concurrent requests per named
 client, per domain, per Nervix node. The clause goes after the name and before an optional
 `MOUNT`. It takes a positive whole number as large as 4,294,967,295. Omit it to leave concurrent
-requests uncapped.
+requests uncapped. An `ELASTICSEARCH` or `SNOWFLAKE` client always sets it.
 
 ```plexus
 CREATE HTTP CLIENT partner MAX REQUESTS 2 CONFIG {
@@ -474,9 +475,10 @@ When every place is busy, the next request waits in arrival order. Its request d
 when it gets a place. The wait also pauses the emitter's `GIVE UP AFTER` clock. A redirect stays
 within the original request's place and deadline. A ClickHouse insert holds a place until its
 result is known. Further inserts, including those used to isolate a rejected row, take their own
-places.
+places. A Snowflake insert holds one place until its outcome is known, together with the requests
+that ask whether it has finished or cancel it. The check of a Snowflake table holds one place for
+all of its requests.
 
 `DESCRIBE CLIENT` shows the configured limit and the answering node's current counts in use and
-waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `ALTER HTTP CLIENT` or
-`ALTER CLICKHOUSE CLIENT` installs the new
+waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `SET MAX REQUESTS` installs the new
 limit through the [configuration change lifecycle](control-plane.md#alter-lock-and-quiesce-classification).

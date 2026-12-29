@@ -21,8 +21,8 @@ use super::*;
 use crate::{
     table::test_table::{HandedBatch, HandedRows, batch, column, mapped, number, plan},
     test_account::{
-        HANDLE, MISSING_HOST, Settings, TOKEN, TestAccount, executor_with, failed, finished,
-        inserted, refused, result, running,
+        HANDLE, MISSING_HOST, Settings, TOKEN, TestAccount, executor_with, failed,
+        failed_as_finished, finished, inserted, refused, result, running,
     },
     test_catalog::{FACTS, LAST_DDL, ShownColumn, ShownTable},
 };
@@ -422,6 +422,33 @@ async fn a_statement_snowflake_named_is_asked_for_and_not_sent_again() {
     assert_eq!(asked, [post, get(), get()]);
     // A question about a statement is no payload.
     assert_eq!(fixture.host.observations().payloads.len(), 1);
+}
+
+/// The repeat of an insert that had failed can be answered with its error under the status of a
+/// success. That answer settles nothing, and the status of the statement it names does.
+#[nervix_primitives::test]
+async fn an_insert_whose_failure_was_lost_is_settled_by_its_status() {
+    let replies = vec![
+        ScriptedReply::Disconnect,
+        failed_as_finished("100072", "22000"),
+        failed("100072", "22000"),
+    ];
+    let mut fixture = Fixture::checked(replies).await;
+    let rows = two_rows();
+    let key = EmitterRowWriteKey::issue();
+    fixture.publish(&rows, key).await.unanswered().message();
+    let unclear = fixture.publish(&rows, key).await.unanswered();
+    assert_eq!(unclear.outcome(), ConnectorOutcome::Transient);
+    unclear.message();
+    let refused = fixture.publish(&rows, key).await.refused();
+    assert_eq!(refused.class, RejectedErrorClass::Refused);
+    let mut asked = Vec::new();
+    for request in fixture.requests(LOOKUPS) {
+        asked.push((request.method, request.path));
+    }
+    let post = || ("POST".to_owned(), "/api/v2/statements".to_owned());
+    let status = ("GET".to_owned(), format!("/api/v2/statements/{HANDLE}"));
+    assert_eq!(asked, [post(), post(), status]);
 }
 
 #[nervix_primitives::test]

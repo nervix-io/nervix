@@ -477,13 +477,19 @@ impl SqlApi {
 }
 
 impl<O: StatementOutput> FinishedStatement<O> {
+    /// Keeps what is wanted of `result`. Where that cannot be read, the statement's handle is
+    /// attached to the failure, as it is where the answer describes no result.
     fn read(result: &StatementResult<'_>) -> error_stack::Result<Self, AnswerError> {
-        Ok(Self {
-            handle: result.handle().clone(),
-            columns: result.columns().len(),
-            further_parts: result.parts().iter().skip(1).copied().collect(),
-            output: O::read(result)?,
-        })
+        let handle = result.handle().clone();
+        match O::read(result) {
+            Ok(output) => Ok(Self {
+                handle,
+                columns: result.columns().len(),
+                further_parts: result.parts().iter().skip(1).copied().collect(),
+                output,
+            }),
+            Err(unclear) => Err(unclear.attach(handle)),
+        }
     }
 
     pub(crate) fn handle(&self) -> &StatementHandle {

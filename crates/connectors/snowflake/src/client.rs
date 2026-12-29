@@ -3,7 +3,7 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Reading the client's settings, its access token and its trust root into one open
-//!   client, and the check of the token file a statement makes before the client is stored.
+//!   client, and the check of both files a statement makes before the client is stored.
 //! - **Depends on.** The client's declared settings, the HTTP client and the deadlines every
 //!   connector shares, and the statements of the SQL API.
 //! - **Must not know.** What an entity writes or reads through the client, or how many of its
@@ -20,7 +20,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_connector::{
     ClientConfigError, ClientConfigKey, ClientConfigReader, ClientConfigReaderExt as _,
-    ConfiguredDeadline, HttpClientConfig, OfflineClientConfigError, OutwardTlsPolicy,
+    ConfiguredDeadline, HttpClientConfig, OfflineClientConfigError, OutwardTlsPolicy, TlsFile,
 };
 use nervix_connector_snowflake_declarations::{self as snowflake_decl, SnowflakeDeclarations};
 use nervix_dns::DnsResolver;
@@ -136,11 +136,19 @@ impl SnowflakeClient {
 }
 
 /// Checks what can be known of a client's settings without a network, beyond what their
-/// declarations check: that the token file holds one access token.
+/// declarations check: that the token file holds one access token, and the trust root a
+/// certificate.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
     let reader = ClientConfigReader::for_connector::<SnowflakeDeclarations>(config);
+    check_access_token(reader)?;
+    check_trust_root(reader)
+}
+
+fn check_access_token(
+    reader: ClientConfigReader<'_>,
+) -> error_stack::Result<(), OfflineClientConfigError> {
     let key = &snowflake_decl::TOKEN_FILE;
     let path = reader
         .required_config(key)
@@ -158,6 +166,26 @@ pub fn validate_client_configuration(
         },
     };
     Err(error.change_context(refusal))
+}
+
+/// The connections add this file's certificates to the default roots. A file without one would
+/// fail nothing when the client opens, and leave the authority it was meant to name untrusted.
+fn check_trust_root(
+    reader: ClientConfigReader<'_>,
+) -> error_stack::Result<(), OfflineClientConfigError> {
+    let key = &snowflake_decl::TLS_CA;
+    let Some(path) = reader.optional(key) else {
+        return Ok(());
+    };
+    let certificates = TlsFile::read(path.into(), "TLS CA certificate")
+        .and_then(|file| file.certificates())
+        .change_context_lazy(|| OfflineClientConfigError::key(key.name))?;
+    if certificates.is_empty() {
+        return Err(Report::new(OfflineClientConfigError::NoCertificate {
+            key: key.name.to_owned(),
+        }));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

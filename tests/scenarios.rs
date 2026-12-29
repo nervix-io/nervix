@@ -22807,14 +22807,26 @@ fn given_active_domain_is_saved_as_placeholder(world: &mut ScenarioWorld, placeh
     world.placeholders.insert(placeholder, world.domain.clone());
 }
 
-/// Saves `count` repetitions of `text` as a placeholder, for a literal longer than a step can spell,
-/// such as a request target one byte past its bound.
-/// Saves text that several statements of a scenario share.
+/// Saves text that several statements of a scenario share, with the placeholders in it expanded.
 #[given(expr = "placeholder {string} holds {string}")]
 fn given_placeholder_holds(world: &mut ScenarioWorld, placeholder: String, text: String) {
+    let text = expand_placeholders(world, &text);
     world.placeholders.insert(placeholder, text);
 }
 
+/// Saves the docstring's lines the same way.
+#[given(expr = "placeholder {string} holds these lines")]
+fn given_placeholder_holds_lines(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+    #[step] step: &cucumber::gherkin::Step,
+) {
+    let text = expand_placeholders(world, docstring(step));
+    world.placeholders.insert(placeholder, text);
+}
+
+/// Saves `count` repetitions of `text` as a placeholder, for a literal longer than a step can spell,
+/// such as a request target one byte past its bound.
 #[given(expr = "placeholder {string} holds {int} repetitions of {string}")]
 fn given_placeholder_holds_repetitions(
     world: &mut ScenarioWorld,

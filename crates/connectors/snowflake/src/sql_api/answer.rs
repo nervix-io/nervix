@@ -503,15 +503,30 @@ pub(crate) struct StatementResult<'a> {
 }
 
 impl<'a> StatementResult<'a> {
+    /// Reads the answer that says a statement has finished. Where it names the statement and says
+    /// nothing clear about its result, the statement's handle is attached to the failure: its status
+    /// still tells what became of it.
     fn read(question: Question<'_>, body: &'a [u8]) -> error_stack::Result<Self, AnswerError> {
+        let text: ResultText<'a> = Object::read(body)?;
+        let handle = question.answered(text.handle.as_ref())?;
+        match Self::described(handle.clone(), text) {
+            Ok(result) => Ok(result),
+            Err(unclear) => Err(unclear.attach(handle)),
+        }
+    }
+
+    /// The result of the statement `handle` names, as `text` describes it.
+    fn described(
+        handle: StatementHandle,
+        text: ResultText<'a>,
+    ) -> error_stack::Result<Self, AnswerError> {
         let ResultText {
             code,
-            handle,
+            handle: _,
             description,
             data,
             stats,
-        } = Object::read(body)?;
-        let handle = question.answered(handle.as_ref())?;
+        } = text;
         let contradictory = |contradiction| Err(AnswerError::contradictory(contradiction));
         if code.is_some_and(|code| code.0 == INCOMPLETE_RESULT) {
             return contradictory(Contradiction::Incomplete);

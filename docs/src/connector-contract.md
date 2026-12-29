@@ -372,11 +372,11 @@ checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows th
 duration is recorded in the emitter's pool-wait family when it ends.
 
 Postgres, MySQL and Redis reserve a borrower place before starting the timed driver checkout. HTTP
-and ClickHouse use the same admission mechanism when their client declares `MAX REQUESTS`. The
-runtime leases one set of request places per domain and named client on each node. The connector
-holds its place through the outbound request. A dropped or cancelled operation releases its place
-for the next request in arrival order. The host excludes time waiting for places from the retry
-clock of buffered batches.
+and ClickHouse use the same admission mechanism when their client declares `MAX REQUESTS`, and
+Elasticsearch and Snowflake always do, because their clients must declare it. The runtime leases one
+set of request places per domain and named client on each node. The connector holds its place through
+the outbound request. A dropped or cancelled operation releases its place for the next request in
+arrival order. The host excludes time waiting for places from the retry clock of buffered batches.
 
 The MongoDB driver owns a pool per server inside the shared client. It reports checkout start,
 success and failure synchronously to the operation requesting the connection. The emitter scopes
@@ -555,8 +555,8 @@ and assert that the implementation's `ConnectorDeclarations::DEFINED_NAMES` equa
 declaration (`const_eq`).
 Registered Bolero properties hold the conversions to the values the operator declared: the plan a
 Kafka, Pulsar, RabbitMQ, MQTT, NATS stream, SQS, ZeroMQ, Iceberg, Postgres, MySQL, MongoDB,
-ClickHouse, OTEL, HTTP or Sentry connector opens with reads back as its declaration, with its
-windows, durations, byte counts, external names and ordered options unchanged.
+ClickHouse, Snowflake, OTEL, HTTP or Sentry connector opens with reads back as its declaration, with
+its windows, durations, byte counts, external names and ordered options unchanged.
 [Execution Plans](./execution-plans.md#typed-contents) describes how one revision carries the plans.
 
 ### Implementation declarations and composition
@@ -845,10 +845,12 @@ negotiates and bounds a connection.
 
 ### DNS for HTTP and Iceberg
 
-The HTTP polling and Prometheus ingestors and the HTTP request, Sentry, OTEL HTTP and Iceberg
-emitters take the resolver from their [host handle](#host-handles-and-declared-services). The shared `HttpClientConfig` installs
-it on the Reqwest 0.13 clients of HTTP polling, Prometheus, Sentry and OTEL HTTP. Their shared TLS
-trust and identity follow [HTTP client transport](#http-client-transport), as HTTP request emission does. The HTTP request
+The HTTP polling and Prometheus ingestors and the HTTP request, Sentry, OTEL HTTP, Elasticsearch,
+Snowflake and Iceberg emitters take the resolver from their
+[host handle](#host-handles-and-declared-services). The shared `HttpClientConfig` installs it on
+the Reqwest 0.13 clients of HTTP polling, Prometheus, Sentry, OTEL HTTP, Elasticsearch and
+Snowflake. Their shared TLS trust and identity follow
+[HTTP client transport](#http-client-transport), as HTTP request emission does. The HTTP request
 emitter resolves each request's target host, or its client's declared proxy's host, itself, as its
 [request transport](#emitter-boundary) describes. Iceberg REST uses a separate Reqwest 0.12 client with that same resolver. Iceberg object
 storage uses OpenDAL 0.58 with a Reqwest 0.13 client that the connector builds with the node
@@ -903,10 +905,16 @@ An `HTTP CLIENT` means the same transport whichever statement uses it, and three
 one contract:
 
 - The shared `HttpClientConfig` in `nervix-connector` builds every Reqwest client an HTTP-speaking
-  connector sends through: HTTP polling, Prometheus, Sentry and OTEL HTTP. Such a client resolves
-  names through the node resolver, never reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
-  `NO_PROXY` or their lowercase forms, follows no redirect by itself, bounds each request by the
-  client's `timeout_ms` where the client sets it, and presents the client's TLS trust and identity.
+  connector sends through: HTTP polling, Prometheus, Sentry, OTEL HTTP, Elasticsearch and
+  Snowflake. Such a client resolves names through the node resolver, never reads `HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` or their lowercase forms, follows no redirect by itself,
+  bounds each request by the client's `timeout_ms` where the client sets it, and presents the
+  client's TLS trust and identity. A connector whose wait does not end with one exchange takes the
+  client without that bound and applies the deadline itself: HTTP polling, whose response body may
+  go on arriving, and Snowflake, whose statement can take several requests. A connector that
+  declares `connect_timeout_ms`, as Elasticsearch and Snowflake do, hands that deadline over as
+  well. Name resolution, every address attempt and the TLS handshake of one new connection share
+  it.
   It sends each request once. Reqwest's own policy, which would send a request again after an
   HTTP/2 `REFUSED_STREAM` or graceful `GOAWAY`, is off, so the refusal fails the attempt and the
   connector's retry policy decides about the next one. The connection pool beneath still writes a
@@ -922,11 +930,13 @@ one contract:
   unifies across the server's build, make such a client ask for those encodings with
   `accept-encoding: gzip,deflate,br` unless its request writes that field, and decompress a
   response whose `content-encoding` is exactly one of them, removing that field and
-  `content-length`; a connector crate built on its own, as its unit tests are, does neither.
+  `content-length`. A connector crate built on its own, as its unit tests are, does neither unless
+  it selects such a feature itself. The Snowflake crate selects `gzip`, because Snowflake sends
+  the later parts of a result compressed.
   It also reads the one proxy a client declares with its `proxy` key, as a `DeclaredProxy`: a
   Reqwest client sends every request through it, and the HTTP request emitter's own transport reads
-  the same declaration. Prometheus, Sentry and OTEL HTTP declare neither `proxy` nor
-  `follow_redirects`, so their clients use no proxy and follow no redirect.
+  the same declaration. Prometheus, Sentry, OTEL HTTP, Elasticsearch and Snowflake declare neither
+  `proxy` nor `follow_redirects`, so their clients use no proxy and follow no redirect.
 - The HTTP connector's redirect rule decides, for polling and emitting alike, whether a redirect
   answer repeats its request: only when the client declares `follow_redirects = true`; only for a
   `301`, `302`, `307` or `308`, or a `303` to a `GET` or `HEAD`, which asks for the retrieval such a
@@ -1524,8 +1534,8 @@ value, which Nervix writes into the driver's configuration so that no such optio
 an operator who wants another bound sets the key. The Kafka consumer's `max.partition.fetch.bytes`,
 `queued.max.messages.kbytes` and `queued.min.messages`, the Kafka producer's
 `queue.buffering.max.kbytes`, and the `http2_stream_window_bytes` and
-`http2_connection_window_bytes` receive windows of every HTTP-based client (`HTTP`, `PROMETHEUS`,
-`SENTRY` and `OTEL`) work this way, and an entity's declaration names the key that bounds each
+`http2_connection_window_bytes` receive windows of the `HTTP`, `PROMETHEUS`, `SENTRY`, `OTEL` and
+`SNOWFLAKE` clients work this way, and an entity's declaration names the key that bounds each
 buffer. A driver bound that drops or fails data at the limit, in place of holding the transport
 back, is not offered as a default. A byte bound Nervix fixes because the protocol requires the
 client to choose one is a declared constant instead, such as the largest packet an MQTT emitter's
@@ -1569,13 +1579,13 @@ A read that waits for whatever the peer sends next is bounded by the protocol's 
 number of milliseconds no longer than about 292 years, the vocabulary's `ClientDeadline` rule, and
 the connector contract's `ConfiguredDeadline` reads each key once, so no connector parses its own. A
 connector that dials for itself and reads `connect_timeout_ms` allows 30 seconds where the client
-leaves the key out. The keys split by direction: a connection the connector opens is bounded by
-`connect_timeout_ms`, and one a listener accepted by `handshake_timeout_ms`, which a listening
-ZeroMQ client requires with no default. The Syslog listener is the one exception: it still bounds
-the TLS handshake of a connection it accepted by `connect_timeout_ms`, 30 seconds where its client
-leaves the key out, until [its follow-up](https://app.clickup.com/t/1k5v1m77bp3) moves it to
-`handshake_timeout_ms`. A connection that runs out of its deadline is reported naming the key and
-its bound.
+leaves the key out, except that an Elasticsearch or Snowflake client must set it. The keys split by
+direction: a connection the connector opens is bounded by `connect_timeout_ms`, and one a listener
+accepted by `handshake_timeout_ms`, which a listening ZeroMQ client requires with no default. The
+Syslog listener is the one exception: it still bounds the TLS handshake of a connection it accepted
+by `connect_timeout_ms`, 30 seconds where its client leaves the key out, until [its
+follow-up](https://app.clickup.com/t/1k5v1m77bp3) moves it to `handshake_timeout_ms`. A connection
+that runs out of its deadline is reported naming the key and its bound.
 
 An entity reads exactly the deadline keys its waits name. A client declares each key's readers, so
 an entity none of whose waits ends at a key is left out of them, and the registry refuses, at
@@ -1691,7 +1701,7 @@ or scenario registration, but neither substitutes for observing the transport.
 | --- | --- |
 | Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; its instancing, with the option choices `INSTANCES PER TRANSPORT PARTITION` requires where the entity offers it and those a fixed count above one requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
 | Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, a domain `PROMETHEUS ENDPOINT`, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes (or none when writes complete synchronously in process, in which case the execution plan carries `EmitterReopenPolicy::None` explicitly with no hidden default); whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, `MQTT TOPIC` declares `RETAIN` and its publish properties (every entity's `PROPERTIES` keys are written without quotes in lower case), and every entity refuses clauses and keys it does not declare. |
-| Client | Whether it is pooled and bounds its pool with `POOL SIZE` and which other options its statement accepts, such as a WebSocket client's signaling protocol. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role and Nervix or driver ownership, which also decides once how the key is written in Plexus: Nervix-owned Plexus-word names are written without quotes in exact lower case, while driver-owned keys, delegated namespaces, `HTTP` `'secret.<name>'` keys and non-word keys stay quoted. The parser checks key names, letter case, block placement, duplicate unquoted keys and allowed quoted forms at the key, and completion offers the block's remaining unquoted names and declared quoted driver keys. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Parsing, canonical rendering, validation, composed-grammar completion, console previews, public inspection and the generated key reference read this one schema. |
+| Client | Whether it is pooled and bounds its pool with `POOL SIZE`, whether `MAX REQUESTS` is optional or required where it takes one, and which other options its statement accepts, such as a WebSocket client's signaling protocol. A client can be declared for exactly one use, so that it holds one use-specific block and never two. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role, whether its file must come from the client's own `MOUNT`, and Nervix or driver ownership, which also decides once how the key is written in Plexus: Nervix-owned Plexus-word names are written without quotes in exact lower case, while driver-owned keys, delegated namespaces, `HTTP` `'secret.<name>'` keys and non-word keys stay quoted. The parser checks key names, letter case, block placement, duplicate unquoted keys and allowed quoted forms at the key, and completion offers the block's remaining unquoted names and declared quoted driver keys. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Parsing, canonical rendering, validation, composed-grammar completion, console previews, public inspection and the generated key reference read this one schema. |
 
 Plexus client definitions start with `CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>`. The
 composed head and canonical rendering use the vocabulary's connector kind; a console choice uses
@@ -1710,11 +1720,11 @@ Client keys are lowercase and case-sensitive; Nervix-owned Plexus-word keys are 
 quotes in exact lower case, and the parser refuses unknown, wrong-case, misplaced-block, repeated
 unquoted, and disallowed quoted keys at the key. The pure registry still performs complete Model
 validation and refuses unknown, repeated, missing-required or mistyped Nervix-owned keys, mutually
-exclusive keys and incomplete TLS
-identities before a candidate can become an active graph. It also refuses a key its driver reads as another name for a property
-the client accepts under one name, and a key written under a prefix the driver strips, since the
-driver would apply whichever of two entries for one property it was handed last. Kafka properties
-and object-store/catalog properties are explicitly
+exclusive keys, incomplete TLS identities and, for a client written for one use, a missing or a
+second use-specific block before a candidate can become an active graph. It also refuses a key its
+driver reads as another name for a property the client accepts under one name, and a key written
+under a prefix the driver strips, since the driver would apply whichever of two entries for one
+property it was handed last. Kafka properties and object-store/catalog properties are explicitly
 driver-delegated; database, Redis, RabbitMQ and NATS address query options belong to their driver.
 Undeclared delegated values are confidential in public inspection. Drivers retain their existing
 trust policy: HTTPS without a custom CA uses their built-in roots, while MQTT's `mqtts` address
@@ -1726,6 +1736,10 @@ not disable verification or silently fall back when unavailable.
 The server composition root extends the existing changed-model binding boundary before standalone
 mutation or transaction commit. It renders mount templates using the resource resolver and checks
 the rendered schema and Nervix-owned file paths on the blocking runtime, charged to command memory.
+Where a key takes its file only from the client's mount, a client without a `MOUNT` is refused, and
+so is a path that leads out of the mounted version once links and parent components are resolved.
+The Elasticsearch key and certificate files and the Snowflake token and certificate files are such
+keys.
 A full command memory class or busy blocking threads hold the inspection back during request
 preflight exactly as when a model step applies under an accepted transaction or restore; lack of
 room has not judged the configuration. The service task's existing shutdown cancellation ends the
@@ -1740,7 +1754,8 @@ opens, because a client used only by emitters needs neither.
 MQTT's representative first instance uses the same instance-template renderer as execution.
 Connector-owned offline parsers check librdkafka property names and values, sqlx and mysql_async
 options, Redis connection information, lapin AMQP URIs, NATS server addresses, ZeroMQ endpoints,
-Sentry project DSNs and the certificate a WebSocket client's `tls_ca_file` holds.
+Sentry project DSNs, the certificate a WebSocket client's `tls_ca_file` holds, Elasticsearch's
+encoded API key and certificate file, and Snowflake's access token and certificate file.
 They create no connection, consumer, producer, DNS lookup or remote side effect. Checks requiring
 the remote service still belong to client initialization. The registry names no connector crate
 and runtime receives entries and pinned mounts rather than a Model.
@@ -2358,25 +2373,27 @@ guarantee.
 The registry refuses an impossible mapped type before the connector starts.
 
 The registry checks these declarations against the candidate graph before accepting `CREATE` or
-`ALTER`. It rejects duplicate `VALUES` keys, unsupported or wrongly typed mappings, and invalid
-transport-ingestor delivery durations before any ingestor or emitter opens. Expression inference
-precedes the mapped-type check. An expression that cannot infer a type, including a null-only
-mapping, is refused with its declared section and destination key and retains the typed VM cause.
-ACK timeouts and retry
-durations must be positive; a zero batch timeout gathers without waiting. Every duration must fit
-the shared schedulable deadline bound, and retry maximum must be at least its initial backoff.
-OTEL `RESOURCE` mappings remain literal-only. Required batching is established by validation, so
-planning consumes that guarantee rather than discovering a missing `BATCH` when an emitter starts.
-OTEL field declarations also own literal severity, identifier and enum-name constraints. The
-registry applies those constraints before storing CREATE or ALTER; values computed from records
-retain their per-record checks. Client declarations can restrict an optional key to one URL
-scheme. OTEL's TLS file keys require an HTTPS endpoint independently of the selected protocol,
-before file inspection. Its declared header-pair decoder validates configuration and supplies
-the decoded values to both OTLP transports; each export uses the same once-decoded values.
-An invalid alteration leaves the accepted graph intact, including when earlier operations in the
-same ordered `ALTER` change its client or locator before a later delivery or envelope check fails.
-Driver configuration checks and external availability retain their own boundaries; these
-declaration checks perform no transport I/O.
+`ALTER`. It rejects duplicate `VALUES` keys, keys the destination cannot hold as a name, unsupported
+or wrongly typed mappings, and invalid transport-ingestor delivery durations before any ingestor or
+emitter opens. Each emitter entity decides about its own names in
+`EmitterEntityBody::check_value_key`: MongoDB refuses a NUL byte in a field name, Elasticsearch the
+name of the document ID, and Snowflake a column name that a statement could not repeat exactly.
+Expression inference precedes the mapped-type check. An expression that cannot infer a type,
+including a null-only mapping, is refused with its declared section and destination key and retains
+the typed VM cause. ACK timeouts and retry durations must be positive; a zero batch timeout gathers
+without waiting. Every duration must fit the shared schedulable deadline bound, and retry maximum
+must be at least its initial backoff. OTEL `RESOURCE` mappings remain literal-only. Required
+batching is established by validation, so planning consumes that guarantee rather than discovering a
+missing `BATCH` when an emitter starts. OTEL field declarations also own literal severity,
+identifier and enum-name constraints. The registry applies those constraints before storing CREATE
+or ALTER; values computed from records retain their per-record checks. Client declarations can
+restrict an optional key to one URL scheme. OTEL's TLS file keys require an HTTPS endpoint
+independently of the selected protocol, before file inspection. Its declared header-pair decoder
+validates configuration and supplies the decoded values to both OTLP transports; each export uses
+the same once-decoded values. An invalid alteration leaves the accepted graph intact, including when
+earlier operations in the same ordered `ALTER` change its client or locator before a later delivery
+or envelope check fails. Driver configuration checks and external availability retain their own
+boundaries; these declaration checks perform no transport I/O.
 
 ### Row-store encodings
 
@@ -2388,12 +2405,14 @@ representation and the values that fit, or declares a refusal.
 The generated per-entity tables show the declaration.
 
 The registry refuses a mapping whose type exceeds the declaration at `CREATE` or `ALTER`. Decimal
-type limits apply to the declared precision, including the innermost element of a list. The host
-checks fixed value domains in its row projection, such as the whole milliseconds a BSON Date
-holds. ClickHouse, PostgreSQL and MySQL check decimal values at the connector because the
-destination column declares the precision and scale. A value outside its destination's
-representation rejects its row before the write with a `validation` error naming the field.
-Other rows keep their own outcomes.
+type limits apply to the declared precision, including the innermost element of a list. An entity
+can also declare the largest scale of a decimal and how many lists may lie inside one another.
+Snowflake declares both: 37 digits after the decimal point and 32 levels, the depth to which its
+statements are built and read back. The host checks fixed value domains in its row projection, such
+as the whole milliseconds a BSON Date holds. ClickHouse, PostgreSQL, MySQL and Snowflake check
+decimal values at the connector because the destination column declares the precision and scale. A
+value outside its destination's representation rejects its row before the write with a `validation`
+error naming the field. Other rows keep their own outcomes.
 
 PostgreSQL binds scalar and array elements through the driver's native numeric representation.
 Its insert guard compares the catalog's numeric precision and scale with the definitions used
@@ -2403,8 +2422,10 @@ storage, including MariaDB's text-backed JSON alias.
 
 MongoDB encodes the declared decimal scale in BSON `Decimal128`. Iceberg checks the exact precision
 and scale against its catalog table when the emitter opens. The staged Arrow schema, table
-projection and Parquet writer carry the decimal through to the file and its column bounds. The
-public [decimal column rules](emitters.md#decimal-columns) specify each store's limits.
+projection and Parquet writer carry the decimal through to the file and its column bounds. Snowflake
+binds a decimal as text with all its digits, at the scale of its column, and the same statement
+casts that text to the column's exact type. The public [decimal column
+rules](emitters.md#decimal-columns) specify each store's limits.
 
 ## Ingestor boundary
 
@@ -3962,8 +3983,9 @@ transfers can leave several messages with no outcome:
   per transfer; a `BATCH` payload is one message. `ZEROMQ PUSH` belongs here too: ZeroMQ has no
   batch that streams, its peer receives each message whole or not at all and never learns where a
   publish begins or ends, so each message is its own transfer.
-- **Applied whole or not at all.** `POSTGRES TABLE`, `MYSQL TABLE`, `ICEBERG TABLE` and the three
-  `OTEL` emitters apply a write, a commit or an export request as a whole or not at all.
+- **Applied whole or not at all.** `POSTGRES TABLE`, `MYSQL TABLE`, `SNOWFLAKE TABLE`,
+  `ICEBERG TABLE` and the three `OTEL` emitters apply a write, a commit or an export request as a
+  whole or not at all.
   `MONGODB COLLECTION` belongs here too: the server reads a whole write command before it applies
   any of its documents and finishes a command that has arrived even after its client disconnected,
   so a broken connection leaves each command applied whole or not at all.
@@ -4074,7 +4096,7 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 | NATS SUBJECT | Nothing after a write whose connection flushed; after a failed or timed-out write, its pending count and connection expectation until the client's buffer is settled | Drains and flushes the Core NATS client by the deadline, then verifies the pending write's connection. A connection change fails finish with the uncertain record count; a driver failure retains its typed cause; an expired deadline reports the pending count. Only a flush on the expected connection answers Flushed |
 | NATS STREAM | Nothing a completed publish reported delivered: JetStream answers each record | Nothing to send |
 | ZeroMQ | Nothing a publish reported delivered: a completed send has flushed its frame to a peer's socket, and a send that ran out of `timeout_ms` failed its record | Nothing to send |
-| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
+| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Elasticsearch, Snowflake, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
 | Prometheus exposition | Nothing: a publish updates the in-memory exposition series and republishes the snapshot before returning | Nothing to send (`NothingHeld`); `close` clears the snapshot and unregisters the collector from the endpoint's exposition registry before subsequent scrapes read it, removing its descriptor metadata so `ALTER` or `DROP`/`CREATE` can immediately re-register the metric name |
 | Iceberg | Rows it staged and has not committed, which only a commit publishes | Nothing to send: a stop commits the staged rows before it finishes, and teardown leaves them uncommitted, as [Shutdown And Recovery](./shutdown.md#emitters) describes |
 
@@ -4481,6 +4503,14 @@ already handed over beside it.
 An emitter whose entity takes a write whole declares no partial transfer, so this contract has no
 answer for a write that was partly applied.
 
+`SNOWFLAKE TABLE` implements this contract with one outstanding write. It sends the write's key as
+the request ID of the Snowflake SQL API. Beside the key it keeps the insert the write was made with
+and, once Snowflake has named it, the statement's handle. After a lost answer it asks for the
+statement by that handle, or sends the same body again under the same ID, marked as a repetition.
+A guarded insert that appended no row is `NotWritten`, and the table is checked again before its
+rows are planned anew. [Lost Snowflake answers](emitters.md#lost-snowflake-answers) describes the
+public behavior and what can still store a row twice.
+
 ### Database emitters
 
 The database emitters divide the whole run. ClickHouse measures the complete binary body,
@@ -4495,14 +4525,22 @@ value's binary-protocol encoding, and narrows the row limit to the rows whose pl
 65,535 one statement binds. MongoDB measures each inserted document with the `_id` the driver
 prepends, or each upsert's filter and update documents, and rejects a row whose document exceeds
 the server's 16 MiB document limit before any write, because the driver would refuse the whole write
-for it. A record-specific failure of a multi-row SQL write is isolated by writing its rows one at a
-time; a Postgres cardinality violation, which is how `ON CONFLICT DO UPDATE` refuses one insert that
-carries a key twice, is isolated the same way. Postgres and MySQL write the isolated rows on the
-connection the refused insert borrowed, so an insert borrows once and its per-record outcome never
-waits for the shared pool again during isolation. Postgres also runs a write's metadata lookup on
-its first insert's connection, and the lookup and the insert quote each declared table part as one
-identifier, so they name the same relation. Both release the connection before the next bounded
-insert or retry backoff. MongoDB answers per document, so it needs no isolation pass.
+for it. Snowflake measures the complete JSON body of a request before compression: the statement's
+text with its names and its guard, every bound value, and the database, schema, warehouse and role
+the statement runs under. The encoder that writes the body also measures it, into a writer that only
+counts. One `VALUES` takes at most 200,000 rows and every element of a list is one, so a write with
+more elements in one list column is divided, and a row that alone holds more is refused.
+
+A record-specific failure of a multi-row Postgres, MySQL or ClickHouse write is isolated by writing
+its rows one at a time, and one of a Snowflake write by halves, as
+[row write emitters](#row-write-emitters) describes; a Postgres cardinality violation, which is how
+`ON CONFLICT DO UPDATE` refuses one insert that carries a key twice, is isolated the same way.
+Postgres and MySQL write the isolated rows on the connection the refused insert borrowed, so an
+insert borrows once and its per-record outcome never waits for the shared pool again during
+isolation. Postgres also runs a write's metadata lookup on its first insert's connection, and the
+lookup and the insert quote each declared table part as one identifier, so they name the same
+relation. Both release the connection before the next bounded insert or retry backoff. MongoDB
+answers per document, so it needs no isolation pass.
 
 An infrastructure failure during SQL row isolation preserves the outcomes already returned for
 individual rows. The interrupted row and the unanswered suffix are divided again on retry, so an
@@ -4566,6 +4604,12 @@ bytes of the object a query ingestor delivers for a sample against the vocabular
 MySQL property compares the complete statement and bound parameters with the driver's binary
 serializer, including qualified table names, quoted column keys, nulls and nonempty slices of a
 rotated membership sequence.
+`snowflake-requests` runs the emitter's statements, text and bound values alike, in an independent
+interpreter and checks that every row is stored once and exactly or refused, within both limits.
+`snowflake-answers` and `snowflake-malformed-answers` check what each answer of the SQL API means,
+and `snowflake-error-outcomes` that each code reaches its declared outcome.
+`snowflake-statement-names`, `snowflake-column-types` and `snowflake-malformed-column-types` hold
+the names a statement writes and the column types a table shows.
 `mongodb-write-answers` checks the rows a failed MongoDB write delivers, rejects and leaves unresolved.
 `mongodb-bson-mapping` checks the complete native document encoding and stored-size measure:
 integer widths, floating-point bits (including non-finite values), native dates at millisecond
@@ -5745,6 +5789,36 @@ scheduled, so a capped hint reads shorter there.
   The host owns retry, the disposition of unanswered documents, and acknowledgement release.
   The connector reports shard shortfall as a declared event on an otherwise successful create.
   [Elasticsearch emission](./emitters.md#elasticsearch) describes the public behavior.
+- **Snowflake table.** `SNOWFLAKE TABLE` accepts host-projected Arrow batches as a
+  [row write emitter](#row-write-emitters). The client declaration owns the verified HTTPS origin,
+  the database, schema, warehouse and role, the two deadlines, the interval between status reads and
+  the file roles. The composition root supplies the named client's request places, DNS and TLS
+  policy. Client validation reads the mounted access token and trust root offline, and no refusal
+  shows what a file holds. `open` reads both files once, so a replaced token reaches the emitter only
+  with a new resource version. The connector sends the token only in the authorization header and
+  only to the declared origin.
+
+  One statement runner serves table lookups and inserts. It submits a statement, asks for a running
+  one at the declared interval, reads every part of its result, and cancels one that outlasts
+  `timeout_ms`. Only the statement's own status shows how a cancelled one ended. An answer the SQL
+  API does not document settles nothing, but the statement it names is asked about next. All of this
+  happens under one request place. The emitter waits for the place first and for memory second, and
+  neither wait counts against a deadline. The memory for a request and for its answers is Emitting
+  memory. Rows that wait for this emitter can fill Data and the Data Completion Extra, so an answer
+  that needed room there could wait for itself.
+
+  A table lookup reads the facts of the table and its columns from `INFORMATION_SCHEMA`, then the
+  whole column types with `DESCRIBE TABLE`. It creates and changes nothing. The checked definition
+  becomes the plan of every insert until an answer shows that the table may have changed. Each insert
+  compares the facts again in its own statement, so a table altered after the check takes no row. A
+  value that does not fit the remembered definition is refused only after the definition was read
+  again.
+
+  Statements are built as syntax trees and printed by the SQL library. Every row value, and every
+  name the guard compares, is a bound value and never part of the text. Such a tree takes several
+  times the memory of its text for a moment, which the division counts, so a write also stays
+  within the memory the node has for one request.
+  [Snowflake emission](./emitters.md#snowflake) describes the public behavior.
 
 - **ClickHouse table.** `CLICKHOUSE TABLE` is an emitter; the crate has no ingestor. It implements
   `EmitterConnector` and `RowEmitter`, and the composition root asserts at compile time that its
@@ -6241,6 +6315,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | None. The emitter sends its first insert or upsert directly, allowing MongoDB to create a missing collection. A later `NamespaceNotFound` answer fails the write and is retried without a lookup. | Permission to insert, and to update under `ON CONFLICT`; server authorization determines whether the write may create a missing collection. |
 | `ELASTICSEARCH INDEX` | The emitter resolves one open concrete index and reads its mapping and effective settings. | `view_index_metadata` on the provisioned index. |
+| `SNOWFLAKE TABLE` | The emitter reads the facts of the table and its columns from `INFORMATION_SCHEMA` and the whole column types with `DESCRIBE TABLE`, before its first write and after an answer that shows the definition may have changed. Snowflake shows a role only the tables it has a privilege on, so a table without a grant is reported as missing. Each insert compares the facts again in its own statement. | `USAGE` on the database, schema and warehouse, and a privilege that shows the table's structure, such as `REFERENCES`. [Snowflake access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges) |
 | `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
@@ -6318,7 +6393,8 @@ boundaries and distinguishes preparation from delivery and driver attempts.
 
 The compiler failure-contract gate reads exact source-owned outcome classifications at the
 contract's payload preparation and Sentry's override of it, Kafka's `ACK TIMEOUT` conversion,
-Postgres's per-record array-shape refusal, and MongoDB's value and document refusals. A value BSON
+Postgres's per-record array-shape refusal, Snowflake's refusal of a value its column cannot hold,
+and MongoDB's value and document refusals. A value BSON
 cannot hold is rejected with its record position and safe field path, and an oversized document
 with its record position. A mapped column type that MySQL, Postgres or MongoDB cannot bind, and
 field names no MongoDB document can hold, fail the whole publish. Postgres detects an unsupported
@@ -6401,6 +6477,11 @@ The BSON construction check separately declares its exact semantic record/config
 it does not classify network or server failures as validation outcomes. HTTP response parsing
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
+A Snowflake failure retains the service's code and SQLSTATE, or the HTTP status of a request that
+was refused before a statement ran. The message in such an answer can repeat a value of a row, so
+it is neither kept nor read. An answer that names its statement but does not say how it ended leaves
+the statement's handle in the report, where the runner finds it for the next attempt.
+
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
 and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping
 one row of which needs more placeholders than one statement binds fails the write as
@@ -6465,8 +6546,9 @@ cadence context. Rendering keeps the ingestor's existing readiness, retry and ac
 decisions and includes only the non-sensitive details the typed errors own.
 
 For OTEL, each selected row's conversion report becomes that row's existing invalid-record
-outcome, with its signal key as the affected field. Postgres, MySQL, and ClickHouse inspect the
-typed insert error before deciding whether to isolate a rejected row or fail the whole attempt.
+outcome, with its signal key as the affected field. Postgres, MySQL, ClickHouse and Snowflake
+inspect the typed insert error before deciding whether to isolate a rejected row or fail the whole
+attempt.
 The whole-attempt report retains a transport driver or pool cause beneath `EmitterWriteError`; a row
 rejection keeps the destination's safe SQLSTATE, error code, or named rejection reason. These
 context changes do not alter request grouping, successful delivery, retries, or ACK ownership.

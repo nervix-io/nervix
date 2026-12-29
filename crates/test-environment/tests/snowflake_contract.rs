@@ -865,7 +865,7 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
             .into_rejected()?;
         assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(throttled.retry_after.as_deref(), Some("2"));
-        front.intervene_in_insert(InsertIntervention::Reply(ScriptedReply::Silence));
+        front.leave_inserts_unanswered();
         let impatient = SnowflakeClient::with_timeout(
             &front.origin(),
             front.ca_pem(),
@@ -876,6 +876,7 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
             .execute(&insert(5), &named(&Uuid::new_v4(), false))
             .await;
         assert!(held.is_err(), "nobody answers the insert: {held:?}");
+        front.answer_inserts();
         assert_eq!(stored_ids(&scope, &table).await?, ["1", "2", "3"]);
 
         // The element type the service leaves out of a list column.
@@ -886,7 +887,8 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
             described_type(&client, &describe, "Triple").await?,
             "VARIANT"
         );
-        front.describe_list_column(&table, "Triple", "ARRAY(NUMBER(20,0))");
+        let list_type = ("Triple".to_owned(), "ARRAY(NUMBER(20,0))".to_owned());
+        front.describe_list_columns(&table, BTreeMap::from([list_type]));
         assert_eq!(
             described_type(&client, &describe, "Triple").await?,
             "ARRAY(NUMBER(20,0))"
@@ -896,8 +898,14 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
             "NUMBER(38,0)"
         );
 
-        // Another token is refused and never reaches the service.
+        // The first token goes on working beside a further one until it is revoked. A refused
+        // request never reaches the service.
         front.accept_token("another-token");
+        assert_eq!(
+            described_type(&client, &describe, "ID").await?,
+            "NUMBER(38,0)"
+        );
+        front.revoke_token(service.synthetic_token());
         let refused = client
             .execute(&insert(6), &named(&Uuid::new_v4(), false))
             .await?

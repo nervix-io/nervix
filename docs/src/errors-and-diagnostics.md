@@ -310,6 +310,8 @@ provides.
 | Live backup cut | The `DomainReadConflict` its comparison of the domain's committed records returns, not the failure of an owner | Capture the domain again; at the end of the budget, the cut's timeout above that conflict |
 | Session transaction binding | `SessionTransactionBindingError` as the current context | The `TransactionTakenOver` or `TransactionDetached` disposition |
 | Postgres, MySQL and ClickHouse emitters | The driver's SQLSTATE, code or named rejection in the current context | Classify the answer as a record rejection, a transient failure or a misconfiguration |
+| Snowflake emitter | The code and SQLSTATE of a failed statement, or the HTTP status of a refused request, in a typed context beneath the failure | Classify the answer as a record rejection, a transient failure or a misconfiguration |
+| Snowflake emitter | The statement's handle attached to the report of an answer that does not say how the statement ended | Ask for that statement's status next, in place of sending the insert again |
 | Connectors that resolve through a driver's DNS hook | `DnsLookupError::find_in` over the causes the driver wraps around the lookup | Keep the typed lookup failure beneath the connection failure |
 | Emitter host | The back-off hint an emitter attached to a transient publish failure | Extend the retry delay up to the configured `MAX` |
 | WASM runtime | The saved-state verdict of the guest-call failure, an invalid emission, or an exhausted execution limit | The stage the failure is reported under, whether rejected-state recovery starts, and whether the instance is discarded |
@@ -1791,6 +1793,16 @@ SQLSTATE and code, and ClickHouse named rejection remain the same external class
 Database response text that could quote a bound value is discarded after extracting that safe
 classification; diagnostics do not quote the row payload.
 
+The Snowflake connector keeps the reasons of a failure apart. `RequestError` is an exchange that
+brought no usable answer, such as a broken connection or an elapsed deadline. `AnswerError` is an
+answer that refuses the request, contradicts itself or has a form the SQL API does not document.
+`StatementFailure` says why an insert does not count as done: it failed, was cancelled, is no longer
+known, states another number of rows than were sent, or found the table changed. `TargetError`
+names the first thing that is wrong with the table. Each keeps its own cause beneath it, so
+`DESCRIBE EMITTER` can show `SNOWFLAKE insert failed: the statement failed: 000904 (42000)`. The
+`message` of an answer can quote a bound value, so it is never read. Every transport error loses
+its address before it is reported.
+
 A Pulsar message refused for good is a `PulsarRecordError`, owned by the Pulsar emitter: a message
 larger than the maximum message size the broker announced, which carries the measured size of its
 metadata and payload and the limit as typed fields, a message the broker answered with a
@@ -2989,7 +3001,8 @@ reference while keeping their own execution times. No refused envelope is sent o
 transport retry. The Syslog emitter rejects a UDP datagram above its payload limit or a stream frame
 whose octet count needs more than ten digits as `destination_limit`, and an LF-bearing
 non-transparent TCP frame as `validation`, before writing. A row emitter — ClickHouse, Postgres,
-MySQL or MongoDB — and a batching OTEL emitter, which prepares its requests from mapped rows,
+MySQL, MongoDB, Elasticsearch or Snowflake — and a batching OTEL emitter, which prepares its
+requests from mapped rows,
 measure each request they would send. If halving still leaves one row whose own request exceeds `MAX
 SIZE`, that row receives a `limit` message error of the `encode` operation naming the measured size
 and the limit, such as `POSTGRES TABLE insert of one row measures 1219 bytes, above MAX SIZE 600B`.
@@ -3003,7 +3016,8 @@ rejection of the `publish` operation. The message a rejection carries is the con
 rendered once, with no prefix naming the connector, since the error already names its emitter. A
 Postgres emitter cannot declare a `MAX SIZE` above the largest protocol message the server reads,
 which `CREATE` refuses, so its rows never reach that limit. A SQL write that fails for a reason
-specific to its rows is written again one row at a time, and each row the destination still refuses
+specific to its rows is written again one row at a time, or in halves by a Snowflake emitter, and
+each row the destination still refuses
 receives a `refused` `publish` error with the destination's reason. That includes a violated MySQL
 `CHECK` constraint, which the server reports under the generic SQLSTATE `HY000`, and a Postgres
 cardinality violation, which is how `ON CONFLICT DO UPDATE` refuses one insert that carries a key

@@ -93,7 +93,17 @@ impl StatementRunner {
     ) -> error_stack::Result<StatementEnd<O>, RequestError> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            let running = match self.api.ask(&question, room, time).await? {
+            let news = match self.api.ask(&question, room, time).await {
+                Ok(news) => news,
+                Err(unclear) => {
+                    // An answer that settles nothing can still name the statement.
+                    if let Some(named) = unclear.downcast_ref::<StatementHandle>() {
+                        *known = Some(named.clone());
+                    }
+                    return Err(unclear);
+                }
+            };
+            let running = match news {
                 StatementNews::Finished(statement) => {
                     *known = Some(statement.handle().clone());
                     let output = self.api.complete(statement, room, time).await?;
