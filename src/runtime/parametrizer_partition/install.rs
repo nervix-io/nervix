@@ -13,14 +13,12 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use error_stack::ResultExt as _;
 use nervix_interconnect::HandoffRelease;
 use nervix_recovery::Discarded as _;
 
 use super::{
     super::{
-        ExecutionBuildError, RuntimeError,
-        branch_lru_state::{StoredBranch, StoredLifecycle},
+        ExecutionBuildError, RuntimeError, branch_lru_state::StoredLifecycle,
         schedule_apply::StandingExecution,
     },
     transition::BranchStateKeepers,
@@ -189,6 +187,9 @@ impl ParametrizerPartition {
         if let Some(transition) = self.transition.as_mut() {
             transition.reschedule(peers.keepers_of(&self.subject.parametrizer));
         }
+        if let Some(pending) = self.pending_transition.as_mut() {
+            pending.keepers = peers.keepers_of(&self.subject.parametrizer);
+        }
     }
 }
 
@@ -206,6 +207,18 @@ fn declared_key_order(
     Ok(BranchKeyOrder::of(&schema.fields))
 }
 
+/// Whether newly installed partition owners start deciding immediately or stay staged until a
+/// local entity swap passes its point of no return.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum PartitionInstallMode {
+    /// Start deciding, publish holdings, and run maintenance immediately (used by full domain
+    /// builds, planned partition moves, and rollback restores).
+    Immediate,
+    /// Keep newly built epoch or transition owners resting with their transitions unpublished and
+    /// maintenance stopped until [`Runtime::commit_swapped_parametrizer_partitions`] runs.
+    Swap,
+}
+
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
     /// an existing owner publishes its removals after the registry has been persisted.
@@ -219,6 +232,7 @@ impl Runtime {
         service: Option<&Arc<ParametrizerPartitionService>>,
     ) -> error_stack::Result<(), BranchOwnershipError> {
         if owner.has_successor
+            || owner.swap_pending
             || OwnershipHandoffFreezeState::of_unit(self, partition_key(&owner.subject)).is_copied()
         {
             return Ok(());
@@ -332,6 +346,7 @@ impl Runtime {
         partition: &ScheduledPartition<'_>,
         peers: &ScheduledPeers,
         former: Option<&ParametrizerPartition>,
+        stage_for_swap: bool,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
         let subject = &partition.subject;
         let placement = self
@@ -370,23 +385,7 @@ impl Runtime {
             .as_ref()
             .map(|transition| transition.epoch);
         if let Some(former) = former {
-            for BranchSnapshotEntry {
-                key,
-                last_ingestion,
-                incarnation,
-                claimed_in,
-            } in former.registry.snapshot_entries()
-            {
-                let Some(key) = owner.table.ordered(key) else {
-                    return Err(Report::new(BranchOwnershipError::Restore));
-                };
-                owner.restore_entry(key, last_ingestion, incarnation, claimed_in);
-            }
-            owner.finish_restore(former.registry.version());
-            if former.transition_epoch() != transition {
-                owner.renew_registry();
-            }
-            owner.table.version = owner.registry.version();
+            Self::copy_former_partition_branches(&mut owner, former, transition)?;
             if let Some(restored) = restored {
                 self.release_restored_branch_lru_snapshot(restored);
             }
@@ -424,33 +423,23 @@ impl Runtime {
             owner.last_persisted_lsm = lsm;
             if let Some(unit) = partition.transition.as_ref() {
                 let current_units = unit.current.units();
-                let mut valid_given = |branch: StoredBranch| {
-                    let entry = branch.given?;
-                    let key = branch.lifetime.key?;
+                for branch in branches {
+                    let Some(entry) = branch.given else {
+                        continue;
+                    };
+                    let Some(key) = branch.lifetime.key else {
+                        continue;
+                    };
                     let valid = current_units.contains(&entry.claimant)
                         && unit.misplaces(&Some(key.clone()))
                         && !(unit.current.is_inherited() && unit.shows_place_here(&key));
                     if valid {
                         owner.table.release(&key);
-                        Some((key, entry))
+                        owner.table.stage_given(&key, entry);
                     } else {
                         dropped_given = true;
-                        None
                     }
-                };
-                let begun = OwnerTransition::begin_with_given(
-                    self,
-                    subject,
-                    unit.clone(),
-                    peers.keepers_of(&subject.parametrizer),
-                    &owner.registry,
-                    branches.into_iter().filter_map(&mut valid_given),
-                );
-                owner.transition = Some(if saw_change_begin {
-                    begun
-                } else {
-                    begun.resumed()
-                });
+                }
             }
             if moved_away > 0 || stored_during != transition || dropped_given {
                 // The owner's next save stores what its registry says now.
@@ -468,6 +457,50 @@ impl Runtime {
             owner.table.version = owner.registry.version();
             self.release_restored_branch_lru_snapshot(restored);
         }
+        self.attach_partition_transition(
+            &mut owner,
+            partition,
+            peers,
+            former,
+            saw_change_begin,
+            stage_for_swap,
+        );
+        self.enforce_installed_partition_limit(&mut owner, None)?;
+        self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
+        for key in owner.active_branches() {
+            self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, key);
+        }
+        Ok(owner)
+    }
+
+    /// Attaches or stages the partition's transition on `owner`, carrying in-flight claims from
+    /// `former` when this owner continues an existing partition across an epoch change.
+    fn attach_partition_transition(
+        &self,
+        owner: &mut ParametrizerPartition,
+        partition: &ScheduledPartition<'_>,
+        peers: &ScheduledPeers,
+        former: Option<&ParametrizerPartition>,
+        saw_change_begin: bool,
+        stage_for_swap: bool,
+    ) {
+        let subject = &partition.subject;
+        if stage_for_swap {
+            owner.swap_pending = true;
+            if let Some(unit) = partition.transition.clone() {
+                let carried_catalog_done = match former {
+                    Some(former) => owner.stage_claims_from(former, &unit),
+                    None => false,
+                };
+                owner.pending_transition = Some(transition::PendingOwnerTransition {
+                    keepers: peers.keepers_of(&subject.parametrizer),
+                    resumed: !saw_change_begin,
+                    unit,
+                    carried_catalog_done,
+                });
+            }
+            return;
+        }
         if owner.transition.is_none()
             && let Some(unit) = partition.transition.clone()
         {
@@ -477,7 +510,7 @@ impl Runtime {
                 unit,
                 peers.keepers_of(&subject.parametrizer),
                 &owner.registry,
-                std::iter::empty(),
+                owner.table.take_staged_given(),
             );
             owner.transition = Some(if saw_change_begin {
                 begun
@@ -491,12 +524,33 @@ impl Runtime {
         if owner.transition.is_some() {
             owner.pin_given_away();
         }
-        self.enforce_installed_partition_limit(&mut owner, None)?;
-        self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
-        for key in owner.active_branches() {
-            self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, key);
+    }
+
+    /// Copies the live branch registry entries from `former` into `owner` when continuing an
+    /// existing partition across a partition-count epoch change.
+    fn copy_former_partition_branches(
+        owner: &mut ParametrizerPartition,
+        former: &ParametrizerPartition,
+        transition: Option<PartitionEpochNumber>,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        for BranchSnapshotEntry {
+            key,
+            last_ingestion,
+            incarnation,
+            claimed_in,
+        } in former.registry.snapshot_entries()
+        {
+            let Some(key) = owner.table.ordered(key) else {
+                return Err(Report::new(BranchOwnershipError::Restore));
+            };
+            owner.restore_entry(key, last_ingestion, incarnation, claimed_in);
         }
-        Ok(owner)
+        owner.finish_restore(former.registry.version());
+        if former.transition_epoch() != transition {
+            owner.renew_registry();
+        }
+        owner.table.version = owner.registry.version();
+        Ok(())
     }
 
     /// Installs this node's service of `partition` in place of the one it has: the scheduled owner
@@ -514,6 +568,7 @@ impl Runtime {
         partition: &ScheduledPartition<'_>,
         peers: &ScheduledPeers,
         local_node_id: &ClusterNodeName,
+        mode: PartitionInstallMode,
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let service_key = partition_key(&partition.subject);
         let runs_here = partition.runs_on(local_node_id);
@@ -581,11 +636,14 @@ impl Runtime {
                 }
             }
         }
+        let stage_for_swap = mode == PartitionInstallMode::Swap
+            && (replaces_epoch || partition.transition.is_some());
         let owner = if runs_here {
             let mut owner = self.build_partition_owner(
                 partition,
                 peers,
                 former.as_deref().and_then(Option::as_ref),
+                stage_for_swap,
             )?;
             if replaces_epoch {
                 owner.awaiting_activation = true;
@@ -645,8 +703,104 @@ impl Runtime {
             self.note_departures(&service, transition, former);
         }
         self.install_partition_service(&service);
-        self.start_parametrizer_partition_tasks(&service, runs_here);
+        if !(runs_here && stage_for_swap) {
+            self.start_parametrizer_partition_tasks(&service, runs_here);
+        }
         Ok(())
+    }
+
+    /// Commits every partition owner of `domain` staged by [`PartitionInstallMode::Swap`]: ends
+    /// its swap hold, publishes any pending transition holdings, starts its maintenance task, and
+    /// wakes any caller waiting on [`HandoffRelease::HoldEnded`].
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed entity swap activates its staged partition owners once"
+        )
+    )]
+    pub(in crate::runtime) async fn commit_swapped_parametrizer_partitions(
+        &self,
+        domain: &DomainName,
+    ) {
+        let services = self
+            .inner
+            .parametrizer_partitions
+            .all()
+            .iter()
+            .filter(|(key, _)| &key.entity.domain == domain)
+            .map(|(_, service)| service.clone())
+            .collect::<Vec<_>>();
+        let mut committed_any = false;
+        for service in services {
+            nervix_primitives::task::consume_budget().await;
+            let committed = {
+                let mut guard = service.owner.lock().await;
+                if let Some(owner) = guard.as_mut()
+                    && owner.swap_pending
+                {
+                    owner.swap_pending = false;
+                    if let Some(pending) = owner.pending_transition.take() {
+                        let mut begun = OwnerTransition::begin_with_given(
+                            self,
+                            &owner.subject,
+                            pending.unit,
+                            pending.keepers,
+                            &owner.registry,
+                            owner.table.take_staged_given(),
+                        );
+                        if pending.carried_catalog_done {
+                            begun.catalog_done = true;
+                        }
+                        owner.transition = Some(if pending.resumed {
+                            begun.resumed()
+                        } else {
+                            begun
+                        });
+                        owner.pin_given_away();
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if committed {
+                committed_any = true;
+                if service.maintenance.lock().is_none() {
+                    self.start_parametrizer_partition_tasks(&service, true);
+                }
+            }
+        }
+        if committed_any {
+            self.inner
+                .handoff_releases
+                .announce(HandoffRelease::HoldEnded);
+        }
+    }
+
+    /// Installs this node's service of every partition that `revision` schedules, staging new
+    /// epoch or transition owners until [`Self::commit_swapped_parametrizer_partitions`] runs.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an entity swap stages its partition services once before committing"
+        )
+    )]
+    pub(in crate::runtime) async fn install_parametrizer_partitions_staged(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        self.install_parametrizer_partitions_with_mode(
+            domain,
+            revision,
+            local_node_id,
+            &BTreeSet::new(),
+            PartitionInstallMode::Swap,
+        )
+        .await
     }
 
     /// Installs this node's service of every partition that `revision` schedules.
@@ -663,11 +817,12 @@ impl Runtime {
         revision: &ExecutionRevision,
         local_node_id: &ClusterNodeName,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        self.install_parametrizer_partitions_except(
+        self.install_parametrizer_partitions_with_mode(
             domain,
             revision,
             local_node_id,
             &BTreeSet::new(),
+            PartitionInstallMode::Immediate,
         )
         .await
     }
@@ -688,13 +843,31 @@ impl Runtime {
         local_node_id: &ClusterNodeName,
         kept: &BTreeSet<DomainNodeUnitRef>,
     ) -> error_stack::Result<(), BranchOwnershipError> {
+        self.install_parametrizer_partitions_with_mode(
+            domain,
+            revision,
+            local_node_id,
+            kept,
+            PartitionInstallMode::Immediate,
+        )
+        .await
+    }
+
+    async fn install_parametrizer_partitions_with_mode(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+        kept: &BTreeSet<DomainNodeUnitRef>,
+        mode: PartitionInstallMode,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
         let peers = ScheduledPeers::of(revision, local_node_id);
         let mut expected = Vec::new();
         for partition in ScheduledPartition::all_of(revision)? {
             nervix_primitives::task::consume_budget().await;
             let key = partition_key(&partition.subject);
             if !kept.contains(&key) {
-                self.install_scheduled_partition(&partition, &peers, local_node_id)
+                self.install_scheduled_partition(&partition, &peers, local_node_id, mode)
                     .await?;
             }
             expected.push(key);
@@ -877,7 +1050,12 @@ impl Runtime {
         );
         let installed = match self.activate_moved_partition(partition, revision, local_node_id) {
             Ok(()) => self
-                .install_scheduled_partition(partition, peers, local_node_id)
+                .install_scheduled_partition(
+                    partition,
+                    peers,
+                    local_node_id,
+                    PartitionInstallMode::Immediate,
+                )
                 .await
                 .change_context_lazy(|| RuntimeError::build_domain_execution(&revision.domain)),
             Err(error) => Err(error),
