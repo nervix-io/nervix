@@ -272,6 +272,17 @@ single_client_emitter_plan! {
 }
 
 single_client_emitter_plan! {
+    /// One provisioned Elasticsearch index and its projected create documents.
+    ElasticsearchIndexEmitterPlan {
+        max_requests: std::num::NonZeroU32,
+        index: nervix_models::ElasticsearchIndexName,
+        document_id: bool,
+        mapping: MappedValuesPlan,
+        batch: EmitterBatchPolicy,
+    }
+}
+
+single_client_emitter_plan! {
     /// A Postgres emitter: the table it inserts into, the mapping of each column, what a conflicting
     /// row does, the most rows one insert carries, and the bounds of the pool its client shares.
     PostgresTableEmitterPlan {

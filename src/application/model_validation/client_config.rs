@@ -44,6 +44,8 @@ enum ClientValidationError {
     File { key: &'static str },
     #[error("client driver configuration is invalid")]
     Driver,
+    #[error("an Elasticsearch client must bind an explicit mounted resource and its EMITTER block")]
+    ElasticsearchBinding,
 }
 
 impl SessionServiceImpl {
@@ -106,6 +108,16 @@ impl SessionServiceImpl {
             domain: domain.clone(),
             node: client.name.clone(),
         };
+        if client.connector == ConnectorKind::Elasticsearch
+            && (client.mount.is_none()
+                || client.config.emitter.as_ref().is_none_or(Vec::is_empty)
+                || client.config.ingestor.is_some()
+                || client.config.query.is_some())
+        {
+            return Err(
+                Report::new(ClientValidationError::ElasticsearchBinding).change_context(context())
+            );
+        }
         // The command bounds its entries. Admit its authored copy and the rendered projection.
         // A configuration with a written use also makes one joint slice for that use.
         let overflow = || Report::new(ClientValidationError::SizeOverflow);
@@ -210,11 +222,21 @@ impl SessionServiceImpl {
                                 })
                                 .change_context(ClientValidationError::Schema)?;
                         }
+                        if connector == ConnectorKind::Elasticsearch
+                            && block == ClientConfigBlock::Global
+                        {
+                            nervix_connector_elasticsearch::validate_client_configuration(
+                                &resolved,
+                            )
+                            .change_context(ClientValidationError::Driver)?;
+                            continue;
+                        }
                         for entry in &resolved.entries {
                             cancellation
                                 .check()
                                 .change_context(ClientValidationError::Cancelled)?;
-                            if let Some(key) = declaration.config.key(&entry.key)
+                            if connector != ConnectorKind::Elasticsearch
+                                && let Some(key) = declaration.config.key(&entry.key)
                                 && key.owner == ClientConfigOwner::Nervix
                                 && matches!(key.value, ClientConfigValue::File(_))
                             {
