@@ -270,6 +270,323 @@ async fn a_statement_covers_a_branch_that_moves_after_the_owners_confirmed_the_t
     }
 }
 
+/// The owner that took the second key's branch over was lost for good before any replica of its
+/// table had the branch. The next owner takes the branch over again once asked, and until then the
+/// former partition alone names it, as released. With `PARTITIONS n` the statement already covers
+/// both via the former partition's table; with `PARTITIONS INHERITED` it reads the former
+/// partition's catalog, asks the new owner to take the branch over, waits until the new owner has
+/// it, and confirms the new table before proceeding.
+#[nervix_primitives::test]
+async fn a_statement_covers_a_branch_whose_next_partition_lost_its_owner() {
+    for partitions in [direct, inherited] {
+        let keys = two_branches();
+        let [stays, moved] = &keys;
+        let known = std::slice::from_ref(stays);
+        let moving = std::slice::from_ref(moved);
+        let (mut following, change) = FollowingUnit::in_change(partitions, known, moving).await;
+        change.former.publish(
+            2,
+            [(
+                moved.clone(),
+                1,
+                nervix_interconnect::BranchDecisionKind::Release,
+            )],
+        );
+        following
+            .owner
+            .catalog_holds(FORMER[1], Unit::SINGLE, moving);
+
+        let stop = CancellationToken::new();
+        let confirmed = if partitions(1) == inherited(1) {
+            following.owner.fall_silent();
+            let unit = &following.played.unit;
+            let owner = &mut following.owner;
+            let own = &change.own;
+            let answers = async {
+                own.receive_complete_table(7, living(known)).await;
+                owner.confirm_table();
+                owner.until_asked_about_takeover().await;
+                own.receive_complete_table(8, living(&keys)).await;
+                owner.settle_takeover(moving);
+            };
+            let (confirmation, ()) =
+                timeout(WAIT, join(unit.confirm_branch_tables(&stop), answers))
+                    .await
+                    .expect(
+                        "the statement waits for takeover and completes once the new owner has \
+                         the branch",
+                    );
+            let TablesConfirmation::Confirmed(tables) = confirmation else {
+                panic!("nothing ends the statement or its unit, but {confirmation:?}");
+            };
+            tables
+        } else {
+            following
+                .confirm_beside(change.own.receive_complete_table(7, living(known)))
+                .await
+        };
+
+        assert_eq!(
+            following.covered_by(Some(confirmed)).await,
+            Some(keys.to_vec()),
+            "{:?}",
+            partitions(1)
+        );
+        if partitions(1) == inherited(1) {
+            assert!(
+                following.owner.times_asked_about_catalogs() > 0,
+                "inherited transition reads the former partition's catalog for orphaned releases"
+            );
+            assert!(
+                following.owner.times_asked_about_takeovers() > 0,
+                "inherited transition asks the new owner to take over the missing branch"
+            );
+        } else {
+            assert_eq!(
+                following.owner.times_asked_about_catalogs(),
+                0,
+                "direct transition covers released branches directly without catalog reads"
+            );
+            assert_eq!(following.owner.times_asked_about_takeovers(), 0);
+        }
+    }
+}
+
+/// Under `PARTITIONS INHERITED`, when no peer holds an orphaned `Released` branch — because no
+/// branch is released, or `own` already lists it, or another partition already keeps that
+/// incarnation — confirmation makes zero catalog or takeover requests.
+#[nervix_primitives::test]
+async fn a_statement_makes_no_catalog_requests_when_no_branch_is_orphaned() {
+    let keys = two_branches();
+    let [stays, moved] = &keys;
+    let known = std::slice::from_ref(stays);
+    let moving = std::slice::from_ref(moved);
+
+    // Case 1: no Released branches at all.
+    let (following, _change) = FollowingUnit::in_change(inherited, known, moving).await;
+    let confirmed = following.confirm_beside(std::future::ready(())).await;
+    assert_eq!(following.owner.times_asked_about_catalogs(), 0);
+    assert_eq!(following.owner.times_asked_about_takeovers(), 0);
+    assert_eq!(
+        following.covered_by(Some(confirmed)).await,
+        Some(known.to_vec())
+    );
+
+    // Case 2: Released branch already listed in `own`.
+    let (following, change) = FollowingUnit::in_change(inherited, &keys, moving).await;
+    change.former.publish(
+        2,
+        [(
+            moved.clone(),
+            1,
+            nervix_interconnect::BranchDecisionKind::Release,
+        )],
+    );
+    let confirmed = following.confirm_beside(std::future::ready(())).await;
+    assert_eq!(following.owner.times_asked_about_catalogs(), 0);
+    assert_eq!(following.owner.times_asked_about_takeovers(), 0);
+    assert_eq!(
+        following.covered_by(Some(confirmed)).await,
+        Some(keys.to_vec())
+    );
+
+    // Case 3: Released branch already kept (Living) at the same incarnation in another partition.
+    let (following, change) = FollowingUnit::in_change(inherited, known, moving).await;
+    change.former.publish(
+        2,
+        [(
+            moved.clone(),
+            1,
+            nervix_interconnect::BranchDecisionKind::Release,
+        )],
+    );
+    change
+        .bystander
+        .receive_complete_table(3, living(moving))
+        .await;
+    let confirmed = following.confirm_beside(std::future::ready(())).await;
+    assert_eq!(following.owner.times_asked_about_catalogs(), 0);
+    assert_eq!(following.owner.times_asked_about_takeovers(), 0);
+    assert_eq!(
+        following.covered_by(Some(confirmed)).await,
+        Some(known.to_vec())
+    );
+}
+
+/// When another partition holds an orphaned `Released` branch that was given to a third partition
+/// (not to this unit's partition), the former partition's catalog for this unit is empty. The
+/// statement confirms its own partition once more and proceeds without asking for a takeover.
+#[nervix_primitives::test]
+async fn a_statement_does_not_wait_for_an_orphaned_branch_given_to_another_partition() {
+    let keys = two_branches();
+    let [stays, moved] = &keys;
+    let known = std::slice::from_ref(stays);
+    let moving = std::slice::from_ref(moved);
+    let (following, change) = FollowingUnit::in_change(inherited, known, moving).await;
+    change.former.publish(
+        2,
+        [(
+            moved.clone(),
+            1,
+            nervix_interconnect::BranchDecisionKind::Release,
+        )],
+    );
+    following.owner.catalog_holds(FORMER[1], Unit::SINGLE, &[]);
+
+    let confirmed = following.confirm_beside(std::future::ready(())).await;
+    assert!(following.owner.times_asked_about_catalogs() > 0);
+    assert_eq!(following.owner.times_asked_about_takeovers(), 0);
+    assert_eq!(
+        following.covered_by(Some(confirmed)).await,
+        Some(known.to_vec())
+    );
+}
+
+/// Waiting for a lost owner's branch — whether the new owner answers `Pending` or the catalog
+/// owner is unreachable — holds up only this statement. Reads (`SHOW … STATE`) remain unblocked,
+/// and cancelling the statement ends the wait immediately.
+#[nervix_primitives::test]
+async fn waiting_for_a_lost_owners_branch_is_cancellable_and_leaves_reads_unblocked() {
+    let keys = two_branches();
+    let [stays, moved] = &keys;
+    let known = std::slice::from_ref(stays);
+    let moving = std::slice::from_ref(moved);
+    let (mut following, change) = FollowingUnit::in_change(inherited, known, moving).await;
+    change.former.publish(
+        2,
+        [(
+            moved.clone(),
+            1,
+            nervix_interconnect::BranchDecisionKind::Release,
+        )],
+    );
+    following
+        .owner
+        .catalog_holds(FORMER[1], Unit::SINGLE, moving);
+    following.owner.confirm_table();
+
+    // Part 1: takeover returns Pending while the replacement owner has not recovered the key yet.
+    let stop = CancellationToken::new();
+    let mut confirming = pin!(following.played.unit.confirm_branch_tables(&stop));
+    assert!(poll!(confirming.as_mut()).is_pending());
+    let wait_for_takeover = following.owner.until_asked_about_takeover();
+    nervix_primitives::select! {
+        _ = confirming.as_mut() => panic!("statement must wait while takeover is pending"),
+        () = wait_for_takeover => {}
+    }
+    assert!(poll!(confirming.as_mut()).is_pending());
+    for partition in [FORMER[0], FORMER[1], Unit::SINGLE] {
+        assert!(
+            following.lists(partition),
+            "reads and SHOW STATE never wait for a state change's takeover check"
+        );
+    }
+    stop.cancel();
+    assert_eq!(
+        timeout(WAIT, confirming)
+            .await
+            .expect("cancelling ends the wait at once"),
+        TablesConfirmation::Stopped
+    );
+
+    // Part 2: the catalog owner is unreachable/silent; reads still do not wait and cancel ends it.
+    following.owner.silence_claims();
+    let stop = CancellationToken::new();
+    let mut confirming = pin!(following.played.unit.confirm_branch_tables(&stop));
+    assert!(poll!(confirming.as_mut()).is_pending());
+    yield_now().await;
+    for partition in [FORMER[0], FORMER[1], Unit::SINGLE] {
+        assert!(
+            following.lists(partition),
+            "reads and SHOW STATE stay unblocked while a claim owner is silent"
+        );
+    }
+    stop.cancel();
+    assert_eq!(
+        timeout(WAIT, confirming)
+            .await
+            .expect("cancelling ends the silent-claim wait at once"),
+        TablesConfirmation::Stopped
+    );
+    following.owner.answer_claims();
+}
+
+/// If the unit's own partition replaces its owner mid-statement (between pages) during an
+/// inherited transition, the replacement service marks itself pending a given-branch check.
+/// Reads (`SHOW … STATE`) stay unblocked, while the statement's next page sees an unconfirmed
+/// table, re-runs confirmation, recovers the branch, and covers both keys.
+#[nervix_primitives::test]
+async fn a_statement_recovers_a_branch_after_a_mid_statement_owner_replacement() {
+    let keys = two_branches();
+    let [stays, moved] = &keys;
+    let known = std::slice::from_ref(stays);
+    let moving = std::slice::from_ref(moved);
+    let (mut following, change) = FollowingUnit::in_change(inherited, &keys, moving).await;
+    change.former.publish(
+        2,
+        [(
+            moved.clone(),
+            1,
+            nervix_interconnect::BranchDecisionKind::Release,
+        )],
+    );
+    following
+        .owner
+        .catalog_holds(FORMER[1], Unit::SINGLE, moving);
+
+    // Page 1 confirms while the original owner still holds both branches.
+    let confirmed = following.confirm_beside(std::future::ready(())).await;
+    assert_eq!(
+        following.covered_by(Some(confirmed)).await,
+        Some(keys.to_vec())
+    );
+
+    // Now the owner of `own` is replaced mid-statement by a new service whose table lacks `moved`.
+    let transition = following
+        .played
+        .unit
+        .transition
+        .as_ref()
+        .assured("the unit takes part in the change")
+        .clone();
+    let replacement = following.follow(Unit::SINGLE, known);
+    replacement.enter_transition_replacing(
+        &following.played.supervisor.runtime,
+        &transition,
+        &change.own,
+    );
+    assert!(
+        following.lists(Unit::SINGLE),
+        "reads do not wait for the replacement owner's given-branch check"
+    );
+    assert_eq!(
+        following.covered_by(Some(confirmed)).await,
+        None,
+        "a mid-statement owner replacement forces the next page to re-confirm"
+    );
+
+    // Re-confirming recovers `moved` before the next page proceeds.
+    let stop = CancellationToken::new();
+    let unit = &following.played.unit;
+    let owner = &mut following.owner;
+    let answers = async {
+        owner.confirm_table();
+        owner.until_asked_about_takeover().await;
+        replacement.receive_complete_table(9, living(&keys)).await;
+        owner.settle_takeover(moving);
+    };
+    let (confirmation, ()) = timeout(WAIT, join(unit.confirm_branch_tables(&stop), answers))
+        .await
+        .expect("re-confirmation recovers the lost branch after mid-statement failover");
+    let TablesConfirmation::Confirmed(reconfirmed) = confirmation else {
+        panic!("nothing ends the statement or its unit, but {confirmation:?}");
+    };
+    assert_eq!(
+        following.covered_by(Some(reconfirmed)).await,
+        Some(keys.to_vec())
+    );
+}
+
 /// A statement changes a unit page by page. What the owner confirmed for it counts for each of these
 /// pages, whichever of its runs changes them. The next statement asks the owner for itself.
 #[nervix_primitives::test]

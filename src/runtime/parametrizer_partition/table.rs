@@ -300,6 +300,8 @@ impl BranchTable {
 #[derive(Clone)]
 pub(in crate::runtime) struct BranchTableView {
     pub(in crate::runtime) branches: LinkedViewBranches,
+    /// How many decided entries in `branches` currently stand as `Released`.
+    pub(super) released: usize,
     pub(in crate::runtime) version: u64,
     pub(super) owner: Option<ClusterNodeName>,
     /// How often the owner's news or a lack of a table changed this view. Only rises, so a task
@@ -317,6 +319,7 @@ impl BranchTableView {
     pub(in crate::runtime) fn empty(order: BranchKeyOrder) -> Self {
         Self {
             branches: LinkedViewBranches::empty(order),
+            released: 0,
             version: 0,
             owner: None,
             heard: 0,
@@ -328,6 +331,11 @@ impl BranchTableView {
     /// An empty view for a follower that has not read any partition table yet.
     pub(in crate::runtime) fn unfollowed() -> Self {
         Self::empty(BranchKeyOrder::of(&[]))
+    }
+
+    /// Whether this view currently names any branch as released to another partition.
+    pub(super) fn has_released(&self) -> bool {
+        self.released > 0
     }
 
     pub(in crate::runtime) fn len(&self) -> usize {
@@ -467,6 +475,9 @@ impl BranchTableView {
             match change.kind {
                 BranchDecisionKind::Create => {
                     let before = view.branches.get(key.key());
+                    let was_released = before
+                        .and_then(BranchViewEntry::decision)
+                        .is_some_and(|decision| decision.is_released());
                     let work = counts.named(key.key(), before, change.incarnation);
                     let awaited = counts.unnamed_by_table(
                         before,
@@ -483,6 +494,12 @@ impl BranchTableView {
                     decisions.push(CountDecision::Held(work.clone(), decision.standing));
                     view.branches
                         .set_decided(key, decision, work, awaited, None);
+                    if was_released {
+                        view.released = view
+                            .released
+                            .checked_sub(1)
+                            .verified("the view counted the entry when it was released");
+                    }
                 }
                 BranchDecisionKind::Keep => {
                     // The key of an inherited branch names the external shard it came from last,
@@ -491,6 +508,9 @@ impl BranchTableView {
                         .replace_key(key, change.incarnation, change.wasm.clone())?;
                 }
                 BranchDecisionKind::Release | BranchDecisionKind::Drain => {
+                    let was_released = view
+                        .entry(key.key())
+                        .is_some_and(|entry| entry.is_released());
                     let standing = if change.kind == BranchDecisionKind::Drain {
                         BranchTableStanding::Draining
                     } else {
@@ -502,6 +522,22 @@ impl BranchTableView {
                         view.branches
                             .set_standing(key.key(), change.incarnation, standing)?;
                     decisions.push(CountDecision::Held(work, standing));
+                    let now_released = standing == BranchTableStanding::Released;
+                    match (was_released, now_released) {
+                        (false, true) => {
+                            view.released = view
+                                .released
+                                .checked_add(1)
+                                .verified("the view counts at most its own entries");
+                        }
+                        (true, false) => {
+                            view.released = view
+                                .released
+                                .checked_sub(1)
+                                .verified("the view counted the entry when it was released");
+                        }
+                        (false, false) | (true, true) => {}
+                    }
                 }
                 BranchDecisionKind::Record => {
                     view.branches.record_wasm(
@@ -524,11 +560,15 @@ impl BranchTableView {
                         &mut decisions,
                     );
                     view.branches.release_decision(key.key(), awaited);
-                    // A branch is released only where another partition may have taken it over.
-                    if held.is_released()
-                        && let Some(departures) = &mut view.departures
-                    {
-                        departures.note(key, held.incarnation);
+                    if held.is_released() {
+                        view.released = view
+                            .released
+                            .checked_sub(1)
+                            .verified("the view counted the entry when it was released");
+                        // A branch is released only where another partition may have taken it over.
+                        if let Some(departures) = &mut view.departures {
+                            departures.note(key, held.incarnation);
+                        }
                     }
                 }
             }
@@ -548,6 +588,7 @@ impl BranchTableView {
         let mut decisions = Vec::new();
         let mut view = Self {
             branches: LinkedViewBranches::empty(followed.table.branches.order().clone()),
+            released: 0,
             version: followed.table.version,
             owner: Some(followed.owner.clone()),
             heard: self.heard_once_more(),
@@ -564,6 +605,12 @@ impl BranchTableView {
                 &mut decisions,
             );
             decisions.push(CountDecision::Held(work.clone(), decision.standing));
+            if decision.is_released() {
+                view.released = view
+                    .released
+                    .checked_add(1)
+                    .verified("the view counts at most its own entries");
+            }
             let ordered = followed
                 .table
                 .ordered(key.clone())

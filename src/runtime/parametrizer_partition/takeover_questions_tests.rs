@@ -18,7 +18,9 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_interconnect::KeyTakeover;
+use nervix_models::DomainStatus;
 use nervix_primitives::time::timeout;
 
 use super::super::{
@@ -27,7 +29,7 @@ use super::super::{
     transition_tests::{HANG_GUARD, KeyToMove, inherited_tenant, local},
     *,
 };
-use crate::runtime::test_fixtures::{RestingOwner, domain, named};
+use crate::runtime::test_fixtures::{RestingOwner, domain, install_test_domain_status, named};
 
 /// A partition of the grown topic beside the two that a key moves between.
 const THIRD_PARTITION: Unit = Unit::partition(6);
@@ -240,4 +242,155 @@ async fn a_record_in_a_third_partition_has_a_branch_taken_over_whose_claim_ended
         .await
         .assured("the record waits for nothing more once the branch goes on");
     assert_ne!(began, released, "the branch that moved goes on elsewhere");
+}
+
+/// Asking whether a claimant has a given-away key while `service.claims` is busy (for example
+/// during an earlier maintenance or claim pass) must still record demand and wake a follow-up
+/// inherited-catalog reconciliation pass once the busy pass finishes.
+#[nervix_primitives::test]
+async fn a_takeover_question_while_claims_are_busy_still_schedules_another_catalog_pass() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    moving.keep_copies_on(&node, &[REPLICA]).await;
+    // Finish the claimant's initial catalog pass before the holder releases the key.
+    node.take_keys_over(moving.claimant).await;
+    let released = node.lifetime_of(moving.holder, &moving.key).await;
+    node.ask(moving.release())
+        .await
+        .assured("the former partition releases the key");
+
+    let service = node.service(moving.claimant);
+    let mut takeovers = service.takeovers.subscribe();
+    let busy = service.claims.lock().await;
+
+    let subject = PartitionClaimSubject {
+        domain: domain("default"),
+        entity: NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+        epoch: moving.epoch.number,
+        holder: moving.holder,
+        claimant: moving.claimant,
+    };
+    let answer = node
+        .runtime
+        .answer_key_takeover(&subject, &moving.key)
+        .await
+        .assured("a takeover question succeeds while claims are busy");
+    assert_eq!(
+        answer,
+        PartitionTransitionAnswer::Takeover(KeyTakeover::Pending)
+    );
+    timeout(HANG_GUARD, takeovers.changed())
+        .await
+        .assured("the takeover question wakes maintenance even while claims are held")
+        .assured("this test keeps the service");
+
+    drop(busy);
+    node.take_keys_over(moving.claimant).await;
+    assert_eq!(
+        node.lifetime_of(moving.claimant, &moving.key).await,
+        released,
+        "the follow-up catalog pass takes the released branch over"
+    );
+}
+
+/// Asking whether a claimant has a given-away key while the domain is held for a backup capture
+/// records catalog demand even though maintenance cannot take keys over until capture ends.
+#[nervix_primitives::test]
+async fn a_takeover_question_during_a_capture_hold_still_reconciles_once_capture_ends() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    moving.keep_copies_on(&node, &[REPLICA]).await;
+    node.take_keys_over(moving.claimant).await;
+    let released = node.lifetime_of(moving.holder, &moving.key).await;
+    node.ask(moving.release())
+        .await
+        .assured("the former partition releases the key");
+
+    let default_domain = domain("default");
+    install_test_domain_status(&node.runtime, &default_domain, DomainStatus::Paused);
+    node.runtime
+        .hold_domain_for_capture(&default_domain)
+        .assured("the domain exists");
+    let subject = PartitionClaimSubject {
+        domain: default_domain.clone(),
+        entity: NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+        epoch: moving.epoch.number,
+        holder: moving.holder,
+        claimant: moving.claimant,
+    };
+    let answer = node
+        .runtime
+        .answer_key_takeover(&subject, &moving.key)
+        .await
+        .assured("a takeover question during capture returns Pending");
+    assert_eq!(
+        answer,
+        PartitionTransitionAnswer::Takeover(KeyTakeover::Pending)
+    );
+
+    install_test_domain_status(&node.runtime, &default_domain, DomainStatus::Running);
+    node.take_keys_over(moving.claimant).await;
+    assert_eq!(
+        node.lifetime_of(moving.claimant, &moving.key).await,
+        released,
+        "once capture ends, the recorded catalog pass takes the released branch over"
+    );
+}
+
+/// `confirm_given_branches` on a local replacement owner (`decides_here == true`) detects the
+/// orphaned `Released` branch in the former partition, reads its catalog, wakes the local
+/// claimant's maintenance via `answer_key_takeover`, and waits event-driven until the branch
+/// appears in the claimant's published view.
+#[nervix_primitives::test]
+async fn confirm_given_branches_recovers_a_lost_branch_on_a_local_replacement_owner() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    moving.keep_copies_on(&node, &[REPLICA]).await;
+    // Mark the claimant's initial catalog pass done before releasing, mirroring a replacement
+    // owner whose maintenance only runs again once woken.
+    node.take_keys_over(moving.claimant).await;
+    let released = node.lifetime_of(moving.holder, &moving.key).await;
+    node.ask(moving.release())
+        .await
+        .assured("the former partition releases the key");
+
+    let default_domain = domain("default");
+    let claimant = node.service(moving.claimant);
+    let transition = claimant
+        .view
+        .load()
+        .change()
+        .assured("the claimant takes part in the transition")
+        .as_ref()
+        .clone();
+    assert!(
+        claimant.view.load().entry(&moving.key).is_none(),
+        "the replacement owner starts without the released branch"
+    );
+
+    let mut takeovers = claimant.takeovers.subscribe();
+    let maintenance = async {
+        takeovers
+            .changed()
+            .await
+            .assured("confirm_given_branches wakes the local claimant's maintenance");
+        node.take_keys_over(moving.claimant).await;
+    };
+    let (confirmed, ()) = timeout(
+        HANG_GUARD,
+        futures_util::future::join(
+            node.runtime
+                .confirm_given_branches(&default_domain, &transition),
+            maintenance,
+        ),
+    )
+    .await
+    .assured("confirm_given_branches completes once local maintenance recovers the branch");
+    assert_eq!(confirmed, ChangeConfirmation::Confirmed);
+    assert_eq!(
+        claimant
+            .view
+            .load()
+            .entry(&moving.key)
+            .map(|entry| entry.incarnation),
+        Some(released),
+        "the local replacement owner's view now lists the recovered branch"
+    );
 }
