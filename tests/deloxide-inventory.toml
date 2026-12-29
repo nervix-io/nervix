@@ -6828,6 +6828,51 @@ selections = [
   "deloxide-stress-restore",
 ]
 
+[[workload]]
+coverage = "One- and three-node clusters publish the same receive limits. An increase that cannot fit Data on an admitted node leaves the committed record intact."
+examples = 2
+feature = "tests/features/cluster/cluster_parameters.feature"
+id = "parameters.websocket-receive-capacity"
+invariant = "The cluster commits only WebSocket limits its admitted nodes can honor."
+invocation = "cluster-parameters"
+scenario = "WebSocket receive limits are shared and a live change must fit every node on a cluster of <cluster_size>"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+
+[[workload]]
+coverage = "A restarted node tries to specify a different receive limit. Startup refuses it and the cluster's limit remains in force."
+examples = 1
+feature = "tests/features/cluster/cluster_parameters.feature"
+id = "parameters.websocket-restart-seed"
+invariant = "A returning server cannot replace a committed WebSocket limit with a command-line seed."
+invocation = "cluster-parameters"
+scenario = "A returning node cannot override the cluster's WebSocket frame limit"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+
+[[workload]]
+coverage = "In one- and three-node clusters, a returning server attempts startup with less Data than a fragmented receive needs. Its startup reports the required and available bytes."
+examples = 2
+feature = "tests/features/cluster/cluster_parameters.feature"
+id = "parameters.websocket-restart-capacity"
+invariant = "A returning server cannot become ready with too little Data for the committed WebSocket limits."
+invocation = "cluster-parameters"
+scenario = "A returning server cannot start with too little Data for the cluster's WebSocket limits on <cluster_size> nodes"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+
 [[invocation]]
 bound_seconds = 900
 concurrency = 1

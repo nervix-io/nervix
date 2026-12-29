@@ -1278,18 +1278,23 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Use delivery-mode `MAX <n>` with `ACK PARALLEL` or an endpoint's `ACK`; an ingestor's `NO ACK`
   and an emitter's `NO ACK` have no in-flight ACK window and never accept `MAX`.
 - `STOP` is graceful and has no time limit: it stops intake and waits for the work in motion, the
-  acknowledgements on their way back to their sources included, cutting and reporting only held work
-  whose kind cannot be saved yet. Add `ENFORCE AFTER <duration>`
-  when a stop must end by a time, or `CANCEL AFTER <duration>` to call the request off; never both.
-  A `STOP` on a stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the
-  contract.
+  acknowledgements on their way back to their sources included, cutting and reporting only held
+  work, such as the rows a reorderer holds back. Add `ENFORCE AFTER <duration>` when a stop must end
+  by a time, or `CANCEL AFTER <duration>` to call the request off; never both. A `STOP` on a
+  stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the contract.
 - `SYNC <level>` has everything a running domain keeps saved now and answers when it is that safe:
   `DURABLE TO OWNER`, `DURABLE TO <n> REPLICAS`, `DURABLE TO ALL REPLICAS`, or `IN MEMORY TO` one of
   the replica counts. Write both parts of the level; neither has a default. A level with replicas
-  needs `RUNTIME_STATE_REPLICA_COUNT` of at least that many, and the default is 0. It pauses
+  needs `RUNTIME_STATE_REPLICA_COUNT` of at least that many, and the default is 1. It pauses
   nothing, has no time limit unless you add `CANCEL AFTER <duration>`, and never runs inside a
   transaction. It is no backup, and its answer names the states that have no saved form. `Domains
-  And Time` → `Saving A Domain On Request` has the contract.
+  And Time` → `Saving A Domain On Request` has the statement.
+- To answer whether state is safe, name the loss first: a crash, a power failure or a server that
+  never returns. [Saving State](../../../docs/src/shutdown.md#saving-state) says when each kind of
+  state is saved and copied and what each level of a `SYNC` protects against. Check that the replica
+  count is not 0 where a server may be lost, that the level is `DURABLE` where every server can lose
+  power at once, and that the user counts on no state without a saved form. Suggest a `SYNC` after a
+  `DELETE ... STATE` or `UPDATE ... STATE` that a crash must not undo.
 - End a wait by hand with its id: `CANCEL '<id>';` calls a `STOP` or a `SYNC` off and cuts nothing,
   `ENFORCE '<id>';` forces a `STOP` through and cuts unfinished work; it refuses a `SYNC`. Both work
   from any session and never inside a transaction. The id is the statement's execution reference: it
@@ -1519,5 +1524,7 @@ For Nervix listener addresses and bounds, distinguish graph endpoint input limit
 shared by public listeners. Before suggesting server flags for HTTP bodies or headers, WebSocket
 input or writes, TLS or idle deadlines, or native gRPC, read
 [Node Settings → Listener Bounds](../../../docs/src/node-settings.md#listener-bounds)
-and the HTTP endpoint section of Ingestors. Consult the committed per-node capability claims
-before suggesting local tuning or diagnosing a 413, 408, 431 or 503 response.
+and the endpoint sections of Ingestors. Graph WebSocket frame and message limits are committed
+cluster parameters. Use first-bootstrap flags for the initial values and `ALTER CLUSTER SET`
+for a live cluster. Check each node's Data capacity before increasing them. Consult committed
+node capabilities when tuning local listener limits or diagnosing an HTTP refusal.

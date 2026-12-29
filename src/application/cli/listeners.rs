@@ -42,16 +42,12 @@ pub struct ListenerArgs {
     pub http_keepalive: Option<bool>,
     #[arg(value_name = super::value_kind::BYTES, id = HttpBodyBytes::NAME, long = HttpBodyBytes::NAME, env = "NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES", help = super::settings::capability_help::<HttpBodyBytes>("Largest complete HTTP endpoint payload, including chunked input", HumanBytes(<HttpBodyBytes as SettingDefinition>::default_value(&()))))]
     pub http_body_bytes: Option<HumanBytes>,
-    #[arg(value_name = super::value_kind::DURATION, id = HttpBodyTimeout::NAME, long = HttpBodyTimeout::NAME, env = "NERVIX_ENDPOINT_HTTP_REQUEST_BODY_TIMEOUT", help = super::settings::capability_help::<HttpBodyTimeout>("Time to read a complete HTTP endpoint body, including moving it to a larger buffer", HumanDuration(<HttpBodyTimeout as SettingDefinition>::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, id = HttpBodyTimeout::NAME, long = HttpBodyTimeout::NAME, env = "NERVIX_ENDPOINT_HTTP_REQUEST_BODY_TIMEOUT", help = super::settings::capability_help::<HttpBodyTimeout>("Time to read and assemble a complete HTTP endpoint body, excluding waits for Data", HumanDuration(<HttpBodyTimeout as SettingDefinition>::default_value(&()))))]
     pub http_body_timeout: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, id = HttpRefusalDrainTimeout::NAME, long = HttpRefusalDrainTimeout::NAME, env = "NERVIX_PUBLIC_LISTENER_HTTP1_REFUSAL_DRAIN_TIMEOUT", help = super::settings::capability_help::<HttpRefusalDrainTimeout>("Time to discard remaining bytes after an HTTP endpoint refuses a body or a cleartext endpoint, web console or observability listener refuses a connection at capacity", HumanDuration(<HttpRefusalDrainTimeout as SettingDefinition>::default_value(&()))))]
     pub http_refusal_drain_timeout: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::BYTES, id = HttpBodyCopyBytes::NAME, long = HttpBodyCopyBytes::NAME, env = "NERVIX_ENDPOINT_HTTP_REQUEST_BODY_COPY_UNIT_BYTES", help = super::settings::capability_help::<HttpBodyCopyBytes>("HTTP endpoint body bytes copied at a time when growing the body buffer, at most 64 KiB", HumanBytes(<HttpBodyCopyBytes as SettingDefinition>::default_value(&()))))]
     pub http_body_copy_bytes: Option<HumanBytes>,
-    #[arg(value_name = super::value_kind::BYTES, id = WebsocketMessageBytes::NAME, long = WebsocketMessageBytes::NAME, env = "NERVIX_ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES", help = super::settings::capability_help::<WebsocketMessageBytes>("Largest ingest endpoint WebSocket message", HumanBytes(<WebsocketMessageBytes as SettingDefinition>::default_value(&()))))]
-    pub websocket_message_bytes: Option<HumanBytes>,
-    #[arg(value_name = super::value_kind::BYTES, id = WebsocketFrameBytes::NAME, long = WebsocketFrameBytes::NAME, env = "NERVIX_ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES", help = super::settings::capability_help::<WebsocketFrameBytes>("Largest ingest endpoint WebSocket frame", HumanBytes(<WebsocketFrameBytes as SettingDefinition>::default_value(&()))))]
-    pub websocket_frame_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::BYTES, id = WebsocketWriteBufferBytes::NAME, long = WebsocketWriteBufferBytes::NAME, env = "NERVIX_PUBLIC_LISTENER_WEBSOCKET_WRITE_BUFFER_BYTES", help = super::settings::capability_help::<WebsocketWriteBufferBytes>("Outgoing bytes a graph endpoint or web console WebSocket collects before writing", HumanBytes(<WebsocketWriteBufferBytes as SettingDefinition>::default_value(&()))))]
     pub websocket_write_buffer_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::COUNT, id = GrpcConcurrency::NAME, long = GrpcConcurrency::NAME, env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_MAX_HANDLERS_PER_CONNECTION", help = super::settings::capability_help::<GrpcConcurrency>("Concurrent request handlers per gRPC connection", <GrpcConcurrency as SettingDefinition>::default_value(&())))]
@@ -107,8 +103,6 @@ impl ListenerArgs {
             http_body_copy_bytes: self.http_body_copy_bytes.map(|v| v.0),
             http_body_timeout: self.http_body_timeout.map(|v| v.0),
             http_refusal_drain_timeout: self.http_refusal_drain_timeout.map(|v| v.0),
-            websocket_message_bytes: self.websocket_message_bytes.map(|v| v.0),
-            websocket_frame_bytes: self.websocket_frame_bytes.map(|v| v.0),
             websocket_write_buffer_bytes: self.websocket_write_buffer_bytes.map(|v| v.0),
             grpc_header_bytes: self.grpc_header_bytes.map(|v| v.0),
             grpc_concurrency: self.grpc_concurrency,
@@ -145,8 +139,6 @@ impl ListenerArgs {
             http_body_copy_bytes: Some(HumanBytes(settings.http_body_copy_bytes())),
             http_body_timeout: Some(HumanDuration(settings.http_body_timeout())),
             http_refusal_drain_timeout: Some(HumanDuration(settings.http_refusal_drain_timeout())),
-            websocket_message_bytes: Some(HumanBytes(settings.websocket_message_bytes())),
-            websocket_frame_bytes: Some(HumanBytes(settings.websocket_frame_bytes())),
             websocket_write_buffer_bytes: Some(HumanBytes(settings.websocket_write_buffer_bytes())),
             grpc_header_bytes: Some(HumanBytes(settings.grpc_header_bytes())),
             grpc_concurrency: Some(settings.grpc_concurrency()),
@@ -185,8 +177,6 @@ impl ListenerArgs {
             HttpRefusalDrainTimeout::NAME,
             self.http_refusal_drain_timeout,
         );
-        command_line.optional(WebsocketMessageBytes::NAME, self.websocket_message_bytes);
-        command_line.optional(WebsocketFrameBytes::NAME, self.websocket_frame_bytes);
         command_line.optional(
             WebsocketWriteBufferBytes::NAME,
             self.websocket_write_buffer_bytes,

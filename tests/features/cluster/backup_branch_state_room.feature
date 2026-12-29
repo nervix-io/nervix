@@ -474,6 +474,8 @@ Feature: Deduplicator and window restore conversions held back by a full node
 
   Scenario Outline: A keyspace the restoring node could never hold beside its archive's description is refused before anything changes on <cluster_size> nodes
     Given restored-1 starts with execution-data-memory-bytes = 6MiB
+    And restored-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And restored-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And restored-1 starts with execution-relay-encoded-bytes = 384KiB
     And restored-1 starts with execution-relay-decoded-bytes = 384KiB
     And restored-1 starts with execution-relay-scratch-bytes = 192KiB

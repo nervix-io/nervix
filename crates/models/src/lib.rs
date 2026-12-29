@@ -415,7 +415,7 @@ pub use inferencer_model_fingerprint::InferencerModelFingerprint;
 pub use inferencer_state_summary::{InferencerReplicaProgress, InferencerStateSummary};
 pub use ingestor_input::{IngestorInput, TransportIngestorInput};
 pub use json_path::{JsonPath, JsonPathError, JsonPathStep};
-pub use listener_bounds::ListenerBounds;
+pub use listener_bounds::{ListenerBounds, websocket_write_capacity};
 pub use memory_plan::{
     AddedUnits, AssessedNode, AssessedServer, AwaitingMemory, CrowdedParametrizer, HeldPer,
     HoldingLimit, MemoryAssessment, MemoryPlanError, MemoryWarnings, NodeMemoryPlan,
