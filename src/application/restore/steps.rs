@@ -1018,16 +1018,18 @@ impl SessionServiceImpl {
             ConsensusError::Conflict(
                 nervix_consensus::ConsensusConflict::UserAccessSelfTarget { name },
             ) => StepFailure::Rejected {
-                disposition:
+                disposition: Box::new(
                     crate::application::command_result::CommandDisposition::UserAccessSelfTarget(
                         name.clone(),
                     ),
+                ),
                 reason: format!("{error:#}"),
             },
             ConsensusError::Conflict(nervix_consensus::ConsensusConflict::LastEnabledUser) => {
                 StepFailure::Rejected {
-                    disposition:
+                    disposition: Box::new(
                         crate::application::command_result::CommandDisposition::LastEnabledUser,
+                    ),
                     reason: format!("{error:#}"),
                 }
             }

@@ -41,7 +41,7 @@ pub(in crate::application) enum StepFailure {
     Failed(String),
     /// The step was refused with a typed command disposition. The steps before it stay applied.
     Rejected {
-        disposition: CommandDisposition,
+        disposition: Box<CommandDisposition>,
         reason: String,
     },
 }
@@ -146,7 +146,7 @@ pub(in crate::application) async fn run_restore_steps<S: RestoreSteps>(
                     steps: reports,
                     end: RestoreRunEnd::Rejected {
                         step,
-                        disposition,
+                        disposition: *disposition,
                         reason,
                     },
                 };
