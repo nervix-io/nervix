@@ -914,7 +914,7 @@ pub(crate) use window_archive::{
     WindowArgumentsBuilder, WindowCheckpointBuilder, WindowConversion, WindowDelayedRemoval,
 };
 use window_processor::{
-    WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
+    LastWindowCopy, WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
     WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor, message_timestamp,
     publish_window_processor_live_state, window_next_deadline,
 };

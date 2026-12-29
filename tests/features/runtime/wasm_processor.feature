@@ -2283,19 +2283,19 @@ Feature: WASM processor runtime behavior
       """
       {"tenant":"alpha","sequence":1}
       """
-    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replica_count> confirmed replicas
+    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
     And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
       reason="ttl"
       """
-    And within "30s" the 0 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replica_count> confirmed replicas
+    And within "30s" the 0 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
-    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replica_count> confirmed replicas
+    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
     And the relay subscription does not receive a payload containing fragments within "1s"
       """
       key={"tenant":"alpha"} | "note":"even"

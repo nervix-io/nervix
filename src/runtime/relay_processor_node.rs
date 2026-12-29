@@ -489,12 +489,13 @@ impl RelayProcessorNode {
                 continued_from,
                 ..
             } => {
-                let lifetime = BranchLifetime::new(Some(state.incarnation));
-                let published = replicated_state.published_lifetime(executor)?;
-                if let StateOpening::Withdraw = lifetime.beginning(published) {
-                    *state = WindowProcessorState::new(plan, state.incarnation);
-                    *continued_from = None;
-                    replicated_state.generations.mark_live_dirty();
+                if let Some(published) = replicated_state.published_lifetime(executor)? {
+                    let lifetime = BranchLifetime::new(Some(state.incarnation));
+                    if let StateOpening::Withdraw = lifetime.beginning(published) {
+                        *state = WindowProcessorState::new(plan, state.incarnation);
+                        *continued_from = None;
+                        replicated_state.generations.mark_live_dirty();
+                    }
                 }
             }
             RelayProcessorOperationNode::Inferencer { session, .. } => {
@@ -536,14 +537,15 @@ impl RelayProcessorNode {
         *state = WindowProcessorState::new(plan, state.incarnation);
         *continued_from = None;
         let lifetime = BranchLifetime::new(Some(state.incarnation));
-        let published = match replicated_state.published_lifetime(executor) {
-            Ok(published) => published,
+        let removal = match replicated_state.published_lifetime(executor) {
+            Ok(Some(published)) => lifetime.removal(published),
+            Ok(None) => StateRemoval::Leave,
             Err(error) => {
                 replicated_state.generations.mark_live_dirty();
                 return Err(error);
             }
         };
-        match lifetime.removal(published) {
+        match removal {
             StateRemoval::Withdraw => replicated_state.generations.mark_live_dirty(),
             StateRemoval::Leave => replicated_state.generations.discard_live_changes(),
         }
@@ -1403,6 +1405,27 @@ impl RelayProcessorNode {
                             let last_timestamp = run
                                 .last()
                                 .map(|admission| message_timestamp(&admission.message));
+                            // Before a fresh window branch confirms its first row, publish its
+                            // initial empty running copy (persisted promptly) so a crash before
+                            // the first interval snapshot still reports lost rows, while keeping
+                            // untouched branches free of empty publications, disk writes, and
+                            // backup sections.
+                            if state.last_copy == LastWindowCopy::Unpublished
+                                && let Err(error) = publish_window_processor_live_state(
+                                    &self.processor,
+                                    replicated_state,
+                                    state,
+                                    WindowPublication::Running { now: execution_now },
+                                )
+                            {
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    [],
+                                    &error,
+                                );
+                            }
                             // Admitting a row acknowledges it, so the state says first that it
                             // holds more than it published.
                             replicated_state.generations.mark_live_dirty();

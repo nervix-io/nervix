@@ -13,10 +13,25 @@
 )]
 
 use super::{
-    parametrizer_partition::{BranchParts, BranchTableView, FollowedPartition, NodePart},
+    parametrizer_partition::{
+        BeginPartBuild, BranchParts, BranchTableView, FollowedPartition, NodePart, PartBuildGuard,
+    },
     processor_partition_moves::{ProcessorBranchPart, ProcessorBranchSlot},
     *,
 };
+
+/// Outcome of reserving the exclusive right to build this processor unit's part of one branch.
+pub(super) enum BeginProcessorBuild {
+    /// This caller exclusively owns building the part; call [`ProcessorParts::finish_building`]
+    /// once built.
+    Claimed(PartBuildGuard),
+    /// Another task of this unit is already building the part; await the token for it to finish.
+    InProgress(Arc<CancellationToken>),
+    /// This unit already holds an installed part for the key.
+    AlreadyHeld,
+    /// No partition container can hold the key.
+    Unavailable,
+}
 
 /// How one processor unit reaches its parts. It keeps no branch: a branch's part is found through
 /// the partition's view, and unparametrized work has one part that belongs to no branch.
@@ -212,12 +227,77 @@ impl ProcessorParts {
         key: &Option<BranchKey>,
         now: Timestamp,
     ) -> Option<Arc<ProcessorBranchSlot>> {
-        let slot = self.with_held(key, |_, part| {
+        let (incarnation, slot) = self.with_held(key, |parts, part| {
             part.last_activity = now;
-            part.slot.clone()
+            (parts.incarnation(), part.slot.clone())
         })?;
+        self.version = self.version.max(incarnation);
         self.bump_version();
         Some(slot)
+    }
+
+    /// Reserve the exclusive right to build this unit's part of `key` in `incarnation`, preventing
+    /// a concurrent pass over the partition's decisions and a branch's first batch from opening
+    /// the same retained state at once.
+    pub(super) fn begin_building(
+        &mut self,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+    ) -> BeginProcessorBuild {
+        let parts = match (&mut self.held, key) {
+            (HeldProcessorParts::Unparametrized(parts), None) => {
+                if parts.incarnation() != incarnation {
+                    *parts = BranchParts::new(incarnation, None);
+                }
+                parts.clone()
+            }
+            (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) => {
+                let Some(parts) = partition.hold(key, incarnation) else {
+                    return BeginProcessorBuild::Unavailable;
+                };
+                parts
+            }
+            (HeldProcessorParts::Unparametrized(_), Some(_))
+            | (HeldProcessorParts::Parametrized { .. }, None) => {
+                return BeginProcessorBuild::Unavailable;
+            }
+        };
+        match parts.begin_building(&self.node) {
+            BeginPartBuild::Claimed(guard) => BeginProcessorBuild::Claimed(guard),
+            BeginPartBuild::InProgress(done) => BeginProcessorBuild::InProgress(done),
+            BeginPartBuild::AlreadyHeld => BeginProcessorBuild::AlreadyHeld,
+        }
+    }
+
+    /// Install the branch built under `guard`, recording a lifecycle change that covers
+    /// `incarnation`.
+    pub(super) fn finish_building(
+        &mut self,
+        guard: PartBuildGuard,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+        last_activity: Timestamp,
+        slot: ProcessorBranchSlot,
+    ) -> Arc<ProcessorBranchSlot> {
+        let slot = Arc::new(slot);
+        let part = ProcessorBranchPart {
+            slot: slot.clone(),
+            key: key.clone(),
+            last_activity,
+            claimed_in: None,
+        };
+        guard.finish(NodePart::Processor(part));
+        self.count_appearance();
+        self.version = self.version.max(incarnation);
+        self.bump_version();
+        slot
+    }
+
+    /// Drop an empty undecided entry left behind when a build failed before installing a part.
+    pub(super) fn release_unbuilt(&self, key: &Option<BranchKey>) {
+        if let (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) = (&self.held, key) {
+            partition.release_removed(key);
+        }
     }
 
     /// Put `slot` in place of the branch's slot. Its lifetime and activity are unchanged, so the

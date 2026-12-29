@@ -20,7 +20,7 @@
 
 use meticulous::OptionExt as _;
 use nervix_models::NodeRef;
-use nervix_primitives::sync::{Arc, blocking};
+use nervix_primitives::sync::{Arc, CancellationToken, blocking};
 
 use super::super::{
     generator::GeneratorBranchTaskState, processor_partition_moves::ProcessorBranchPart,
@@ -50,12 +50,79 @@ struct BranchPartsInner {
 /// What one branch incarnation holds on this node.
 #[derive(Default)]
 struct HeldParts {
-    /// One part for each graph node that serves the partition on this node and has instantiated
-    /// its part. The container is already one branch, so the graph node alone keys its parts.
-    by_node: ahash::HashMap<NodeRef, NodePart>,
+    /// One part (or in-flight build reservation) for each graph node that serves the partition on
+    /// this node. The container is already one branch, so the graph node alone keys its parts.
+    by_node: ahash::HashMap<NodeRef, HeldNodePart>,
     /// The parts of an earlier incarnation of the same key that this node still holds, newest
     /// first. Each container links the one before it, so no list of incarnations exists.
     earlier: Option<BranchParts>,
+}
+
+enum HeldNodePart {
+    /// One task of this graph node is building the branch's part; a concurrent caller awaits the
+    /// token rather than opening the same retained state twice.
+    Building(Arc<CancellationToken>),
+    Ready(NodePart),
+}
+
+impl HeldNodePart {
+    fn ready_mut(&mut self) -> Option<&mut NodePart> {
+        match self {
+            Self::Ready(part) => Some(part),
+            Self::Building(_) => None,
+        }
+    }
+}
+
+/// Outcome of reserving the exclusive right to build one graph node's part of a branch.
+pub(in crate::runtime) enum BeginPartBuild {
+    /// This caller exclusively owns building the part; [`PartBuildGuard::finish`] installs it and
+    /// wakes any waiter, while dropping the guard cancels the reservation and wakes any waiter.
+    Claimed(PartBuildGuard),
+    /// Another task of the same graph node is already building this incarnation's part.
+    InProgress(Arc<CancellationToken>),
+    /// The graph node already holds an installed part in this incarnation or an earlier linked one.
+    AlreadyHeld,
+}
+
+/// Exclusive build reservation for one `(BranchParts, NodeRef)`.
+pub(in crate::runtime) struct PartBuildGuard {
+    parts: BranchParts,
+    node: NodeRef,
+    done: Option<Arc<CancellationToken>>,
+}
+
+impl PartBuildGuard {
+    /// Installs `part` in place of this reservation and wakes any waiter.
+    pub(in crate::runtime) fn finish(mut self, part: NodePart) {
+        let done = self.done.take();
+        {
+            let mut held = self.parts.0.held.lock();
+            held.by_node
+                .insert(self.node.clone(), HeldNodePart::Ready(part));
+        }
+        if let Some(done) = done {
+            done.cancel();
+        }
+    }
+}
+
+impl Drop for PartBuildGuard {
+    fn drop(&mut self) {
+        let Some(done) = self.done.take() else {
+            return;
+        };
+        {
+            let mut held = self.parts.0.held.lock();
+            if matches!(
+                held.by_node.get(&self.node),
+                Some(HeldNodePart::Building(existing)) if Arc::ptr_eq(existing, &done)
+            ) {
+                held.by_node.remove(&self.node);
+            }
+        }
+        done.cancel();
+    }
 }
 
 /// One graph node's part of a branch.
@@ -140,7 +207,7 @@ impl BranchParts {
         visit: impl FnOnce(Option<&mut NodePart>) -> T,
     ) -> T {
         let mut held = self.0.held.lock();
-        visit(held.by_node.get_mut(node))
+        visit(held.by_node.get_mut(node).and_then(HeldNodePart::ready_mut))
     }
 
     /// Run `visit` with the part `node` holds in this incarnation, installing the one `create`
@@ -156,32 +223,103 @@ impl BranchParts {
         create: impl FnOnce() -> NodePart,
         visit: impl FnOnce(&mut NodePart) -> T,
     ) -> T {
-        let mut held = self.0.held.lock();
-        if let Some(part) = held.by_node.get_mut(node) {
-            return visit(part);
+        let mut cancelled = None;
+        let result = {
+            let mut held = self.0.held.lock();
+            if !matches!(held.by_node.get(node), Some(HeldNodePart::Ready(_))) {
+                let replaced = held
+                    .by_node
+                    .insert(node.clone(), HeldNodePart::Ready(create()));
+                if let Some(HeldNodePart::Building(done)) = replaced {
+                    cancelled = Some(done);
+                }
+            }
+            let part = held
+                .by_node
+                .get_mut(node)
+                .and_then(HeldNodePart::ready_mut)
+                .verified("just installed a ready part for node");
+            visit(part)
+        };
+        if let Some(done) = cancelled {
+            done.cancel();
         }
-        visit(held.by_node.entry(node.clone()).or_insert_with(create))
+        result
+    }
+
+    /// Reserve the exclusive right to build `node`'s part in this incarnation, unless `node`
+    /// already holds a part (in this incarnation or an earlier linked one) or another task of
+    /// `node` is already building it.
+    pub(in crate::runtime) fn begin_building(&self, node: &NodeRef) -> BeginPartBuild {
+        let earlier = {
+            let held = self.0.held.lock();
+            match held.by_node.get(node) {
+                Some(HeldNodePart::Ready(_)) => return BeginPartBuild::AlreadyHeld,
+                Some(HeldNodePart::Building(done)) => {
+                    return BeginPartBuild::InProgress(done.clone());
+                }
+                None => held.earlier.clone(),
+            }
+        };
+        if earlier.is_some_and(|earlier| earlier.holding(node).is_some()) {
+            return BeginPartBuild::AlreadyHeld;
+        }
+        let mut held = self.0.held.lock();
+        match held.by_node.get(node) {
+            Some(HeldNodePart::Ready(_)) => BeginPartBuild::AlreadyHeld,
+            Some(HeldNodePart::Building(done)) => BeginPartBuild::InProgress(done.clone()),
+            None => {
+                let done = Arc::new(CancellationToken::new());
+                held.by_node
+                    .insert(node.clone(), HeldNodePart::Building(done.clone()));
+                BeginPartBuild::Claimed(PartBuildGuard {
+                    parts: self.clone(),
+                    node: node.clone(),
+                    done: Some(done),
+                })
+            }
+        }
     }
 
     /// Install `node`'s part in this incarnation, returning the part it replaces.
     pub(in crate::runtime) fn install(&self, node: &NodeRef, part: NodePart) -> Option<NodePart> {
-        self.0.held.lock().by_node.insert(node.clone(), part)
+        let previous = self
+            .0
+            .held
+            .lock()
+            .by_node
+            .insert(node.clone(), HeldNodePart::Ready(part));
+        match previous {
+            Some(HeldNodePart::Ready(part)) => Some(part),
+            Some(HeldNodePart::Building(done)) => {
+                done.cancel();
+                None
+            }
+            None => None,
+        }
     }
 
-    /// Take `node`'s part out of this incarnation. An earlier incarnation that holds nothing any
-    /// more is unlinked as its last part leaves.
+    /// Take `node`'s installed part out of this incarnation. An in-flight build reservation is
+    /// left to its guard.
     pub(in crate::runtime) fn take(&self, node: &NodeRef) -> Option<NodePart> {
-        self.0.held.lock().by_node.remove(node)
+        let mut held = self.0.held.lock();
+        if !matches!(held.by_node.get(node), Some(HeldNodePart::Ready(_))) {
+            return None;
+        }
+        match held.by_node.remove(node) {
+            Some(HeldNodePart::Ready(part)) => Some(part),
+            Some(HeldNodePart::Building(_)) | None => None,
+        }
     }
 
     /// The container of the newest incarnation, this one or an earlier one, in which `node` holds
-    /// a part.
+    /// an installed part.
     pub(in crate::runtime) fn holding(&self, node: &NodeRef) -> Option<BranchParts> {
         let mut current = self.clone();
         loop {
             let earlier = {
                 let held = current.0.held.lock();
-                if held.by_node.contains_key(node) {
+                if matches!(held.by_node.get(node), Some(HeldNodePart::Ready(_))) {
                     return Some(current.clone());
                 }
                 held.earlier.clone()

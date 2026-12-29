@@ -1086,7 +1086,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                         );
                     }
                     StepDone::Created(followed) => {
-                        owner_removal_due |= followed.ended;
+                        owner_removal_due |= followed.ended || parts.has_undecided();
                         if let Some(latest) = followed.created {
                             parts.branches_appeared(latest);
                             // A WASM branch acknowledges nothing before its replicas hold its
@@ -1212,7 +1212,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                     stop: &stop,
                     tenure: &restore_context.tenure,
                 };
-                nervix_primitives::expect_lint!(
+                pending_build = nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "a key's first batch installs the branch built for it once",
                     pending.finish(&dispatch, &mut parts, built.map(|built| *built))

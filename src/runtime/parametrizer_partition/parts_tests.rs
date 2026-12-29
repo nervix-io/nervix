@@ -292,3 +292,49 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
         "the new owner's table keeps the part"
     );
 }
+
+/// Only one task builds a graph node's part in a branch incarnation at a time: a concurrent caller
+/// receives a completion token, an in-flight build is invisible to `holding` and `with_part`, and
+/// either finishing or dropping the reservation wakes waiting callers.
+#[test]
+fn begin_building_serializes_concurrent_builds_and_wakes_waiters() {
+    let acme = tenant("acme");
+    let unit = Followed::new([(acme.clone(), 3)]);
+    let parts = unit.parts(&acme).assured("the view names acme");
+
+    let BeginPartBuild::Claimed(guard) = parts.begin_building(&unit.node) else {
+        panic!("first caller should claim the build reservation");
+    };
+    assert!(
+        parts.holding(&unit.node).is_none(),
+        "an in-flight build is not yet an installed part"
+    );
+    assert!(
+        !parts.is_empty(),
+        "an in-flight build keeps the parts container alive in the view"
+    );
+    let BeginPartBuild::InProgress(cancelled_wait) = parts.begin_building(&unit.node) else {
+        panic!("second caller should see the in-flight build");
+    };
+    assert!(!cancelled_wait.is_cancelled());
+
+    // Dropping the guard without finishing clears the reservation and wakes waiters.
+    drop(guard);
+    assert!(cancelled_wait.is_cancelled());
+    assert!(parts.is_empty());
+
+    // A new caller can now claim, install, and wake its waiter.
+    let BeginPartBuild::Claimed(guard) = parts.begin_building(&unit.node) else {
+        panic!("caller after dropped guard should claim the reservation");
+    };
+    let BeginPartBuild::InProgress(finished_wait) = parts.begin_building(&unit.node) else {
+        panic!("concurrent caller should observe the new build");
+    };
+    guard.finish(part());
+    assert!(finished_wait.is_cancelled());
+    assert!(parts.holding(&unit.node).is_some());
+    assert!(matches!(
+        parts.begin_building(&unit.node),
+        BeginPartBuild::AlreadyHeld
+    ));
+}

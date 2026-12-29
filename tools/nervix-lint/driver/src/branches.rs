@@ -76,6 +76,7 @@ impl Definition {
             | "sorted_vec::SortedVec"
             | "sorted_vec::SortedSet" => Some(Collection::Indexed),
             "nervix_server::runtime::parametrizer_partition::linked_branches::LinkedBranches"
+            | "nervix_server::runtime::parametrizer_partition::linked_branches::LinkedViewBranches"
             | "nervix_lint_fixtures::branch_ownership::LinkedBranches" => {
                 Some(Collection::Branches)
             }
@@ -198,6 +199,7 @@ impl BranchRules {
                 "branches"
             ) | (
                 "nervix_server::runtime::parametrizer_partition::linked_branches::LinkedBranches"
+                    | "nervix_server::runtime::parametrizer_partition::linked_branches::LinkedViewBranches"
                     | "nervix_lint_fixtures::branch_ownership::LinkedBranches",
                 "entries" | "sorted"
             )

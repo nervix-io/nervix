@@ -116,7 +116,7 @@ use nervix_primitives::{
     time::Instant,
 };
 use nervix_recovery::Reported as _;
-pub(super) use parts::{BranchParts, NodePart};
+pub(super) use parts::{BeginPartBuild, BranchParts, NodePart, PartBuildGuard};
 use planned_move::{InstalledOwner, OwnerReadiness};
 use publication::OwnReading;
 pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView, OwnersTable};
