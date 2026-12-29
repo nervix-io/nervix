@@ -497,8 +497,8 @@ went. The statement waits while the domain is stopped and for a partition whose 
 the end of the session or `CANCEL AFTER <duration>` ends it early. The keys that went by then stay
 forgotten, and the reply names the partitions that did not finish.
 
-The keys go from memory at once and from the saved state with the next snapshot, so a key can come
-back when the node that ran the partition is lost before that. A
+The keys go from memory at once and from the [saved copies](shutdown.md#saving-state) a little
+later, so a key can come back when the node that ran the partition is lost before that. A
 [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after the statement saves the change at
 once. [Changing State](state-inspection.md#changing-state) describes this, alterations and moves
 that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
@@ -759,12 +759,11 @@ node is lost. With one replica, the node that takes over continues with the noti
 last copy and releases them in the order of their keys. Without a replica, only the disk of the lost
 node has the copy: the node continues from it when it comes back before another node has taken over.
 
-A branch whose held rows changed publishes a new copy at most once per
-`--runtime-state-publication-interval`, one second by default. A replica receives it as soon as the
-node has saved it, and a node without replicas saves the newest one on the runtime state snapshot
-interval. The branch copies no row to publish and waits for no disk and no replica, so the copies
-hold up neither its input nor its output. They cost no write and no message for each row either: a
-reorderer that releases every row before the next publication writes nothing.
+Nervix saves and copies the held rows of a branch [like every other
+state](shutdown.md#saving-state), and only when they changed. The branch copies no row for that and
+waits for no disk and no replica, so the copies hold up neither its input nor its output. They cost
+no write and no message for each row either: a reorderer that releases every row before the next
+copy is taken writes nothing.
 
 After the loss of a node, a crash of the whole cluster, a power loss, or a stop that was enforced,
 every branch continues from its newest surviving copy:
@@ -1247,26 +1246,23 @@ preceding state intact as well, so each comes again and counts once. Route count
 decide whether the state advances.
 
 Each admitted batch that advances the state publishes an immutable generation of the record. Nervix
-persists the newest generation on the runtime state snapshot interval, when a
-[`SYNC`](domains-and-time.md#saving-a-domain-on-request) asks for it and once more during a graceful
-stop; replicas receive the same generation. A restart continues from the newest surviving snapshot
-for that model binding and branch incarnation. Recovery can skip updates made after that
-snapshot. Inference hands each input's acknowledgement share on with the output row it dispatches
-for it, so an input stays unacknowledged, and holds the ingestor's position, until that row and
-every other attached consumer of the input have finished. A redelivered input invokes the model
-again, including when the restored state already reflects it. A graceful stop persists the final
-generation before the branch ends. `STOP` followed by `START` retains it.
-A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
-generation each branch published at the handoff's freeze, so the new owner continues every branch
-from every input the former owner admitted. An owner loss continues from the newest surviving
-snapshot, or reports the branches it reset; see
-[When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
-A [backup](backup-and-restore.md) also carries each active branch's published record with its
-shapes, pinned model identity and branch incarnation. Quiesced capture forces publication;
-`WITHOUT PAUSE` captures the latest published generation without a common quiesced boundary.
-Restore validates that identity and installs exact float bits on the scheduled owner and replicas.
-Both `RESUME` and a later normal `START` preserve the record; `WITHOUT STATE` on backup or restore
-starts branches from `INITIALIZE`.
+saves and copies the newest generation [like every other state](shutdown.md#saving-state). A restart
+continues from the newest surviving snapshot for that model binding and branch incarnation. Recovery
+can skip updates made after that snapshot. Inference hands each input's acknowledgement share on
+with the output row it dispatches for it, so an input stays unacknowledged, and holds the ingestor's
+position, until that row and every other attached consumer of the input have finished. A redelivered
+input invokes the model again, including when the restored state already reflects it. A graceful
+stop persists the final generation before the branch ends. `STOP` followed by `START` retains it. A
+planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the generation
+each branch published at the handoff's freeze, so the new owner continues every branch from every
+input the former owner admitted. An owner loss continues from the newest surviving snapshot, or
+reports the branches it reset; see [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone). A [backup](backup-and-restore.md) also carries
+each active branch's published record with its shapes, pinned model identity and branch incarnation.
+Quiesced capture forces publication; `WITHOUT PAUSE` captures the latest published generation
+without a common quiesced boundary. Restore validates that identity and installs exact float bits on
+the scheduled owner and replicas. Both `RESUME` and a later normal `START` preserve the record;
+`WITHOUT STATE` on backup or restore starts branches from `INITIALIZE`.
 
 Branch eviction by `TTL` or `MAX BRANCHES` discards the record and publishes an empty final
 generation, so a returning key starts from `INITIALIZE`. Dropping the inferencer removes its stored
@@ -1725,18 +1721,15 @@ order when it arrives, and an order whose payment never comes gets its `ON CORRE
 action. Without a replica another server that takes over starts without the orders, while a single
 server that crashed and runs again continues from the copy on its own disk.
 
-Each branch saves its own copy, and only when what it holds changed. A replica is at most about one
-[`--runtime-state-publication-interval`](node-settings.md#data-plane-runtime-policy-and-capacity)
-behind, one second by default. The server that runs the branch writes the copy to its own disk
-before a replica takes it, and otherwise once every
-[`RUNTIME_STATE_SNAPSHOT_INTERVAL`](sizing.md#membership-and-replication). A copy holds every
-waiting record of both sides, its place in the arrival order, the time it arrived, its key and the
-materialized values it read on arrival. `MATCH EARLIEST` and `MATCH LATEST` therefore choose the
-partner they would have chosen, `MAX TIME` still counts from the original arrival, and a pair's
-output reads the values the record saw then. A record whose time ran out while no server ran its
-branch gets its timeout action as soon as the branch continues. A domain can start again at an
-earlier time than the one it stopped at. A record that arrived later than that counts as arrived at
-the start, so it never waits longer than `MAX TIME` from there.
+Each branch is saved and copied on its own, [like every other state](shutdown.md#saving-state), and
+only when what it holds changed. A copy holds every waiting record of both sides, its place in the
+arrival order, the time it arrived, its key and the materialized values it read on arrival. `MATCH
+EARLIEST` and `MATCH LATEST` therefore choose the partner they would have chosen, `MAX TIME` still
+counts from the original arrival, and a pair's output reads the values the record saw then. A record
+whose time ran out while no server ran its branch gets its timeout action as soon as the branch
+continues. A domain can start again at an earlier time than the one it stopped at. A record that
+arrived later than that counts as arrived at the start, so it never waits longer than `MAX TIME`
+from there.
 
 What becomes of the records depends on how their branch stopped running:
 

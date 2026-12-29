@@ -3564,6 +3564,14 @@ impl Cluster {
         publish_pulsar(&self.dependencies, topic, payload).await
     }
 
+    pub(crate) async fn publish_pulsar_payloads(
+        &self,
+        topic: &str,
+        payloads: &[Vec<u8>],
+    ) -> io::Result<()> {
+        publish_pulsar_payloads(&self.dependencies, topic, payloads).await
+    }
+
     pub(crate) async fn publish_pulsar_tls(&self, topic: &str, payload: &str) -> io::Result<()> {
         publish_pulsar_tls(&self.dependencies, topic, payload).await
     }
@@ -3850,10 +3858,64 @@ impl Cluster {
         visibility_timeout: Duration,
     ) -> io::Result<()> {
         let client = sqs_client(&self.dependencies).await?;
-        let request = client.create_queue().queue_name(queue).attributes(
+        let mut request = client.create_queue().queue_name(queue).attributes(
             QueueAttributeName::VisibilityTimeout,
             visibility_timeout.as_secs().to_string(),
         );
+        if queue.ends_with(".fifo") {
+            request = request
+                .attributes(QueueAttributeName::FifoQueue, "true")
+                .attributes(QueueAttributeName::ContentBasedDeduplication, "true");
+        }
+        request.send().await.map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    /// Creates `dead_letter_queue` and `queue` wired together by an SQS `RedrivePolicy` that moves
+    /// a message to `dead_letter_queue` once its receive count exceeds `max_receive_count`.
+    pub(crate) async fn ensure_sqs_queue_with_dead_letter(
+        &self,
+        queue: &str,
+        dead_letter_queue: &str,
+        max_receive_count: u32,
+        visibility_timeout: Duration,
+    ) -> io::Result<()> {
+        let client = sqs_client(&self.dependencies).await?;
+        create_sqs_queue(&client, dead_letter_queue).await?;
+        let dlq_url = sqs_queue_url(&client, dead_letter_queue).await?;
+        let dlq_attrs = client
+            .get_queue_attributes()
+            .queue_url(&dlq_url)
+            .attribute_names(QueueAttributeName::QueueArn)
+            .send()
+            .await
+            .map_err(io::Error::other)?;
+        let dlq_arn = dlq_attrs
+            .attributes()
+            .and_then(|attrs| attrs.get(&QueueAttributeName::QueueArn))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "SQS answered no QueueArn for dead-letter queue '{dead_letter_queue}'"
+                ))
+            })?;
+        let redrive_policy = serde_json::json!({
+            "deadLetterTargetArn": dlq_arn,
+            "maxReceiveCount": max_receive_count.to_string(),
+        })
+        .to_string();
+        let mut request = client
+            .create_queue()
+            .queue_name(queue)
+            .attributes(
+                QueueAttributeName::VisibilityTimeout,
+                visibility_timeout.as_secs().to_string(),
+            )
+            .attributes(QueueAttributeName::RedrivePolicy, redrive_policy);
+        if queue.ends_with(".fifo") {
+            request = request
+                .attributes(QueueAttributeName::FifoQueue, "true")
+                .attributes(QueueAttributeName::ContentBasedDeduplication, "true");
+        }
         request.send().await.map_err(io::Error::other)?;
         Ok(())
     }
@@ -3893,6 +3955,40 @@ impl Cluster {
         Ok(())
     }
 
+    /// Sends `payloads` in order to FIFO `queue` under `group`, in batch requests of up to ten
+    /// messages.
+    pub(crate) async fn publish_sqs_fifo_messages(
+        &self,
+        queue: &str,
+        group: &str,
+        payloads: &[String],
+    ) -> io::Result<()> {
+        let client = sqs_client(&self.dependencies).await?;
+        let queue_url = sqs_queue_url(&client, queue).await?;
+        for (batch, chunk) in payloads.chunks(SQS_BATCH_ENTRIES).enumerate() {
+            nervix_primitives::task::consume_budget().await;
+            let mut request = client.send_message_batch().queue_url(&queue_url);
+            for (index, payload) in chunk.iter().enumerate() {
+                let entry = SendMessageBatchRequestEntry::builder()
+                    .id(format!("message-{batch}-{index}"))
+                    .message_body(payload)
+                    .message_group_id(group)
+                    .message_deduplication_id(format!("{group}-{batch}-{index}"))
+                    .build()
+                    .map_err(io::Error::other)?;
+                request = request.entries(entry);
+            }
+            let response = request.send().await.map_err(io::Error::other)?;
+            if !response.failed().is_empty() {
+                return Err(io::Error::other(format!(
+                    "SQS refused FIFO messages of a batch sent to queue '{queue}': {:?}",
+                    response.failed()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Waits until `queue` holds exactly `in_flight` messages a receive took and nobody deleted or
     /// made visible again.
     pub(crate) async fn wait_for_sqs_messages_in_flight(
@@ -3903,6 +3999,22 @@ impl Cluster {
         self.wait_for_sqs_queue(queue, &format!("{in_flight} messages in flight"), |held| {
             held.in_flight == in_flight
         })
+        .await
+    }
+
+    /// Waits until `queue` holds exactly `visible` receivable messages and `in_flight` messages in
+    /// flight.
+    pub(crate) async fn wait_for_sqs_queue_counts(
+        &self,
+        queue: &str,
+        visible: u64,
+        in_flight: u64,
+    ) -> io::Result<()> {
+        self.wait_for_sqs_queue(
+            queue,
+            &format!("{visible} visible messages and {in_flight} messages in flight"),
+            |held| held.visible == visible && held.in_flight == in_flight,
+        )
         .await
     }
 
@@ -7711,6 +7823,35 @@ async fn publish_pulsar(
     payload: &str,
 ) -> io::Result<()> {
     publish_pulsar_with_addr(dependencies.get(PULSAR_ADDR)?, None, None, topic, payload).await
+}
+
+async fn publish_pulsar_payloads(
+    dependencies: &DependencyEndpoints,
+    topic: &str,
+    payloads: &[Vec<u8>],
+) -> io::Result<()> {
+    let topic = pulsar_topic(topic);
+    let addr = dependencies.get(PULSAR_ADDR)?;
+    let pulsar: Pulsar<_> = Pulsar::builder(addr, TokioExecutor)
+        .build()
+        .await
+        .map_err(io::Error::other)?;
+    let mut producer = pulsar
+        .producer()
+        .with_topic(&topic)
+        .build()
+        .await
+        .map_err(io::Error::other)?;
+    for payload in payloads {
+        nervix_primitives::task::consume_budget().await;
+        producer
+            .send_non_blocking(payload.as_slice())
+            .await
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 async fn publish_pulsar_tls(

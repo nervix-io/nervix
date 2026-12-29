@@ -2315,8 +2315,9 @@ impl Runtime {
     /// persists it on the snapshot interval and when the domain's execution stops, so a crash
     /// resumes from the last persisted or replicated offsets.
     ///
-    /// The commit fails for a unit that stops because the schedule took it from this node, unless
-    /// the replicas already hold the offset: they confirm nothing more to this node.
+    /// The commit fails for a unit that stops because the schedule took it from this node, because
+    /// its ingestor or domain was dropped, or because an enforced stop ended its domain, unless
+    /// the replicas already hold the offset.
     pub(in crate::runtime) async fn commit_domain_kafka_offset(
         &self,
         unit: &UnitOffsetOriginator,

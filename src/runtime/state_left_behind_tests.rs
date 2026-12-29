@@ -325,6 +325,9 @@ impl RunningReader {
                 );
                 false
             }
+            AckOutcome::Stopped => {
+                panic!("the domain stays running while state-left-behind checks refuse a row")
+            }
         }
     }
 

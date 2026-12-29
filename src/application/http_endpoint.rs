@@ -15,7 +15,6 @@
 
 use std::{convert::Infallible, net::SocketAddr, time::Duration};
 
-use arch_into::ArchInto as _;
 use error_stack::Report;
 use http_body_util::{Either, Empty, Full};
 use hyper::{
@@ -34,32 +33,31 @@ use nervix_connector::{
     WebsocketDataFrame, WebsocketSignalingDelivery, WebsocketSignalingHost,
 };
 use nervix_connector_websockets::{
-    WebsocketSessionSocket, WebsocketSignalingError, WebsocketSignalingSession,
+    WebsocketSessionMessage, WebsocketSessionSocket, WebsocketSessionTransport,
+    WebsocketSignalingError, WebsocketSignalingSession,
 };
-use nervix_models::EndpointType;
+use nervix_models::{ClusterParameterValues, EndpointType};
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
     task::JoinSet,
     time::Instant,
 };
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Message,
-        handshake::derive_accept_key,
-        protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
-    },
+use tokio_tungstenite::tungstenite::{
+    Message,
+    handshake::derive_accept_key,
+    protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
 };
 use tracing::warn;
 
 use super::{
     listener_io::{OwedAnswers, http_service_fn},
     listener_settings::ListenerSettings,
-    node_initialization::NodeInitialization,
     public_listener::PublicListener,
     service_tasks::ServiceTasks,
+    session_service::SessionServiceImpl,
     tls::HttpsListenerCertificates,
+    websocket_input::EndpointWebsocket,
 };
 use crate::runtime::{
     EndpointDispatchOutcome, EndpointFramePause, EndpointPayload, EndpointRequestOutcome,
@@ -195,22 +193,24 @@ fn header_contains_token(value: &hyper::header::HeaderValue, expected: &str) -> 
     })
 }
 
-/// The WebSocket configuration of an endpoint session: incoming frames and messages within their
-/// declared bounds, and writes that collect up to the declared write buffer and hold at most one
-/// more message of the declared message size.
-fn endpoint_websocket_config(settings: &ListenerSettings) -> WebSocketConfig {
+/// An endpoint session's receive limits and the byte capacity of its outgoing frame queue.
+fn endpoint_websocket_config(
+    settings: &ListenerSettings,
+    parameters: &ClusterParameterValues,
+) -> WebSocketConfig {
+    let message_bytes = usize::try_from(parameters.endpoint_websocket_max_message_bytes())
+        .assured("the cluster message bound fits a native allocation");
     WebSocketConfig {
-        max_message_size: Some(
-            usize::try_from(settings.websocket_message_bytes().as_u64())
-                .assured("WebSocket size-setting validation checks usize representation"),
-        ),
+        max_message_size: Some(message_bytes),
         max_frame_size: Some(
-            usize::try_from(settings.websocket_frame_bytes().as_u64())
-                .assured("WebSocket size-setting validation checks usize representation"),
+            usize::try_from(parameters.endpoint_websocket_max_frame_bytes())
+                .assured("the cluster frame bound fits a native allocation"),
         ),
         write_buffer_size: usize::try_from(settings.websocket_write_buffer_bytes().as_u64())
             .assured("WebSocket size-setting validation checks usize representation"),
-        max_write_buffer_size: settings.endpoint_websocket_write_capacity(),
+        max_write_buffer_size: settings
+            .websocket_write_capacity(message_bytes)
+            .assured("cluster admission checks the write capacity of every node"),
         // RFC 6455 section 5.1: a server closes the connection on an unmasked client frame.
         accept_unmasked_frames: false,
         ..WebSocketConfig::default()
@@ -292,7 +292,8 @@ impl EndpointWebsocketConnection {
         on_upgrade: upgrade::OnUpgrade,
         host: String,
         shutdown: CancellationToken,
-        settings: super::listener_settings::ListenerSettings,
+        config: WebSocketConfig,
+        maximum_receive_bytes: u64,
     ) {
         let upgraded = nervix_primitives::select! {
             _ = shutdown.cancelled() => return,
@@ -311,18 +312,19 @@ impl EndpointWebsocketConnection {
             }
         };
         let io = TokioIo::new(upgraded);
-        let config = endpoint_websocket_config(&settings);
-        let mut websocket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
+        let mut websocket = EndpointWebsocket::new(
+            io,
+            config,
+            maximum_receive_bytes,
+            runtime.executor().clone(),
+            self.answers.clone(),
+        );
         let mut websocket = WebsocketSessionSocket::new(&mut websocket);
 
         let intake = EndpointWebsocketIntake {
             runtime: &runtime,
             connection: &self,
             shutdown: &shutdown,
-            held_frames: runtime
-                .executor()
-                .held_memory()
-                .line(nervix_models::HeldMemoryHolder::Ingest),
         };
         if let Some(protocol) = self.route.signaling_protocol() {
             let session = WebsocketSignalingSession::new(protocol.clone());
@@ -354,26 +356,27 @@ impl EndpointWebsocketConnection {
             let Some(message) = message else {
                 break;
             };
+            let WebsocketSessionMessage {
+                message,
+                allocation: _allocation,
+            } = match message {
+                Ok(message) => message,
+                Err(error) => {
+                    warn!(error = %error, host, path = self.path.as_str(), "websocket session failed");
+                    break;
+                }
+            };
             let frame = match message {
-                Ok(Message::Text(text)) => WebsocketDataFrame::Text(text),
-                Ok(Message::Binary(bytes)) => WebsocketDataFrame::Binary(bytes),
-                Ok(Message::Ping(payload)) => {
+                Message::Text(text) => WebsocketDataFrame::Text(text),
+                Message::Binary(bytes) => WebsocketDataFrame::Binary(bytes),
+                Message::Ping(payload) => {
                     if websocket.send(Message::Pong(payload)).await.is_err() {
                         break;
                     }
                     continue;
                 }
-                Ok(Message::Close(_)) => break,
-                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
-                Err(error) => {
-                    warn!(
-                        error = %error,
-                        host,
-                        path = self.path.as_str(),
-                        "websocket session failed"
-                    );
-                    break;
-                }
+                Message::Close(_) => break,
+                Message::Pong(_) | Message::Frame(_) => continue,
             };
             match intake.respond(frame, &mut websocket).await {
                 Ok(true) => {}
@@ -397,12 +400,9 @@ struct EndpointWebsocketIntake<'a> {
     runtime: &'a Runtime,
     connection: &'a EndpointWebsocketConnection,
     shutdown: &'a CancellationToken,
-    /// The node's line for ingest, resolved when the connection was upgraded: each frame counts in
-    /// it as a payload the endpoint holds before decoding.
-    held_frames: nervix_execution::HeldLine,
 }
 
-impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>
+impl<S: WebsocketSessionTransport>
     WebsocketSignalingDelivery<WebsocketSessionSocket<'_, S>, WebsocketSignalingError>
     for EndpointWebsocketIntake<'_>
 {
@@ -428,27 +428,15 @@ impl EndpointWebsocketIntake<'_> {
     /// Delivers one data frame and answers it, and returns whether the connection goes on. A frame
     /// no ingestor takes closes it, also while the connection still signals: without a per-frame
     /// answer, closing is the only way its client learns to send the frame again.
-    async fn respond<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    async fn respond<S: WebsocketSessionTransport>(
         &self,
         frame: WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
     ) -> error_stack::Result<bool, WebsocketSignalingError> {
-        let answer = self.dispatch_and_reply(&frame, websocket);
-        Self::await_frame_answer(&frame, &self.held_frames, answer).await
+        self.dispatch_and_reply(&frame, websocket).await
     }
 
-    /// Counts the frame from before dispatch until its answer has been sent or the wait ends.
-    async fn await_frame_answer(
-        frame: &WebsocketDataFrame,
-        held_frames: &nervix_execution::HeldLine,
-        answer: impl Future<Output = error_stack::Result<bool, WebsocketSignalingError>>,
-    ) -> error_stack::Result<bool, WebsocketSignalingError> {
-        let payload_bytes: u64 = frame.payload().len().arch_into();
-        let _held = held_frames.hold(payload_bytes);
-        answer.await
-    }
-
-    async fn dispatch_and_reply<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    async fn dispatch_and_reply<S: WebsocketSessionTransport>(
         &self,
         frame: &WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
@@ -481,7 +469,7 @@ impl EndpointWebsocketIntake<'_> {
     }
 
     /// Dispatches one data frame, and returns what became of it.
-    async fn decide<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    async fn decide<S: WebsocketSessionTransport>(
         &self,
         frame: &WebsocketDataFrame,
         received_at: Instant,
@@ -503,9 +491,7 @@ impl EndpointWebsocketIntake<'_> {
     /// every ingestor still holds the first, the first is called off: dropping dispatch removes it
     /// before the socket closes. Once an ingestor took the first frame, the other stays in serial
     /// order behind it.
-    async fn dispatch_until_reply_or_close<
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    >(
+    async fn dispatch_until_reply_or_close<S: WebsocketSessionTransport>(
         &self,
         frame: &WebsocketDataFrame,
         received_at: Instant,
@@ -533,17 +519,29 @@ impl EndpointWebsocketIntake<'_> {
                 message = websocket.next() => message,
             };
             match message {
-                None | Some(Ok(Message::Close(_))) => {
+                None
+                | Some(Ok(WebsocketSessionMessage {
+                    message: Message::Close(_),
+                    ..
+                })) => {
                     return Ok(EndpointFrameOutcome::ConnectionEnded);
                 }
-                Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                Some(Ok(
+                    message @ WebsocketSessionMessage {
+                        message: Message::Text(_) | Message::Binary(_),
+                        ..
+                    },
+                )) => {
                     if pause.call_off() {
                         return Ok(EndpointFrameOutcome::FrameAlreadyWaiting);
                     }
                     websocket.put_back(message, Instant::now());
                     return Ok(EndpointFrameOutcome::Dispatched(dispatch.await));
                 }
-                Some(Ok(Message::Ping(payload))) => {
+                Some(Ok(WebsocketSessionMessage {
+                    message: Message::Ping(payload),
+                    ..
+                })) => {
                     let sent = nervix_primitives::select! {
                         biased;
                         outcome = &mut dispatch => return Ok(EndpointFrameOutcome::Dispatched(outcome)),
@@ -551,7 +549,10 @@ impl EndpointWebsocketIntake<'_> {
                     };
                     sent?;
                 }
-                Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(WebsocketSessionMessage {
+                    message: Message::Pong(_) | Message::Frame(_),
+                    ..
+                })) => {}
                 Some(Err(error)) => {
                     return Err(error_stack::Report::new(WebsocketSignalingError::Receive(
                         Box::new(error),
@@ -635,20 +636,29 @@ struct EndpointRequestConnection {
 
 async fn handle_http_request(
     runtime: Runtime,
-    initialization: Arc<NodeInitialization>,
+    service: SessionServiceImpl,
     request_tasks: ServiceTasks,
     shutdown: CancellationToken,
     connection: EndpointRequestConnection,
     request: HyperRequest<HyperIncoming>,
 ) -> Result<HyperResponse<EndpointResponseBody>, Infallible> {
-    if shutdown.is_cancelled() || !initialization.is_ready() {
+    if shutdown.is_cancelled() || !service.inner.initialization.is_ready() {
         return Ok(endpoint_rejection_response(None).map(Either::Left));
     }
-    dispatch_http_request(runtime, request_tasks, shutdown, connection, request).await
+    dispatch_http_request(
+        runtime,
+        service,
+        request_tasks,
+        shutdown,
+        connection,
+        request,
+    )
+    .await
 }
 
 async fn dispatch_http_request(
     runtime: Runtime,
+    service: SessionServiceImpl,
     request_tasks: ServiceTasks,
     shutdown: CancellationToken,
     connection: EndpointRequestConnection,
@@ -686,6 +696,9 @@ async fn dispatch_http_request(
         if let Some(refusal) = route.refusal() {
             return Ok(endpoint_dispatch_response(refusal));
         }
+        let Ok(parameters) = service.available_cluster_parameters() else {
+            return Ok(endpoint_rejection_response(None).map(Either::Left));
+        };
 
         let Some(sec_websocket_key) = request.headers().get(SEC_WEBSOCKET_KEY) else {
             return Ok(response_with_status(StatusCode::BAD_REQUEST).map(Either::Left));
@@ -722,12 +735,14 @@ async fn dispatch_http_request(
             );
 
         let on_upgrade = upgrade::on(&mut request);
+        let config = endpoint_websocket_config(&accounting.settings(), &parameters);
         request_tasks.spawn(connection.serve(
             runtime,
             on_upgrade,
             host,
             shutdown,
-            accounting.settings(),
+            config,
+            parameters.endpoint_websocket_receive_bytes(),
         ));
 
         return Ok(response.map(Either::Left));
@@ -744,6 +759,7 @@ async fn dispatch_http_request(
             request.body_mut(),
             runtime.executor(),
             &accounting,
+            &answers,
         )
         .await
         {
@@ -808,7 +824,7 @@ async fn dispatch_http_request(
 async fn serve_endpoint_connection<S>(
     accepted: AcceptedEndpointConnection<S>,
     runtime: Runtime,
-    initialization: Arc<NodeInitialization>,
+    service: SessionServiceImpl,
     request_tasks: ServiceTasks,
     shutdown: CancellationToken,
     settings: super::listener_settings::ListenerSettings,
@@ -836,7 +852,7 @@ where
             http_service_fn(move |request| {
                 handle_http_request(
                     runtime.clone(),
-                    initialization.clone(),
+                    service.clone(),
                     request_tasks.clone(),
                     request_shutdown.clone(),
                     request_connection.clone(),
@@ -867,7 +883,7 @@ where
 
 pub(in crate::application) async fn serve_http(
     runtime: Runtime,
-    initialization: Arc<NodeInitialization>,
+    service: SessionServiceImpl,
     request_tasks: ServiceTasks,
     mut listener: PublicListener,
     shutdown: CancellationToken,
@@ -886,7 +902,7 @@ pub(in crate::application) async fn serve_http(
         };
         let answers = stream.owed_answers();
         let runtime = runtime.clone();
-        let initialization = initialization.clone();
+        let service = service.clone();
         let request_tasks = request_tasks.clone();
         let request_shutdown = shutdown.clone();
         connection_tasks.spawn(async move {
@@ -897,7 +913,7 @@ pub(in crate::application) async fn serve_http(
                     answers,
                 },
                 runtime,
-                initialization,
+                service,
                 request_tasks,
                 request_shutdown,
                 settings,
@@ -915,7 +931,7 @@ pub(in crate::application) async fn serve_http(
 
 pub(in crate::application) async fn serve_https(
     runtime: Runtime,
-    initialization: Arc<NodeInitialization>,
+    service: SessionServiceImpl,
     request_tasks: ServiceTasks,
     certificates: HttpsListenerCertificates,
     mut listener: PublicListener,
@@ -935,7 +951,7 @@ pub(in crate::application) async fn serve_https(
         };
         let answers = stream.owed_answers();
         let runtime = runtime.clone();
-        let initialization = initialization.clone();
+        let service = service.clone();
         let request_tasks = request_tasks.clone();
         let request_shutdown = shutdown.clone();
         let certificates = certificates.clone();
@@ -958,7 +974,7 @@ pub(in crate::application) async fn serve_https(
                             answers,
                         },
                         runtime,
-                        initialization,
+                        service,
                         request_tasks,
                         request_shutdown,
                         settings,
@@ -983,57 +999,24 @@ pub(in crate::application) async fn serve_https(
 
 #[cfg(test)]
 mod tests {
-    use nervix_execution::HeldMemory;
-    use nervix_models::HeldMemoryHolder;
-    use nervix_primitives::sync::oneshot;
-
     use super::*;
     use crate::application::listener_settings::ListenerOverrides;
-
-    #[nervix_primitives::test]
-    async fn websocket_frame_counts_in_ingest_memory_until_its_answer_arrives() {
-        let memory = HeldMemory::new();
-        let ingest = HeldMemoryHolder::Ingest;
-        let held_frames = memory.line(ingest);
-        let frame = WebsocketDataFrame::Text("café".into());
-        let (send_answer, answer) = oneshot::channel();
-        let respond = EndpointWebsocketIntake::await_frame_answer(&frame, &held_frames, async {
-            answer.await.assured("the test sends the frame's answer");
-            Ok(true)
-        });
-        let mut respond = std::pin::pin!(respond);
-
-        assert!(futures_util::poll!(respond.as_mut()).is_pending());
-        assert_eq!(
-            memory.report().bytes_of(ingest),
-            Some(5),
-            "the pending frame counts its UTF-8 bytes in ingest memory"
-        );
-
-        send_answer
-            .send(())
-            .assured("the response is still waiting for the answer");
-        assert!(matches!(
-            futures_util::poll!(respond.as_mut()),
-            std::task::Poll::Ready(Ok(true))
-        ));
-        assert_eq!(
-            memory.report().bytes_of(ingest),
-            Some(0),
-            "the answered frame releases its count before the response future is dropped"
-        );
-    }
 
     #[test]
     fn an_endpoint_websocket_writes_within_its_declared_buffer_and_message_bound() {
         let settings = ListenerSettings::resolve(ListenerOverrides {
             websocket_write_buffer_bytes: Some(ubyte::ByteUnit::Kibibyte(32)),
-            websocket_message_bytes: Some(ubyte::ByteUnit::Kibibyte(512)),
-            websocket_frame_bytes: Some(ubyte::ByteUnit::Kibibyte(256)),
             ..Default::default()
         })
-        .assured("the declared WebSocket bounds are valid");
-        let config = endpoint_websocket_config(&settings);
+        .assured("the listener write buffer is valid");
+        let parameters =
+            ClusterParameterValues::resolve(nervix_models::ClusterParameterSeedValues {
+                endpoint_websocket_max_message_bytes: Some(512 * 1024),
+                endpoint_websocket_max_frame_bytes: Some(256 * 1024),
+                ..Default::default()
+            })
+            .assured("the cluster's receive bounds are valid");
+        let config = endpoint_websocket_config(&settings, &parameters);
         assert_eq!(config.write_buffer_size, 32 * 1024);
         // The write buffer, one more message of the declared size and its 14-byte frame header.
         assert_eq!(config.max_write_buffer_size, 32 * 1024 + 512 * 1024 + 14);

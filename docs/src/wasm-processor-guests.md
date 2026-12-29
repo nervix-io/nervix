@@ -813,14 +813,11 @@ handles one callback at a time, in this order:
 6. Only then does the branch run its next callback.
 
 Nothing here waits for a disk or for another node. The copies of the newest save follow on their
-own, as those of a window or a deduplicator do. Nervix offers the newest save to the processor's
-replicas at most once per `--runtime-state-publication-interval`, one second by default. It writes
-the newest save to the owner's disk every `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by
-default, before it describes a save to a replica, and once more when the branch stops. A slow
-disk, or a replica that is slow, failing or gone, therefore holds up no input and refuses none, and
-its copy catches up once it can be made. `SHOW CLUSTER STATUS` lists the replicas the schedule
-assigns. [Recovery, Replay And Duplicates](#recovery-replay-and-duplicates) says what the time
-between two copies means when an owner is lost.
+own, [like those of every other state](shutdown.md#saving-state). A slow disk, or a replica that is
+slow, failing or gone, therefore holds up no input and refuses none, and its copy catches up once it
+can be made. `SHOW CLUSTER STATUS` lists the replicas the schedule assigns. [Recovery, Replay And
+Duplicates](#recovery-replay-and-duplicates) says what the time between two copies means when an
+owner is lost.
 
 Declare the optional input mode after `FROM` and its optional `COLLECT FOR`, before
 `USING RESOURCE`; see [Shared Input And Parametrization Contracts](processors.md#shared-input-and-parametrization-contracts).

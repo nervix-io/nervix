@@ -383,9 +383,10 @@ held for a save and is not reported alive.
 
 ### Copies
 
-A snapshot task of the branch copies its newest save outward. It is the task a window, a
-deduplicator and a stateful inferencer have, with the same settings, and it runs under the runtime,
-so it still makes the last write of a branch whose own task is gone.
+A snapshot task of the branch copies its newest save outward. Every kind of branch state has this
+task, and [Saving State](./shutdown.md#saving-state) describes what it does for all of them. It runs
+under the runtime, so it still makes the last write of a branch whose own task is gone. For a guest
+it works like this:
 
 - **To the replicas.** The first save after an offer wakes the task, which offers the newest save to
   the replicas no sooner than `--runtime-state-publication-interval`, one second by default, after
@@ -415,7 +416,7 @@ at most 64 KiB and then selects it with its header, removes the revision-index e
 checkpoint it supersedes and adds its own in the same batch, so a branch's stored state stays one
 checkpoint and one index entry however often it is saved. A write that is cut short leaves the
 previous checkpoint selected. The writes are not synchronized to the disk one by one, as no periodic
-checkpoint is; see [What Survives](./shutdown.md#what-survives). [Generation
+checkpoint is; see [What Is Forced To Disk](./shutdown.md#what-is-forced-to-disk). [Generation
 Storage](./backup-and-restore-architecture.md#generation-storage) describes the index the store
 keeps.
 
@@ -990,7 +991,7 @@ Runtime teardown waits for each processor task, and each processor task for each
 tasks, until it has finished the work in its hands, with no limit of its own. A branch task never
 outlives its processor task: one still in its callback when an enforced stop or a forced exit ends
 its processor is ended with it, its unreleased acknowledgements are negatively acknowledged, and a
-restart finds the last periodic write. See [Saving What The Node
+restart finds the newest save that was written before that. See [Saving What The Node
 Holds](./shutdown.md#saving-what-the-node-holds).
 
 A restarted node reopens each branch at the newest checkpoint on its own storage under the identity

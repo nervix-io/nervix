@@ -1403,6 +1403,7 @@ impl RelayBoundaryServices {
             partitioning,
             owners: ArcSwap::from_pointee(RelayOwnerRoutes::default()),
             domain_ack_tracker,
+            domain_clock: None,
             channels: RelayChannels::for_units(&partitioning.units()),
             deferred_owner_deliveries,
             deferred_services_epoch,

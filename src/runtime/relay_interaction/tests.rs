@@ -1878,7 +1878,7 @@ fn a_size_boundary_reached_across_branches_releases_every_branch() {
         .take_due()
         .expect("the running clock reads the release")
         .expect("the other branch left with the same boundary, before its timer");
-    assert_eq!(released(&second), ("beta".to_string(), vec![2]));
+    assert_eq!(released(&second.batch), ("beta".to_string(), vec![2]));
     assert!(
         collection
             .take_due()
@@ -1913,7 +1913,7 @@ fn released_branches_leave_in_first_appearance_with_their_rows_in_order() {
         collection
             .take_any()
             .expect("collected batches of one schema concatenate")
-            .map(|batch| released(&batch))
+            .map(|taken| released(&taken.batch))
     };
 
     assert_eq!(
@@ -1974,20 +1974,166 @@ fn released_branches_count_as_held_until_each_leaves() {
         .take_any()
         .expect("collected batches of one schema concatenate")
         .expect("the collection holds two branches");
-    assert_eq!(released(&first).0, "alpha");
+    assert_eq!(released(&first.batch).0, "alpha");
     assert_eq!(
         held(&memory),
         beta_bytes,
         "the branch still waiting to leave stays on the collection's line"
     );
-    assert_eq!(counters.outstanding_work(), 1);
+    assert_eq!(counters.outstanding_work(), 2);
 
     drop(first);
+    assert_eq!(counters.outstanding_work(), 1);
     let second = collection
         .take_any()
         .expect("collected batches of one schema concatenate")
         .expect("the second branch is still released");
-    assert_eq!(released(&second).0, "beta");
+    assert_eq!(released(&second.batch).0, "beta");
     assert_eq!(held(&memory), 0);
+    assert_eq!(counters.outstanding_work(), 1);
+    drop(second);
     assert_eq!(counters.outstanding_work(), 0);
+}
+
+#[nervix_primitives::test]
+async fn completing_a_force_flush_releases_quiesce_work_before_notifying_completion() {
+    use std::{
+        future::Future as _,
+        task::{Context, Wake, Waker},
+    };
+
+    use nervix_primitives::sync::{StdArc, blocking};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FlushCompletionSnapshot {
+        admitted_work: usize,
+        force_flush_obligations: usize,
+    }
+
+    struct ObserveFlushCompletion {
+        counters: nervix_primitives::sync::Arc<NodeQuiesceCounters>,
+        observed: blocking::Mutex<Vec<FlushCompletionSnapshot>>,
+    }
+
+    impl Wake for ObserveFlushCompletion {
+        fn wake(self: StdArc<Self>) {
+            self.observed.lock().push(FlushCompletionSnapshot {
+                admitted_work: self.counters.admitted_work(),
+                force_flush_obligations: self.counters.force_flush_obligations(),
+            });
+        }
+    }
+
+    let (input, _broadcast) = source("events", 1, None);
+    let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
+    let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+    let (force_flush, force_participant) = force_flush_participant(Some(counters.clone()));
+    let mut interaction = RelayInteraction::<NoRelayInteractionCommand>::new(
+        vec![input],
+        shutdown_rx,
+        Some(force_participant),
+        Some(counters.clone()),
+    )
+    .assured("interaction must build");
+
+    force_flush.request();
+    let (event, work) = interaction
+        .next(RuntimeWake::never())
+        .await
+        .assured("interaction must deliver force flush")
+        .into_parts();
+    assert!(
+        work.is_none(),
+        "force flush carries its own quiesce guard so completion drops it first"
+    );
+    assert_eq!(counters.admitted_work(), 1);
+    assert_eq!(counters.force_flush_obligations(), 1);
+
+    let observer = force_flush.observe_completions();
+    let probe = StdArc::new(ObserveFlushCompletion {
+        counters: counters.clone(),
+        observed: blocking::Mutex::new(Vec::new()),
+    });
+    let waker = Waker::from(probe.clone());
+    let mut notified = std::pin::pin!(observer.signal().notified());
+    assert!(
+        notified
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending(),
+        "completion has not been notified yet"
+    );
+
+    let RelayInteractionEvent::ForceFlush(flush) = event else {
+        panic!("expected force-flush event");
+    };
+    assert!(flush.complete());
+    assert_eq!(
+        *probe.observed.lock(),
+        vec![FlushCompletionSnapshot {
+            admitted_work: 0,
+            force_flush_obligations: 0,
+        }],
+        "quiesce work must already be released when force-flush completion wakes observers"
+    );
+    drop(work);
+
+    // Dropping an uncompleted flush also releases its quiesce work guard.
+    force_flush.request();
+    let (event, _work) = interaction
+        .next(RuntimeWake::never())
+        .await
+        .assured("interaction must deliver second force flush")
+        .into_parts();
+    assert_eq!(counters.admitted_work(), 1);
+    drop(event);
+    assert_eq!(counters.admitted_work(), 0);
+}
+
+#[nervix_primitives::test]
+async fn polling_an_empty_relay_interaction_never_pulses_admitted_work() {
+    use std::task::{Context, Wake, Waker};
+
+    use nervix_primitives::sync::{
+        StdArc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountWakeups(AtomicUsize);
+    impl Wake for CountWakeups {
+        fn wake(self: StdArc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (input, _broadcast) = source("events", 1, None);
+    let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
+    let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+    let mut interaction = RelayInteraction::<NoRelayInteractionCommand>::new(
+        vec![input],
+        shutdown_rx,
+        None,
+        Some(counters.clone()),
+    )
+    .assured("interaction must build");
+
+    let observer = counters.admitted_count().observe();
+    let wakeups = StdArc::new(CountWakeups(AtomicUsize::new(0)));
+    let waker = Waker::from(wakeups.clone());
+    let mut notified = std::pin::pin!(observer.signal().notified());
+    assert!(
+        std::future::Future::poll(notified.as_mut(), &mut Context::from_waker(&waker)).is_pending()
+    );
+
+    {
+        let pending = interaction.next(RuntimeWake::never());
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+    }
+    assert_eq!(counters.admitted_work(), 0);
+    assert_eq!(
+        wakeups.0.load(Ordering::Relaxed),
+        0,
+        "polling an empty interaction must not pulse admitted_work or wake drain observers"
+    );
 }

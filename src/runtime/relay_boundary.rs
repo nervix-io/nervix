@@ -171,6 +171,9 @@ pub(super) struct RelayBoundaryServices {
     pub(super) owners: ArcSwap<RelayOwnerRoutes>,
     /// Record ACK roots retain this domain drain tracker after the relay service's borrow ends.
     pub(super) domain_ack_tracker: Arc<AckRootTracker>,
+    /// The bound clock of the domain execution generation that instantiated this relay, so remote
+    /// acknowledgement watchers know when that generation has stopped on this node.
+    pub(super) domain_clock: Option<DomainClock>,
     channels: RelayChannels,
     /// Deferred owner deliveries shared across repartitions of this relay on this node.
     pub(super) deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
@@ -1429,15 +1432,6 @@ impl RelayRuntimeFanIn {
         batches
     }
 
-    pub(super) fn poll_recv(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<RelayRecordBatch>> {
-        self.receiver
-            .poll_recv(cx)
-            .map(|batch| batch.map(RelayRecordBatch::leave_relay))
-    }
-
     pub(super) fn pending_len(&self) -> usize {
         self.receiver.len()
     }
@@ -1447,34 +1441,36 @@ impl RelayRuntimeFanIn {
         self.receiver.backlog()
     }
 
-    /// Polls one relay batch while keeping quiesce accounting continuous across dequeue.
+    /// Polls one relay batch while keeping quiesce accounting continuous across dequeue without
+    /// pulsing admitted work when the queue is empty.
     pub(super) fn poll_recv_with_quiesce(
         &mut self,
         cx: &mut std::task::Context<'_>,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> std::task::Poll<Option<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)>> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.poll_recv(cx) {
-            std::task::Poll::Ready(Some(batch)) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                std::task::Poll::Ready(Some((batch, work)))
+        match self.receiver.poll_recv_with(cx, || {
+            counters
+                .map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch())
+        }) {
+            std::task::Poll::Ready(Some((batch, work))) => {
+                std::task::Poll::Ready(Some((batch.leave_relay(), work)))
             }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
 
-    /// Tries one relay batch while keeping quiesce accounting continuous across dequeue.
+    /// Tries one relay batch while keeping quiesce accounting continuous across dequeue without
+    /// pulsing admitted work when the queue is empty.
     pub(super) fn try_recv_with_quiesce(
         &mut self,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> RelayTryRecv<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.try_recv() {
-            RelayTryRecv::Batch(batch) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                RelayTryRecv::Batch((batch, work))
-            }
+        match self.receiver.try_recv_with(|| {
+            counters
+                .map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch())
+        }) {
+            RelayTryRecv::Batch((batch, work)) => RelayTryRecv::Batch((batch.leave_relay(), work)),
             RelayTryRecv::Empty => RelayTryRecv::Empty,
             RelayTryRecv::Closed => RelayTryRecv::Closed,
         }
@@ -1589,7 +1585,7 @@ impl RelayBoundaryServices {
     )]
     pub(super) fn repartitioned(&self, partitioning: RelayPartitioning) -> Self {
         let epoch = self.deferred_owner_deliveries.allocate_repartition_epoch();
-        let services = Self::with_deferred_handoff(
+        let mut services = Self::with_deferred_handoff(
             self.fanout.clone(),
             0,
             0,
@@ -1600,6 +1596,9 @@ impl RelayBoundaryServices {
             self.deferred_owner_deliveries.clone(),
             epoch,
         );
+        if let Some(domain_clock) = self.domain_clock.clone() {
+            services = services.with_domain_clock(domain_clock);
+        }
         services
             .owners
             .store(StdArc::new(self.owners.load().as_ref().clone()));
@@ -2180,6 +2179,11 @@ impl RelayBoundaryServices {
             consumers.attached.store(attached, Ordering::Release);
             consumers.detached.store(detached, Ordering::Release);
         }
+        self
+    }
+
+    pub(super) fn with_domain_clock(mut self, domain_clock: DomainClock) -> Self {
+        self.domain_clock = Some(domain_clock);
         self
     }
 

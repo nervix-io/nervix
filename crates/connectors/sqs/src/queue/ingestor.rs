@@ -7,8 +7,8 @@
 //!   exist, long polling and gathering up to ten messages across receives. A cancelled read
 //!   returns the messages already gathered, including any returned by its in-flight receive. The
 //!   ingestor projects message attributes and checked system metadata, uses receipt handles to
-//!   delete acknowledged messages or make rejected messages visible again, and classifies the
-//!   service's answer to each request by the outcomes the ingestor declares.
+//!   delete acknowledged messages or make rejected or returned messages visible again, and
+//!   classifies the service's answer to each request by the outcomes the ingestor declares.
 //! - **Depends on.** The connector contract, the shared SQS client builder, typed client
 //!   configuration entries, `error-stack`, Tokio and the AWS SQS SDK.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
@@ -148,11 +148,11 @@ pub enum SqsQueueIngestorError {
         requested: usize,
         code: String,
     },
-    #[error("failed to make rejected SQS messages visible again")]
+    #[error("failed to make SQS messages visible again")]
     ChangeVisibility,
     #[error(
-        "SQS failed to make {failed} of {requested} rejected messages visible again; the first \
-         failed with {code}"
+        "SQS failed to make {failed} of {requested} messages visible again; the first failed with \
+         {code}"
     )]
     VisibilityFailed {
         failed: NonZeroUsize,
@@ -170,7 +170,7 @@ pub struct SqsQueueIngestorPlan {
 }
 
 /// The receipt handle that deletes one received message once it is acknowledged, or makes it
-/// visible again once it is rejected.
+/// visible again once it is rejected or returned.
 #[derive(Debug, Clone)]
 pub struct SqsQueueIngestorPosition {
     receipt_handle: String,
@@ -587,6 +587,68 @@ impl SqsQueueIngestor {
         Ok(())
     }
 
+    /// Makes `positions` visible again at once with one `ChangeMessageVisibilityBatch` request
+    /// per ten of them, wrapping any failure in `context`. An entry the service refuses as the
+    /// sender's fault names a receipt handle that no longer holds a message invisible (deleted or
+    /// already visible again), so nothing is left to do for it.
+    async fn make_visible_again(
+        &mut self,
+        positions: &[SqsQueueIngestorPosition],
+        context: IngestorError,
+    ) -> IngestorResult<()> {
+        for batch in positions.chunks(SQS_MAX_BATCH_ENTRIES) {
+            nervix_primitives::task::consume_budget().await;
+            let queue_url = self.address.received_through().assured(
+                "a position comes from a receive, which addressed the URL a lookup resolved, and \
+                 the address keeps that URL once resolved",
+            );
+            let mut entries = Vec::with_capacity(batch.len());
+            for (index, position) in batch.iter().enumerate() {
+                let entry = ChangeMessageVisibilityBatchRequestEntry::builder()
+                    .id(index.to_string())
+                    .receipt_handle(&position.receipt_handle)
+                    .visibility_timeout(0)
+                    .build()
+                    .assured("an entry sets its id and receipt handle, every field it requires");
+                entries.push(entry);
+            }
+            let answered = self
+                .client
+                .sdk()
+                .change_message_visibility_batch()
+                .queue_url(queue_url)
+                .set_entries(Some(entries))
+                .send()
+                .await;
+            let answer = match answered {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let failure = self
+                        .client
+                        .failed(SqsRequest::ChangeVisibilityBatch, error)
+                        .report(SqsQueueIngestorError::ChangeVisibility)
+                        .change_context(context);
+                    return Err(self.classified(failure));
+                }
+            };
+            let mut service_failures = Vec::new();
+            for failed in answer.failed() {
+                if !failed.sender_fault() {
+                    service_failures.push(failed);
+                }
+            }
+            if let Some(failed) = FailedEntries::of(&service_failures) {
+                let failure = Report::new(SqsQueueIngestorError::VisibilityFailed {
+                    failed: failed.count,
+                    requested: batch.len(),
+                    code: failed.first_code,
+                });
+                return Err(failure.change_context(context));
+            }
+        }
+        Ok(())
+    }
+
     /// `failure`, the contract's failure of the operation it ended, as the host reads it: a
     /// misconfiguration as well where the ingestor declares the service's answer beneath it one.
     /// An answer naming a queue the service does not have leaves the address stale, so the
@@ -954,61 +1016,28 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
     /// to do for it. A request that fails, or an entry the service fails on its side, fails the
     /// rejection, and such a message is received again once its visibility timeout ends.
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        for batch in positions.chunks(SQS_MAX_BATCH_ENTRIES) {
-            nervix_primitives::task::consume_budget().await;
-            let queue_url = self.address.received_through().assured(
-                "a position comes from a receive, which addressed the URL a lookup resolved, and \
-                 the address keeps that URL once resolved",
-            );
-            let mut entries = Vec::with_capacity(batch.len());
-            for (index, position) in batch.iter().enumerate() {
-                let entry = ChangeMessageVisibilityBatchRequestEntry::builder()
-                    .id(index.to_string())
-                    .receipt_handle(&position.receipt_handle)
-                    .visibility_timeout(0)
-                    .build()
-                    .assured("an entry sets its id and receipt handle, every field it requires");
-                entries.push(entry);
-            }
-            let answered = self
-                .client
-                .sdk()
-                .change_message_visibility_batch()
-                .queue_url(queue_url)
-                .set_entries(Some(entries))
-                .send()
-                .await;
-            let answer = match answered {
-                Ok(answer) => answer,
-                Err(error) => {
-                    let failure = self
-                        .client
-                        .failed(SqsRequest::ChangeVisibilityBatch, error)
-                        .report(SqsQueueIngestorError::ChangeVisibility)
-                        .change_context(IngestorError::Reject {
-                            connector: SQS.keyword(),
-                        });
-                    return Err(self.classified(failure));
-                }
-            };
-            let mut service_failures = Vec::new();
-            for failed in answer.failed() {
-                if !failed.sender_fault() {
-                    service_failures.push(failed);
-                }
-            }
-            if let Some(failed) = FailedEntries::of(&service_failures) {
-                let failure = Report::new(SqsQueueIngestorError::VisibilityFailed {
-                    failed: failed.count,
-                    requested: batch.len(),
-                    code: failed.first_code,
-                });
-                return Err(failure.change_context(IngestorError::Reject {
-                    connector: SQS.keyword(),
-                }));
-            }
-        }
-        Ok(())
+        self.make_visible_again(
+            positions,
+            IngestorError::Reject {
+                connector: SQS.keyword(),
+            },
+        )
+        .await
+    }
+
+    /// Makes excess messages stopped by a `RATE LIMIT … PAUSE` clause visible again at once with
+    /// one `ChangeMessageVisibilityBatch` request per ten of them, waiting until the queue
+    /// service has answered. Unlike [`reject`](Self::reject), returning messages reports no
+    /// failure and is not paced by `RETRY POLICY`; the host waits out the limiter's pause with no
+    /// receive outstanding before receiving again.
+    async fn return_positions(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        self.make_visible_again(
+            positions,
+            IngestorError::Return {
+                connector: SQS.keyword(),
+            },
+        )
+        .await
     }
 }
 
