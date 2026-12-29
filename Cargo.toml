@@ -54,6 +54,7 @@ fips = ["nervix-crypto/fips", "nervix-connector-kafka/fips"]
 loom = [
   "nervix-tls/loom",
   "nervix-storage-keys/loom",
+  "nervix-connector-elasticsearch/loom",
   "nervix-connector-fake?/loom",
   "nervix-interconnect/loom",
   "nervix-consensus/loom",

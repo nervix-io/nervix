@@ -1,8 +1,8 @@
 //! Authenticated Elasticsearch HTTP operations within the connector's configured origin.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Offline mounted credentials, the secured transport, request places, and bounded
-//!   response reads.
+//! - **Owns.** Offline mounted credentials, the secured transport, request places, bounded
+//!   response reads, and the receipt time used to interpret a server's Retry-After date.
 //! - **Depends on.** Declared configuration, host HTTP and memory services, and reqwest.
 //! - **Must not know.** How a document is encoded or how the host settles a lost write.
 
