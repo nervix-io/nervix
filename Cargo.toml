@@ -904,9 +904,12 @@ pyo3-build-config = "0.30"
 # announcing a larger maxMessageSize and reads no frame above that limit and 10 KiB of room for its
 # command and metadata, reporting each refusal to its observer, a refused frame that stays the
 # connection's failure and the failure of every request after it, a consumer that ends with a
-# refusal instead of connecting again, and a request that consumer's ended engine never took
-# answered as closed.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "8e600fb8f26f7ea67d81107c3030a2871ddc1090", default-features = false, features = [
+# refusal instead of connecting again, a request that consumer's ended engine never took answered
+# as closed, prioritized consumer control handling so control requests do not stall behind a full
+# receive queue, consumer pause()/resume() flow-permit control across reconnects, batched
+# nack_with_ids() redelivery requests, and PIP-84 consumer_epoch rewind filtering on Exclusive and
+# Failover subscriptions.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }

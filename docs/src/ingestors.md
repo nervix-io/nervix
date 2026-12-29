@@ -325,16 +325,21 @@ node's physical clock, not the domain clock, so a paced or stopped domain clock 
 
 Entities that declare `PAUSE` handle it in one of three ways:
 
-- **Stop and return (`KAFKA TOPIC`):** The ingestor reads its delivery mode's full window without a
-  pre-read budget, judges each payload in read order against the clauses in written order, accepts
-  or skips leading payloads, and stops at the first payload a `PAUSE` clause refuses. That payload
-  and every payload read after it return to the transport unconsumed, their held bytes are released
-  immediately, and the ingestor waits for the refusing clause's allowance before reading again.
-  Both counting and measured (`OF …`) `PAUSE` clauses work in every delivery mode (`NO ACK`,
-  `ACK SEQUENTIAL`, `ACK PARALLEL`) and offset mode (`OFFSET BY DOMAIN`,
-  `OFFSET BY CONSUMER GROUP`). Under `ACK PARALLEL MAX n`, returning the suffix after a pause
-  sends back at most `n - 1` records behind an accepted prefix, costing only repeated fetches when
-  the pause ends.
+- **Stop and return (`KAFKA TOPIC`, `PULSAR TOPIC`):** The ingestor reads its delivery mode's full
+  window without a pre-read budget, judges each payload in read order against the clauses in
+  written order, accepts or skips leading payloads, and stops at the first payload a `PAUSE` clause
+  refuses. That payload and every payload read after it return to the transport unconsumed, their
+  held bytes are released immediately, and the ingestor waits for the refusing clause's allowance
+  before reading again. Both counting and measured (`OF …`) `PAUSE` clauses work in every delivery
+  mode (`NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`). On `KAFKA TOPIC` (in both `OFFSET BY DOMAIN`
+  and `OFFSET BY CONSUMER GROUP`), returning the suffix after a pause seeks back at most `n - 1`
+  records behind an accepted prefix under `ACK PARALLEL MAX n`, costing only repeated fetches when
+  the pause ends. On `PULSAR TOPIC`, the consumer pauses flow permits while waiting and asks the
+  broker to redeliver the unacknowledged suffix (after acknowledging any accepted or skipped prefix,
+  including in `MODE NO ACK`), so under `ACK PARALLEL MAX n` a pause can return up to `n - 1`
+  messages and each return is a redelivery the broker counts; see
+  [Pulsar acknowledgements and recovery](#acknowledgements-and-recovery) for the cost under each
+  subscription `TYPE`.
 - **Per-row judgement and "not taken" return (`CLIENT PRODUCER`):** Rows are the messages and are
   judged in submission order against the clauses in written order:
   - Under `SKIP`, each row a clause refuses is consumed as a `THROTTLED` error (offered to the
@@ -354,11 +359,11 @@ Entities that declare `PAUSE` handle it in one of three ways:
     `NotTaken`.
   - A row over a clause's `BURST` or whose measure fails keeps its `LIMIT` or `EVALUATION` error and
     receives the `Rejected` row result.
-- **Pre-read budget (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in
-  `ACK SEQUENTIAL` or `ACK PARALLEL`):** Counting `PAUSE` clauses budget each read before reading
-  so the ingestor reads no more messages than its `PAUSE` clauses admit now, and pauses before
-  reading while any `PAUSE` clause has no room. Measured clauses (`OF …`) with `PAUSE` remain
-  refused on these types until they can return already-read messages.
+- **Pre-read budget (`NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in `ACK SEQUENTIAL` or
+  `ACK PARALLEL`):** Counting `PAUSE` clauses budget each read before reading so the ingestor reads
+  no more messages than its `PAUSE` clauses admit now, and pauses before reading while any `PAUSE`
+  clause has no room. Measured clauses (`OF …`) with `PAUSE` remain refused on these types until
+  they can return already-read messages.
 
 In broker paths, the transport keeps unread or returned records under its own rules while the host
 flushes its open ingest group on cadence, and a quiesce change, `STOP`, move, or `ALTER` ends the
@@ -413,7 +418,7 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 | `HTTP REQUEST` | Refused | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
 | `HTTP ENDPOINT` | Refused | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
 | `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
-| `PULSAR TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `PULSAR TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `MQTT TOPIC` | Refused | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | A message that was read cannot go back to its sender |
 | `NATS SUBJECT` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
 | `NATS STREAM` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
@@ -2366,7 +2371,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | per_transport_partition (a count above one requires TYPE SHARED or KEY_SHARED) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: the consumer pauses flow permits so the broker sends no more messages while waiting, asks the broker to redeliver the returned unacknowledged message ids in one request per topic, and on FAILOVER or EXCLUSIVE subscriptions advances the consumer epoch and discards stale prefetched deliveries so accepted messages acknowledged before the request are not repeated. |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.message_id: STRING OPTIONAL<br>metadata.publish_time: DATETIME OPTIONAL<br>metadata.event_time: DATETIME OPTIONAL<br>metadata.key: STRING OPTIONAL<br>metadata.ordering_key: BYTES OPTIONAL<br>metadata.producer_name: STRING OPTIONAL<br>metadata.sequence_id: I64 OPTIONAL<br>metadata.redelivery_count: I64 OPTIONAL<br>metadata.partition: I32 OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2375,7 +2380,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | replayable |
 | Acknowledgement confirmation | answered |
 | External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`SubscriptionNotFound`: misconfigured |
-| Buffers | the frame the broker is sending, held whole once its length is read: a message of up to max_message_size and 10 KiB of room for the frame's command and metadata: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>messages the broker sends each partition consumer under its flow-permit window, in the driver's channels before the receiver queue; the driver asks for more once fewer than half its permits remain, and one batch entry can exceed the window: driver default, a flow-permit window of 1000 messages; when full, holds back what fills it<br>messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
+| Buffers | the frame the broker is sending, held whole once its length is read: a message of up to max_message_size and 10 KiB of room for the frame's command and metadata: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>messages the broker sends each partition consumer under its flow-permit window, in the driver's channels before the receiver queue; the driver asks for more once fewer than half its permits remain, stops sending flow permits while paused for a rate limit (leaving at most permits already granted before the pause in flight), and one batch entry can exceed the window: driver default, a flow-permit window of 1000 messages; when full, holds back what fills it<br>messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>the read of an instance dealt no partition topic: the host's cancellation of the read<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
 | Driver limits | A broker that announces a larger maximum message size than the client's max_message_size, 5 MiB when it announces none, is refused whenever a connection opens, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
@@ -2661,6 +2666,31 @@ Under `FAILOVER` and `EXCLUSIVE` the broker does not take one message back: a re
 consumer to everything it has not acknowledged. The messages behind a rejected one arrive again,
 after those the consumer already received, so delivery stays at least once and neither a single
 delivery nor the topic's order holds across a rejection.
+
+When a `RATE LIMIT … PAUSE` clause refuses a message in a read batch, the ingestor stops at that
+message, settles and acknowledges any accepted or skipped messages before it (including in
+`MODE NO ACK`, where accepted and skipped messages are queued for acknowledgement and returned
+messages are not acknowledged), pauses the consumer's flow permits so the broker sends no further
+messages while the ingestor waits, and asks the broker to redeliver the returned unacknowledged
+messages (one request per topic). The broker does not answer a redelivery request, so the return
+completes once the consumer sends it; if the consumer cannot send it while reconnecting, the broker
+redelivers unacknowledged messages once the consumer reconnects. While paused (including across
+reconnects), the consumer issues no new flow permits until the next admitted read resumes it; at
+most the flow permits already granted before the pause (up to the driver's 1,000-message
+flow-permit window) and the 1,000-message receiver queue can remain held by the driver under
+backpressure.
+
+What a rate-limit return costs depends on the subscription's `TYPE` and delivery mode:
+
+- Under `SHARED` and `KEY_SHARED`, a returned message can reach another consumer of the
+  subscription and arrive out of order, also within one key.
+- Under `FAILOVER` and `EXCLUSIVE`, the returned messages return to the same consumer. Because the
+  accepted prefix is acknowledged before the redelivery request is sent, and the consumer advances
+  its PIP-84 `consumer_epoch` and discards stale prefetched deliveries from before the rewind,
+  accepted messages before the pause are not repeated.
+- With `ACK PARALLEL MAX n`, a pause can return up to `n - 1` messages behind an accepted prefix,
+  and each return is a redelivery the broker counts (reflected in broker redelivery statistics and
+  `metadata.redelivery_count`).
 
 Suspension disconnects the consumer. The durable subscription retains its backlog and redelivers
 unacknowledged in-flight messages. Broker message TTL, backlog quota policy, and inactive-subscription

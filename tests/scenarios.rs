@@ -37079,6 +37079,30 @@ async fn when_pulsar_message_is_published(
         .expect("failed to publish pulsar message");
 }
 
+#[when(expr = "these Pulsar messages are rapidly published to topic {string}")]
+async fn when_these_pulsar_messages_are_rapidly_published(
+    world: &mut ScenarioWorld,
+    topic: String,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let payloads = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    assert!(
+        !payloads.is_empty(),
+        "at least one Pulsar payload is required"
+    );
+    world
+        .cluster()
+        .publish_pulsar_payloads(&topic, &payloads)
+        .await
+        .expect("failed to publish pulsar messages");
+}
+
 #[when(expr = "authenticated Pulsar message is published to topic {string}")]
 async fn when_authenticated_pulsar_message_is_published(
     world: &mut ScenarioWorld,
