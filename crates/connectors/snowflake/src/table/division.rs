@@ -3,8 +3,9 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** Which rows are written together, in the order they came in, and which rows no
 //!   request can carry.
-//! - **Depends on.** What each row adds to an insert, the contract's division by exact size, and
-//!   the node's executor and memory.
+//! - **Depends on.** What each row adds to an insert, the cutting of rows into runs that one
+//!   statement can carry, the contract's division by exact size, and the node's executor and
+//!   memory.
 //! - **Must not know.** The table's answers, how a refused row is reported, or whether a write has
 //!   been made.
 //!
@@ -24,6 +25,7 @@ use arch_into::ArchInto as _;
 use error_stack::ResultExt as _;
 use meticulous::OptionExt as _;
 use nervix_connector::{MeasuredRequest, RowOversize, RowRequest, RowRequestLimits};
+use nervix_connector_snowflake_writes::{Placed, Runs};
 use nervix_execution::{
     Attempt, COOPERATIVE_UNIT_ITEMS, Cancellation, CpuForm, CpuSemaphore, DataKind, Executor,
     GrowingCharge,
@@ -35,16 +37,6 @@ use super::{
     rows::{OwnedRows, RefusedCell, RowCost, TypedRows},
 };
 use crate::{held_bytes::HeldBytes, sql_api::StatementContext, statement::InsertPlan};
-
-/// The most rows of constants Snowflake takes in one `VALUES`, as its reference of `VALUES` states.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "Snowflake documents that VALUES takes at most 200,000 rows"
-    )
-)]
-pub(super) const CONSTANTS: u64 = 200_000;
 
 /// The rows to divide, and what they are divided by.
 #[derive(Debug, Clone)]
@@ -110,8 +102,8 @@ struct AcceptedRow {
 /// The rows the table takes, in order.
 struct AcceptedRows {
     rows: Vec<AcceptedRow>,
-    /// The places of rows that fit one statement together, whatever the size of its request. Every
-    /// row is in one of these runs.
+    /// The places of the rows that one statement can carry together, whatever the size of its
+    /// request. Every row is in one of these runs.
     runs: Vec<Range<usize>>,
 }
 
@@ -198,9 +190,8 @@ impl Division {
         Ok(divided)
     }
 
-    /// Finds the rows the table takes and cuts them into runs, none of which has more constants than
-    /// one `VALUES` takes or needs more than `room` bytes for its rows. The other rows join
-    /// `refused`.
+    /// Finds the rows the table takes and cuts them into runs, whose rows need at most `room` bytes
+    /// each. The other rows join `refused`.
     fn accepted(
         &self,
         typed: &TypedRows<'_>,
@@ -209,33 +200,28 @@ impl Division {
         refused: &mut Vec<RefusedRow>,
     ) -> error_stack::Result<AcceptedRows, EncodeError> {
         let mut rows = Vec::with_capacity(self.rows.len());
-        let mut runs = Vec::new();
-        let mut start = 0;
-        let mut total = RowCost::NONE;
+        let mut runs = Runs::within(room);
         for row in 0..self.rows.len() {
             if row % COOPERATIVE_UNIT_ITEMS == 0 {
                 cancellation.check().change_context(EncodeError::Stopped)?;
             }
             let refusal = match typed.cost(row) {
                 Err(refused) => RowRefusal::Value(refused),
-                Ok(cost) if cost.constants > CONSTANTS => RowRefusal::Elements(cost.constants),
-                Ok(cost) if cost.memory > room => RowRefusal::Memory(cost.memory),
-                Ok(cost) => {
-                    total = total.and(cost);
-                    if total.constants > CONSTANTS || total.memory > room {
-                        // The row begins the next run.
-                        runs.push(start..rows.len());
-                        start = rows.len();
-                        total = cost;
+                Ok(cost) => match runs.add(cost.needs()) {
+                    Placed::InRun => {
+                        rows.push(AcceptedRow { row, cost });
+                        continue;
                     }
-                    rows.push(AcceptedRow { row, cost });
-                    continue;
-                }
+                    Placed::TooManyConstants => RowRefusal::Elements(cost.constants),
+                    Placed::TooMuchMemory => RowRefusal::Memory(cost.memory),
+                },
             };
             refused.push(RefusedRow { row, refusal });
         }
-        runs.push(start..rows.len());
-        Ok(AcceptedRows { rows, runs })
+        Ok(AcceptedRows {
+            rows,
+            runs: runs.finish(),
+        })
     }
 
     /// Divides the rows of `run` until every request is small enough, and adds the outcome to

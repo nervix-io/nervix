@@ -1208,13 +1208,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   types, grants and outcomes.
 - Write a supported emitter's optional `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` after the complete
   emitter clause and route construction, before `FLUSH`; it is required for CLIENT, ClickHouse,
-  Postgres, MySQL, MongoDB, Elasticsearch and Snowflake emitters and limited to `1MiB` for SQS. A batching Sentry emitter needs a
-  codec with `ON EMITTING BATCH`, and a batching protobuf codec needs `BATCH MESSAGE`. Compatible
-  rows from successive Arrow carriers in one flush may share a payload, but rows from different
-  source relays or branches cannot. For the database emitters, the clause bounds each insert
-  or bulk write by row count and the exact size of what it carries; for OTEL, it bounds each
-  protobuf export request by successful source-record count and uncompressed encoded size, and an
-  OTEL request never combines records of two Arrow carriers; see
+  Postgres, MySQL, MongoDB, Elasticsearch and Snowflake emitters and limited to `1MiB` for SQS. A
+  batching Sentry emitter needs a codec with `ON EMITTING BATCH`, and a batching protobuf codec
+  needs `BATCH MESSAGE`. Compatible rows from successive Arrow carriers in one flush may share a
+  payload, but rows from different source relays or branches cannot. For the database emitters, the
+  clause bounds each insert or bulk write by row count and the exact size of what it carries; for
+  OTEL, it bounds each protobuf export request by successful source-record count and uncompressed
+  encoded size, and an OTEL request never combines records of two Arrow carriers; see
   [Emitters](../../../docs/src/emitters.md#batching).
   For Kafka/Pulsar record keys, destination partitions and SQS FIFO group expressions, read
   [Emitters → Envelope Clauses](../../../docs/src/emitters.md#envelope-clauses) and the connector's

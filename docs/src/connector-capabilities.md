@@ -1051,6 +1051,34 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | VALUES held at the top level | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly<br>`DECIMAL`: Decimal128; types of up to 34 digits. CREATE and ALTER refuse wider types |  |
 | VALUES held in a list (Array) | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly<br>`DECIMAL`: Decimal128; types of up to 34 digits. CREATE and ALTER refuse wider types |  |
 
+### SNOWFLAKE TABLE emit
+
+| Capability | Declaration | Mirror and transport reason |
+| --- | --- | --- |
+| Entity | SNOWFLAKE TABLE | No ingest entity is declared. The Snowflake connector appends mapped rows to an existing table, one statement of the Snowflake SQL API for each batch. It declares no query or stream ingestor. See [Snowflake emission](emitters.md#snowflake). |
+| Reference | SNOWFLAKE client |  |
+| Locator and validation rule | TABLE 'Measurements' (snowflake_table) |  |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |  |
+| Options in statement order | No entity-specific options. |  |
+| Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
+| Connector events | None declared. |  |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| BATCH | required |  |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
+| Batch transformation required | no |  |
+| Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |  |
+| PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |  |
+| External code (`error.external_code`) | Snowflake error code and SQLSTATE, or the HTTP status of a refused request: Snowflake's six-digit code, then the SQLSTATE in parentheses, as Snowflake writes an error, or the three-digit HTTP status of a request it refused without a code; for example `100072 (22000)` |  |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |  |
+| External outcomes | `100072`: record rejection<br>`100078`: record rejection<br>`22001`: record rejection<br>`22003`: record rejection<br>`22007`: record rejection<br>`22008`: record rejection<br>`22018`: record rejection<br>`413`: record rejection<br>`000606`: misconfigured<br>`002003`: misconfigured<br>`002043`: misconfigured<br>`090073`: misconfigured<br>`090105`: misconfigured<br>`090106`: misconfigured<br>`390186`: misconfigured<br>`390201`: misconfigured<br>`class 42`: misconfigured<br>`400`: misconfigured<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`405`: misconfigured<br>`415`: misconfigured<br>`class 57`: transient<br>`429`: transient<br>`500`: transient<br>`503`: transient<br>`504`: transient |  |
+| Buffers | one statement request while it is sent: the insert's SQL text, its bound values and the statement's context as one JSON document, at most BATCH MAX SIZE bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>an answer of the SQL API, read as it arrives, including after decompression: at most 8388608 bytes; when full, fails the publish for the host to retry |  |
+| Network waits | room to run a statement within the client's MAX REQUESTS: unbounded<br>a new connection to the account: name resolution, TCP and TLS: `connect_timeout_ms`; required<br>an insert: connection, submission, the status reads of a statement that is still running, and the answer: `timeout_ms`; required<br>each lookup of the table's definition: connection, submission, status reads and the answer: `timeout_ms`; required<br>the next status read of a statement that is still running: client key `status_interval_ms`; one interval of it before each status read, within the timeout_ms of the statement it asks about<br>the cancellation of a statement that outlived timeout_ms, and the status reads that learn how it ended: `timeout_ms`; required |  |
+| Driver limits | One statement takes at most 200,000 elements of one list column, counted over all its rows. A batch with more is divided, and a row that alone holds more is refused. |  |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |  |
+| VALUES held at the top level | `BOOL`: BOOLEAN; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: NUMBER with scale 0; every value<br>`F32`: refused when the statement is created: Snowflake holds every float as a 64-bit one; convert the value to F64 or DECIMAL in VALUES<br>`F64`: FLOAT, including NaN and infinities; every value<br>`STRING`: VARCHAR; every value<br>`BYTES`: BINARY; every value<br>`DATETIME`: TIMESTAMP_LTZ, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no Snowflake column holds a DURATION losslessly<br>`DECIMAL`: NUMBER(P, S); types of up to 38 digits with a scale of up to 37, and of them the values that fit the destination column's precision and scale exactly. CREATE and ALTER refuse wider types. A value that does not fit refuses its row |  |
+| VALUES held in a list (native structured ARRAY, with at most 32 lists inside one another) | `BOOL`: BOOLEAN; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: NUMBER with scale 0; every value<br>`F32`: refused when the statement is created: Snowflake holds every float as a 64-bit one; convert the value to F64 or DECIMAL in VALUES<br>`F64`: FLOAT, including NaN and infinities; every value<br>`STRING`: VARCHAR; every value<br>`BYTES`: BINARY; every value<br>`DATETIME`: TIMESTAMP_LTZ, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no Snowflake column holds a DURATION losslessly<br>`DECIMAL`: NUMBER(P, S); types of up to 38 digits with a scale of up to 37, and of them the values that fit the destination column's precision and scale exactly. CREATE and ALTER refuse wider types. A value that does not fit refuses its row |  |
+
 ### ICEBERG TABLE emit
 
 | Capability | Declaration | Mirror and transport reason |
@@ -1567,6 +1595,36 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
+### SNOWFLAKE client
+
+| Capability | Declaration |
+| --- | --- |
+| Kind | SNOWFLAKE |
+| Connection pooling | unpooled |
+| CONFIG owner class | Nervix |
+| Statement options | `MAX REQUESTS 16` (positive count); required |
+
+| Key | Written | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `connect_timeout_ms` | without quotes | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `database` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
+| `endpoint` | without quotes | `CONFIG` | every use of this block | required | origin URL with only a scheme, host and optional port (https) | Nervix; strict | no | none |
+| `http2_connection_window_bytes` | without quotes | `CONFIG` | every use of this block | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `http2_stream_window_bytes` | without quotes | `CONFIG` | every use of this block | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `role` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
+| `schema` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
+| `status_interval_ms` | without quotes | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `timeout_ms` | without quotes | `EMITTER` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy; only from the resource the client mounts with MOUNT |
+| `token_file` | without quotes | `CONFIG` | every use of this block | required | file path, with resource mount templates resolved before use | Nervix; strict | yes | access token; one line and nothing else; only from the resource the client mounts with MOUNT |
+| `warehouse` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
+
+Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
+
+| Capability | Declaration |
+| --- | --- |
+| Additional declared constraints | database, role, schema and warehouse each name one object exactly as Snowflake stores it, upper and lower case included<br>a Snowflake name of 1 through 255 characters, without a control character, two double quotes in a row or a backslash before a double quote<br>Written for one use: exactly one of EMITTER. |
+
 ### S3 client
 
 | Capability | Declaration |
@@ -1683,10 +1741,14 @@ Delegated property namespaces: header.*, s3.*, client.*, gcs.*, adls.*. Reserved
 
 | Key | Written | Block | Readers | Presence | Value | Owner | Confidential | File role |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `api_key_file` | without quotes | `CONFIG` | every use of this block | required | file path, with resource mount templates resolved before use | Nervix; strict | yes | driver file |
+| `api_key_file` | without quotes | `CONFIG` | every use of this block | required | file path, with resource mount templates resolved before use | Nervix; strict | yes | driver file; only from the resource the client mounts with MOUNT |
 | `connect_timeout_ms` | without quotes | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `endpoint` | without quotes | `CONFIG` | every use of this block | required | origin URL with only a scheme, host and optional port | Nervix; strict | no | none |
+| `endpoint` | without quotes | `CONFIG` | every use of this block | required | origin URL with only a scheme, host and optional port (https) | Nervix; strict | no | none |
 | `timeout_ms` | without quotes | `EMITTER` | `ELASTICSEARCH INDEX` emitter | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_ca_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy; only from the resource the client mounts with MOUNT |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
+
+| Capability | Declaration |
+| --- | --- |
+| Additional declared constraints | Written for one use: exactly one of EMITTER. |

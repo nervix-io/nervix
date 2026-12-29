@@ -661,9 +661,9 @@ retains one `connect_timeout_ms` deadline across all connection phases; lookup a
 have their own connection checks.
 
 The scenario features are `cluster/dns_resolution.feature`, the `runtime/*_dns_resolution.feature`
-files for RabbitMQ, Redis, MQTT, Syslog, WebSocket, ClickHouse and SQS, the fixture-name scenarios
-in the HTTP polling, Prometheus, Sentry, OTEL, Iceberg, HTTP emitter and WebSocket client features,
-`tools/cli_session.feature`, and `runtime/client_wire_qualification.feature`.
+files for RabbitMQ, Redis, MQTT, Syslog, WebSocket, ClickHouse, SQS and Snowflake, the fixture-name
+scenarios in the HTTP polling, Prometheus, Sentry, OTEL, Iceberg, HTTP emitter and WebSocket client
+features, `tools/cli_session.feature`, and `runtime/client_wire_qualification.feature`.
 
 The RabbitMQ fixture-name delivery examples configure an address for AMQP and add mounted trust
 and a complete client identity for AMQPS. Both transports therefore cross the client's declared
@@ -710,7 +710,7 @@ Nervix does not guarantee:
 - That the paths [Residual Resolution](#residual-resolution) lists follow the node's DNS options,
   cache or bounds.
 - Authenticated or encrypted DNS.
-- That HTTP polling, Prometheus, Sentry and OTEL name the lookup failure in their
+- That HTTP polling, Prometheus, Sentry, OTEL and Elasticsearch name the lookup failure in their
   diagnostics. HTTP polling and Prometheus name it today, among the transport causes they keep
   beneath their failures, but no scenario holds them to that.
 - That an established connection follows a changed answer before its owner ends it.
@@ -747,6 +747,7 @@ describes.
 | RabbitMQ, Redis, MQTT, Syslog, WebSocket, ClickHouse and SQS, and the HTTP request emitter | `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` shows the lookup failure on its `transient error:` line, with the host and the reason, such as `resolving 'rabbitmq.example.internal' failed: the name does not exist`. An SQS ingestor looks its queue up when an instance resumes, and shows a lookup failure there on the same line |
 | HTTP polling and Prometheus | `DESCRIBE INGESTOR` shows the failed request or query on its `transient error:` line, with the transport's causes beneath it and the lookup failure among them, such as `failed to read from HTTP ingestor: failed to send HTTP ingestor request: error sending request: client error (Connect): dns error: error resolving DNS: resolving 'api.example.internal' failed: the name does not exist` |
 | Iceberg | `DESCRIBE EMITTER` shows a lookup that prevented table verification or an object-store write, with the failing host and the reason. |
+| Snowflake | `DESCRIBE EMITTER` shows a lookup that prevented the check of the table or an insert, with the failing host and the reason, on its `transient error:` line. The emitter keeps its rows and tries again on its retry policy |
 | Sentry and OTEL | `DESCRIBE EMITTER` reports the failed request or export, such as `OTEL gRPC export ended without an answer from the receiver` |
 | The interconnect | `nervix_interconnect_connection_failures_total{reason="resolution"}` counts failed pool connection attempts by pool class, and each attempt is logged at `debug` as `interconnect pool connection failed` with the peer's node, endpoint, pool class and slot and an error reading `resolving <endpoint> failed: <reason>`. A connection set up at the address the peer announced is logged at `info` as `reached a peer at the address announced for it, because its advertised name did not lead to it` |
 | Node startup | A recovered Raft member that does not resolve is logged at `warn` as `could not resolve a recovered Raft peer for gossip`; with recovered peer endpoints, an unresolved configured bootstrap host is logged at `warn` as `could not resolve the configured bootstrap host for gossip` and skipped. An own endpoint, or a bootstrap endpoint needed for first contact, fails startup as `failed to start cluster membership` |

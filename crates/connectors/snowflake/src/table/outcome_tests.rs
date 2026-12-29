@@ -285,7 +285,7 @@ fn only_an_exact_count_confirms_a_write_and_only_certainty_frees_its_rows() {
                 true => end.repeated,
                 false => end.first,
             };
-            assert_eq!(Evidence::of(&end.end), end.evidence, "{shown}");
+            assert_eq!(AppendedRows::evidence(&end.end), end.evidence, "{shown}");
             assert_eq!(
                 WriteState::after(end.evidence, rows, may_have),
                 expected,

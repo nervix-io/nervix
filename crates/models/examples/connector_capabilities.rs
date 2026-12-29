@@ -875,7 +875,7 @@ fn client(kind: ConnectorKind) -> Option<Value> {
     if let Some(uses) = config.single_use() {
         let uses: Vec<_> = uses.iter().map(|block| block.keyword()).collect();
         constraints.push(format!(
-            "Written for one use: exactly one of {}.",
+            "Written for one use, with exactly one of these blocks: {}.",
             uses.join(", ")
         ));
     }

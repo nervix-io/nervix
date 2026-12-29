@@ -1812,7 +1812,7 @@ Each emitter that writes transport headers declares a
 | `NATS STREAM` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `SQS QUEUE` | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
 
-`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE`, `ELASTICSEARCH INDEX` refuse `write_header`: their records write no headers of their own.
+`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `SNOWFLAKE TABLE`, `ICEBERG TABLE`, `ELASTICSEARCH INDEX` refuse `write_header`: their records write no headers of their own.
 <!-- connector-matrix:emit-headers:end -->
 
 Where an emitter keeps one value per name, a second `write_header` whose name is a string literal equal,
@@ -4506,6 +4506,45 @@ that record.
 ### Snowflake
 
 <!-- connector-matrix:emit-snowflake-table:start -->
+```plexus,ignore
+CREATE SNOWFLAKE TABLE EMITTER <name>
+  FROM <relay>
+  TO <client> TABLE 'Measurements'
+    MODE <mode>
+    VALUES { '<field>' = <expression>, ... }
+  <construction>
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
+  FLUSH IMMEDIATE;
+```
+
+Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
+
+| Capability | Declaration |
+| --- | --- |
+| Reference | SNOWFLAKE client |
+| Locator and validation rule | TABLE 'Measurements' (snowflake_table) |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |
+| Options in statement order | No entity-specific options. |
+| Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
+| Connector events | None declared. |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| BATCH | required |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
+| Batch transformation required | no |
+| Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
+| PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Snowflake error code and SQLSTATE, or the HTTP status of a refused request: Snowflake's six-digit code, then the SQLSTATE in parentheses, as Snowflake writes an error, or the three-digit HTTP status of a request it refused without a code; for example `100072 (22000)` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `100072`: record rejection<br>`100078`: record rejection<br>`22001`: record rejection<br>`22003`: record rejection<br>`22007`: record rejection<br>`22008`: record rejection<br>`22018`: record rejection<br>`413`: record rejection<br>`000606`: misconfigured<br>`002003`: misconfigured<br>`002043`: misconfigured<br>`090073`: misconfigured<br>`090105`: misconfigured<br>`090106`: misconfigured<br>`390186`: misconfigured<br>`390201`: misconfigured<br>`class 42`: misconfigured<br>`400`: misconfigured<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`405`: misconfigured<br>`415`: misconfigured<br>`class 57`: transient<br>`429`: transient<br>`500`: transient<br>`503`: transient<br>`504`: transient |
+| Buffers | one statement request while it is sent: the insert's SQL text, its bound values and the statement's context as one JSON document, at most BATCH MAX SIZE bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>an answer of the SQL API, read as it arrives, including after decompression: at most 8388608 bytes; when full, fails the publish for the host to retry |
+| Network waits | room to run a statement within the client's MAX REQUESTS: unbounded<br>a new connection to the account: name resolution, TCP and TLS: `connect_timeout_ms`; required<br>an insert: connection, submission, the status reads of a statement that is still running, and the answer: `timeout_ms`; required<br>each lookup of the table's definition: connection, submission, status reads and the answer: `timeout_ms`; required<br>the next status read of a statement that is still running: client key `status_interval_ms`; one interval of it before each status read, within the timeout_ms of the statement it asks about<br>the cancellation of a statement that outlived timeout_ms, and the status reads that learn how it ended: `timeout_ms`; required |
+| Driver limits | One statement takes at most 200,000 elements of one list column, counted over all its rows. A batch with more is divided, and a row that alone holds more is refused. |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
+| VALUES held at the top level | `BOOL`: BOOLEAN; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: NUMBER with scale 0; every value<br>`F32`: refused when the statement is created: Snowflake holds every float as a 64-bit one; convert the value to F64 or DECIMAL in VALUES<br>`F64`: FLOAT, including NaN and infinities; every value<br>`STRING`: VARCHAR; every value<br>`BYTES`: BINARY; every value<br>`DATETIME`: TIMESTAMP_LTZ, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no Snowflake column holds a DURATION losslessly<br>`DECIMAL`: NUMBER(P, S); types of up to 38 digits with a scale of up to 37, and of them the values that fit the destination column's precision and scale exactly. CREATE and ALTER refuse wider types. A value that does not fit refuses its row |
+| VALUES held in a list (native structured ARRAY, with at most 32 lists inside one another) | `BOOL`: BOOLEAN; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: NUMBER with scale 0; every value<br>`F32`: refused when the statement is created: Snowflake holds every float as a 64-bit one; convert the value to F64 or DECIMAL in VALUES<br>`F64`: FLOAT, including NaN and infinities; every value<br>`STRING`: VARCHAR; every value<br>`BYTES`: BINARY; every value<br>`DATETIME`: TIMESTAMP_LTZ, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no Snowflake column holds a DURATION losslessly<br>`DECIMAL`: NUMBER(P, S); types of up to 38 digits with a scale of up to 37, and of them the values that fit the destination column's precision and scale exactly. CREATE and ALTER refuse wider types. A value that does not fit refuses its row |
+
+See the [SNOWFLAKE TABLE capability and mirror reference](connector-capabilities.md#snowflake-table-emit).
 <!-- connector-matrix:emit-snowflake-table:end -->
 
 Use a Snowflake table emitter to add one row for each record to an existing Snowflake table. Nervix

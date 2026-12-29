@@ -19,6 +19,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{MappedEmitterMember, MappedEmitterRows};
+use nervix_connector_snowflake_writes::RowNeeds;
 use nervix_execution::{COOPERATIVE_UNIT_ITEMS, Cancellation};
 
 use super::{
@@ -131,6 +132,14 @@ impl RowCost {
             body: self.body.checked_add(other.body).assured(COUNTED),
             memory: self.memory.checked_add(other.memory).assured(COUNTED),
             constants: self.constants.checked_add(other.constants).assured(COUNTED),
+        }
+    }
+
+    /// What the row needs of the things one statement has only so much of.
+    pub(super) fn needs(self) -> RowNeeds {
+        RowNeeds {
+            memory: self.memory,
+            constants: self.constants,
         }
     }
 

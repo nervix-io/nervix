@@ -3961,7 +3961,9 @@ instead by the independent in-process scripted HTTPS peer (`ScriptedSnowflakeSer
 The Snowflake emitter's scenarios reach the service through `SnowflakeFront`, a second HTTPS server
 in the test process with a certificate authority of its own. It passes every request on and the
 service's answer back, and it keeps a record of both, with the time a request arrived and the
-number of rows an insert appended. Beside that it does only what Fakesnow leaves out:
+number of rows an insert appended. Its certificate names `localhost`, `127.0.0.1` and
+`snowflake.nervix.test`, so a scenario can publish it under that name in the nodes' DNS, or under
+another one to see its certificate refused. Beside that it does only what Fakesnow leaves out:
 
 - It accepts the access tokens a scenario names and refuses any other with HTTP `401`, so a token
   can be replaced or revoked while a graph runs.

@@ -498,18 +498,18 @@ A row emitter divides its own writes, so the destination limits it knows bound t
 than reject a whole batch. A MySQL insert carries no more rows than fit the 65,535 placeholders one
 prepared statement binds, whatever `MAX MESSAGES` allows, and a Postgres write is kept within the
 largest protocol message the server reads, which bounds the message that carries its arrays. A
-Snowflake insert holds at most 200,000 elements of one list column. A
-single row within `MAX SIZE` that the destination could never take — a Postgres insert above that
-message, a Snowflake row with more list elements than that, or a MongoDB document above the 16 MiB
-document limit — is rejected alone through
-the emitter's error arms as the destination's rejection before anything is written, and the rows
-around it are written. MongoDB takes 100,000 writes in one command, more than `MAX MESSAGES` allows,
-and its driver divides a write above the `maxMessageSizeBytes` the server reports into several
-commands whose documents it still answers for one by one. MySQL's `max_allowed_packet` limits
-packets, while the current connector measures statement text and binary bound values without packet
-headers, parameter types or the execute null bitmap. It does not learn that server setting to
-narrow writes. Operators must leave protocol headroom below it and keep individual values within
-it; a `MAX SIZE` equal to the packet limit does not guarantee that every insert fits.
+Snowflake insert holds at most 200,000 elements of one list column. A single row within `MAX SIZE`
+that the destination could never take — a Postgres insert above that message, a Snowflake row with
+more list elements than that, or a MongoDB document above the 16 MiB document limit — is rejected
+alone through the emitter's error arms as the destination's rejection before anything is written,
+and the rows around it are written. MongoDB takes 100,000 writes in one command, more than
+`MAX MESSAGES` allows, and its driver divides a write above the `maxMessageSizeBytes` the server
+reports into several commands whose documents it still answers for one by one. MySQL's
+`max_allowed_packet` limits packets, while the current connector measures statement text and binary
+bound values without packet headers, parameter types or the execute null bitmap. It does not learn
+that server setting to narrow writes. Operators must leave protocol headroom below it and keep
+individual values within it; a `MAX SIZE` equal to the packet limit does not guarantee that every
+insert fits.
 
 Iceberg is the one emitter with two byte bounds, and they measure different things on purpose:
 `BATCH ... MAX SIZE` bounds one written data file, while `COMMIT EACH ... MAX SIZE` bounds the

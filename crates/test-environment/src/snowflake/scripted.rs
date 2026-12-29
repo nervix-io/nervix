@@ -560,8 +560,9 @@ fn apply_headers(map: &mut HeaderMap, headers: &[(String, String)]) {
     }
 }
 
-/// Generate a standalone self-signed CA and `localhost` / `127.0.0.1` leaf certificate for the
-/// independent scripted HTTPS peer.
+/// Generate a standalone self-signed CA and a leaf certificate for the HTTPS servers of this
+/// fixture that run in the test process. It names `localhost`, `127.0.0.1` and
+/// `snowflake.nervix.test`, the name a test's own DNS can give such a server.
 pub fn generate_scripted_tls() -> io::Result<(Vec<u8>, StdArc<rustls::ServerConfig>)> {
     let failure = |error: rcgen::Error| io::Error::other(format!("scripted TLS: {error}"));
     let ca_key = rcgen::KeyPair::generate().map_err(failure)?;
@@ -572,7 +573,8 @@ pub fn generate_scripted_tls() -> io::Result<(Vec<u8>, StdArc<rustls::ServerConf
     let ca_certificate = ca.self_signed(&ca_key).map_err(failure)?;
 
     let leaf_key = rcgen::KeyPair::generate().map_err(failure)?;
-    let mut leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).map_err(failure)?;
+    let names = vec!["localhost".to_owned(), "snowflake.nervix.test".to_owned()];
+    let mut leaf = rcgen::CertificateParams::new(names).map_err(failure)?;
     leaf.subject_alt_names
         .push(rcgen::SanType::IpAddress(Ipv4Addr::LOCALHOST.into()));
     let leaf_certificate = leaf

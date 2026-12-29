@@ -87,6 +87,7 @@ use nervix_connector::{
     RowWriteOutcome, RowWritePreparation,
 };
 use nervix_connector_snowflake_declarations::SnowflakeDeclarations;
+use nervix_connector_snowflake_writes::MAX_CONSTANTS;
 use nervix_execution::{DataKind, Executor, INLINE_JOB_BYTES};
 use nervix_models::{
     ClientConfigEntry, ConnectorOutcome, EmitterBatchPolicy, EmitterEntityKind,
@@ -99,7 +100,7 @@ use nervix_primitives::{
 use tracing::{debug, trace};
 
 use self::{
-    division::{CONSTANTS, DividedRows, Division, RefusedRow, RowRefusal},
+    division::{DividedRows, Division, RefusedRow, RowRefusal},
     encode::{EncodeError, StatementSource, encode},
     outcome::{AppendedRows, AttemptedWrite, Refusal, StatementFailure},
     rows::{OwnedRows, RefusedCell},
@@ -249,8 +250,8 @@ impl SnowflakeTableEmitter {
             }
             RowRefusal::Elements(elements) => {
                 let message = format!(
-                    "{kind} row holds a list of {elements} elements, above the {CONSTANTS} that \
-                     one statement takes"
+                    "{kind} row holds a list of {elements} elements, above the {MAX_CONSTANTS} \
+                     that one statement takes"
                 );
                 RejectedEmitterMember::over_destination_limit(position, occurred_at, message, None)
             }

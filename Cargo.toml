@@ -475,6 +475,7 @@ members = [
   "crates/connectors/sentry/declarations",
   "crates/connectors/snowflake",
   "crates/connectors/snowflake/declarations",
+  "crates/connectors/snowflake/writes",
   "crates/connectors/sqs",
   "crates/connectors/sqs/declarations",
   "crates/connectors/syslog",
@@ -817,6 +818,7 @@ nervix-connector-sentry = { package = "nervix-connector-sentry", path = "crates/
 nervix-connector-sentry-declarations = { package = "nervix-connector-sentry-declarations", path = "crates/connectors/sentry/declarations" }
 nervix-connector-snowflake = { package = "nervix-connector-snowflake", path = "crates/connectors/snowflake" }
 nervix-connector-snowflake-declarations = { package = "nervix-connector-snowflake-declarations", path = "crates/connectors/snowflake/declarations" }
+nervix-connector-snowflake-writes = { package = "nervix-connector-snowflake-writes", path = "crates/connectors/snowflake/writes" }
 nervix-connector-sqs = { package = "nervix-connector-sqs", path = "crates/connectors/sqs" }
 nervix-connector-sqs-declarations = { package = "nervix-connector-sqs-declarations", path = "crates/connectors/sqs/declarations" }
 nervix-connector-syslog = { package = "nervix-connector-syslog", path = "crates/connectors/syslog" }

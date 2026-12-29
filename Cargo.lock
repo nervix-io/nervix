@@ -8087,6 +8087,7 @@ dependencies = [
  "nervix-connector",
  "nervix-connector-fake",
  "nervix-connector-snowflake-declarations",
+ "nervix-connector-snowflake-writes",
  "nervix-dns",
  "nervix-execution",
  "nervix-models",
@@ -8113,6 +8114,13 @@ name = "nervix-connector-snowflake-declarations"
 version = "0.1.0-dev"
 dependencies = [
  "nervix-connector-declarations",
+]
+
+[[package]]
+name = "nervix-connector-snowflake-writes"
+version = "0.1.0-dev"
+dependencies = [
+ "meticulous",
 ]
 
 [[package]]

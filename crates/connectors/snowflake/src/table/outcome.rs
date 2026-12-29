@@ -1,10 +1,11 @@
 //! What the end of a statement means for the rows of a write.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** What an insert's end proves about its rows, the reason a statement gives for not
+//! - **Owns.** What the end of an insert shows about its rows, the reason a statement gives for not
 //!   having done its work, the connector outcome of that reason by the entity's declared answers,
 //!   and the code it is published with.
-//! - **Depends on.** The answers of the SQL API and the vocabulary's declared answers.
+//! - **Depends on.** The answers of the SQL API, the vocabulary's declared answers and the judgment
+//!   of what an attempt at a write proves.
 //! - **Must not know.** SQL, Arrow, which rows a write carries, or when a write is made again.
 //!
 //! A write counts as made only when Snowflake states exactly as many appended rows as it carries.
@@ -19,6 +20,7 @@ use std::num::NonZeroU64;
 
 use error_stack::Report;
 use http::StatusCode;
+use nervix_connector_snowflake_writes::{Evidence, WriteState};
 use nervix_models::{
     ConnectorOutcome, ExternalErrorCode, ExternalResponseCode, SNOWFLAKE_ERROR_CODES,
 };
@@ -32,6 +34,34 @@ use crate::sql_api::{
 /// How many rows an insert says it appended, which is all that is kept of its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AppendedRows(u64);
+
+impl AppendedRows {
+    /// What `end` shows about the rows of a write, the end of an insert that was asked about.
+    fn evidence(end: &error_stack::Result<StatementEnd<Self>, RequestError>) -> Evidence {
+        let unanswered = match end {
+            Ok(StatementEnd::Finished(Self(stated))) => return Evidence::Appended(*stated),
+            Ok(StatementEnd::Failed(_) | StatementEnd::Cancelled(_)) => return Evidence::Failed,
+            Ok(StatementEnd::Unknown) => return Evidence::Unclear,
+            Err(unanswered) => unanswered,
+        };
+        match unanswered.current_context() {
+            RequestError::NotSent => Evidence::NotTaken,
+            RequestError::NoOutcome => match unanswered.downcast_ref::<AnswerError>() {
+                Some(AnswerError::Refused { .. }) => Evidence::NotTaken,
+                // A server or a proxy before it refuses a body for its size without taking it.
+                Some(AnswerError::Undocumented {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                }) => Evidence::NotTaken,
+                _ => Evidence::Unclear,
+            },
+            RequestError::Interrupted
+            | RequestError::OutOfTime
+            | RequestError::Oversized { .. }
+            | RequestError::NoRoom { .. }
+            | RequestError::Stopped => Evidence::Unclear,
+        }
+    }
+}
 
 impl StatementOutput for AppendedRows {
     fn read(result: &StatementResult<'_>) -> error_stack::Result<Self, AnswerError> {
@@ -180,79 +210,6 @@ impl<'a> Refusal<'a> {
     }
 }
 
-/// What the latest attempt at a write shows about its rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Evidence {
-    /// The insert finished and states this many appended rows.
-    Appended(u64),
-    /// The insert failed or was cancelled, so it appended nothing.
-    Failed,
-    /// Snowflake did not take the request of this attempt.
-    NotTaken,
-    /// Nothing certain.
-    Unclear,
-}
-
-impl Evidence {
-    /// What `end` shows, the end of an insert that was asked about.
-    fn of(end: &error_stack::Result<StatementEnd<AppendedRows>, RequestError>) -> Self {
-        let unanswered = match end {
-            Ok(StatementEnd::Finished(AppendedRows(stated))) => return Self::Appended(*stated),
-            Ok(StatementEnd::Failed(_) | StatementEnd::Cancelled(_)) => return Self::Failed,
-            Ok(StatementEnd::Unknown) => return Self::Unclear,
-            Err(unanswered) => unanswered,
-        };
-        match unanswered.current_context() {
-            RequestError::NotSent => Self::NotTaken,
-            RequestError::NoOutcome => match unanswered.downcast_ref::<AnswerError>() {
-                Some(AnswerError::Refused { .. }) => Self::NotTaken,
-                // A server or a proxy before it refuses a body for its size without taking it.
-                Some(AnswerError::Undocumented {
-                    status: StatusCode::PAYLOAD_TOO_LARGE,
-                }) => Self::NotTaken,
-                _ => Self::Unclear,
-            },
-            RequestError::Interrupted
-            | RequestError::OutOfTime
-            | RequestError::Oversized { .. }
-            | RequestError::NoRoom { .. }
-            | RequestError::Stopped => Self::Unclear,
-        }
-    }
-}
-
-/// What is known of a write after an attempt at it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteState {
-    /// All of its rows are in the table.
-    Written,
-    /// None of its rows is in the table.
-    NotWritten,
-    /// Its rows may be in the table, so only the same write under the same key may be made.
-    Open,
-}
-
-impl WriteState {
-    /// What is known of a write of `rows` rows once its latest attempt gave `evidence`. `may_have`
-    /// says whether Snowflake may have taken the write in an earlier attempt.
-    fn after(evidence: Evidence, rows: NonZeroU64, may_have: bool) -> Self {
-        match evidence {
-            Evidence::Appended(stated) if stated == rows.get() => Self::Written,
-            // The guard does not look at the rows, so it lets all of them through or none.
-            Evidence::Appended(0) => Self::NotWritten,
-            // No insert of these rows can append another number of them.
-            Evidence::Appended(_) => Self::Open,
-            // A repeated insert is not made again after it has succeeded, so one that was made and
-            // failed has never succeeded.
-            Evidence::Failed => Self::NotWritten,
-            // The refusal of this request says nothing about an earlier one.
-            Evidence::NotTaken if may_have => Self::Open,
-            Evidence::NotTaken => Self::NotWritten,
-            Evidence::Unclear => Self::Open,
-        }
-    }
-}
-
 /// A write after an attempt at it, with the reason where its rows are not known to be in the table.
 #[derive(Debug)]
 pub(super) enum AttemptedWrite {
@@ -272,7 +229,7 @@ impl AttemptedWrite {
         rows: NonZeroU64,
         may_have: bool,
     ) -> Self {
-        let state = WriteState::after(Evidence::of(&end), rows, may_have);
+        let state = WriteState::after(AppendedRows::evidence(&end), rows, may_have);
         if state == WriteState::Written {
             return Self::Written;
         }

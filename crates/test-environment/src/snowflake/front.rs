@@ -196,10 +196,10 @@ impl SnowflakeFront {
         })
     }
 
-    /// The front's HTTPS origin (`https://localhost:<port>`).
+    /// The front's HTTPS origin (`https://127.0.0.1:<port>`).
     #[must_use]
     pub fn origin(&self) -> String {
-        format!("https://localhost:{}", self.address.port())
+        format!("https://{}", self.address)
     }
 
     /// The certificate authority that signs the front's certificate.

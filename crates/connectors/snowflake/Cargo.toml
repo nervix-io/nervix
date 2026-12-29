@@ -31,6 +31,7 @@ meticulous = { workspace = true }
 nervix-bounded-write = { workspace = true }
 nervix-connector = { workspace = true }
 nervix-connector-snowflake-declarations = { workspace = true }
+nervix-connector-snowflake-writes = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-models = { workspace = true, features = ["arrow"] }

@@ -151,6 +151,13 @@ async fn snowflake_is_running(world: &mut ScenarioWorld) {
     world.snowflake = Some(SnowflakeTables { front, scope });
 }
 
+/// Gives the front a host name in the nodes' DNS, under which commands reach it at
+/// `{{snowflake_dns_endpoint}}`. Its certificate names `snowflake.nervix.test` and no other name.
+#[given(expr = "the Snowflake endpoint is published under fixture DNS name {string}")]
+async fn endpoint_has_a_name(world: &mut ScenarioWorld, name: String) {
+    publish_fixture_name(world, "snowflake_endpoint", &name, "snowflake_dns_endpoint");
+}
+
 /// Writes the files a Snowflake client mounts, `pat` with its access token and `ca.pem` with the
 /// authority it trusts, into a directory that commands read as `{{<placeholder>}}`.
 #[given(expr = "node {string} has the Snowflake sign-in in resource directory {string}")]

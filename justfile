@@ -4877,7 +4877,7 @@ clippy_foundation_packages_3 := ["nervix-licensing-vocabulary", "nervix-licensin
 # brokers, and the streams and stores of messages.
 clippy_service_connector_packages_1 := ["nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry"]
 
-clippy_service_connector_packages_2 := ["nervix-connector-clickhouse", "nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-snowflake"]
+clippy_service_connector_packages_2 := ["nervix-connector-clickhouse", "nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-snowflake", "nervix-connector-snowflake-writes"]
 
 clippy_messaging_connector_packages_1 := ["nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-nats", "nervix-connector-pulsar", "nervix-connector-rabbitmq"]
 

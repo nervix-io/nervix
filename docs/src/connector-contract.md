@@ -4511,6 +4511,15 @@ A guarded insert that appended no row is `NotWritten`, and the table is checked 
 rows are planned anew. [Lost Snowflake answers](emitters.md#lost-snowflake-answers) describes the
 public behavior and what can still store a row twice.
 
+Two of its decisions are in a crate of their own, `nervix-connector-snowflake-writes`, where the
+registered [Kani proofs](./kani-proofs.md#the-registered-families), `just test-kani
+snowflake-write`, check them for every input. `Runs` cuts rows into the runs that one statement can
+carry, by the constants one `VALUES` takes and the memory the node has for one request. A row is in
+exactly one run unless it passes a limit alone. `WriteState` says what an attempt has shown about
+its write: that its rows are stored, that they are not, or neither. Only an answer about the insert
+settles a write, or the refusal of the only request that was ever sent for it. The refusal of a
+repeat leaves it open, because the first request may have stored the rows.
+
 ### Database emitters
 
 The database emitters divide the whole run. ClickHouse measures the complete binary body,
