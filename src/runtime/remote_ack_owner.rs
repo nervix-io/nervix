@@ -912,6 +912,36 @@ impl RemoteDispatchRegistry {
         self.apply_progress(id, Some((sequence, parked)))
     }
 
+    /// Marks every still-pending row of the delivery named by `id`'s route as alive.
+    ///
+    /// One delivery-level keepalive refreshes every unresolved row of that delivery under one slot
+    /// lock, even after earlier rows (including row zero) have already resolved.
+    pub(super) fn report_delivery_alive(&self, id: u64) -> bool {
+        let position = self.position(id);
+        let mut slot = self.slots[position].lock();
+        let CorrelationSlot::Open {
+            correlation: entry, ..
+        } = &mut *slot
+        else {
+            return false;
+        };
+        let Some(correlation) = entry.as_mut() else {
+            return false;
+        };
+        if correlation.route != id / ROW_POSITIONS {
+            return false;
+        }
+        match &mut correlation.state {
+            RemoteCorrelationState::Records(records) => {
+                for pending in records.rows.iter_mut().flatten() {
+                    pending.report();
+                }
+                true
+            }
+            RemoteCorrelationState::Admission(_) => false,
+        }
+    }
+
     fn apply_progress(&self, id: u64, progress: Option<(u64, bool)>) -> bool {
         let position = self.position(id);
         let mut slot = self.slots[position].lock();

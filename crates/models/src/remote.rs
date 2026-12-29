@@ -60,13 +60,20 @@ pub enum RemoteAckOutcome {
         sequence: u64,
         parked: bool,
     },
+    /// Periodic keepalive for every still-pending row of the delivery whose route
+    /// `registration.ack_id` names. One frame per `REMOTE_ACK_ALIVE_INTERVAL` keeps the whole
+    /// delivery alive instead of sending one frame per waiting row.
+    DeliveryAlive,
     Ack,
     NoAck(String),
 }
 
 impl RemoteAckOutcome {
     pub fn is_progress(&self) -> bool {
-        matches!(self, Self::Alive | Self::Progress { .. })
+        matches!(
+            self,
+            Self::Alive | Self::Progress { .. } | Self::DeliveryAlive
+        )
     }
 }
 

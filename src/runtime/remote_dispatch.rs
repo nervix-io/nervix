@@ -393,6 +393,8 @@ pub(super) struct RemoteAckWatch {
     pub(super) completion: AckCompletion,
     pub(super) registration: RemoteAckRegistration,
     pub(super) registrar: RegistrarPresence,
+    /// Last `parked` flag reported to the registrar (new registrations start unparked).
+    pub(super) last_parked: bool,
 }
 
 /// What one look at a receiver's acknowledgement watch sends to its registrar.
@@ -418,6 +420,7 @@ impl RemoteAckWatch {
                 Instant::now(),
                 timing.remote_relay_total_timeout,
             ),
+            last_parked: false,
         }
     }
 
@@ -2782,6 +2785,9 @@ impl Runtime {
                 .inner
                 .remote_dispatch
                 .progress_ack(ack_id, sequence, parked),
+            RemoteAckOutcome::DeliveryAlive => {
+                self.inner.remote_dispatch.report_delivery_alive(ack_id)
+            }
             RemoteAckOutcome::Ack => self
                 .inner
                 .remote_dispatch

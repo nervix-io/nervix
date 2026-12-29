@@ -11,12 +11,15 @@
 //! - **Must not know.** How a stream carries an acknowledgement, the relay that took the delivery
 //!   in, or what its rows hold.
 //!
-//! A delivery can carry hundreds of thousands of rows, and each owes a report every alive interval
-//! and an outcome at its end. The task therefore keeps little per row. A row either waits for its
-//! next report, or its report is under way and only the report's place in line is kept. The task
-//! itself hands the reports over, one after the other: the stream takes them no faster than it
-//! writes them, so more of them prepared at once would hold memory and go no sooner. The stream
-//! confirms them in the order it took them, so the task awaits the oldest one alone.
+//! A delivery can carry hundreds of thousands of rows. While rows wait, the task sends one
+//! delivery-level keepalive report every alive interval rather than one frame per waiting row,
+//! and wakes a row immediately only when it completes or its parked state changes. The task
+//! therefore keeps little per row: no per-row timer, and a row either waits for completion or a
+//! parked-state transition, or its report is under way and only the report's place in line is
+//! kept. The task itself hands the reports over, one after the other: the stream takes them no
+//! faster than it writes them, so more of them prepared at once would hold memory and go no
+//! sooner. The stream confirms them in the order it took them, so the task awaits the oldest one
+//! alone.
 
 #![cfg_attr(
     nervix_lint,
@@ -40,6 +43,7 @@ use nervix_interconnect::{
 use nervix_primitives::task::{WithinBudget, within_budget};
 
 use super::{
+    remote_ack_registrar::{RegistrarLook, RegistrarPresence},
     remote_dispatch::{
         RemoteAckWatch, RemoteAckWatchReport, RemoteDispatchError, RemoteDispatcher,
     },
@@ -55,11 +59,10 @@ pub(super) struct RemoteAckWatcher {
     pub(super) timing: nervix_models::RemoteAckTiming,
 }
 
-/// A row whose next report is due.
+/// A row whose completion or parked-state transition is due.
 struct DueReport {
     watch: RemoteAckWatch,
-    /// What the row's root came to, or `None` when its alive interval passed without that.
-    progress: Option<AckProgress>,
+    progress: AckProgress,
 }
 
 /// A report the registrar's stream took, whose confirmation is awaited.
@@ -85,10 +88,14 @@ struct EndedReport {
 
 /// What one turn of the watcher came to.
 enum Turn {
-    /// A row's next report is due.
+    /// A row completed or changed its parked state.
     Due(DueReport),
-    /// The oldest report under way ended.
+    /// The oldest per-row report under way ended.
     Ended(EndedReport),
+    /// The periodic delivery-level alive report is due.
+    DeliveryAliveDue,
+    /// The delivery-level alive report under way ended.
+    DeliveryAliveEnded(Result<(), Report<TransportError>>),
     /// Membership no longer lists the registrar's node, so no report under way is waited for.
     RegistrarLeft,
 }
@@ -139,6 +146,18 @@ impl Line<ReportUnderWay> {
     }
 }
 
+/// Waits until `report` confirms when present, or stays pending when `None`.
+async fn confirm_optional(
+    report: &mut Option<AcknowledgementUnderWay>,
+) -> Result<(), Report<TransportError>> {
+    let Some(under_way) = report.as_mut() else {
+        return std::future::pending().await;
+    };
+    let delivered = under_way.confirmation().await;
+    *report = None;
+    delivered
+}
+
 /// The failure of a report whose registrar's node, `registrar`, membership no longer lists.
 fn registrar_left(registrar: &ClusterNodeName) -> Report<TransportError> {
     Report::new(TransportError::Undeliverable {
@@ -161,19 +180,29 @@ impl RemoteAckWatcher {
         let Some(first) = watches.first() else {
             return;
         };
-        // The node that sent the delivery registered every acknowledgement in it.
-        let registrar = first.registration.registrar.node_id().clone();
+        // Every row of one delivery shares the same registrar and delivery route, so one
+        // registration identifies the delivery's slot for periodic DeliveryAlive heartbeats.
+        let delivery_registration = first.registration.clone();
+        let registrar = delivery_registration.registrar.node_id().clone();
+        let mut delivery_registrar =
+            RegistrarPresence::undiscovered(Instant::now(), self.timing.remote_relay_total_timeout);
         let mut waiting = FuturesUnordered::new();
         let mut unstarted = Line {
             entries: VecDeque::from(watches),
         };
         while let Some(watch) = unstarted.take_first() {
             nervix_primitives::task::consume_budget().await;
-            waiting.push(self.until_due(watch));
+            waiting.push(self.until_event(watch));
         }
         let mut under_way = Line {
             entries: VecDeque::new(),
         };
+        let mut delivery_alive_under_way: Option<AcknowledgementUnderWay> = None;
+        let mut alive_due = std::pin::pin!(nervix_primitives::declare_timer!(
+            silence,
+            "Receiver's per-delivery acknowledgement alive report",
+            sleep(self.timing.remote_ack_alive_interval)
+        ));
         // One wait for the node's departure serves every report of the delivery. A departure ends
         // one report's wait, and the wait armed after it ends the next one's.
         let mut departure = std::pin::pin!(Fuse::terminated());
@@ -183,25 +212,87 @@ impl RemoteAckWatcher {
                 departure.set(self.dispatcher.interconnect.target_left(&registrar).fuse());
             }
             let awaits_confirmation = !under_way.is_empty();
+            let awaits_delivery_alive = delivery_alive_under_way.is_some();
+            let awaits_any = awaits_confirmation || awaits_delivery_alive;
+            let delivery_alive_due = !awaits_delivery_alive && !waiting.is_empty();
             let turn = nervix_primitives::select! {
                 biased;
                 ended = under_way.oldest_ended(), if awaits_confirmation => Turn::Ended(ended),
+                delivered = confirm_optional(&mut delivery_alive_under_way), if awaits_delivery_alive => {
+                    Turn::DeliveryAliveEnded(delivered)
+                }
                 Some(due) = waiting.next() => Turn::Due(due),
-                () = departure.as_mut(), if awaits_confirmation => Turn::RegistrarLeft,
+                () = alive_due.as_mut(), if delivery_alive_due => Turn::DeliveryAliveDue,
+                () = departure.as_mut(), if awaits_any => Turn::RegistrarLeft,
             };
             let ended = match turn {
                 Turn::Ended(ended) => ended,
-                Turn::RegistrarLeft => {
-                    let Some(oldest) = under_way.take_first() else {
-                        continue;
+                Turn::DeliveryAliveDue => {
+                    if self.look_delivery(&mut delivery_registrar, &delivery_registration)
+                        == RegistrarLook::Release
+                    {
+                        return;
+                    }
+                    let handed = nervix_primitives::select! {
+                        biased;
+                        handed = self.hand_over_registration(
+                            &delivery_registration,
+                            &RemoteAckOutcome::DeliveryAlive,
+                        ) => handed,
+                        () = departure.as_mut() => Err(registrar_left(&registrar)),
                     };
-                    oldest.ended(Err(registrar_left(&registrar)))
+                    match handed {
+                        Ok(acknowledgement) => {
+                            delivery_alive_under_way = Some(acknowledgement);
+                        }
+                        Err(error) => {
+                            self.conclude_delivery_alive(&delivery_registration, error)
+                                .await;
+                            alive_due.set(nervix_primitives::declare_timer!(
+                                silence,
+                                "Receiver's per-delivery acknowledgement alive report",
+                                sleep(self.timing.remote_ack_alive_interval)
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                Turn::DeliveryAliveEnded(delivered) => {
+                    if let Err(error) = delivered {
+                        self.conclude_delivery_alive(&delivery_registration, error)
+                            .await;
+                    }
+                    alive_due.set(nervix_primitives::declare_timer!(
+                        silence,
+                        "Receiver's per-delivery acknowledgement alive report",
+                        sleep(self.timing.remote_ack_alive_interval)
+                    ));
+                    continue;
+                }
+                Turn::RegistrarLeft => {
+                    if let Some(oldest) = under_way.take_first() {
+                        oldest.ended(Err(registrar_left(&registrar)))
+                    } else {
+                        if delivery_alive_under_way.take().is_some() {
+                            self.conclude_delivery_alive(
+                                &delivery_registration,
+                                registrar_left(&registrar),
+                            )
+                            .await;
+                            alive_due.set(nervix_primitives::declare_timer!(
+                                silence,
+                                "Receiver's per-delivery acknowledgement alive report",
+                                sleep(self.timing.remote_ack_alive_interval)
+                            ));
+                        }
+                        continue;
+                    }
                 }
                 Turn::Due(DueReport {
                     mut watch,
                     progress,
                 }) => {
-                    let outcome = match self.look(&mut watch, progress) {
+                    let outcome = match self.look(&mut watch, Some(progress)) {
                         RemoteAckWatchReport::Send(outcome) => outcome,
                         RemoteAckWatchReport::Release => {
                             drop(watch);
@@ -209,6 +300,9 @@ impl RemoteAckWatcher {
                             continue;
                         }
                     };
+                    if let RemoteAckOutcome::Progress { parked, .. } = &outcome {
+                        watch.last_parked = *parked;
+                    }
                     let handed = nervix_primitives::select! {
                         biased;
                         handed = self.hand_over(&watch, &outcome) => handed,
@@ -239,35 +333,80 @@ impl RemoteAckWatcher {
                 drop(watch);
                 charge = charge.release_watch();
             } else {
-                waiting.push(self.until_due(watch));
+                waiting.push(self.until_event(watch));
             }
         }
     }
 
-    /// The wait of one row until its next report is due: its root progressed, or the alive interval
-    /// passed. It is all a row that waits keeps beside its root, and it is polled only within the
-    /// task's cooperative budget, so a turn of a wide delivery costs what the rows due in it cost.
-    fn until_due(
+    /// Waits until `watch`'s root resolves or changes its parked state. Unchanged-parked alive
+    /// heartbeats from downstream hops are absorbed here so multi-hop chains do not amplify
+    /// periodic keepalives; the delivery's single `DeliveryAlive` timer keeps waiting rows alive.
+    fn until_event(
         &self,
         mut watch: RemoteAckWatch,
     ) -> WithinBudget<impl Future<Output = DueReport> + use<'_>> {
-        // Borrowed, because every row of the delivery keeps a wait of its own.
-        let alive_interval = &self.timing.remote_ack_alive_interval;
         within_budget(async move {
-            let progress = nervix_primitives::declare_timer!(
-                silence,
-                "Receiver's per-row acknowledgement progress report",
-                nervix_primitives::time::timeout(
-                    *alive_interval,
-                    watch.completion.wait_for_progress()
-                )
-            )
-            .await;
-            DueReport {
-                watch,
-                progress: progress.ok(),
+            let (_, parked) = watch.completion.remote_progress();
+            if parked != watch.last_parked {
+                return DueReport {
+                    watch,
+                    progress: AckProgress::Alive,
+                };
+            }
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                match watch.completion.wait_for_progress().await {
+                    AckProgress::Complete(outcome) => {
+                        return DueReport {
+                            watch,
+                            progress: AckProgress::Complete(outcome),
+                        };
+                    }
+                    AckProgress::Alive => {
+                        let (_, parked) = watch.completion.remote_progress();
+                        if parked != watch.last_parked {
+                            return DueReport {
+                                watch,
+                                progress: AckProgress::Alive,
+                            };
+                        }
+                    }
+                }
             }
         })
+    }
+
+    /// Checks whether the delivery's registrar run still lives before sending a delivery-level alive
+    /// heartbeat.
+    fn look_delivery(
+        &self,
+        registrar_presence: &mut RegistrarPresence,
+        registration: &RemoteAckRegistration,
+    ) -> RegistrarLook {
+        let registrar = registration.registrar.node_id();
+        let live = self
+            .dispatcher
+            .fault_injection
+            .registrar_live_view_override(self.dispatcher.local_node_id(), registrar)
+            .unwrap_or_else(|| self.dispatcher.cluster.live_node_incarnation(registrar));
+        let keeps_node = self.dispatcher.interconnect.target_is_live(registrar);
+        let look = registrar_presence.look(
+            registration.registrar.incarnation(),
+            live,
+            keeps_node,
+            Instant::now(),
+        );
+        if look == RegistrarLook::Release {
+            debug!(
+                domain = self.domain.as_str(),
+                ack_id = registration.ack_id,
+                target_node = %registration.registrar,
+                registrar = ?registrar_presence,
+                "stopped reporting a remote ack whose registrar run was replaced or whose node \
+                 left the cluster"
+            );
+        }
+        look
     }
 
     /// What `watch` sends after its root reported `progress` since the last look, by what this node
@@ -302,7 +441,17 @@ impl RemoteAckWatcher {
         watch: &RemoteAckWatch,
         outcome: &RemoteAckOutcome,
     ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
-        let ack = &watch.registration;
+        self.hand_over_registration(&watch.registration, outcome)
+            .await
+    }
+
+    /// Hands `outcome` for `ack` to the stream of the registrar's node, once the stream has taken
+    /// what was handed over before.
+    async fn hand_over_registration(
+        &self,
+        ack: &RemoteAckRegistration,
+        outcome: &RemoteAckOutcome,
+    ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
         let registrar = ack.registrar.node_id();
         let terminal = !outcome.is_progress();
         trace!(domain = self.domain.as_str(), ack_id = ack.ack_id, target_node = %ack.registrar,
@@ -332,6 +481,42 @@ impl RemoteAckWatcher {
             .interconnect
             .hand_over_acknowledgement(registrar, ack.resolution(outcome.clone()))
             .await
+    }
+
+    /// Concludes a failed delivery-level alive report, logging its failure unless the registrar
+    /// left the cluster.
+    async fn conclude_delivery_alive(
+        &self,
+        ack: &RemoteAckRegistration,
+        error: Report<TransportError>,
+    ) {
+        let registrar = ack.registrar.node_id();
+        let failure = match RetryEnd::after(&error) {
+            Some(end) => RemoteDispatcher::undelivered(registrar, end, Some(error)),
+            None => {
+                let again = Envelope::Ack(ack.resolution(RemoteAckOutcome::DeliveryAlive));
+                match Box::pin(self.dispatcher.dispatch(registrar, again)).await {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                }
+            }
+        };
+        if let RemoteDispatchError::TargetLeft { .. } = failure.current_context() {
+            debug!(
+                domain = self.domain.as_str(),
+                ack_id = ack.ack_id,
+                target_node = %ack.registrar,
+                "stopped returning remote ack progress to a node that left the cluster"
+            );
+        } else {
+            warn!(
+                domain = self.domain.as_str(),
+                ack_id = ack.ack_id,
+                target_node = %ack.registrar,
+                error = %format_args!("{failure:#}"),
+                "failed to return remote ack progress"
+            );
+        }
     }
 
     /// Concludes `ended` and returns its watch. A report that failed in a way a later send may avoid

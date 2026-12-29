@@ -275,7 +275,8 @@ async fn every_row_of_a_wide_delivery_is_answered_once() {
     node.stop().await;
 }
 
-/// A row that waits is reported alive again and again, and its outcome follows its last report.
+/// Waiting rows are kept alive by one periodic delivery-level report until their outcomes arrive,
+/// and no further delivery-level report arrives once every row is answered.
 #[nervix_primitives::test]
 async fn a_row_that_waits_is_reported_alive_until_its_outcome() {
     let mut node =
@@ -285,13 +286,16 @@ async fn a_row_that_waits_is_reported_alive_until_its_outcome() {
         ..RemoteAckTiming::default()
     };
     let shares = node.watch(2, timing);
-    let mut reported = [0_usize; 2];
-    while reported.iter().any(|reports| *reports < 3) {
+    let mut alive_reports = 0_usize;
+    while alive_reports < 3 {
         consume_budget().await;
         let report = node.next_report().await;
-        assert!(report.outcome.is_progress(), "no row has an outcome yet");
-        let row = usize::try_from(report.registration.ack_id).assured("a row's number");
-        reported[row] += 1;
+        assert_eq!(
+            report.outcome,
+            RemoteAckOutcome::DeliveryAlive,
+            "waiting rows are reported alive at the delivery level"
+        );
+        alive_reports += 1;
     }
 
     shares[1].ack_success();
@@ -299,8 +303,9 @@ async fn a_row_that_waits_is_reported_alive_until_its_outcome() {
     assert_eq!(answered.registration.ack_id, 1);
     let still_waiting = node.next_report().await;
     assert_eq!(
-        still_waiting.registration.ack_id, 0,
-        "only the row that waits is reported on"
+        still_waiting.outcome,
+        RemoteAckOutcome::DeliveryAlive,
+        "the delivery keeps reporting alive while row 0 waits"
     );
     assert_eq!(
         held_by_watches(&node.runtime),
@@ -309,6 +314,128 @@ async fn a_row_that_waits_is_reported_alive_until_its_outcome() {
     );
     shares[0].ack_success();
     assert_eq!(node.next_outcome().await.registration.ack_id, 0);
+    until_watches_hold(&node.runtime, |held| held == 0, "the watcher ends").await;
+    node.stop().await;
+}
+
+/// Regression check for the per-row keepalive storm: a wide delivery of waiting rows sends one
+/// delivery-level alive report per alive interval rather than one frame per waiting row, and
+/// absorbs unchanged-parked alive heartbeats from downstream hops without amplifying wire traffic.
+#[nervix_primitives::test]
+async fn a_wide_delivery_sends_one_alive_report_per_interval_and_reports_parked_immediately() {
+    let mut node =
+        WatchingNode::beside_a_registrar(TransportOptions::default().incoming_queue_capacity).await;
+    let timing = RemoteAckTiming {
+        remote_ack_alive_interval: Duration::from_millis(15),
+        ..RemoteAckTiming::default()
+    };
+    let count = 1_025_usize;
+    let shares = node.watch(count, timing);
+
+    // Simulate downstream heartbeats arriving on every row without changing parked state: none of
+    // these may trigger per-row Progress frames.
+    for share in &shares {
+        share.ack_alive();
+    }
+    for _ in 0..3 {
+        consume_budget().await;
+        let report = node.next_report().await;
+        assert_eq!(
+            report.outcome,
+            RemoteAckOutcome::DeliveryAlive,
+            "a wide delivery keeps waiting rows alive with one DeliveryAlive per interval, not \
+             per-row Progress frames"
+        );
+    }
+
+    // Trigger a second wave of downstream heartbeats after the stream is already open: still only
+    // delivery-level alive reports, never per-row Progress frames.
+    for share in &shares {
+        share.ack_alive();
+    }
+    for _ in 0..2 {
+        consume_budget().await;
+        let report = node.next_report().await;
+        assert_eq!(
+            report.outcome,
+            RemoteAckOutcome::DeliveryAlive,
+            "unchanged-parked alive beats must not emit per-row Progress frames"
+        );
+    }
+
+    // Now resolve all rows and verify every row is answered once and all memory returns.
+    for share in shares {
+        share.ack_success();
+    }
+    let mut answered = BTreeSet::new();
+    for _ in 0..count {
+        consume_budget().await;
+        let outcome = node.next_outcome().await;
+        assert_eq!(outcome.outcome, RemoteAckOutcome::Ack);
+        assert!(answered.insert(outcome.registration.ack_id));
+    }
+    until_watches_hold(&node.runtime, |held| held == 0, "the watcher ends").await;
+    node.stop().await;
+}
+
+/// Parking and unparking a tracked row reports `RemoteAckOutcome::Progress` immediately without
+/// waiting for the delivery's periodic alive interval.
+#[nervix_primitives::test]
+async fn a_parked_transition_reports_immediately_without_waiting_for_the_alive_interval() {
+    let mut node =
+        WatchingNode::beside_a_registrar(TransportOptions::default().incoming_queue_capacity).await;
+    let timing = RemoteAckTiming {
+        remote_ack_alive_interval: Duration::from_secs(30),
+        ..RemoteAckTiming::default()
+    };
+    let tracker = Arc::new(crate::runtime_ack::AckRootTracker::default());
+    let (share, completion) = AckSet::tracked_root(tracker);
+    let registration = RemoteAckRegistration {
+        ack_id: 7,
+        registrar: node.registrar_run(),
+    };
+    node.runtime.spawn_remote_ack_watchers(
+        named::<DomainName>("default"),
+        attached_dispatcher(&node.runtime),
+        vec![RemoteAckWatch::new(completion, registration, timing)],
+        node.runtime.charged_ack_watches(rows(1)),
+        timing,
+    );
+
+    // Unchanged-parked alive heartbeat produces no wire frame before the 30s interval.
+    share.ack_alive();
+    sleep(Duration::from_millis(20)).await;
+    assert!(
+        node.reports.try_recv().is_err(),
+        "unchanged-parked alive beat must not emit a frame ahead of the alive interval"
+    );
+
+    // Parking emits Progress { parked: true } immediately.
+    let parked = crate::runtime_ack::AckRequiredWait::new([&share]);
+    let report = timeout(Duration::from_secs(5), node.next_report())
+        .await
+        .expect("parked transition reports immediately");
+    assert_eq!(report.registration.ack_id, 7);
+    assert!(matches!(
+        report.outcome,
+        RemoteAckOutcome::Progress { parked: true, .. }
+    ));
+
+    // Unparking emits Progress { parked: false } immediately.
+    drop(parked);
+    let report = timeout(Duration::from_secs(5), node.next_report())
+        .await
+        .expect("unparked transition reports immediately");
+    assert_eq!(report.registration.ack_id, 7);
+    assert!(matches!(
+        report.outcome,
+        RemoteAckOutcome::Progress { parked: false, .. }
+    ));
+
+    share.ack_success();
+    let outcome = node.next_outcome().await;
+    assert_eq!(outcome.registration.ack_id, 7);
+    assert_eq!(outcome.outcome, RemoteAckOutcome::Ack);
     until_watches_hold(&node.runtime, |held| held == 0, "the watcher ends").await;
     node.stop().await;
 }
