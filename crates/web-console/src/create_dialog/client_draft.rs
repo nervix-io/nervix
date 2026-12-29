@@ -19,9 +19,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConfigSchema, ClientDeclaration,
     ClientName, ClientPoolBounds, ClientPoolBoundsError, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientAzureBlob, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, Model, ModelKind, NodeRef, OptionPresence,
@@ -106,10 +106,19 @@ macro_rules! declare_transports {
 
             /// Whether the client always states how many requests it runs together on a node.
             pub(super) fn requires_request_limit(self) -> bool {
-                let limit = ClientDeclaration::of(self.connector())
+                ClientDeclaration::of(self.connector())
                     .assured("a client transport has a declaration")
-                    .request_limit();
-                limit.is_some_and(|option| matches!(option.presence, OptionPresence::Required))
+                    .request_limit()
+                    == Some(OptionPresence::Required)
+            }
+
+            /// Whether the client always mounts a resource, because a setting it has to write names
+            /// a file that is taken only from there.
+            pub(super) fn requires_mount(self) -> bool {
+                ClientDeclaration::of(self.connector())
+                    .assured("a client transport has a declaration")
+                    .config
+                    .requires_mount()
             }
 
             fn model(
@@ -178,6 +187,7 @@ declare_transports! {
     }
     required_request_limit {
         Snowflake => ClientSnowflake(CreateClientSnowflake),
+        Elasticsearch => ClientElasticsearch(CreateClientElasticsearch),
     }
 }
 
@@ -253,6 +263,9 @@ impl ClientDraft {
             return;
         }
         self.transport = Some(transport);
+        if transport.requires_mount() {
+            self.mount_enabled = true;
+        }
         self.config.clear();
         self.signaling_protocol = None;
         self.minimum.clear();
@@ -317,9 +330,9 @@ impl ClientDraft {
             None
         };
         let max_requests = self.max_requests.trim();
-        let writes_limit = transport.requires_request_limit()
-            || (transport.supports_request_limit() && !max_requests.is_empty());
-        let max_requests = if writes_limit {
+        let max_requests = if transport.requires_request_limit()
+            || (transport.supports_request_limit() && !max_requests.is_empty())
+        {
             let count = max_requests.parse::<NonZeroU32>().map_err(|cause| {
                 Report::new(cause).change_context(ClientDraftError::MaxRequests)
             })?;
@@ -327,7 +340,7 @@ impl ClientDraft {
         } else {
             None
         };
-        let mount = if self.mount_enabled {
+        let mount = if self.mount_enabled || transport.requires_mount() {
             let pin = {
                 let mapping_input = self.mount.build();
                 match mapping_input {
@@ -467,6 +480,14 @@ mod tests {
         }
         if transport.requires_request_limit() {
             draft.max_requests = "4".to_string();
+        }
+        if transport.requires_mount() {
+            draft
+                .mount
+                .select_resource(ResourceName::parse("identity").assured("valid resource"));
+            draft
+                .mount
+                .select_version(RequestedResourceVersion::Number(1));
         }
         let schema = draft
             .config_schema()

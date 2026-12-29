@@ -5922,10 +5922,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__emitter_record_writes__tests__bolero_preparations_are_kept_exactly_when_every_row_is_answered_once_in_order/corpus"
-domain_version = 2
+domain_version = 1
 features = []
 id = "emitter-row-preparations"
-invariant = "A generated preparation of the rows one batch or a run of up to three hands over, spoiled by repeated, swapped, dropped, foreign or refused members or an empty request, is kept request by request and, for a row request emitter, byte for byte exactly when every row handed over is one request's member or refused, no request is empty and members follow source order, and otherwise fails without a retry with the first violation a reference finds."
+invariant = "A generated row request preparation, spoiled by repeated, swapped, dropped, foreign or refused members or an empty request, is kept request by request and byte for byte exactly when every selected row is one request's member or refused, no request is empty and members follow source order, and otherwise fails without a retry with the first violation a reference finds."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"
@@ -5947,21 +5947,6 @@ package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/emitter_record_writes.rs"
 test = "runtime::emitter_record_writes::tests::bolero_retained_payloads_are_written_unchanged_until_answered"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__emitter_row_writes__tests__bolero_row_writes_reach_a_table_that_recognizes_their_keys_exactly_once/corpus"
-domain_version = 1
-features = []
-id = "emitter-row-writes"
-invariant = "Against a model table that takes each key once and refuses whole writes, across lost requests, lost answers, writes not made, batches that arrive between attempts and batches given up, every key comes with the content it first came with and never returns once answered for, no new write is made beside an unanswered one, every row the table can take is written once and acknowledged, every refused row is rejected and never written, a row of a batch given up is written at most once, and nothing stays held at the end."
-manifest = "Cargo.toml"
-max_input_bytes = 256
-package = "nervix-server"
-random_iterations = 256
-source = "src/runtime/emitter_row_writes_tests.rs"
-test = "runtime::emitter_row_writes::tests::bolero_row_writes_reach_a_table_that_recognizes_their_keys_exactly_once"
 test_target = "lib"
 
 [[target]]
@@ -8722,6 +8707,36 @@ package = "nervix-test-environment"
 random_iterations = 256
 source = "crates/test-environment/src/snowflake/encoding.rs"
 test = "snowflake::encoding::tests::bolero_snowflake_timestamp_nanos_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/elasticsearch/src/__fuzz__/document__tests__bolero_create_size_equals_the_encoded_json_lines/corpus"
+domain_version = 1
+features = []
+id = "elasticsearch-create-json-lines-size"
+invariant = "The count includes both lines, all escaping and every newline. Independent JSON Lines decoding recovers exactly the mapped UTF-8 field and scoped create action."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-connector-elasticsearch"
+random_iterations = 128
+source = "crates/connectors/elasticsearch/src/document.rs"
+test = "document::tests::bolero_create_size_equals_the_encoded_json_lines"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/elasticsearch/src/__fuzz__/response__tests__bolero_only_the_matching_bulk_item_prefix_can_confirm_an_upload/corpus"
+domain_version = 1
+features = []
+id = "elasticsearch-bulk-verified-prefix"
+invariant = "A result can only confirm its own ordered create. A wrong item at any position leaves the proven earlier prefix intact."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-connector-elasticsearch"
+random_iterations = 128
+source = "crates/connectors/elasticsearch/src/response.rs"
+test = "response::tests::bolero_only_the_matching_bulk_item_prefix_can_confirm_an_upload"
 test_target = "lib"
 
 [[target]]

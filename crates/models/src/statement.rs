@@ -36,20 +36,20 @@ use crate::{
     AlterReingestor, AlterRelay, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup,
     CborType, ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind,
     CorrelatorName, CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob,
-    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
-    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
-    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry,
-    CreateClientSnowflake, CreateClientSqs, CreateClientSyslog, CreateClientWebsockets,
-    CreateClientZeroMq, CreateCorrelator, CreateDeduplicator, CreateEmitter, CreateInferencer,
-    CreateJsonWireSchema, CreateJunction, CreatePlacement, CreateReingestor, CreateRelay,
-    CreateReorderer, CreateSchema, CreateUdf, CreateWasmProcessor, CreateWindowProcessor,
-    DeduplicatorName, DescribeInferencer, DescribeWasmProcessor, DomainClockPeriod,
-    DomainClockSkew, DomainClockState, DomainName, DomainTimeRate, DurationValue, EmitterName,
-    EndpointName, FieldName, GeneratorName, InferencerName, IngestQuiesceMode, IngestorName,
-    JsonType, JunctionName, LookupName, ModelName, NodeRef, ParametrizerName,
-    ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs, RebindResource,
-    RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
+    CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs, CreateClientHttp,
+    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
+    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
+    CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator, CreateDeduplicator,
+    CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction, CreatePlacement,
+    CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateUdf, CreateWasmProcessor,
+    CreateWindowProcessor, DeduplicatorName, DescribeInferencer, DescribeWasmProcessor,
+    DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName, DomainTimeRate,
+    DurationValue, EmitterName, EndpointName, FieldName, GeneratorName, InferencerName,
+    IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName, NodeRef,
+    ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
+    RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
     RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
     Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
     SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
@@ -1625,6 +1625,7 @@ declare_models! {
     Emitter(CreateEmitter) => Emitter, None, paired;
     Placement(CreatePlacement) => Placement, None, paired;
     Udf(CreateUdf) => Udf, None, paired;
+    ClientElasticsearch(CreateClientElasticsearch<Version>) => Client, Some(CreateClientElasticsearch::<Version>::CONNECTOR), shared;
 }
 
 impl Model {

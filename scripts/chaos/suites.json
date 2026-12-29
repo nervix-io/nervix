@@ -1330,6 +1330,13 @@
           "run": ["wasm-reset-owner-loss"]
         },
         {
+          "id": "wasm-change-before-failover",
+          "shard": 3,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of an unrelated change committed before failover advancing a lost WASM owner's state generation and resetting its replicated state",
+          "run": ["wasm-change-before-failover"]
+        },
+        {
           "id": "held-rows",
           "shard": 15,
           "budget_minutes": 12,
@@ -1377,6 +1384,13 @@
           "budget_minutes": 12,
           "note": "a chaos reproduction of Branch Ownership 32; budget estimated before the first CI measurement",
           "run": ["late-switch", "--nodes", "3"]
+        },
+        {
+          "id": "failed-swap",
+          "shard": 7,
+          "budget_minutes": 10,
+          "note": "a chaos reproduction of Branch Ownership 33; budget estimated before the first CI measurement",
+          "run": ["failed-swap", "--nodes", "3"]
         },
         {
           "id": "database-failure-consensus-volume",

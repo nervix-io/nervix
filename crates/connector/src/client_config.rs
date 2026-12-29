@@ -23,7 +23,7 @@
 use std::{
     collections::BTreeMap,
     fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -416,22 +416,18 @@ impl ClientResourceMounts {
         }
     }
 
-    /// Whether `path` is written as something beneath one of these mounts. The mount itself is not,
-    /// and neither is a path that leaves the mount through `..`.
-    pub fn holds(&self, path: &Path) -> bool {
+    /// Confirm that the rendered path names a file within a declared mount. Check the resolved
+    /// path as well so a link or a parent component cannot name a file outside the resource.
+    pub fn contains_file(&self, path: &Path) -> std::io::Result<bool> {
         for mount in self.aliases.values() {
-            let Ok(beneath) = path.strip_prefix(mount) else {
+            if !path.starts_with(mount) {
                 continue;
-            };
-            let names_something = beneath.components().next().is_some();
-            let stays_inside = beneath
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)));
-            if names_something && stays_inside {
-                return true;
             }
+            let root = mount.canonicalize()?;
+            let resolved = path.canonicalize()?;
+            return Ok(resolved.starts_with(root) && resolved.is_file());
         }
-        false
+        Ok(false)
     }
 }
 
@@ -785,41 +781,59 @@ pub(crate) mod tests {
         assert_eq!(ClientConfigError::unusable_tls_file(&interrupted()), None);
     }
 
-    /// A path is held by a mount only as it is written: beneath the mount, and never out of it
-    /// again, whatever the filesystem holds.
+    /// A file belongs to a mount by where it really lies: beneath the mount, and never outside it
+    /// through a parent directory or a link.
     #[test]
-    fn a_mount_holds_only_what_is_written_beneath_it() {
+    fn a_mount_contains_only_the_files_that_lie_beneath_it() {
         let root = tempfile::tempdir().assured("a temporary directory can be created");
         let identity = root.path().join("writer_identity");
         let certificates = root.path().join("certificates");
-        let namesake = root.path().join("writer_identity_2").join("pat");
-        let beside = root.path().join("pat");
+        let namesake = root.path().join("writer_identity_2");
+        let write = |file: PathBuf| {
+            let directory = file.parent().assured("every file lies in a directory");
+            std::fs::create_dir_all(directory).assured("the fixture creates its directories");
+            std::fs::write(&file, b"held").assured("the fixture writes its files");
+            file
+        };
+        let within = [
+            write(identity.join("pat")),
+            write(identity.join("tokens/pat")),
+            write(certificates.join("ca.pem")),
+            identity.join("tokens/../pat"),
+        ];
+        let elsewhere = [
+            write(namesake.join("pat")),
+            write(root.path().join("pat")),
+            identity.clone(),
+            identity.join("../pat"),
+            identity.join("../certificates/ca.pem"),
+            PathBuf::from("writer_identity/pat"),
+            PathBuf::new(),
+        ];
+        let missing = identity.join("another");
         let mounts = ClientResourceMounts::new(
             root,
             BTreeMap::from([
                 ("writer_identity".to_owned(), identity.clone()),
-                ("certificates".to_owned(), certificates.clone()),
+                ("certificates".to_owned(), certificates),
             ]),
         );
-        for held in [
-            identity.join("pat"),
-            identity.join("tokens/pat"),
-            identity.join("./pat"),
-            certificates.join("ca.pem"),
-        ] {
-            assert!(mounts.holds(&held), "{}", held.display());
+        let contains = |path: &Path| mounts.contains_file(path).map_err(|error| error.kind());
+
+        for file in &within {
+            assert_eq!(contains(file), Ok(true), "{}", file.display());
         }
-        for elsewhere in [
-            identity.clone(),
-            identity.join("../pat"),
-            identity.join("tokens/../pat"),
-            identity.join("../certificates/ca.pem"),
-            namesake,
-            beside,
-            PathBuf::from("writer_identity/pat"),
-            PathBuf::new(),
-        ] {
-            assert!(!mounts.holds(&elsewhere), "{}", elsewhere.display());
+        for path in &elsewhere {
+            assert_eq!(contains(path), Ok(false), "{}", path.display());
+        }
+        assert_eq!(contains(&missing), Err(io::ErrorKind::NotFound));
+
+        #[cfg(unix)]
+        {
+            let link = identity.join("linked");
+            std::os::unix::fs::symlink(&elsewhere[0], &link)
+                .assured("the fixture links to a file outside its mount");
+            assert_eq!(contains(&link), Ok(false));
         }
     }
 

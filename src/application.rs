@@ -2618,7 +2618,7 @@ impl Application {
                         let Some(message) = message else {
                             break;
                         };
-                        debug!(
+                        tracing::trace!(
                             peer_addr = %message.peer_addr,
                             peer_node_id = %message.peer_node_id,
                             "received interconnect envelope"

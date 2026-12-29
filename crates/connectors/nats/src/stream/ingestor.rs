@@ -851,6 +851,21 @@ impl BrokerIngestorConnector for NatsStreamIngestor {
         }
         Ok(())
     }
+
+    /// Returns deliveries stopped by `RATE LIMIT … PAUSE` via negative acknowledgement, closing
+    /// any pull still outstanding so nothing arrives during the pause wait.
+    async fn return_positions(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        let failure = IngestorError::Return {
+            connector: ConnectorKind::Nats.keyword(),
+        };
+        let release_timeout = self.release_timeout;
+        let pull = self.settling(failure)?;
+        if let Err(settlement) = pull.return_positions(positions, release_timeout).await {
+            self.pull = None;
+            return Err(Self::beneath(settlement, failure));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2293,5 +2308,251 @@ mod tests {
                 "consumer name {name:?}"
             );
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn returning_positions_negatively_acknowledges_each_delivery_and_waits_for_the_servers_answer()
+     {
+        const FIRST: &str = "$JS.ACK.orders.nervix.1.1.1.0.0";
+        const SECOND: &str = "$JS.ACK.orders.nervix.1.2.2.0.0";
+        const THIRD: &str = "$JS.ACK.orders.nervix.1.3.3.0.0";
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let (nak_seen, saw_nak) = oneshot::channel();
+        let (release_nak, may_answer_nak) = oneshot::channel();
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, inbox) = bind(&server).await;
+            expect_pull(&mut connection, 3).await;
+            connection.deliver_for_reply(&inbox, FIRST, b"one").await;
+            connection.deliver_for_reply(&inbox, SECOND, b"two").await;
+            connection.deliver_for_reply(&inbox, THIRD, b"three").await;
+            answer_settlement(&mut connection, FIRST, b"+ACK").await;
+
+            let second_nak = connection.expect_publish().await;
+            assert_eq!(second_nak.subject, SECOND);
+            assert_eq!(second_nak.message, b"-NAK");
+            nak_seen
+                .send(())
+                .assured("the check waits for the first return -NAK before answering");
+            may_answer_nak.await.assured(
+                "the check releases the -NAK reply once it proves return is still waiting",
+            );
+            connection.reply(&second_nak, "").await;
+            answer_settlement(&mut connection, THIRD, b"-NAK").await;
+
+            expect_pull(&mut connection, 3).await;
+            connection.deliver_for_reply(&inbox, SECOND, b"two").await;
+            connection.deliver_for_reply(&inbox, THIRD, b"three").await;
+            connection
+        });
+
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        let messages = read(
+            &mut ingestor,
+            &host,
+            IngestorBatchRequest {
+                max_messages: WINDOW,
+                batch_timeout: Some(Duration::from_secs(30)),
+            },
+        )
+        .await;
+        assert_eq!(
+            payloads(&messages),
+            vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
+        );
+        ingestor
+            .acknowledge(&[messages[0].position().clone()])
+            .await
+            .assured("the admitted prefix delivery is acknowledged");
+
+        let returned_positions = vec![
+            messages[1].position().clone(),
+            messages[2].position().clone(),
+        ];
+        {
+            let mut returning = std::pin::pin!(ingestor.return_positions(&returned_positions));
+            timeout(OBSERVATION_BOUND, async {
+                nervix_primitives::select! {
+                    biased;
+                    seen = saw_nak => {
+                        seen.assured("the script signals receipt of the first -NAK");
+                    }
+                    result = &mut returning => {
+                        panic!("return_positions finished before the server answered -NAK: {result:?}");
+                    }
+                }
+            })
+            .await
+            .assured("the stand-in server sees the -NAK within the bound");
+            assert!(
+                timeout(Duration::from_millis(20), &mut returning)
+                    .await
+                    .is_err(),
+                "return_positions must wait for the server's answer to each -NAK"
+            );
+            release_nak
+                .send(())
+                .assured("the script waits to answer the first -NAK");
+            timeout(OBSERVATION_BOUND, returning)
+                .await
+                .assured("the server answers both -NAKs within the bound")
+                .assured("return_positions succeeds once both -NAKs are answered");
+        }
+        assert!(!ingestor.needs_resume());
+
+        let redelivered = read(
+            &mut ingestor,
+            &host,
+            IngestorBatchRequest {
+                max_messages: WINDOW,
+                batch_timeout: Some(Duration::from_millis(50)),
+            },
+        )
+        .await;
+        assert_eq!(
+            payloads(&redelivered),
+            vec![b"two".to_vec(), b"three".to_vec()]
+        );
+        drop(
+            script
+                .await
+                .assured("the server saw ACK, two -NAKs, and the next pull"),
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn returning_positions_retires_an_open_pull_and_negatively_acknowledges_in_transit_deliveries()
+     {
+        const FIRST: &str = "$JS.ACK.orders.nervix.1.1.1.0.0";
+        const SECOND: &str = "$JS.ACK.orders.nervix.1.2.2.0.0";
+        const IN_TRANSIT: &str = "$JS.ACK.orders.nervix.1.3.3.0.0";
+        const REDELIVERED: &str = "$JS.ACK.orders.nervix.2.2.4.0.0";
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, old_inbox) = bind(&server).await;
+            expect_pull(&mut connection, 3).await;
+            // Deliver only 2 of 3 so the pull stays open on old_inbox when batch_timeout fires.
+            connection
+                .deliver_for_reply(&old_inbox, FIRST, b"one")
+                .await;
+            connection
+                .deliver_for_reply(&old_inbox, SECOND, b"two")
+                .await;
+
+            // return_positions must open a fresh inbox, retire old_inbox, and -NAK both the
+            // in-transit delivery that arrived before drain completed and the returned position.
+            let fresh_inbox = connection.expect_subscription().await;
+            assert_ne!(fresh_inbox.subject, old_inbox.subject);
+            connection
+                .deliver_for_reply(&old_inbox, IN_TRANSIT, b"three")
+                .await;
+            connection.expect_unsub_and_answer_ping(&old_inbox).await;
+            answer_settlement(&mut connection, IN_TRANSIT, b"-NAK").await;
+            answer_settlement(&mut connection, SECOND, b"-NAK").await;
+
+            // The next pull after the pause must address fresh_inbox, not old_inbox.
+            let next_pull = connection.expect_publish().await;
+            assert_eq!(next_pull.subject, PULL_SUBJECT);
+            assert_eq!(
+                next_pull.reply.as_deref(),
+                Some(fresh_inbox.subject.as_str()),
+                "the pull after return must deliver to the fresh inbox"
+            );
+            connection
+                .deliver_for_reply(&fresh_inbox, REDELIVERED, b"two")
+                .await;
+            connection
+        });
+
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        let messages = read(
+            &mut ingestor,
+            &host,
+            IngestorBatchRequest {
+                max_messages: WINDOW,
+                batch_timeout: Some(Duration::from_millis(50)),
+            },
+        )
+        .await;
+        assert_eq!(payloads(&messages), vec![b"one".to_vec(), b"two".to_vec()]);
+
+        timeout(
+            OBSERVATION_BOUND,
+            ingestor.return_positions(&[messages[1].position().clone()]),
+        )
+        .await
+        .assured("return_positions finishes within the bound")
+        .assured("return_positions retires the open pull and returns every unconsumed delivery");
+        assert!(!ingestor.needs_resume());
+
+        let next = read(&mut ingestor, &host, SEQUENTIAL).await;
+        assert_eq!(payloads(&next), vec![b"two".to_vec()]);
+        drop(
+            script
+                .await
+                .assured("the server saw inbox replacement, drain, -NAKs, and new pull"),
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn returning_positions_when_disconnected_or_refused_reports_typed_failure_and_needs_resume()
+     {
+        const REPLY: &str = "$JS.ACK.orders.nervix.1.1.1.0.0";
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let notice = format!("Permissions Violation for Publish to \"{REPLY}\"");
+        let notice_for_script = notice.clone();
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, inbox) = bind(&server).await;
+            expect_pull(&mut connection, 1).await;
+            connection.deliver_for_reply(&inbox, REPLY, b"one").await;
+            let nak = connection.expect_publish().await;
+            assert_eq!(nak.subject, REPLY);
+            assert_eq!(nak.message, b"-NAK");
+            connection.refuse(&notice_for_script).await;
+            connection
+        });
+
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        let messages = read(&mut ingestor, &host, SEQUENTIAL).await;
+        let position = messages[0].position().clone();
+
+        let refused = timeout(
+            OBSERVATION_BOUND,
+            ingestor.return_positions(std::slice::from_ref(&position)),
+        )
+        .await
+        .assured("the refusal ends return_positions within the bound")
+        .expect_err("a server refusal must fail return_positions");
+        assert!(matches!(
+            refused.current_context(),
+            IngestorError::Misconfigured { connector } if *connector == ConnectorKind::Nats.keyword()
+        ));
+        assert_eq!(
+            refused.downcast_ref::<NatsAnswer>(),
+            Some(&NatsAnswer::Refused { notice })
+        );
+        assert!(
+            ingestor.needs_resume(),
+            "a failed return invalidates the pull so the host resumes cleanly"
+        );
+
+        let disconnected = ingestor
+            .return_positions(std::slice::from_ref(&position))
+            .await
+            .expect_err("no connection can return a delivery once disconnected");
+        assert!(matches!(
+            disconnected.current_context(),
+            IngestorError::Return { connector } if *connector == ConnectorKind::Nats.keyword()
+        ));
+        assert!(matches!(
+            disconnected.downcast_ref::<NatsStreamIngestorError>(),
+            Some(NatsStreamIngestorError::Disconnected)
+        ));
+        drop(script.await.assured("the server refused the -NAK"));
     }
 }

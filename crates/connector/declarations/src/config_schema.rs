@@ -584,12 +584,11 @@ pub enum ClientConfigValue {
     /// RFC 9113 section 6.9.1 admits.
     Http2WindowBytes,
     Url(&'static [&'static str]),
+    /// A scheme, a host and an optional nonzero port, without credentials, path, query or fragment.
+    Origin(&'static [&'static str]),
     /// A URL with one of these schemes that names a host and a nonzero port and nothing else: no
     /// credentials, path, query or fragment.
     HostPortUrl(&'static [&'static str]),
-    /// A URL with one of these schemes that names a host, and its port where that is not the
-    /// scheme's own, and nothing else: no credentials, path, query or fragment.
-    Origin(&'static [&'static str]),
     DriverAddress,
     DriverUrl(DriverUrl),
     /// A `host:port` address, with nothing else beside them.
@@ -617,8 +616,8 @@ impl ClientConfigValue {
             | (Self::DriverAddress, Self::DriverAddress)
             | (Self::HostPort, Self::HostPort) => true,
             (Self::Url(left), Self::Url(right))
-            | (Self::HostPortUrl(left), Self::HostPortUrl(right))
             | (Self::Origin(left), Self::Origin(right))
+            | (Self::HostPortUrl(left), Self::HostPortUrl(right))
             | (Self::Choice(left), Self::Choice(right)) => const_str_slice_eq(left, right),
             (Self::DriverUrl(left), Self::DriverUrl(right)) => left.const_eq(right),
             (Self::File(left), Self::File(right)) => left.const_eq(right),
@@ -644,8 +643,8 @@ impl ClientConfigValue {
                 "whole seconds from 1000 through 32767000 milliseconds"
             }
             Self::Url(_) => "URL",
+            Self::Origin(_) => "origin URL with only a scheme, host and optional port",
             Self::HostPortUrl(_) => "URL naming only a host and a port",
-            Self::Origin(_) => "URL naming only a host and, where it needs one, a port",
             Self::DriverAddress => "driver address, including its delegated query options",
             Self::DriverUrl(_) => {
                 "driver URL with Nervix-owned query options, including its delegated query options"
@@ -738,9 +737,9 @@ impl ClientConfigValue {
                     return Err(Report::new(invalid()));
                 }
             }
-            Self::Url(_) | Self::HostPortUrl(_) | Self::Origin(_) => {
+            Self::Url(_) | Self::Origin(_) | Self::HostPortUrl(_) => {
                 let parsed = Url::parse(value).change_context(invalid())?;
-                if !self.admits_url(&parsed) {
+                if !self.admits_url(value, &parsed) {
                     return Err(Report::new(invalid()));
                 }
             }
@@ -770,10 +769,9 @@ impl ClientConfigValue {
         Ok(())
     }
 
-    /// Whether a parsed `address` has one of this kind's schemes and the parts the kind requires: a
-    /// host for a URL, only a host and a nonzero port for a host-and-port URL, and only a host with
-    /// or without a port for an origin. No other kind admits a URL.
-    fn admits_url(self, address: &Url) -> bool {
+    /// Whether the scheme and address fit this URL kind. An origin also checks the written value
+    /// for extra parts the URL parser can normalize away.
+    fn admits_url(self, written: &str, address: &Url) -> bool {
         match self {
             Self::Url(schemes) => {
                 schemes.contains(&address.scheme()) && address.host_str().is_some()
@@ -781,10 +779,12 @@ impl ClientConfigValue {
             Self::HostPortUrl(schemes) => {
                 schemes.contains(&address.scheme())
                     && address.port().is_some()
-                    && Self::names_only_an_origin(address)
+                    && Self::names_only_origin(address)
             }
             Self::Origin(schemes) => {
-                schemes.contains(&address.scheme()) && Self::names_only_an_origin(address)
+                schemes.contains(&address.scheme())
+                    && Self::names_only_origin(address)
+                    && Self::writes_only_origin(written)
             }
             Self::String
             | Self::PercentEncodedHeaders
@@ -805,19 +805,27 @@ impl ClientConfigValue {
         }
     }
 
-    /// Whether `address` names a host, no port or a nonzero one, and nothing else: no credentials,
-    /// no path beyond the root, no query and no fragment.
-    fn names_only_an_origin(address: &Url) -> bool {
+    /// URL normalization can remove an empty user-info field and path dot segments. Require the
+    /// written origin to contain only an authority and, optionally, the root slash.
+    fn writes_only_origin(value: &str) -> bool {
+        let Some((_, authority)) = value.split_once("://") else {
+            return false;
+        };
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        !authority.is_empty()
+            && !authority.contains(['/', '\\', '@', '?', '#'])
+            && !value.chars().any(char::is_whitespace)
+    }
+
+    /// Whether `address` names a host and optional nonzero port and nothing else: no credentials, no path
+    /// beyond the root, no query and no fragment.
+    fn names_only_origin(address: &Url) -> bool {
         let names_host = matches!(address.host_str(), Some(host) if !host.is_empty());
-        let names_port_zero = address.port() == Some(0);
+        let names_port = address.port() != Some(0);
         let names_root = matches!(address.path(), "" | "/");
         let names_credentials = !address.username().is_empty() || address.password().is_some();
         let names_query_or_fragment = address.query().is_some() || address.fragment().is_some();
-        names_host
-            && !names_port_zero
-            && names_root
-            && !names_credentials
-            && !names_query_or_fragment
+        names_host && names_port && names_root && !names_credentials && !names_query_or_fragment
     }
 
     #[cfg_attr(
@@ -836,8 +844,8 @@ impl ClientConfigValue {
         if !matches!(
             self,
             Self::Url(_)
-                | Self::HostPortUrl(_)
                 | Self::Origin(_)
+                | Self::HostPortUrl(_)
                 | Self::DriverAddress
                 | Self::DriverUrl(_)
         ) {
@@ -1605,6 +1613,24 @@ impl ClientConfigSchema {
     /// use.
     pub const fn single_use(self) -> Option<&'static [ClientConfigBlock]> {
         self.single_use
+    }
+
+    /// Whether every client of this connector mounts a resource, because a setting it always
+    /// writes names a file that is taken only from there.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{ClientConfigKey as K, ClientConfigSchema};
+    /// const OPTIONAL: ClientConfigSchema =
+    ///     ClientConfigSchema::new(&[K::TLS_CA.from_mount()], &[], &[]);
+    /// const REQUIRED: ClientConfigSchema =
+    ///     ClientConfigSchema::new(&[K::TLS_CA.from_mount().as_required()], &[], &[]);
+    /// assert!(!OPTIONAL.requires_mount());
+    /// assert!(REQUIRED.requires_mount());
+    /// ```
+    pub fn requires_mount(self) -> bool {
+        self.keys
+            .iter()
+            .any(|key| key.mounted && matches!(key.presence, ClientConfigPresence::Required))
     }
 
     /// Declares the reserved keys a statement sets: `keys`, sorted by key, each one reserved.

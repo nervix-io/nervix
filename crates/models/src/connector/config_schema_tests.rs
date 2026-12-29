@@ -1673,7 +1673,8 @@ fn bolero_schema_checked_client_entries_round_trip() {
                             address_scheme(&mut arbitrary, &address_schemes, key.name, schemes);
                         format!("{scheme}://user:password@example.com/api")
                     }
-                    ClientConfigValue::HostPortUrl(schemes) => {
+                    ClientConfigValue::HostPortUrl(schemes)
+                    | ClientConfigValue::Origin(schemes) => {
                         let scheme =
                             address_scheme(&mut arbitrary, &address_schemes, key.name, schemes);
                         let host =

@@ -25,8 +25,12 @@ pub(crate) use nervix_test_environment::{
 };
 use nervix_test_environment::{
     ContainerMode, DependencyEnvironment, PostgresClients, TeardownFailures,
-    configure_process_lifecycle, snowflake::SnowflakeService,
+    configure_process_lifecycle,
+    elasticsearch::{Fixture as ElasticsearchFixture, peer::FaultProxy as ElasticsearchFaultProxy},
+    snowflake::SnowflakeService,
 };
+
+use super::runner_observation::observe_off_the_runner;
 
 static SUITE_DEPENDENCIES: OnceLock<Mutex<DependencyEnvironment>> = OnceLock::new();
 
@@ -223,6 +227,33 @@ impl TestDependencies {
             self.refresh_from(&environment);
         }
         started
+    }
+
+    /// Share the suite's service and open a fault proxy for this scenario. Testcontainers can
+    /// wait synchronously for Docker while dropping an incomplete startup. A runtime worker
+    /// owns that wait so the Cucumber runner can keep polling the other scenarios.
+    pub(crate) async fn elasticsearch_fixture(
+        &mut self,
+        scope: &str,
+    ) -> io::Result<(ElasticsearchFixture, ElasticsearchFaultProxy)> {
+        let suite = suite_dependencies(scope);
+        let (dependencies, fixture, proxy) = observe_off_the_runner(async move {
+            let mut environment = suite.lock().await;
+            if let Err(error) = environment.start_elasticsearch().await {
+                environment.reset_dependency("elasticsearch");
+                return Err(error);
+            }
+            let fixture = environment.elasticsearch()?.clone();
+            let proxy = environment
+                .start_elasticsearch_fault_proxy(Vec::new())
+                .await?;
+            let mut dependencies = Self::default();
+            dependencies.refresh_from(&environment);
+            Ok((dependencies, fixture, proxy))
+        })
+        .await?;
+        *self = dependencies;
+        Ok((fixture, proxy))
     }
 
     /// Gives `user` a SCRAM-SHA-512 credential for `password` on the suite's Kafka broker.

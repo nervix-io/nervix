@@ -145,7 +145,8 @@ publication_conversions! {
         otel_traces => OtelTracesPublishingMode, otel_metrics => OtelMetricsPublishingMode,
         clickhouse => ClickHouseTablePublishingMode, postgres => PostgresTablePublishingMode,
         mysql => MySqlTablePublishingMode, mongodb => MongoDbCollectionPublishingMode,
-        snowflake => SnowflakeTablePublishingMode, iceberg => IcebergTablePublishingMode
+        snowflake => SnowflakeTablePublishingMode, iceberg => IcebergTablePublishingMode,
+        elasticsearch => ElasticsearchIndexPublishingMode
     }
     no_ack {
         redis => RedisPubSubPublishingMode, nats_subject => NatsSubjectPublishingMode,

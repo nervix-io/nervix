@@ -18,9 +18,9 @@ use nervix_models::{
     AlterClient, AlterClientOperation, ClientConfig, ClientConfigBlock, ClientConfigEntry,
     ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigSchema, ClientConfigSchemaError,
     ClientDeclaration, ClientName, ClientPoolBounds, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientAzureBlob, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
@@ -639,6 +639,7 @@ declare_client_parsers! {
     }
     required_request_limit {
         create_client_snowflake_parser: Snowflake => CreateClientSnowflake(ClientSnowflake),
+        create_client_elasticsearch_parser: Elasticsearch => CreateClientElasticsearch(ClientElasticsearch),
     }
 }
 

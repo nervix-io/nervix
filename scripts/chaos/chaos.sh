@@ -71,6 +71,7 @@ Usage:
   just chaos run replaced-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run wasm-change-before-failover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run resumed-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run lost-relay-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -90,6 +91,7 @@ Usage:
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run late-switch --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run failed-swap --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run second-growth --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run twice-grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -402,6 +404,10 @@ wasm-reset-owner-loss  SIGKILL of the server that runs a WASM processor, ten sec
                        reset two of its branches and more records followed, judged strictly: every
                        record once, no negative acknowledgement, and a guest count that goes on on
                        the server with the copy from what it was, or from the reset (three-node)
+wasm-change-before-failover  SIGKILL of the server that runs an ungrouped WASM processor while a loop
+                             commits unrelated schema changes before failover, judged strictly: every
+                             record once, no negative acknowledgement, and a guest count that goes on
+                             from its replica instead of resetting (three-node)
 held-rows  A burst of notifications out of order from an acknowledged and an unacknowledged Kafka
            source, held by a reorderer whose server is killed before they are due, judged strictly:
            each delivered in its branch's order, twice only when the acknowledged source sent it
@@ -470,6 +476,10 @@ new-keys  New customers after a change of a partition count ended and DRAIN NODE
 late-switch  New customers whose first payments arrive at a server that switches to a new partition
              count later than the partition owners, then every accepted payment repeated, judged
              strictly: every first payment once, no repeated payment, and every change ended
+             (three-node)
+failed-swap  Moving customers whose windows span a partition-count shrink while the claimant
+             server's swap fails once on a stalled emitter drain and retries, judged strictly:
+             every customer's window completes with the exact total and the transition ends
              (three-node)
 grown-topic  A Kafka topic that gets more partitions, and then the orders of 64 customers from their
              former and their new partition side by side, judged strictly: Nervix still remembers the
@@ -620,7 +630,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | binding-rate-limit-pause | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | binding-rate-limit-pause | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | failed-swap | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | wasm-change-before-failover | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)

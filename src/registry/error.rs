@@ -228,6 +228,10 @@ pub(crate) enum ConnectorDeclarationIssue {
         key: String,
         reason: nervix_models::ExternalNameError,
     },
+    #[error("Elasticsearch DOCUMENT ID requires a STRING expression that cannot produce null")]
+    NullableElasticsearchDocumentId,
+    #[error("Elasticsearch DOCUMENT ID must contain 1 to {maximum} UTF-8 bytes")]
+    ElasticsearchDocumentIdSize { maximum: usize },
     #[error(
         "{} FIFO queue '{queue}' takes no per-message DELAY",
         ConnectorKind::Sqs

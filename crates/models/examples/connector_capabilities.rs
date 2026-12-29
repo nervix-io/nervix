@@ -98,6 +98,8 @@ fn option_value(value: OptionValue) -> String {
         OptionValue::Text => "string literal".to_owned(),
         OptionValue::Name(name) => format!("string literal checked by {}", name.label),
         OptionValue::Expression => "expression".to_owned(),
+        OptionValue::DocumentId => "required STRING expression".to_owned(),
+        OptionValue::Marker => "required keyword".to_owned(),
         OptionValue::Mapping => "named expressions".to_owned(),
         OptionValue::RequestHeaders => "named string literals or client secrets".to_owned(),
         OptionValue::Client(connector) => format!("{connector} client"),
@@ -492,7 +494,15 @@ fn option_template(options: &[OptionDeclaration]) -> String {
     let mut text = String::new();
     for declaration in options {
         let examples = declaration.examples().join(" | ");
-        if declaration.is_required() {
+        if matches!(
+            declaration.form,
+            OptionForm::Value {
+                value: OptionValue::Marker,
+                ..
+            }
+        ) {
+            text.push_str(&format!(" {examples}"));
+        } else if declaration.is_required() {
             text.push_str(&format!("\n  ({examples})"));
         } else {
             text.push_str(&format!("\n  [{examples}]"));
@@ -758,10 +768,10 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
     let mut payload_options = Vec::new();
     let mut entity_options = Vec::new();
     for option in declared.options {
-        if declared.body == EmitterBodyForm::Values && !option.is_required() {
-            payload_options.push(*option);
-        } else {
+        if declared.option_precedes_mode(option) {
             entity_options.push(*option);
+        } else {
+            payload_options.push(*option);
         }
     }
     destination.push_str(&option_template(&entity_options));

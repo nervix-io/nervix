@@ -42,15 +42,16 @@ use crate::{
     AssignmentTargetScope, AvroType, Backup, BackupCapture, BackupResources, BackupScope,
     BinaryOperator, CborType, ClientConfigEntry, ClientIngestMode, ClientResourceMount,
     CodecEncodingRule, CodecJaqTransformations, CodecName, CodecWireFormat,
-    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs,
-    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
-    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
-    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
-    CreateEmitter, CreateEndpoint, CreateGenerator, CreateInferencer, CreateIngestor,
-    CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement, CreateReingestor,
-    CreateRelay, CreateReorderer, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
+    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientClickHouse,
+    CreateClientElasticsearch, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
+    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
+    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry,
+    CreateClientSnowflake, CreateClientSqs, CreateClientSyslog, CreateClientWebsockets,
+    CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator, CreateEmitter,
+    CreateEndpoint, CreateGenerator, CreateInferencer, CreateIngestor, CreateJunction,
+    CreateLookup, CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay,
+    CreateReorderer, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
     CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DescribeBackup,
     DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
     EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
@@ -1494,6 +1495,7 @@ impl<Version: Display> Model<Version> {
             Self::ClientWebsockets(client) => client.to_canonical_plexus(),
             Self::ClientSyslog(client) => client.to_canonical_plexus(),
             Self::ClientClickHouse(client) => client.to_canonical_plexus(),
+            Self::ClientElasticsearch(client) => client.to_canonical_plexus(),
             Self::ClientPostgres(client) => client.to_canonical_plexus(),
             Self::ClientMySql(client) => client.to_canonical_plexus(),
             Self::ClientMongoDb(client) => client.to_canonical_plexus(),
@@ -1934,6 +1936,7 @@ impl_standard_client_canonical! {
     CreateClientSyslog => unpooled;
     CreateClientClickHouse => request_limit;
     CreateClientSnowflake => required_request_limit;
+    CreateClientElasticsearch => required_request_limit;
     CreateClientRedis => pooled;
     CreateClientPostgres => pooled;
     CreateClientMySql => pooled;

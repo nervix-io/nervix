@@ -90,11 +90,12 @@ pub enum ModelVariant {
     Emitter,
     Placement,
     Udf,
+    ClientElasticsearch,
 }
 
 impl ModelVariant {
     /// Every variant, in declaration order.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::Schema,
         Self::WireJsonSchema,
         Self::WireCborSchema,
@@ -142,6 +143,7 @@ impl ModelVariant {
         Self::Emitter,
         Self::Placement,
         Self::Udf,
+        Self::ClientElasticsearch,
     ];
 
     /// The variant `model` is. The match is exhaustive, so a new Model family does not compile
@@ -195,6 +197,7 @@ impl ModelVariant {
             Model::Emitter(_) => Self::Emitter,
             Model::Placement(_) => Self::Placement,
             Model::Udf(_) => Self::Udf,
+            Model::ClientElasticsearch(_) => Self::ClientElasticsearch,
         }
     }
 }
@@ -248,6 +251,12 @@ impl Arbitrary<'_> {
                     max_requests = self.client_max_requests()
                 )
             }
+            ModelVariant::ClientElasticsearch => unpooled_client!(
+                self,
+                ClientElasticsearch,
+                CreateClientElasticsearch,
+                max_requests = self.client_request_count()
+            ),
             ModelVariant::ClientPostgres => {
                 pooled_client!(self, ClientPostgres, CreateClientPostgres)
             }

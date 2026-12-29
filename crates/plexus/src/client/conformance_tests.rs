@@ -18,7 +18,8 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 
 use nervix_models::{
     AlterClientOperation, ClientConfigBlock, ClientConfigKey, ClientConfigKeyWrittenForm,
-    ClientConfigNamespace, ClientDeclaration, ClientPooling, ConnectorKind, Statement,
+    ClientConfigNamespace, ClientDeclaration, ClientPooling, ConnectorKind, OptionPresence,
+    Statement,
 };
 use strum::IntoEnumIterator as _;
 
@@ -418,6 +419,11 @@ fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
             .expect("the client has canonical text");
         assert_eq!(created_model(&canonical), Some(model));
 
+        let omitted = statement(connector, declaration, &[]);
+        assert_eq!(
+            refused(&omitted),
+            declaration.request_limit() == Some(OptionPresence::Required)
+        );
         for invalid in ["MAX REQUESTS 0", "MAX REQUESTS 4294967296"] {
             assert!(
                 refused(&statement(connector, declaration, &[invalid])),

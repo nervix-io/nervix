@@ -17,7 +17,7 @@ use ahash::HashSet;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_connector::{ClientResourceMounts, OfflineClientConfigError};
+use nervix_connector::{ClientResourceMounts, OfflineClientConfigError, ResolvedClientConfig};
 use nervix_execution::MemoryClass;
 use nervix_models::{
     ClientConfigBlock, ClientConfigEntry, ClientConfigOwner, ClientConfigSchemaError,
@@ -241,7 +241,7 @@ impl SessionServiceImpl {
                                 Self::readable_client_file(key.name, &entry.value)?;
                             }
                         }
-                        validate_driver(connector, &resolved.entries)
+                        validate_driver(connector, &resolved)
                             .change_context(ClientValidationError::Driver)?;
                     }
                     Ok::<(), Report<ClientValidationError>>(())
@@ -262,12 +262,16 @@ impl SessionServiceImpl {
         path: &str,
         mounts: Option<&ClientResourceMounts>,
     ) -> error_stack::Result<(), ClientValidationError> {
-        if let Some(mounts) = mounts
-            && mounts.holds(Path::new(path))
-        {
-            return Ok(());
+        let lies_in_a_mount = match mounts {
+            Some(mounts) => mounts
+                .contains_file(Path::new(path))
+                .change_context(ClientValidationError::File { key })?,
+            None => false,
+        };
+        if !lies_in_a_mount {
+            return Err(Report::new(ClientValidationError::FileOutsideMount { key }));
         }
-        Err(Report::new(ClientValidationError::FileOutsideMount { key }))
+        Ok(())
     }
 
     fn readable_client_file(
@@ -340,8 +344,9 @@ fn templated_syslog_client(model: &Model) -> Option<ConfiguredClientRef<'_, u64>
 
 fn validate_driver(
     connector: ConnectorKind,
-    config: &[ClientConfigEntry],
+    resolved: &ResolvedClientConfig,
 ) -> error_stack::Result<(), OfflineClientConfigError> {
+    let config = resolved.entries.as_slice();
     match connector {
         ConnectorKind::S3 => nervix_connector_iceberg::validate_client_configuration(
             nervix_models::IcebergStorageBackend::S3,
@@ -370,6 +375,9 @@ fn validate_driver(
         ConnectorKind::Sentry => nervix_connector_sentry::validate_client_configuration(config),
         ConnectorKind::Snowflake => {
             nervix_connector_snowflake::validate_client_configuration(config)
+        }
+        ConnectorKind::Elasticsearch => {
+            nervix_connector_elasticsearch::validate_client_configuration(resolved)
         }
         ConnectorKind::Sqs => nervix_connector_sqs::validate_client_configuration(config),
         ConnectorKind::Websockets => {
@@ -430,10 +438,13 @@ mod tests {
 
     #[test]
     fn zeromq_driver_validation_refuses_an_endpoint_without_its_transport() {
-        let config = [ClientConfigEntry {
-            key: "addr".to_string(),
-            value: "127.0.0.1:5555".to_string(),
-        }];
+        let config = ResolvedClientConfig {
+            entries: vec![ClientConfigEntry {
+                key: "addr".to_string(),
+                value: "127.0.0.1:5555".to_string(),
+            }],
+            mounts: None,
+        };
         let refusal = validate_driver(ConnectorKind::ZeroMq, &config)
             .expect_err("a ZeroMQ endpoint requires its transport scheme");
         assert!(matches!(
@@ -448,16 +459,19 @@ mod tests {
         let ca_file = directory.path().join("ca.pem");
         std::fs::write(&ca_file, "no certificate is written here\n")
             .assured("the fixture CA file can be written");
-        let config = [
-            ClientConfigEntry {
-                key: "endpoint".to_string(),
-                value: "wss://websocket.nervix.test/events".to_string(),
-            },
-            ClientConfigEntry {
-                key: "tls_ca_file".to_string(),
-                value: ca_file.display().to_string(),
-            },
-        ];
+        let config = ResolvedClientConfig {
+            entries: vec![
+                ClientConfigEntry {
+                    key: "endpoint".to_string(),
+                    value: "wss://websocket.nervix.test/events".to_string(),
+                },
+                ClientConfigEntry {
+                    key: "tls_ca_file".to_string(),
+                    value: ca_file.display().to_string(),
+                },
+            ],
+            mounts: None,
+        };
         let report = validate_driver(ConnectorKind::Websockets, &config)
             .err()
             .assured("the file adds no trust root")
@@ -481,10 +495,13 @@ mod tests {
         let token_file = directory.path().join("pat");
         std::fs::write(&token_file, "private-token\nand another line\n")
             .assured("the fixture token file can be written");
-        let config = [ClientConfigEntry {
-            key: "token_file".to_string(),
-            value: token_file.display().to_string(),
-        }];
+        let config = ResolvedClientConfig {
+            entries: vec![ClientConfigEntry {
+                key: "token_file".to_string(),
+                value: token_file.display().to_string(),
+            }],
+            mounts: None,
+        };
         let report = validate_driver(ConnectorKind::Snowflake, &config)
             .err()
             .assured("a token is one line")

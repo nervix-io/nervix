@@ -43,6 +43,7 @@ mod config_schema {
 }
 mod configured_client;
 mod declaration;
+mod elasticsearch;
 mod emitter;
 mod entity_union;
 mod external_name;
@@ -86,10 +87,10 @@ mod zeromq;
 pub use nervix_connector_declarations::*;
 
 pub use self::{
-    bounds::*, clickhouse::*, client::*, configured_client::*, declaration::*, emitter::*,
-    external_name::ExternalNameError, header_model::*, host_policy::*, http::*, http_responses::*,
-    iceberg::*, ingestor::*, ingestor_metadata::*, ingestor_payload::*, kafka::*,
-    lost_in_flight::*, mapped_values::*, mongodb::*, mqtt::*, mysql::*, nats::*, otel::*,
+    bounds::*, clickhouse::*, client::*, configured_client::*, declaration::*, elasticsearch::*,
+    emitter::*, external_name::ExternalNameError, header_model::*, host_policy::*, http::*,
+    http_responses::*, iceberg::*, ingestor::*, ingestor_metadata::*, ingestor_payload::*,
+    kafka::*, lost_in_flight::*, mapped_values::*, mongodb::*, mqtt::*, mysql::*, nats::*, otel::*,
     postgres::*, prometheus::*, pulsar::*, rabbitmq::*, rate_limit::*, redis::*, sentry::*,
     snowflake::*, sqs::*, store_encoding::*, syslog::*, websockets::*, zeromq::*,
 };
@@ -140,6 +141,9 @@ pub const fn defined_names(kind: ConnectorKind) -> ConnectorDefinedNames {
         ConnectorKind::Otel => nervix_connector_otel_declarations::OtelDeclarations::DEFINED_NAMES,
         ConnectorKind::ClickHouse => {
             nervix_connector_clickhouse_declarations::ClickHouseDeclarations::DEFINED_NAMES
+        }
+        ConnectorKind::Elasticsearch => {
+            nervix_connector_elasticsearch_declarations::ElasticsearchDeclarations::DEFINED_NAMES
         }
         ConnectorKind::Postgres => {
             nervix_connector_postgres_declarations::PostgresDeclarations::DEFINED_NAMES

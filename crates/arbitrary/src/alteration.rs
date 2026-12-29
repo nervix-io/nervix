@@ -336,6 +336,18 @@ impl Arbitrary<'_> {
             EmitterEntity::Iceberg(IcebergEmitter::Table(entity)) => {
                 self.iceberg_table_emitter_change(entity)
             }
+            EmitterEntity::Elasticsearch(ElasticsearchEmitter::Index(entity)) => {
+                use ElasticsearchIndexEmitterChange as Change;
+                let document_id = ElasticsearchDocumentId::new(self.expression());
+                self.entropy
+                    .pick([
+                        Change::Index(entity.index),
+                        Change::DocumentId(document_id),
+                        Change::DropDocumentId,
+                        Change::Mode(entity.mode),
+                    ])
+                    .into()
+            }
             EmitterEntity::Prometheus(PrometheusEmitter::Exposition(entity)) => {
                 self.prometheus_exposition_emitter_change(entity)
             }

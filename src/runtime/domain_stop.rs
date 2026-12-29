@@ -303,7 +303,7 @@ impl Runtime {
                         domain,
                         reach: DrainReach::Domain,
                         acknowledgements: Some(DomainAcknowledgements::OnTheirWay),
-                        flush: FlushDemand::WhileHolding,
+                        flush: FlushDemand::WhileMoving,
                         read: |runtime: &Self| runtime.observe_stopping_domain(domain),
                         settled: |_: &StopDrainStatus| false,
                     },
@@ -330,7 +330,9 @@ impl Runtime {
     /// The confirming step of a stop's drain: puts timed processor units (windows and WASM guests)
     /// to rest for the stop that began at `began_at_revision`, rests retrying emitters once this
     /// node has applied the stop, reads this node's view, and starts the force-flush generation
-    /// that confirms nothing is still moving.
+    /// that confirms nothing is still moving when that view is quiet (flushing only newly rested
+    /// WASM guests otherwise, since a moving answer starts another release round instead of a
+    /// settling step).
     ///
     /// A node that has not applied the stop yet still rests timed processor units (flushing only
     /// newly rested WASM guests) so due results stay in saved state, but leaves emitters untouched
@@ -356,7 +358,11 @@ impl Runtime {
         }
         self.note_stopping_emitters(domain, StoppingEmitters::Rest);
         let view = self.observe_stopping_domain(domain);
-        self.force_flush_domain(domain);
+        if !view.moving() {
+            self.force_flush_domain(domain);
+        } else if !guests.is_empty() {
+            self.flush_guests(domain, &guests);
+        }
         view
     }
 

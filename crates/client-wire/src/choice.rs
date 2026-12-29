@@ -109,6 +109,7 @@ pub enum ChoiceTarget {
     /// placement-eligible kinds, except ingestors that execute on every cluster node and names
     /// that more than one eligible kind shares. Asked with the domain alone.
     PlacementMember,
+    EmitterElasticsearchIndexReference,
 }
 
 wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
@@ -180,6 +181,7 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     SchemaField,
     GeneratorMaterializedRelay,
     PlacementMember,
+    EmitterElasticsearchIndexReference,
 });
 
 impl ChoiceTarget {
@@ -240,6 +242,9 @@ impl ChoiceTarget {
             nervix_models::EmitterEntityKind::ClickHouse(
                 nervix_models::ClickHouseEmitterEntity::Table,
             ) => Self::EmitterClickHouseTableReference,
+            nervix_models::EmitterEntityKind::Elasticsearch(
+                nervix_models::ElasticsearchEmitterEntity::Index,
+            ) => Self::EmitterElasticsearchIndexReference,
             nervix_models::EmitterEntityKind::Postgres(
                 nervix_models::PostgresEmitterEntity::Table,
             ) => Self::EmitterPostgresTableReference,
@@ -321,6 +326,11 @@ impl ChoiceTarget {
             Self::EmitterClickHouseTableReference => {
                 Some(nervix_models::EmitterEntityKind::ClickHouse(
                     nervix_models::ClickHouseEmitterEntity::Table,
+                ))
+            }
+            Self::EmitterElasticsearchIndexReference => {
+                Some(nervix_models::EmitterEntityKind::Elasticsearch(
+                    nervix_models::ElasticsearchEmitterEntity::Index,
                 ))
             }
             Self::EmitterPostgresTableReference => {
@@ -470,6 +480,7 @@ impl ChoiceTarget {
             | Self::EmitterOtelTracesReference
             | Self::EmitterOtelMetricsReference
             | Self::EmitterClickHouseTableReference
+            | Self::EmitterElasticsearchIndexReference
             | Self::EmitterPostgresTableReference
             | Self::EmitterMySqlTableReference
             | Self::EmitterMongoDbCollectionReference

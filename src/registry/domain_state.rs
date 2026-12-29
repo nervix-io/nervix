@@ -294,6 +294,7 @@ impl DomainState {
                 | Model::ClientZeroMq(_)
                 | Model::ClientSqs(_)
                 | Model::ClientClickHouse(_)
+                | Model::ClientElasticsearch(_)
                 | Model::ClientPostgres(_)
                 | Model::ClientMySql(_)
                 | Model::ClientMongoDb(_)

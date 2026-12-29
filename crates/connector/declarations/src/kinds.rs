@@ -86,6 +86,7 @@ pub enum ConnectorKind {
     AzureBlob,
     /// The Iceberg REST catalog an Iceberg emitter commits through.
     IcebergRest,
+    Elasticsearch,
 }
 
 impl ConnectorKind {
@@ -131,6 +132,7 @@ impl ConnectorKind {
                 | (Self::Gcs, Self::Gcs)
                 | (Self::AzureBlob, Self::AzureBlob)
                 | (Self::IcebergRest, Self::IcebergRest)
+                | (Self::Elasticsearch, Self::Elasticsearch)
         )
     }
 }
@@ -637,6 +639,14 @@ emitter_entity_enum! {
 }
 
 emitter_entity_enum! {
+    connector Elasticsearch = "ELASTICSEARCH";
+    /// The entities an Elasticsearch emitter writes.
+    pub enum ElasticsearchEmitterEntity {
+        Index = "INDEX";
+    }
+}
+
+emitter_entity_enum! {
     connector Postgres = "POSTGRES";
     /// The entities a PostgreSQL emitter writes.
     pub enum PostgresEmitterEntity {
@@ -712,6 +722,7 @@ pub enum EmitterEntityKind {
     MongoDb(MongoDbEmitterEntity),
     Snowflake(SnowflakeEmitterEntity),
     Iceberg(IcebergEmitterEntity),
+    Elasticsearch(ElasticsearchEmitterEntity),
 }
 
 impl EmitterEntityKind {
@@ -765,6 +776,12 @@ impl EmitterEntityKind {
                     .map(Self::Snowflake),
             )
             .chain(IcebergEmitterEntity::ALL.iter().copied().map(Self::Iceberg))
+            .chain(
+                ElasticsearchEmitterEntity::ALL
+                    .iter()
+                    .copied()
+                    .map(Self::Elasticsearch),
+            )
     }
 
     /// The connector that serves this emitter.
@@ -790,6 +807,7 @@ impl EmitterEntityKind {
             Self::MongoDb(entity) => entity.connector(),
             Self::Snowflake(entity) => entity.connector(),
             Self::Iceberg(entity) => entity.connector(),
+            Self::Elasticsearch(entity) => entity.connector(),
         }
     }
 
@@ -816,6 +834,7 @@ impl EmitterEntityKind {
             Self::MongoDb(entity) => entity.keyword(),
             Self::Snowflake(entity) => entity.keyword(),
             Self::Iceberg(entity) => entity.keyword(),
+            Self::Elasticsearch(entity) => entity.keyword(),
         }
     }
 
@@ -842,6 +861,7 @@ impl EmitterEntityKind {
             Self::MongoDb(entity) => entity.phrase(),
             Self::Snowflake(entity) => entity.phrase(),
             Self::Iceberg(entity) => entity.phrase(),
+            Self::Elasticsearch(entity) => entity.phrase(),
         }
     }
 
