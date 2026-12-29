@@ -325,16 +325,18 @@ node's physical clock, not the domain clock, so a paced or stopped domain clock 
 
 Entities that declare `PAUSE` handle it in one of three ways:
 
-- **Stop and return (`KAFKA TOPIC`):** The ingestor reads its delivery mode's full window without a
-  pre-read budget, judges each payload in read order against the clauses in written order, accepts
-  or skips leading payloads, and stops at the first payload a `PAUSE` clause refuses. That payload
-  and every payload read after it return to the transport unconsumed, their held bytes are released
-  immediately, and the ingestor waits for the refusing clause's allowance before reading again.
-  Both counting and measured (`OF …`) `PAUSE` clauses work in every delivery mode (`NO ACK`,
-  `ACK SEQUENTIAL`, `ACK PARALLEL`) and offset mode (`OFFSET BY DOMAIN`,
-  `OFFSET BY CONSUMER GROUP`). Under `ACK PARALLEL MAX n`, returning the suffix after a pause
-  sends back at most `n - 1` records behind an accepted prefix, costing only repeated fetches when
-  the pause ends.
+- **Stop and return (`KAFKA TOPIC`, `NATS STREAM`):** The ingestor reads its delivery mode's full
+  window without a pre-read budget, judges each payload in read order against the clauses in written
+  order, accepts or skips leading payloads, and stops at the first payload a `PAUSE` clause refuses.
+  That payload and every payload read after it return to the transport unconsumed, their held bytes
+  are released immediately, and the ingestor waits for the refusing clause's allowance before
+  reading again. Both counting and measured (`OF …`) `PAUSE` clauses work in every delivery mode the
+  entity declares (`NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` and both offset modes on `KAFKA TOPIC`;
+  `ACK SEQUENTIAL` and `ACK PARALLEL` on `NATS STREAM`). Under `ACK PARALLEL MAX n`, returning the
+  suffix behind an accepted prefix sends back at most `n - 1` records (or all `n` when the first
+  delivery of the batch is refused). On Kafka this costs only repeated fetches when the pause ends;
+  on `NATS STREAM` each returned delivery is negatively acknowledged and counts toward the
+  consumer's `MaxDeliver` when its operator set one (see [NATS](#nats)).
 - **Per-row judgement and "not taken" return (`CLIENT PRODUCER`):** Rows are the messages and are
   judged in submission order against the clauses in written order:
   - Under `SKIP`, each row a clause refuses is consumed as a `THROTTLED` error (offered to the
@@ -354,11 +356,11 @@ Entities that declare `PAUSE` handle it in one of three ways:
     `NotTaken`.
   - A row over a clause's `BURST` or whose measure fails keeps its `LIMIT` or `EVALUATION` error and
     receives the `Rejected` row result.
-- **Pre-read budget (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in
-  `ACK SEQUENTIAL` or `ACK PARALLEL`):** Counting `PAUSE` clauses budget each read before reading
-  so the ingestor reads no more messages than its `PAUSE` clauses admit now, and pauses before
-  reading while any `PAUSE` clause has no room. Measured clauses (`OF …`) with `PAUSE` remain
-  refused on these types until they can return already-read messages.
+- **Pre-read budget (`PULSAR TOPIC`, `SQS QUEUE`, and `RABBITMQ QUEUE` in `ACK SEQUENTIAL` or
+  `ACK PARALLEL`):** Counting `PAUSE` clauses budget each read before reading so the ingestor reads
+  no more messages than its `PAUSE` clauses admit now, and pauses before reading while any `PAUSE`
+  clause has no room. Measured clauses (`OF …`) with `PAUSE` remain refused on these types until
+  they can return already-read messages.
 
 In broker paths, the transport keeps unread or returned records under its own rules while the host
 flushes its open ingest group on cadence, and a quiesce change, `STOP`, move, or `ALTER` ends the
@@ -416,7 +418,7 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 | `PULSAR TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `MQTT TOPIC` | Refused | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | A message that was read cannot go back to its sender |
 | `NATS SUBJECT` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
-| `NATS STREAM` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `NATS STREAM` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `RABBITMQ QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back |
 | `REDIS PUBSUB` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
 | `PROMETHEUS QUERY` | Refused | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
@@ -3601,7 +3603,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: each returned delivery has been negatively acknowledged and answered by the server, and no pull request remains outstanding while paused. |
 | Metadata | metadata.subject: STRING OPTIONAL<br>metadata.reply: STRING OPTIONAL<br>metadata.stream: STRING OPTIONAL<br>metadata.consumer: STRING OPTIONAL<br>metadata.sequence: U64 OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL<br>metadata.delivered: U64 OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3664,6 +3666,23 @@ record of it failed, is negatively acknowledged, so the consumer delivers it aga
 ingestor reads it again on its `RETRY POLICY`. Where the consumer's operator set a `MaxDeliver`, it
 bounds how often the consumer delivers a message, and JetStream stops delivering one that reached
 it.
+
+With a `RATE LIMIT … PAUSE` clause (counting or measured with `OF …`), the ingestor always pulls
+what its delivery mode asks for and judges each delivery in order. At the first delivery a `PAUSE`
+clause refuses, the batch stops: deliveries before it enter the graph and settle independently,
+while that delivery and every later delivery of the batch are negatively acknowledged back to
+JetStream (`-NAK`), waiting for the server's answer to each. If a pull request was still open on
+the inbox (for example after `BATCH TIMEOUT` returned a partial batch), Nervix retires that inbox
+and opens a fresh one before waiting, negatively acknowledging any in-transit deliveries as well,
+so nothing arrives during the pause and the consumer holds no waiting pull request. Returning a
+delivery for `PAUSE` reports no failure, is not paced by `RETRY POLICY`, and is counted in
+`nervix_ingestor_rate_limit_returned_total`. Each return is still one delivery toward the
+consumer's `MaxDeliver` where its operator set one, and JetStream stops delivering a message that
+reaches that limit; an operator who sets `MaxDeliver` should choose `ACK SEQUENTIAL` (where each
+pause returns at most one delivery, and each message is returned at most once per pause) or a small
+`ACK PARALLEL MAX` (where a pause behind an accepted prefix can return up to `n - 1` deliveries, or
+all `n` if the first delivery is refused). If another consumer shares the same durable JetStream
+consumer, it can receive a returned delivery.
 
 When JetStream says the next message would exceed the bytes remaining in a pull, Nervix asks
 for one message by itself. A message that fits the configured limit follows its normal route.

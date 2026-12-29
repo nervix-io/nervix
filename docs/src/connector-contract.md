@@ -2905,7 +2905,8 @@ return support), through `IngestorBatchRequest::max_messages` (while it still us
 budgets), and through the optional `IngestorReadHold` session-control hook, which the host also
 drives while a payload it took waits for a data-path permit.
 
-**Stop-and-return path (`KAFKA TOPIC`).** For a broker entity that declares `RateLimitReturn::Return`,
+**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`).** For a broker entity that declares
+`RateLimitReturn::Return`,
 the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
 window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
 the host costs the batch once, walks the messages in read order through `split_read`, accepts or
@@ -2916,16 +2917,22 @@ skipped prefix (never acknowledging or rejecting returned positions), and hands 
 positions to `BrokerIngestorConnector::return_positions`. Returning is not `reject`: it reports no
 failure, does not advance `RETRY POLICY`, raises no error arm, and increments no
 transport-redelivery counter; instead it increments `nervix_ingestor_rate_limit_returned_total` and
-answers only once the transport has taken the positions back. If settling the prefix fails or the
-graph rejects the prefix, the host runs `return_positions` before `reject` on the prefix so any
-partition appearing in both ends rewound to the earlier prefix offset rather than overwritten
-forward. Once the return succeeds, the host waits on the refusing clause's declared pacing timer
-(`hold_for_allowance`), flushing its open ingest group on cadence and servicing `IngestorReadHold`
-maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait immediately with no read
-underway. A failed `return_positions` call suspends the transport and retries the return on the
-declared retry cadence before reading again, still without rejecting or charging redeliveries.
+answers only once the transport has taken the positions back. For `IngestorSettlement::Batch`
+entities, if settling the prefix fails or the graph rejects the prefix, the host runs
+`return_positions` before `reject` on the prefix so any partition appearing in both ends rewound to
+the earlier prefix offset rather than overwritten forward. For `IngestorSettlement::Individual`
+entities in `ACK PARALLEL` (such as `NATS STREAM`), the host returns the paused suffix immediately
+after intake and settles each consumed prefix delivery independently through `IndividualBatch`, so
+one failed delivery never rejects a healthy sibling and only deliveries still in the graph remain
+pending on the broker. Once the return succeeds, the host waits on the refusing clause's declared
+pacing timer (`hold_for_allowance`), flushing its open ingest group on cadence and servicing
+`IngestorReadHold` maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait
+immediately with no read underway. A failed `return_positions` call suspends the transport (for
+replayable transports) or invalidates the connector's pull so the loop resumes cleanly, and retries
+on the declared retry cadence before reading again, still without rejecting or charging
+redeliveries.
 
-**Pre-read budget path (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, `RABBITMQ QUEUE`).** Entities
+**Pre-read budget path (`PULSAR TOPIC`, `SQS QUEUE`, `RABBITMQ QUEUE`).** Entities
 that have not yet implemented `return_positions` continue to use `IngestorLoopServices::read_budget`
 before each broker read, lowering `IngestorBatchRequest::max_messages` to how many one-unit
 payloads counting `PAUSE` clauses admit now or returning `WaitUntil` while any counting `PAUSE`
@@ -2956,6 +2963,10 @@ inherited topology pauses untouched; revocation, reassignment, suspend, and clos
 return-pause state cleanly. For `OFFSET BY CONSUMER GROUP`, Kafka sets
 `enable.auto.offset.store = false` unconditionally and stores offsets only inside `acknowledge`, so
 `MODE NO ACK` and consumer-group rebalances never store or commit offsets at or past the stop.
+On `NATS STREAM`, `return_positions` retires any still-open pull inbox (opening a fresh inbox and
+draining any in-transit deliveries from the old one) so the server delivers nothing during the pause
+wait, and sends `-NAK` as a request for each in-transit and returned delivery, answering once the
+server has answered each one.
 During a long hold, a Kafka consumer's maintenance is due half of librdkafka's configured
 `max.poll.interval.ms` after the last poll that handed a read its record, the cadence on which
 rust-rdkafka's stream wakes a reader waiting for records. The other half of the interval is left, as

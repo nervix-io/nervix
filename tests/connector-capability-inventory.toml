@@ -786,6 +786,14 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "NATS STREAM INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A NATS STREAM ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A NATS STREAM ingestor honors a measured bytes PAUSE clause without losing or throttling messages" },
+]
+
+[[capability]]
 capability = "BATCH"
 entity = "NATS SUBJECT EMITTER"
 scenarios = [

@@ -55,6 +55,25 @@ async fn durable_pull_consumer_capped(
         .assured("the scenario provisions its NATS JetStream consumer with a request byte limit");
 }
 
+#[given(
+    expr = "NATS JetStream durable pull consumer {string} exists on stream {string} with a \
+            delivery limit of {int}"
+)]
+async fn durable_pull_consumer_max_deliver(
+    world: &mut ScenarioWorld,
+    consumer: String,
+    stream: String,
+    max_deliver: i64,
+) {
+    let consumer = expand_placeholders(world, &consumer);
+    let stream = expand_placeholders(world, &stream);
+    world
+        .cluster()
+        .provision_nats_pull_consumer_max_deliver(&stream, &consumer, max_deliver)
+        .await
+        .assured("the scenario provisions its NATS JetStream consumer with a MaxDeliver limit");
+}
+
 /// The consumer exists before the scenario's ingestor reads it, as an operator who sizes it for a
 /// large window provisions it: up to `pending` deliveries await acknowledgement at once, and each
 /// awaits it for up to `wait` before the consumer delivers it again.
@@ -226,6 +245,28 @@ async fn consumer_has_a_waiting_pull(
         .wait_for_nats_pull_request(&stream, &consumer, bound)
         .await
         .assured("JetStream holds the ingestor's pull request");
+}
+
+#[then(
+    expr = "within {string} NATS JetStream consumer {string} of stream {string} holds {int} \
+            messages for delivery, {int} awaiting acknowledgement, and no waiting pull request"
+)]
+async fn consumer_holds_paused_without_pull(
+    world: &mut ScenarioWorld,
+    duration: String,
+    consumer: String,
+    stream: String,
+    pending: u64,
+    awaiting_acknowledgement: usize,
+) {
+    let consumer = expand_placeholders(world, &consumer);
+    let stream = expand_placeholders(world, &stream);
+    let bound = parse_duration_text(&duration).assured("the step supplies a valid duration");
+    world
+        .cluster()
+        .wait_for_nats_consumer_paused(&stream, &consumer, pending, awaiting_acknowledgement, bound)
+        .await
+        .assured("the NATS JetStream consumer holds only the expected pending state while paused");
 }
 
 #[then(expr = "within {string} client {string} receives a runtime error containing {string}")]
