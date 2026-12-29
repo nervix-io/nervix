@@ -10988,7 +10988,7 @@ dependencies = [
 [[package]]
 name = "pulsar"
 version = "6.9.0"
-source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=8e600fb8f26f7ea67d81107c3030a2871ddc1090#8e600fb8f26f7ea67d81107c3030a2871ddc1090"
+source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3#cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3"
 dependencies = [
  "async-channel",
  "async-trait",

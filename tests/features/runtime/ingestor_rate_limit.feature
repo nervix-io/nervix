@@ -2229,7 +2229,6 @@ Feature: Ingestor rate limits
 
     Examples:
       | entity         | body                                                                                                             |
-      | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE NO ACK        |
       | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                  |
       | NATS STREAM    | nats_main STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s |
 
@@ -3001,3 +3000,393 @@ Feature: Ingestor rate limits
       | 1            | the last command output owner is saved as placeholder "target_node"                  | ALTER SQS QUEUE INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
       | 3            | the last command output owner is saved as placeholder "target_node"                  | ALTER SQS QUEUE INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
       | 3            | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node" | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;     |
+
+  @pulsar_pause_return
+  Scenario Outline: A Pulsar ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once
+    Given Pulsar is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Pulsar messages are rapidly published to topic "rate_pulsar_count_return_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      {"seq":5}
+      {"seq":6}
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_main CONFIG {
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
+      };
+      CREATE PULSAR TOPIC INGESTOR limited
+        FROM pulsar_main TOPIC 'rate_pulsar_count_return_{{test_id}}'
+        SUBSCRIPTION 'rate_pulsar_count_return_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
+        TYPE <subscription_type>
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 2 PER 1s BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      "seq":3
+      "seq":4
+      "seq":5
+      "seq":6
+      """
+    And arrival 3 came no sooner than "500ms" after the recorded rate limit start
+    And arrival 6 came no sooner than "2s" after the recorded rate limit start
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 2 PER 1s BURST 2 PAUSE
+      """
+    And the last command output contains
+      """
+      nervix_ingestor_rate_limit_returned_total:
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 7
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      connector="PULSAR"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+    And within "30s" Pulsar subscription "rate_pulsar_count_return_{{test_id}}" of topic "rate_pulsar_count_return_{{test_id}}" holds 0 unacknowledged messages
+
+    Examples:
+      | cluster_size | subscription_type |
+      | 1            | FAILOVER          |
+      | 3            | FAILOVER          |
+      | 1            | EXCLUSIVE         |
+      | 3            | EXCLUSIVE         |
+      | 1            | SHARED            |
+      | 3            | SHARED            |
+      | 1            | KEY_SHARED        |
+      | 3            | KEY_SHARED        |
+
+  @pulsar_pause_return
+  Scenario Outline: A Pulsar ingestor honors a measured bytes PAUSE clause across delivery modes without losing or throttling messages
+    Given Pulsar is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Pulsar messages are rapidly published to topic "rate_pulsar_bytes_pause_{{test_id}}"
+      """
+      {"seq":1,"pad":"aaaaaaaaaaaaaaaaaaaa"}
+      {"seq":2,"pad":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+      {"seq":3,"pad":"cccccccccc"}
+      {"seq":4,"pad":"dddddddddddddddddddddddddddddddddddddddd"}
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64, pad STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, pad string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_main CONFIG {
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
+      };
+      CREATE PULSAR TOPIC INGESTOR limited
+        FROM pulsar_main TOPIC 'rate_pulsar_bytes_pause_{{test_id}}'
+        SUBSCRIPTION 'rate_pulsar_bytes_pause_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
+        TYPE <subscription_type>
+        MODE <mode>
+        RATE LIMIT 60 OF payload.bytes PER 1s BURST 90 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      "seq":3
+      "seq":4
+      """
+    And arrival 4 came no sooner than "1500ms" after the recorded rate limit start
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 60 OF payload.bytes PER 1s BURST 90 PAUSE
+      """
+    And the last command output contains
+      """
+      nervix_ingestor_rate_limit_returned_total:
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+    And within "30s" Pulsar subscription "rate_pulsar_bytes_pause_{{test_id}}" of topic "rate_pulsar_bytes_pause_{{test_id}}" holds 0 unacknowledged messages
+
+    Examples:
+      | cluster_size | subscription_type | mode                                                                                     |
+      | 1            | FAILOVER          | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 3            | FAILOVER          | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 1            | EXCLUSIVE         | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 3            | EXCLUSIVE         | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 1            | FAILOVER          | NO ACK                                                                                   |
+      | 3            | FAILOVER          | NO ACK                                                                                   |
+
+  @pulsar_pause_return
+  Scenario Outline: STOP during a Pulsar rate-limit pause keeps unaccepted messages on the subscription and START delivers the rest once
+    Given Pulsar is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Pulsar messages are rapidly published to topic "rate_pulsar_stop_pause_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_main CONFIG {
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
+      };
+      CREATE PULSAR TOPIC INGESTOR limited
+        FROM pulsar_main TOPIC 'rate_pulsar_stop_pause_{{test_id}}'
+        SUBSCRIPTION 'rate_pulsar_stop_pause_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
+        TYPE <subscription_type>
+        MODE <mode>
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    When these Plexus commands are executed
+      """
+      STOP;
+      """
+    Then the last command output contains
+      """
+      stopped domain '{{domain}}': every message in motion finished
+      """
+    When these Plexus commands are executed
+      """
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":3
+      "seq":4
+      """
+    And the relay subscription does not receive a payload within "1s"
+    And within "30s" Pulsar subscription "rate_pulsar_stop_pause_{{test_id}}" of topic "rate_pulsar_stop_pause_{{test_id}}" holds 0 unacknowledged messages
+
+    Examples:
+      | cluster_size | subscription_type | mode                                                                                     |
+      | 1            | FAILOVER          | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 3            | FAILOVER          | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 1            | EXCLUSIVE         | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 1            | FAILOVER          | NO ACK                                                                                   |
+
+  @pulsar_pause_return
+  Scenario Outline: ALTER SET RATE LIMIT and a planned move during a Pulsar pause end the wait at once and deliver the returned messages once
+    Given Pulsar is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Pulsar messages are rapidly published to topic "rate_pulsar_pause_interrupt_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_main CONFIG {
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
+      };
+      CREATE PULSAR TOPIC INGESTOR limited
+        FROM pulsar_main TOPIC 'rate_pulsar_pause_interrupt_{{test_id}}'
+        SUBSCRIPTION 'rate_pulsar_pause_interrupt_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
+        TYPE <subscription_type>
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    Then <prepare_target>
+    When these Plexus commands are executed
+      """
+      <operation>
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":3
+      "seq":4
+      """
+    And the relay subscription does not receive a payload within "1s"
+    And within "30s" Pulsar subscription "rate_pulsar_pause_interrupt_{{test_id}}" of topic "rate_pulsar_pause_interrupt_{{test_id}}" holds 0 unacknowledged messages
+
+    Examples:
+      | cluster_size | subscription_type | prepare_target                                                                       | operation                                                                      |
+      | 1            | FAILOVER          | the last command output owner is saved as placeholder "target_node"                  | ALTER PULSAR TOPIC INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | FAILOVER          | the last command output owner is saved as placeholder "target_node"                  | ALTER PULSAR TOPIC INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | EXCLUSIVE         | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node" | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;        |
+      | 3            | FAILOVER          | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node" | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;        |
+
+  @pulsar_pause_return
+  Scenario Outline: Two clauses on one Pulsar ingestor let the first refusing clause decide between PAUSE and SKIP
+    Given Pulsar is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Pulsar messages are rapidly published to topic "rate_pulsar_order_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_main CONFIG {
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
+      };
+      CREATE PULSAR TOPIC INGESTOR ordered_limit
+        FROM pulsar_main TOPIC 'rate_pulsar_order_{{test_id}}'
+        SUBSCRIPTION 'rate_pulsar_order_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
+        TYPE FAILOVER
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        <clauses>
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1
+      """
+    And within "30s" DESCRIBE INGESTOR "ordered_limit" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: <expected_throttled>
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually <paused_check>
+      """
+      domain="{{domain}}"
+      ingestor="ordered_limit"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually <returned_check>
+      """
+      domain="{{domain}}"
+      ingestor="ordered_limit"
+      """
+
+    Examples:
+      | cluster_size | clauses                                                                              | expected_throttled | paused_check       | returned_check     |
+      | 1            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 | reaches at least 1 |
+      | 3            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 | reaches at least 1 |
+      | 1            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           | equals 0           |
+      | 3            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           | equals 0           |

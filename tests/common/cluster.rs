@@ -3564,6 +3564,14 @@ impl Cluster {
         publish_pulsar(&self.dependencies, topic, payload).await
     }
 
+    pub(crate) async fn publish_pulsar_payloads(
+        &self,
+        topic: &str,
+        payloads: &[Vec<u8>],
+    ) -> io::Result<()> {
+        publish_pulsar_payloads(&self.dependencies, topic, payloads).await
+    }
+
     pub(crate) async fn publish_pulsar_tls(&self, topic: &str, payload: &str) -> io::Result<()> {
         publish_pulsar_tls(&self.dependencies, topic, payload).await
     }
@@ -7815,6 +7823,35 @@ async fn publish_pulsar(
     payload: &str,
 ) -> io::Result<()> {
     publish_pulsar_with_addr(dependencies.get(PULSAR_ADDR)?, None, None, topic, payload).await
+}
+
+async fn publish_pulsar_payloads(
+    dependencies: &DependencyEndpoints,
+    topic: &str,
+    payloads: &[Vec<u8>],
+) -> io::Result<()> {
+    let topic = pulsar_topic(topic);
+    let addr = dependencies.get(PULSAR_ADDR)?;
+    let pulsar: Pulsar<_> = Pulsar::builder(addr, TokioExecutor)
+        .build()
+        .await
+        .map_err(io::Error::other)?;
+    let mut producer = pulsar
+        .producer()
+        .with_topic(&topic)
+        .build()
+        .await
+        .map_err(io::Error::other)?;
+    for payload in payloads {
+        nervix_primitives::task::consume_budget().await;
+        producer
+            .send_non_blocking(payload.as_slice())
+            .await
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 async fn publish_pulsar_tls(

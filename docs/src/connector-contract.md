@@ -2905,8 +2905,8 @@ return support), through `IngestorBatchRequest::max_messages` (while it still us
 budgets), and through the optional `IngestorReadHold` session-control hook, which the host also
 drives while a payload it took waits for a data-path permit.
 
-**Stop-and-return path (`KAFKA TOPIC`, `SQS QUEUE`).** For a broker entity that declares
-`RateLimitReturn::Return`,
+**Stop-and-return path (`KAFKA TOPIC`, `PULSAR TOPIC`, `SQS QUEUE`).** For a broker entity that
+declares `RateLimitReturn::Return`,
 the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
 window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
 the host costs the batch once, walks the messages in read order through `split_read`, accepts or
@@ -2926,7 +2926,7 @@ maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait immediatel
 underway. A failed `return_positions` call suspends the transport and retries the return on the
 declared retry cadence before reading again, still without rejecting or charging redeliveries.
 
-**Pre-read budget path (`PULSAR TOPIC`, `NATS STREAM`, `RABBITMQ QUEUE`).** Entities
+**Pre-read budget path (`NATS STREAM`, `RABBITMQ QUEUE`).** Entities
 that have not yet implemented `return_positions` continue to use `IngestorLoopServices::read_budget`
 before each broker read, lowering `IngestorBatchRequest::max_messages` to how many one-unit
 payloads counting `PAUSE` clauses admit now or returning `WaitUntil` while any counting `PAUSE`
@@ -2946,6 +2946,22 @@ read hands over first. It reads nothing further once that read-ahead is full. A 
 before a read follows the broker loop's [retry cadence](#retry-cadence). During intake the host
 reports and retries transport maintenance on the same cadence while admitted work continues to
 settlement.
+
+On Pulsar, `return_positions` pauses the consumer's flow permits so the driver sends no new
+`CommandFlow` permits while the host waits (including across reconnects) and sends one batched
+`CommandRedeliverUnacknowledgedMessages` per topic naming the returned message ids. Because the
+host settles and acknowledges any accepted or skipped prefix before calling `return_positions` (and
+in `MODE NO ACK` queues the unawaited `CommandAck` onto the same FIFO engine channel and broker
+connection before `return_positions` sends `Pause` and `Redeliver`), accepted messages are
+acknowledged before the redelivery request reaches the broker. On `FAILOVER` and `EXCLUSIVE`
+subscriptions, the forked `pulsar-rs` driver advances the consumer's PIP-84 `consumer_epoch`,
+clears its pending buffer and drains stale-epoch items from the local receiver queue, and discards
+in-flight deliveries carrying an older epoch so accepted messages are not repeated and the returned
+messages come back to the same consumer. On `SHARED` and `KEY_SHARED` subscriptions, the batched
+redelivery names only the returned message ids without disturbing unrelated prefetched messages;
+returned messages may reach another consumer or arrive out of order. The next `next_batch` resumes
+flow permits once the read is not already cancelled, and `close_consumer` or a closed consumer
+clears the paused state.
 
 On SQS, `return_positions` makes every returned message visible again at once with one
 `ChangeMessageVisibilityBatch` request (`VisibilityTimeout = 0`) per ten positions, waiting until
