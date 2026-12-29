@@ -382,9 +382,12 @@ pub(crate) fn reply_step(
         CommandDisposition::OutcomeUnknown(_) => Ok(ReplyStep::AwaitOutcome),
         CommandDisposition::ExecutionReferenceExpired => Ok(ReplyStep::ReferenceExpired(outcome)),
         CommandDisposition::Completed { .. }
+        | CommandDisposition::Unchanged
         | CommandDisposition::Failed
         | CommandDisposition::UserNotFound(_)
         | CommandDisposition::PasswordProfileRefused(_)
+        | CommandDisposition::UserAccessSelfTarget(_)
+        | CommandDisposition::LastEnabledUser
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::ExecutionReferenceConflict(_)

@@ -2654,6 +2654,15 @@ impl Cluster {
         self.restart_arranged(RestartArrangement::Unchanged).await
     }
 
+    /// Overrides the Basic authorization header used by readiness and cluster-status probes on
+    /// every node in the cluster (for scenarios that disable the default bootstrap user).
+    pub(crate) fn set_status_authorization(&mut self, user: &str, password: &str) {
+        let authorization = basic_authorization_as(user, password);
+        for node in self.nodes.values_mut() {
+            node.status_authorization = Some(authorization.clone());
+        }
+    }
+
     pub(crate) async fn restart_with_relayed_voter(&mut self, voter: &str) -> io::Result<()> {
         self.restart_arranged(RestartArrangement::RelayedVoter(voter))
             .await
@@ -5829,6 +5838,9 @@ struct NodeHandle {
     /// The settings of the current launch, which bound how long its stop may take. `None` until
     /// the node has been launched.
     launched_settings: Option<NodeSettings>,
+    /// Optional Basic authorization override for readiness and status probes when a scenario
+    /// disables the initial `default` user.
+    status_authorization: Option<String>,
 }
 
 impl NodeHandle {
@@ -5853,6 +5865,7 @@ impl NodeHandle {
             stop_clock: None,
             roots,
             launched_settings: None,
+            status_authorization: None,
         }
     }
 
@@ -6168,7 +6181,10 @@ impl NodeHandle {
     /// Where status requests reach this node: the session endpoint of its configured client
     /// transport, authenticated as the default test user.
     fn status_endpoint(&self) -> StatusEndpoint {
-        let authorization = test_basic_authorization();
+        let authorization = self
+            .status_authorization
+            .clone()
+            .unwrap_or_else(test_basic_authorization);
         match self.config.grpc_mode {
             InternalTransportMode::Http => StatusEndpoint::new(
                 SocketAddr::new(HOST, self.spec.grpc_port),

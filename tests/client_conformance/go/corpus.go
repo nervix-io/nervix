@@ -231,6 +231,14 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 			return nil, errors.New("a password profile refusal has no reason")
 		}
 		lines = append(lines, "PASSWORD_PROFILE_REFUSED reason="+session.EnumNamesPasswordProfileRefusal[*reason])
+	case session.CommandDispositionUserAccessSelfTarget:
+		refused := new(session.UserAccessSelfTarget)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "USER_ACCESS_SELF_TARGET name="+string(refused.Name()))
+	case session.CommandDispositionLastEnabledUser:
+		lines = append(lines, "LAST_ENABLED_USER")
 	case session.CommandDispositionLeaderRedirect:
 		redirect := new(session.LeaderRedirect)
 		if err := union(outcome.Disposition, redirect); err != nil {

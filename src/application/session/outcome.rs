@@ -93,11 +93,16 @@ fn command_disposition(disposition: CommandDisposition) -> WireCommandDispositio
         CommandDisposition::Completed { already_existed } => {
             WireCommandDisposition::Completed { already_existed }
         }
+        CommandDisposition::Unchanged => WireCommandDisposition::Unchanged,
         CommandDisposition::Failed => WireCommandDisposition::Failed,
         CommandDisposition::UserNotFound(name) => WireCommandDisposition::UserNotFound(name),
         CommandDisposition::PasswordProfileRefused(refusal) => {
             WireCommandDisposition::PasswordProfileRefused(refusal)
         }
+        CommandDisposition::UserAccessSelfTarget(name) => {
+            WireCommandDisposition::UserAccessSelfTarget(name)
+        }
+        CommandDisposition::LastEnabledUser => WireCommandDisposition::LastEnabledUser,
         CommandDisposition::NotLeader(redirect) => {
             WireCommandDisposition::NotLeader(leader_redirect(redirect))
         }
@@ -130,12 +135,17 @@ fn statement_outcome(result: CommandResult) -> StatementOutcome {
         CommandDisposition::Completed { already_existed } => {
             StatementDisposition::Completed { already_existed }
         }
+        CommandDisposition::Unchanged => StatementDisposition::Completed {
+            already_existed: false,
+        },
         CommandDisposition::NotLeader(redirect) => {
             StatementDisposition::NotLeader(leader_redirect(redirect))
         }
         CommandDisposition::Failed
         | CommandDisposition::UserNotFound(_)
         | CommandDisposition::PasswordProfileRefused(_)
+        | CommandDisposition::UserAccessSelfTarget(_)
+        | CommandDisposition::LastEnabledUser
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::OutcomeUnknown(_)

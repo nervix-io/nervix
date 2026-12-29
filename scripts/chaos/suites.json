@@ -49,6 +49,13 @@
           "run": ["password-rotation", "--nodes", "3"]
         },
         {
+          "id": "user-access",
+          "shard": 1,
+          "budget_minutes": 7,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["user-access", "--nodes", "3"]
+        },
+        {
           "id": "lifetimes-fill-3-owner-crash",
           "shard": 1,
           "budget_minutes": 25,

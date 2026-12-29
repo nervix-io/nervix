@@ -86,6 +86,10 @@ impl ModelArchive {
                         210000, [54; 16], [54; 64],
                     )
                     .assured("the fixed credential has a bounded iteration count"),
+                    status: arbitrary.entropy().pick([
+                        nervix_models::UserAccessStatus::Enabled,
+                        nervix_models::UserAccessStatus::Disabled,
+                    ]),
                 }],
             })
         } else {

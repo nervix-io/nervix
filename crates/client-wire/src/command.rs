@@ -77,10 +77,14 @@ pub enum CommandDisposition {
         /// The statement found the entity it creates already present and changed nothing.
         already_existed: bool,
     },
+    /// The command was permitted and succeeded because the target already had the requested state.
+    Unchanged,
     /// The command failed definitively; the outcome's message and diagnostics say why.
     Failed,
     UserNotFound(nervix_models::UserName),
     PasswordProfileRefused(PasswordProfileRefusal),
+    UserAccessSelfTarget(nervix_models::UserName),
+    LastEnabledUser,
     NotLeader(LeaderRedirect),
     /// The serving leader holds no binding for the session's transaction. Attach it again and
     /// retry.
@@ -117,6 +121,10 @@ impl CommandDisposition {
                 wire::CommandDisposition::CommandCompleted,
                 encode_completed(encoder, *already_existed),
             ),
+            Self::Unchanged => EncodedUnion::new(
+                wire::CommandDisposition::CommandUnchanged,
+                wire::CommandUnchanged::create(encoder.fbb(), &wire::CommandUnchangedArgs {}),
+            ),
             Self::Failed => EncodedUnion::new(
                 wire::CommandDisposition::RequestFailed,
                 wire::RequestFailed::create(encoder.fbb(), &wire::RequestFailedArgs {}),
@@ -138,6 +146,18 @@ impl CommandDisposition {
                 );
                 EncodedUnion::new(wire::CommandDisposition::PasswordProfileRefused, profile)
             }
+            Self::UserAccessSelfTarget(user) => {
+                let name = encoder.text("UserAccessSelfTarget.name", user.as_str())?;
+                let self_target = wire::UserAccessSelfTarget::create(
+                    encoder.fbb(),
+                    &wire::UserAccessSelfTargetArgs { name: Some(name) },
+                );
+                EncodedUnion::new(wire::CommandDisposition::UserAccessSelfTarget, self_target)
+            }
+            Self::LastEnabledUser => EncodedUnion::new(
+                wire::CommandDisposition::LastEnabledUser,
+                wire::LastEnabledUser::create(encoder.fbb(), &wire::LastEnabledUserArgs {}),
+            ),
             Self::NotLeader(redirect) => EncodedUnion::new(
                 wire::CommandDisposition::LeaderRedirect,
                 redirect.encode(encoder)?,
@@ -258,8 +278,14 @@ impl CommandDisposition {
                 decoder.required_enumeration("PasswordProfileRefused.reason", profile.reason())?;
             return Ok(Self::PasswordProfileRefused(reason));
         }
+        if let Some(self_target) = outcome.disposition_as_user_access_self_target() {
+            let name = decoder.name("UserAccessSelfTarget.name", self_target.name())?;
+            return Ok(Self::UserAccessSelfTarget(name));
+        }
         match outcome.disposition_type() {
+            wire::CommandDisposition::CommandUnchanged => Ok(Self::Unchanged),
             wire::CommandDisposition::RequestFailed => Ok(Self::Failed),
+            wire::CommandDisposition::LastEnabledUser => Ok(Self::LastEnabledUser),
             wire::CommandDisposition::ExecutionReferenceExpired => {
                 Ok(Self::ExecutionReferenceExpired)
             }

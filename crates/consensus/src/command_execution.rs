@@ -102,7 +102,15 @@ pub enum CommandExecutionDisposition {
         /// The statement found the entity it creates already present and changed nothing.
         already_existed: bool,
     },
+    /// The command was permitted and succeeded because the target already had the requested state.
+    Unchanged,
     Failed,
+    /// A user access change or restore attempted to disable the submitting user.
+    UserAccessSelfTarget {
+        name: UserName,
+    },
+    /// A user access change or restore would leave zero enabled accounts.
+    LastEnabledUser,
     /// A COMMIT whose expected preview no longer described the transaction, so nothing applied.
     /// Recording both previews lets a recovered outcome still say that the transaction moved,
     /// rather than only that the commit failed.
@@ -332,6 +340,12 @@ pub enum CommandExecutionEffect {
     SetUserPassword {
         name: UserName,
         password_credential: nervix_models::PasswordCredential,
+        authenticated_at: nervix_models::CredentialRevision,
+    },
+    /// The admission write applies this access change and records its result together.
+    SetUserAccess {
+        name: UserName,
+        status: nervix_models::UserAccessStatus,
         authenticated_at: nervix_models::CredentialRevision,
     },
     EditAdministrativeLabels {
@@ -667,6 +681,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::SetUserPassword { .. }
+                | CommandExecutionEffect::SetUserAccess { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -694,6 +709,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::SetUserPassword { .. }
+                | CommandExecutionEffect::SetUserAccess { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -761,6 +777,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::SetUserPassword { .. }
+                | CommandExecutionEffect::SetUserAccess { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -801,6 +818,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::SetUserPassword { .. }
+                | CommandExecutionEffect::SetUserAccess { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -837,6 +855,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::StopDomain { .. }
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
+                | CommandExecutionEffect::SetUserAccess { .. }
                 | CommandExecutionEffect::DropNode { .. }
                 | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -946,6 +965,7 @@ impl CommandExecution {
             | CommandExecutionEffect::StopDomain { .. }
             | CommandExecutionEffect::ResolveOperation { .. }
             | CommandExecutionEffect::StartDomain { .. }
+            | CommandExecutionEffect::SetUserAccess { .. }
             | CommandExecutionEffect::DropNode { .. }
             | CommandExecutionEffect::RotateContinuationSecret { .. }
             | CommandExecutionEffect::RotateLicenseClusterKey { .. }

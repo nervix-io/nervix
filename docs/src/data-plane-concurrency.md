@@ -4990,9 +4990,8 @@ and a materialized relay's holding unit has a state task but no owner task.
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
 never per record: every key it holds that the current count places in another unit, keyed by
 fingerprint in a persistent ordered map, with that unit and whether the unit released it to its
-claimant; the keys it claimed in the epoch; the claims it has in flight; the keys whose input it
-parks; and the stamp of the moves it took part in, which [state
-inspection](#processor-state-inspection-requests) reads. A key it gave away stays among those it
+claimant; the keys it claimed in the epoch; the claims it has in flight; and the keys whose input it
+parks. A key it gave away stays among those it
 holds until its node [has stored that](#confirming-a-forget). The last count changes when a key's
 first input parks and when its parked input is released, never for a further input of a key that
 already waits, so a parked batch publishes nothing. Claimants read catalog pages from that

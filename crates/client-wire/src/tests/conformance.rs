@@ -626,6 +626,21 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             command(1, CommandDisposition::UserNotFound(name("operator"))),
         ),
         (
+            "server_command_unchanged.nxsm",
+            command(1, CommandDisposition::Unchanged),
+        ),
+        (
+            "server_command_user_access_self_target.nxsm",
+            command(
+                1,
+                CommandDisposition::UserAccessSelfTarget(name("operator")),
+            ),
+        ),
+        (
+            "server_command_last_enabled_user.nxsm",
+            command(1, CommandDisposition::LastEnabledUser),
+        ),
+        (
             "server_command_inferencer_state.nxsm",
             reply(
                 23,
@@ -2231,9 +2246,12 @@ fn cells(values: CellsView<'_>, fields: &[SchemaField]) -> String {
 fn disposition(disposition: &CommandDisposition) -> &'static str {
     match disposition {
         CommandDisposition::Completed { .. } => "completed",
+        CommandDisposition::Unchanged => "unchanged",
         CommandDisposition::Failed => "failed",
         CommandDisposition::UserNotFound(_) => "user_not_found",
         CommandDisposition::PasswordProfileRefused(_) => "password_profile_refused",
+        CommandDisposition::UserAccessSelfTarget(_) => "user_access_self_target",
+        CommandDisposition::LastEnabledUser => "last_enabled_user",
         CommandDisposition::NotLeader(_) => "not_leader",
         CommandDisposition::TransactionDetached { .. } => "transaction_detached",
         CommandDisposition::TransactionTakenOver { .. } => "transaction_taken_over",
@@ -2974,6 +2992,12 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
         CommandDisposition::UserNotFound(name) => lines.push(format!("USER_NOT_FOUND name={name}")),
         CommandDisposition::PasswordProfileRefused(reason) => {
             lines.push(format!("PASSWORD_PROFILE_REFUSED reason={reason:?}"));
+        }
+        CommandDisposition::UserAccessSelfTarget(name) => {
+            lines.push(format!("USER_ACCESS_SELF_TARGET name={name}"));
+        }
+        CommandDisposition::LastEnabledUser => {
+            lines.push("LAST_ENABLED_USER".to_string());
         }
         CommandDisposition::NotLeader(LeaderRedirect {
             leader: Some(leader),
