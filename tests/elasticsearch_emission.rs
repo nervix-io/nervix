@@ -60,16 +60,11 @@ impl ElasticsearchIndex {
 #[given("an Elasticsearch index and its scoped writer resource are ready")]
 async fn given_elasticsearch_index(world: &mut ScenarioWorld) {
     initialize_scenario_identity(world);
-    world
-        .dependencies
-        .start_elasticsearch(&world.test_id)
-        .await
-        .assured("the pinned, secured Elasticsearch dependency starts");
     let (fixture, proxy) = world
         .dependencies
-        .elasticsearch_fixture()
+        .elasticsearch_fixture(&world.test_id)
         .await
-        .assured("the controlled Elasticsearch HTTPS proxy starts");
+        .assured("the pinned, secured Elasticsearch dependency and its HTTPS proxy start");
     let authority = proxy.authority().to_vec();
     let scope = fixture.open_scope();
     let index = scope.scope().index_name("readings");
