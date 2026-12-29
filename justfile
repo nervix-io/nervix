@@ -6262,6 +6262,11 @@ test-chaos-missed-inherited-move:
 test-chaos-missed-rows:
     exec bash scripts/chaos/tests/missed-rows-self-test.sh
 
+# Run the lost-list-owner option checks, failover-state gate, kill/statement order, answers it reads
+# and its strict verdict without the other external harness checks.
+test-chaos-lost-list-owner:
+    exec bash scripts/chaos/tests/lost-list-owner-self-test.sh
+
 # Run the controls of a run's own name server, its overlay, its answers, the questions read in its
 # log and the start in which the last node comes late, without the other external harness checks.
 test-chaos-name-server:

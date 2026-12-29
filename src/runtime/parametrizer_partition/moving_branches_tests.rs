@@ -56,6 +56,19 @@ impl TestBranchPartition {
         runtime.note_departures(&self.service, own_part, None);
     }
 
+    /// Same as [`Self::enter_transition`] for a service replacing `former` of the same partition
+    /// during `transition` (for example after an owner failover).
+    pub(in crate::runtime) fn enter_transition_replacing(
+        &self,
+        runtime: &Runtime,
+        transition: &UnitPartitionTransition,
+        former: &Self,
+    ) {
+        let mut own_part = transition.clone();
+        own_part.unit = self.service.subject.unit;
+        runtime.note_departures(&self.service, own_part, Some(&former.service));
+    }
+
     /// The change that the partition took part in is over on this node.
     pub(in crate::runtime) fn leave_transition(&self) {
         self.service.leave_transition();
