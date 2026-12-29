@@ -382,7 +382,7 @@ impl WireCase {
         let disposition_choice = arbitrary.entropy().byte() % 8;
         let refusal_choice = arbitrary.entropy().byte();
         let status_choice = arbitrary.entropy().byte() % 8;
-        let outcome_choice = arbitrary.entropy().byte() % 5;
+        let outcome_choice = arbitrary.entropy().byte() % 6;
         let answer_accepts = arbitrary.entropy().flag();
         let kind = arbitrary.entropy().pick([
             RelayPayloadKind::Routed,
@@ -553,8 +553,9 @@ fn remote_ack_outcome(
             sequence: arbitrary.entropy().any_u64(),
             parked: arbitrary.entropy().flag(),
         },
-        2 => RemoteAckOutcome::Ack,
-        3 => RemoteAckOutcome::Stopped,
+        2 => RemoteAckOutcome::DeliveryAlive,
+        3 => RemoteAckOutcome::Ack,
+        4 => RemoteAckOutcome::Stopped,
         _ => RemoteAckOutcome::NoAck(reason),
     }
 }
