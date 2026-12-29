@@ -877,7 +877,7 @@ struct FirstBatch {
 pub(super) enum NewBranchBuild {
     Built {
         guard: super::parametrizer_partition::PartBuildGuard,
-        result: error_stack::Result<PreparedProcessorBranch, ProcessorBranchTaskError>,
+        result: error_stack::Result<Box<PreparedProcessorBranch>, ProcessorBranchTaskError>,
     },
     WaitedForCreation,
 }
@@ -1194,10 +1194,6 @@ impl BranchTemplate {
 impl FirstBatch {
     /// Reserve and build the missing branch, or wait for the unit's concurrent branch creation of
     /// the same key when one is already in flight.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(lifecycle, reason = "a key's first batch builds its branch once")
-    )]
     async fn dispatch_missing(
         self,
         context: &ProcessorNodeDispatchContext<'_>,
@@ -1340,7 +1336,8 @@ impl FirstBatch {
                 BranchWasmGeneration::Recorded,
                 &opening,
             )
-            .await;
+            .await
+            .map(Box::new);
             NewBranchBuild::Built { guard, result }
         })
     }
@@ -1383,7 +1380,7 @@ impl FirstBatch {
                 };
             }
             NewBranchBuild::Built { guard, result } => match result {
-                Ok(prepared) => (guard, prepared),
+                Ok(prepared) => (guard, *prepared),
                 Err(error) => {
                     drop(guard);
                     parts.release_unbuilt(&self.key);

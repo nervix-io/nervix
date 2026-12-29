@@ -96,11 +96,7 @@ impl PartBuildGuard {
     /// Installs `part` in place of this reservation and wakes any waiter.
     pub(in crate::runtime) fn finish(mut self, part: NodePart) {
         let done = self.done.take();
-        {
-            let mut held = self.parts.0.held.lock();
-            held.by_node
-                .insert(self.node.clone(), HeldNodePart::Ready(part));
-        }
+        self.parts.finish_building(&self.node, part);
         if let Some(done) = done {
             done.cancel();
         }
@@ -112,15 +108,7 @@ impl Drop for PartBuildGuard {
         let Some(done) = self.done.take() else {
             return;
         };
-        {
-            let mut held = self.parts.0.held.lock();
-            if matches!(
-                held.by_node.get(&self.node),
-                Some(HeldNodePart::Building(existing)) if Arc::ptr_eq(existing, &done)
-            ) {
-                held.by_node.remove(&self.node);
-            }
-        }
+        self.parts.cancel_building(&self.node, &done);
         done.cancel();
     }
 }
@@ -278,6 +266,23 @@ impl BranchParts {
                     done: Some(done),
                 })
             }
+        }
+    }
+
+    /// Complete an exclusive build reservation by installing `part`.
+    fn finish_building(&self, node: &NodeRef, part: NodePart) {
+        let mut held = self.0.held.lock();
+        held.by_node.insert(node.clone(), HeldNodePart::Ready(part));
+    }
+
+    /// Remove an uncompleted exclusive build reservation if `done` is still the active marker.
+    fn cancel_building(&self, node: &NodeRef, done: &Arc<CancellationToken>) {
+        let mut held = self.0.held.lock();
+        if matches!(
+            held.by_node.get(node),
+            Some(HeldNodePart::Building(existing)) if Arc::ptr_eq(existing, done)
+        ) {
+            held.by_node.remove(node);
         }
     }
 

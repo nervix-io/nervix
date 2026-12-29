@@ -365,20 +365,20 @@ impl CheckedServer {
         handoffs: Vec<ProcessorBranchHandoff>,
     ) -> UnitInput {
         let parametrizer = named::<ParametrizerName>("by_tenant");
-        let partition = match self.runtime.installed_branch_partition(
-            &self.domain,
-            &parametrizer,
-            Unit::SINGLE,
-        ) {
-            Some(service) => TestBranchPartition { service },
-            None => self.runtime.install_test_owned_branch_partition_with_limit(
-                &self.domain,
-                &parametrizer,
-                Unit::SINGLE,
-                self.name.clone(),
-                most_branches.unwrap_or(nonzero!(64_usize)),
-            ),
-        };
+        let partition =
+            match self
+                .runtime
+                .installed_branch_partition(&self.domain, &parametrizer, Unit::SINGLE)
+            {
+                Some(service) => TestBranchPartition { service },
+                None => self.runtime.install_test_owned_branch_partition_with_limit(
+                    &self.domain,
+                    &parametrizer,
+                    Unit::SINGLE,
+                    self.name.clone(),
+                    most_branches.unwrap_or(nonzero!(64_usize)),
+                ),
+            };
         let mut template = self.processor.template();
         template.parametrizer = Some(parametrizer);
         template.branch_max_branches = most_branches;

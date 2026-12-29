@@ -308,9 +308,7 @@ async fn misplaced_keys_and_in_progress_builds_are_skipped_by_creation_pass() {
         [(kept.clone(), 1), (misplaced.clone(), 2)],
     );
     // Reserve `kept` as if a first batch is concurrently building it.
-    let processor_parts = unit
-        .parts
-        .begin_building(&Some(kept.clone()), 1);
+    let processor_parts = unit.parts.begin_building(&Some(kept.clone()), 1);
     let crate::runtime::processor_parts::BeginProcessorBuild::Claimed(guard) = processor_parts
     else {
         panic!("expected exclusive build reservation for kept key");
