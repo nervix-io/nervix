@@ -34,7 +34,7 @@ use crate::{
     PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestor, PulsarSubscription,
     PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqEmitter,
     RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter, RedisIngestor, RedisPubSubIngestor,
-    SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
+    SentryEmitter, SnowflakeEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
     SyslogListenerIngestor, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
     WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor, ZeroMqPullIngestor,
 };
@@ -757,6 +757,9 @@ impl EmitterEntity {
             Self::MongoDb(MongoDbEmitter::Collection(entity)) => {
                 presentation.external_locator(entity.collection.as_str());
                 presentation.conflict = entity.conflict_action.conflict_clause();
+            }
+            Self::Snowflake(SnowflakeEmitter::Table(entity)) => {
+                presentation.external_locator(entity.table.as_str())
             }
             Self::Iceberg(IcebergEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());

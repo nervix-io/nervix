@@ -597,9 +597,16 @@ fn emitter(kind: EmitterEntityKind) -> Value {
 /// How a row store holds each mapped value: every scalar type at the top level and as a list
 /// element, successive types with the same encoding stated once.
 fn store_encodings(declaration: &'static nervix_models::StoreEncodings) -> Value {
+    let list = match declaration.maximum_list_levels() {
+        Some(levels) => format!(
+            "{}, with at most {levels} lists inside one another",
+            declaration.list()
+        ),
+        None => declaration.list().to_string(),
+    };
     json!({
         "top_level": scalar_encodings(declaration.top_levels()),
-        "list": declaration.list(),
+        "list": list,
         "elements": scalar_encodings(declaration.elements()),
     })
 }
@@ -855,6 +862,13 @@ fn client(kind: ConnectorKind) -> Option<Value> {
             keys.join(", ")
         ));
     }
+    if let Some(uses) = config.single_use() {
+        let uses: Vec<_> = uses.iter().map(|block| block.keyword()).collect();
+        constraints.push(format!(
+            "Written for one use: exactly one of {}.",
+            uses.join(", ")
+        ));
+    }
     Some(
         json!({ "kind": kind.keyword(), "pool": pool, "config_owner": config_owner, "options": options,
             "keys": keys, "namespaces": namespaces, "reserved": config.reserved(),
@@ -875,6 +889,7 @@ fn client_key(key: &ClientConfigKey) -> Value {
         block,
         readers,
         choice,
+        mounted,
     } = *key;
     let presence = match presence {
         ClientConfigPresence::Required => "required".to_owned(),
@@ -912,6 +927,10 @@ fn client_key(key: &ClientConfigKey) -> Value {
         ClientConfigValue::Url(schemes) => format!("URL ({})", schemes.join(" or ")),
         ClientConfigValue::HostPortUrl(schemes) => format!(
             "URL naming only a host and a port ({})",
+            schemes.join(" or ")
+        ),
+        ClientConfigValue::Origin(schemes) => format!(
+            "URL naming only a host and, where it needs one, a port ({})",
             schemes.join(" or ")
         ),
         ClientConfigValue::DriverUrl(url) => {
@@ -959,7 +978,15 @@ fn client_key(key: &ClientConfigKey) -> Value {
             "TLS private key; requires tls_cert_file"
         }
         ClientConfigValue::File(ClientConfigFile::MountedFile) => "driver file",
+        ClientConfigValue::File(ClientConfigFile::AccessToken) => {
+            "access token; one line and nothing else"
+        }
         _ => "none",
+    };
+    let file = if mounted {
+        format!("{file}; only from the resource the client mounts with MOUNT")
+    } else {
+        file.to_owned()
     };
     json!({ "name": name, "written": key.written_form().label(), "presence": presence,
         "type": value, "owner": owner, "confidential": confidential, "file": file,

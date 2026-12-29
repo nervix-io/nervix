@@ -1,7 +1,8 @@
 //! Pre-commit client validation at the server composition root.
 //!
 //! Layer: control plane.
-//! - **Owns.** Bounded offline inspection and the confidential command-refusal projection.
+//! - **Owns.** Bounded offline inspection, the check that a file its connector takes only from the
+//!   client's mount lies there, and the confidential command-refusal projection.
 //! - **Depends on.** Client declarations, resource rendering, the executor and connector parsers.
 //! - **Must not know.** Connections, graph execution, delivery or connector task lifetimes.
 
@@ -10,11 +11,13 @@
     nervix::layer(control_plane, reason = "owns pre-commit client inspection")
 )]
 
+use std::path::Path;
+
 use ahash::HashSet;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_connector::OfflineClientConfigError;
+use nervix_connector::{ClientResourceMounts, OfflineClientConfigError};
 use nervix_execution::MemoryClass;
 use nervix_models::{
     ClientConfigBlock, ClientConfigEntry, ClientConfigOwner, ClientConfigSchemaError,
@@ -22,7 +25,8 @@ use nervix_models::{
     IngestorEntityKind, IngestorInput, IngestorName, Model, ModelKind, MqttClientConfig,
     MqttClientConfigError, NodeRef, PrometheusApiRoot, PrometheusClientConfigError, SyslogIngestor,
     SyslogIngestorEntity, SyslogListenerClient, WebsocketsClientConfig,
-    WebsocketsClientConfigError, validate_clickhouse_client_config, validate_syslog_client_config,
+    WebsocketsClientConfigError, validate_clickhouse_client_config,
+    validate_snowflake_client_config, validate_syslog_client_config,
 };
 
 use super::{ModelBindingValidationError, SessionServiceImpl};
@@ -42,6 +46,11 @@ enum ClientValidationError {
     Schema,
     #[error("client config file key '{key}' is not a readable file")]
     File { key: &'static str },
+    #[error(
+        "client config file key '{key}' must name a file in the resource the client mounts with \
+         MOUNT"
+    )]
+    FileOutsideMount { key: &'static str },
     #[error("client driver configuration is invalid")]
     Driver,
 }
@@ -191,10 +200,14 @@ impl SessionServiceImpl {
                                 0,
                             )
                             .change_context(ClientValidationError::Resolve)?;
-                        let validation = if connector == ConnectorKind::ClickHouse {
-                            validate_clickhouse_client_config(&resolved.entries)
-                        } else {
-                            declaration.config.validate_rendered(&resolved.entries)
+                        let validation = match connector {
+                            ConnectorKind::ClickHouse => {
+                                validate_clickhouse_client_config(&resolved.entries)
+                            }
+                            ConnectorKind::Snowflake => {
+                                validate_snowflake_client_config(&resolved.entries)
+                            }
+                            _ => declaration.config.validate_rendered(&resolved.entries),
                         };
                         validation.change_context(ClientValidationError::Schema)?;
                         Self::validate_rendered_client_values(connector, &resolved.entries)?;
@@ -218,6 +231,13 @@ impl SessionServiceImpl {
                                 && key.owner == ClientConfigOwner::Nervix
                                 && matches!(key.value, ClientConfigValue::File(_))
                             {
+                                if key.mounted {
+                                    Self::mounted_client_file(
+                                        key.name,
+                                        &entry.value,
+                                        resolved.mounts.as_deref(),
+                                    )?;
+                                }
                                 Self::readable_client_file(key.name, &entry.value)?;
                             }
                         }
@@ -233,6 +253,21 @@ impl SessionServiceImpl {
             .change_context(ClientValidationError::Admission)
             .change_context_lazy(context)?;
         result.change_context_lazy(context)
+    }
+
+    /// Requires a file its connector takes only from the client's mount to lie there, so a client
+    /// that writes a path of the node, or mounts nothing, is refused by the key it writes.
+    fn mounted_client_file(
+        key: &'static str,
+        path: &str,
+        mounts: Option<&ClientResourceMounts>,
+    ) -> error_stack::Result<(), ClientValidationError> {
+        if let Some(mounts) = mounts
+            && mounts.holds(Path::new(path))
+        {
+            return Ok(());
+        }
+        Err(Report::new(ClientValidationError::FileOutsideMount { key }))
     }
 
     fn readable_client_file(
@@ -333,6 +368,9 @@ fn validate_driver(
         ConnectorKind::Pulsar => nervix_connector_pulsar::validate_client_configuration(config),
         ConnectorKind::ZeroMq => nervix_connector_zeromq::validate_client_configuration(config),
         ConnectorKind::Sentry => nervix_connector_sentry::validate_client_configuration(config),
+        ConnectorKind::Snowflake => {
+            nervix_connector_snowflake::validate_client_configuration(config)
+        }
         ConnectorKind::Sqs => nervix_connector_sqs::validate_client_configuration(config),
         ConnectorKind::Websockets => {
             nervix_connector_websockets::validate_client_configuration(config)
@@ -435,6 +473,87 @@ mod tests {
                  no certificate"
             )
         );
+    }
+
+    #[test]
+    fn a_file_that_holds_no_access_token_is_refused_by_its_key_and_the_rule_it_breaks() {
+        let directory = tempfile::tempdir().assured("a temporary directory can be created");
+        let token_file = directory.path().join("pat");
+        std::fs::write(&token_file, "private-token\nand another line\n")
+            .assured("the fixture token file can be written");
+        let config = [ClientConfigEntry {
+            key: "token_file".to_string(),
+            value: token_file.display().to_string(),
+        }];
+        let report = validate_driver(ConnectorKind::Snowflake, &config)
+            .err()
+            .assured("a token is one line")
+            .change_context(ModelBindingValidationError::Client {
+                domain: DomainName::parse("sales").assured("sales is a valid domain name"),
+                node: nervix_models::ClientName::parse("warehouse")
+                    .assured("warehouse is a valid client name"),
+            });
+        assert_eq!(
+            client_validation_message(&report).as_deref(),
+            Some(
+                "invalid client 'warehouse' in domain 'sales': client config key 'token_file' \
+                 names a file that does not hold one access token: a single line of visible ASCII \
+                 characters, in at most 8192 bytes"
+            )
+        );
+        assert!(!format!("{report:?}").contains("private-token"));
+    }
+
+    #[test]
+    fn a_file_outside_the_clients_mount_is_refused_by_its_key() {
+        let root = tempfile::tempdir().assured("a temporary directory can be created");
+        let mount = root.path().join("writer_identity");
+        std::fs::create_dir(&mount).assured("the fixture mount can be created");
+        let mounted = mount.join("pat");
+        let beside = root.path().join("pat");
+        for file in [&mounted, &beside] {
+            std::fs::write(file, "token").assured("the fixture token can be written");
+        }
+        let climbing = mount.join("../pat");
+        let mounts = ClientResourceMounts::new(
+            root,
+            [("writer_identity".to_string(), mount)]
+                .into_iter()
+                .collect(),
+        );
+
+        let inside = SessionServiceImpl::mounted_client_file(
+            "token_file",
+            &mounted.display().to_string(),
+            Some(&mounts),
+        );
+        assert!(inside.is_ok());
+
+        for (path, mounts) in [
+            (&beside, Some(&mounts)),
+            (&climbing, Some(&mounts)),
+            (&mounted, None),
+        ] {
+            let report = SessionServiceImpl::mounted_client_file(
+                "token_file",
+                &path.display().to_string(),
+                mounts,
+            )
+            .err()
+            .assured("the client mounts no such file")
+            .change_context(ModelBindingValidationError::Client {
+                domain: DomainName::parse("sales").assured("sales is a valid domain name"),
+                node: nervix_models::ClientName::parse("warehouse")
+                    .assured("warehouse is a valid client name"),
+            });
+            assert_eq!(
+                client_validation_message(&report).as_deref(),
+                Some(
+                    "invalid client 'warehouse' in domain 'sales': client config file key \
+                     'token_file' must name a file in the resource the client mounts with MOUNT"
+                )
+            );
+        }
     }
 
     #[test]

@@ -631,6 +631,7 @@ impl<'graph> GraphDeclarations<'graph> {
             | Model::ClientPostgres(_)
             | Model::ClientMySql(_)
             | Model::ClientMongoDb(_)
+            | Model::ClientSnowflake(_)
             | Model::ClientWebsockets(_)
             | Model::Vhost(_)
             | Model::Endpoint(_)

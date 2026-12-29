@@ -22,7 +22,7 @@ use nervix_models::{
     CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
     CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
 };
 use strum::IntoEnumIterator as _;
@@ -395,11 +395,17 @@ fn max_requests_value<'src>()
     nonzero_u32_value("max_requests", "maximum requests must be greater than zero")
 }
 
+/// `MAX REQUESTS <count>`: how many requests a client runs together on a node.
+fn max_requests_clause<'src>()
+-> impl Parser<'src, &'src [Token], NonZeroU32, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase2(Identifier::Max, Identifier::Requests).ignore_then(max_requests_value())
+}
+
 /// The shape every connector-headed client definition shares.
 ///
 /// `before_mount` is the one part that varies: the two declared bounds of a pool-capable
-/// client, the optional request limit, the optional signaling protocol of a WebSockets client,
-/// and nothing at all for the rest.
+/// client, the request limit a client may or must state, the optional signaling protocol of a
+/// WebSockets client, and nothing at all for the rest.
 /// Keeping one chain is what makes `IF NOT EXISTS`, the name, the mount, the configuration block
 /// and the optional terminator identical for every client type.
 fn create_client_parser<'src, B: 'src, T: nervix_models::EntityMetadata + Clone + 'src>(
@@ -443,6 +449,9 @@ macro_rules! declare_client_parsers {
         }
         request_limit {
             $($limited_parser:ident: $LimitedKeyword:ident => $LimitedClient:ident($LimitedVariant:ident),)+
+        }
+        required_request_limit {
+            $($stated_parser:ident: $StatedKeyword:ident => $StatedClient:ident($StatedVariant:ident),)+
         }
     ) => {
         $(
@@ -521,10 +530,31 @@ macro_rules! declare_client_parsers {
                     <$LimitedClient<RequestedResourceVersion>>::CONNECTOR,
                     Identifier::$LimitedKeyword,
                     <$LimitedClient<RequestedResourceVersion>>::DECLARATION.config,
-                    kw_phrase2(Identifier::Max, Identifier::Requests)
-                        .ignore_then(max_requests_value())
-                        .or_not(),
+                    max_requests_clause().or_not(),
                     |name, max_requests, mount, config| $LimitedClient {
+                        labels: Default::default(),
+                        name,
+                        max_requests,
+                        mount,
+                        config,
+                    },
+                )
+            }
+        )+
+
+        $(
+            pub fn $stated_parser<'src>() -> impl Parser<
+                'src,
+                &'src [Token],
+                CreateStatement<$StatedClient<RequestedResourceVersion>>,
+                extra::Err<ParseError<'src>>,
+            > + Clone {
+                create_client_parser(
+                    <$StatedClient<RequestedResourceVersion>>::CONNECTOR,
+                    Identifier::$StatedKeyword,
+                    <$StatedClient<RequestedResourceVersion>>::DECLARATION.config,
+                    max_requests_clause(),
+                    |name, max_requests, mount, config| $StatedClient {
                         labels: Default::default(),
                         name,
                         max_requests,
@@ -567,6 +597,11 @@ macro_rules! declare_client_parsers {
                         create.map_body(Model::$LimitedVariant).map_body(Box::new)
                     }),
                 )+
+                $(
+                    $stated_parser().map(|create| {
+                        create.map_body(Model::$StatedVariant).map_body(Box::new)
+                    }),
+                )+
             )
         }
     };
@@ -601,6 +636,9 @@ declare_client_parsers! {
     request_limit {
         create_client_http_parser: Http => CreateClientHttp(ClientHttp),
         create_client_clickhouse_parser: Clickhouse => CreateClientClickHouse(ClientClickHouse),
+    }
+    required_request_limit {
+        create_client_snowflake_parser: Snowflake => CreateClientSnowflake(ClientSnowflake),
     }
 }
 
@@ -1236,6 +1274,56 @@ mod tests {
         assert_eq!(parsed.config.global[0].value, "http://127.0.0.1:8123");
         assert_eq!(parsed.config.global[2].key, "timeout_ms");
         assert_eq!(parsed.config.global[2].value, "5000");
+    }
+
+    #[test]
+    fn a_snowflake_client_states_its_request_limit_mount_and_one_use() {
+        let input = r#"
+            CREATE SNOWFLAKE CLIENT readings_writer MAX REQUESTS 4
+              MOUNT writer_identity VERSION 1
+              CONFIG { endpoint = 'https://example-test.snowflakecomputing.com',
+                       database = 'LAB', schema = 'PUBLIC', warehouse = 'COMPUTE_WH',
+                       role = 'READINGS_WRITER', token_file = '{{ writer_identity }}/pat',
+                       connect_timeout_ms = 5000, status_interval_ms = 250 }
+              EMITTER { timeout_ms = 30000 };
+        "#;
+
+        let tokens = to_tokens(input);
+        let parsed = create_client_snowflake_parser()
+            .then_ignore(end())
+            .parse(tokens.as_slice())
+            .into_result()
+            .expect("parse should succeed");
+
+        assert_eq!(parsed.name.as_str(), "readings_writer");
+        assert_eq!(parsed.max_requests.get(), 4);
+        let mount = parsed.mount.as_ref().expect("the client mounts a resource");
+        assert_eq!(mount.resource.as_str(), "writer_identity");
+        assert_eq!(mount.version, RequestedResourceVersion::Number(1));
+        let mut settings = Vec::new();
+        for entry in &parsed.config.global {
+            settings.push([entry.key.as_str(), entry.value.as_str()]);
+        }
+        assert_eq!(
+            settings,
+            [
+                ["endpoint", "https://example-test.snowflakecomputing.com"],
+                ["database", "LAB"],
+                ["schema", "PUBLIC"],
+                ["warehouse", "COMPUTE_WH"],
+                ["role", "READINGS_WRITER"],
+                ["token_file", "{{ writer_identity }}/pat"],
+                ["connect_timeout_ms", "5000"],
+                ["status_interval_ms", "250"],
+            ]
+        );
+        let emitter = parsed
+            .config
+            .block(ClientConfigBlock::Emitter)
+            .expect("the client writes its emitter settings");
+        assert_eq!(emitter.len(), 1);
+        assert_eq!(emitter[0].key, "timeout_ms");
+        assert_eq!(emitter[0].value, "30000");
     }
 
     #[test]

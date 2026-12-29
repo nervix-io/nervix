@@ -102,8 +102,8 @@ pub enum AlterClientError {
         key: String,
     },
     #[error(
-        "MAX REQUESTS is only available on HTTP and ClickHouse clients, but '{client}' is \
-         {connector}"
+        "MAX REQUESTS is only available on HTTP, ClickHouse and Snowflake clients, but '{client}' \
+         is {connector}"
     )]
     RequestLimitUnsupported {
         client: ClientName,
@@ -146,6 +146,7 @@ impl<Version> Model<Version> {
                 match self {
                     Self::ClientHttp(client) => client.max_requests = Some(*maximum),
                     Self::ClientClickHouse(client) => client.max_requests = Some(*maximum),
+                    Self::ClientSnowflake(client) => client.max_requests = *maximum,
                     _ => {
                         return Err(Report::new(AlterClientError::RequestLimitUnsupported {
                             client: alter.client.clone(),
@@ -163,6 +164,7 @@ impl<Version> Model<Version> {
         match self {
             Self::ClientHttp(client) => client.max_requests,
             Self::ClientClickHouse(client) => client.max_requests,
+            Self::ClientSnowflake(client) => Some(client.max_requests),
             _ => None,
         }
     }
@@ -368,6 +370,7 @@ impl ClientDeclaration {
             ConnectorKind::Postgres => Some(<crate::CreateClientPostgres>::DECLARATION),
             ConnectorKind::MySql => Some(<crate::CreateClientMySql>::DECLARATION),
             ConnectorKind::MongoDb => Some(<crate::CreateClientMongoDb>::DECLARATION),
+            ConnectorKind::Snowflake => Some(<crate::CreateClientSnowflake>::DECLARATION),
             ConnectorKind::S3 => Some(<crate::CreateClientS3>::DECLARATION),
             ConnectorKind::Gcs => Some(<crate::CreateClientGcs>::DECLARATION),
             ConnectorKind::AzureBlob => Some(<crate::CreateClientAzureBlob>::DECLARATION),
@@ -375,8 +378,18 @@ impl ClientDeclaration {
         }
     }
 
+    /// The `MAX REQUESTS` option of a client that offers it, with whether every statement writes
+    /// it.
+    ///
+    /// A client declares at most a handful of options in one constant, which bounds the scan.
+    pub fn request_limit(self) -> Option<&'static OptionDeclaration> {
+        self.options
+            .iter()
+            .find(|option| option.keywords == MAX_REQUESTS_OPTION.keywords)
+    }
+
     pub fn supports_request_limit(self) -> bool {
-        self.options.contains(&MAX_REQUESTS_OPTION)
+        self.request_limit().is_some()
     }
 }
 
@@ -413,6 +426,9 @@ impl<Version> ConfiguredClientRef<'_, Version> {
 /// union and canonical rendering read, and what it declares as `DECLARATION`: whether it is
 /// pooled, which the Model's shape decides, and the `CONFIG` schema read through
 /// [`crate::defined_names`].
+///
+/// A `request_limit` client may state with `MAX REQUESTS` how many requests it runs together on a
+/// node, and a `required_request_limit` client always does.
 macro_rules! configured_client {
     (
         $(#[$meta:meta])*
@@ -431,6 +447,16 @@ macro_rules! configured_client {
             @unpooled $(#[$meta])* $Connector, $Client => $Config,
             [max_requests: Option<::std::num::NonZeroU32>],
             &[$crate::connector::configured_client::MAX_REQUESTS_OPTION]
+        );
+    };
+    (
+        $(#[$meta:meta])*
+        $Connector:ident: required_request_limit, $Client:ident => $Config:ident
+    ) => {
+        $crate::connector::configured_client::configured_client!(
+            @unpooled $(#[$meta])* $Connector, $Client => $Config,
+            [max_requests: ::std::num::NonZeroU32],
+            &[$crate::connector::configured_client::MAX_REQUESTS_OPTION.required()]
         );
     };
     (
@@ -515,7 +541,7 @@ pub(crate) use configured_client;
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nonzero_ext::nonzero;
 
     use super::{ClientPoolBounds, ClientPoolBoundsError};
@@ -627,5 +653,75 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            limit_error.to_string(),
+            "MAX REQUESTS is only available on HTTP, ClickHouse and Snowflake clients, but \
+             'orders_api' is KAFKA"
+        );
+    }
+
+    #[test]
+    fn a_request_limit_is_replaced_on_every_client_that_declares_one() {
+        use strum::IntoEnumIterator as _;
+
+        use super::{AlterClient, AlterClientOperation, ClientConfig, ClientDeclaration};
+        use crate::{
+            ClientName, ConnectorKind, CreateClientClickHouse, CreateClientHttp,
+            CreateClientSnowflake, Model,
+        };
+
+        let name = ClientName::try_from("limited").assured("valid client name");
+        let models: [Model<u64>; 3] = [
+            Model::ClientHttp(CreateClientHttp {
+                labels: Default::default(),
+                name: name.clone(),
+                max_requests: None,
+                mount: None,
+                config: ClientConfig::default(),
+            }),
+            Model::ClientClickHouse(CreateClientClickHouse {
+                labels: Default::default(),
+                name: name.clone(),
+                max_requests: Some(nonzero!(1u32)),
+                mount: None,
+                config: ClientConfig::default(),
+            }),
+            Model::ClientSnowflake(CreateClientSnowflake {
+                labels: Default::default(),
+                name: name.clone(),
+                max_requests: nonzero!(4u32),
+                mount: None,
+                config: ClientConfig::default(),
+            }),
+        ];
+        let mut limited = Vec::new();
+        for mut model in models {
+            let connector = model
+                .connector_kind()
+                .assured("every client Model configures a connector");
+            model
+                .apply_client_alter(&AlterClient {
+                    connector,
+                    client: name.clone(),
+                    operation: AlterClientOperation::SetMaxRequests(nonzero!(7u32)),
+                })
+                .assured("the client states how many requests it runs together");
+            assert_eq!(
+                model.client_max_requests(),
+                Some(nonzero!(7u32)),
+                "{connector}"
+            );
+            limited.push(connector);
+        }
+
+        let mut declared = Vec::new();
+        for connector in ConnectorKind::iter() {
+            if let Some(client) = ClientDeclaration::of(connector)
+                && client.supports_request_limit()
+            {
+                declared.push(connector);
+            }
+        }
+        assert_eq!(limited, declared);
     }
 }

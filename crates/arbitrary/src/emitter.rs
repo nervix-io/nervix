@@ -454,6 +454,14 @@ impl Arbitrary<'_> {
                     conflict_action,
                 }))
             }
+            EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table) => {
+                EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+                    mode: self.snowflake_table_publication(),
+                    client: self.name(),
+                    table: self.snowflake_table_name(),
+                    values: self.value_mappings(1),
+                }))
+            }
             EmitterEntityKind::Client(ClientEmitterEntity::Consumer) => {
                 EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
                     mode: self.client_consumer_publication(),
@@ -813,5 +821,6 @@ publication_generators! {
     postgres_table_publication(arbitrary) -> PostgresTablePublishingMode for PostgresTableEmitter = [PostgresTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     mysql_table_publication(arbitrary) -> MySqlTablePublishingMode for MySqlTableEmitter = [MySqlTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     mongodb_collection_publication(arbitrary) -> MongoDbCollectionPublishingMode for MongoDbCollectionEmitter = [MongoDbCollectionPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    snowflake_table_publication(arbitrary) -> SnowflakeTablePublishingMode for SnowflakeTableEmitter = [SnowflakeTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     iceberg_table_publication(arbitrary) -> IcebergTablePublishingMode for IcebergTableEmitter = [IcebergTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
 }

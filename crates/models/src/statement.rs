@@ -39,20 +39,21 @@ use crate::{
     CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
     CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
     CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
-    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator,
-    CreateDeduplicator, CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction,
-    CreatePlacement, CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateUdf,
-    CreateWasmProcessor, CreateWindowProcessor, DeduplicatorName, DescribeInferencer,
-    DescribeWasmProcessor, DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName,
-    DomainTimeRate, DurationValue, EmitterName, EndpointName, FieldName, GeneratorName,
-    InferencerName, IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName,
-    NodeRef, ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput,
-    ProcessorOutputs, RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense,
-    ReordererName, RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
-    ResourceName, Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName,
-    ShowWasmProcessorState, SignalingProtocolName, SubscriptionName, Timestamp,
-    TransactionInspectionRequest, UdfName, Unit, VhostName, WindowProcessorName, WireSchemaName,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry,
+    CreateClientSnowflake, CreateClientSqs, CreateClientSyslog, CreateClientWebsockets,
+    CreateClientZeroMq, CreateCorrelator, CreateDeduplicator, CreateEmitter, CreateInferencer,
+    CreateJsonWireSchema, CreateJunction, CreatePlacement, CreateReingestor, CreateRelay,
+    CreateReorderer, CreateSchema, CreateUdf, CreateWasmProcessor, CreateWindowProcessor,
+    DeduplicatorName, DescribeInferencer, DescribeWasmProcessor, DomainClockPeriod,
+    DomainClockSkew, DomainClockState, DomainName, DomainTimeRate, DurationValue, EmitterName,
+    EndpointName, FieldName, GeneratorName, InferencerName, IngestQuiesceMode, IngestorName,
+    JsonType, JunctionName, LookupName, ModelName, NodeRef, ParametrizerName,
+    ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs, RebindResource,
+    RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
+    RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
+    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
+    SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
+    Unit, VhostName, WindowProcessorName, WireSchemaName,
 };
 
 #[derive(
@@ -1600,6 +1601,7 @@ declare_models! {
     ClientPostgres(CreateClientPostgres<Version>) => Client, Some(CreateClientPostgres::<Version>::CONNECTOR), shared;
     ClientMySql(CreateClientMySql<Version>) => Client, Some(CreateClientMySql::<Version>::CONNECTOR), shared;
     ClientMongoDb(CreateClientMongoDb<Version>) => Client, Some(CreateClientMongoDb::<Version>::CONNECTOR), shared;
+    ClientSnowflake(CreateClientSnowflake<Version>) => Client, Some(CreateClientSnowflake::<Version>::CONNECTOR), shared;
     ClientS3(CreateClientS3<Version>) => Client, Some(CreateClientS3::<Version>::CONNECTOR), shared;
     ClientGcs(CreateClientGcs<Version>) => Client, Some(CreateClientGcs::<Version>::CONNECTOR), shared;
     ClientAzureBlob(CreateClientAzureBlob<Version>) => Client, Some(CreateClientAzureBlob::<Version>::CONNECTOR), shared;

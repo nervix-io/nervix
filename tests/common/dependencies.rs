@@ -25,7 +25,7 @@ pub(crate) use nervix_test_environment::{
 };
 use nervix_test_environment::{
     ContainerMode, DependencyEnvironment, PostgresClients, TeardownFailures,
-    configure_process_lifecycle,
+    configure_process_lifecycle, snowflake::SnowflakeService,
 };
 
 static SUITE_DEPENDENCIES: OnceLock<Mutex<DependencyEnvironment>> = OnceLock::new();
@@ -211,6 +211,18 @@ impl TestDependencies {
         start_jaeger => "jaeger",
         start_sentry => "sentry",
         start_vault => "vault",
+    }
+
+    /// Starts the suite's local Snowflake service, or gives the running one to another scenario.
+    pub(crate) async fn start_snowflake(&mut self, scope: &str) -> io::Result<SnowflakeService> {
+        let mut environment = suite_dependencies(scope).lock().await;
+        let started = environment.start_snowflake().await;
+        if started.is_err() {
+            environment.reset_dependency("snowflake");
+        } else {
+            self.refresh_from(&environment);
+        }
+        started
     }
 
     /// Gives `user` a SCRAM-SHA-512 credential for `password` on the suite's Kafka broker.

@@ -40,14 +40,6 @@ configured_client!(MongoDb: pooled, CreateClientMongoDb => MongoDbConfigEntry);
 
 pub type MongoDbValueMapping = EmitterValueMapping;
 
-impl MongoDbCollectionEmitter {
-    /// BSON encodes a field name as a NUL-terminated string. Other characters retain their
-    /// external spelling; server-side query and index restrictions are separate contracts.
-    pub fn admits_value_key(&self, key: &str) -> bool {
-        !key.contains('\0')
-    }
-}
-
 /// The BSON document limit, including an identifier the driver or server adds.
 #[cfg_attr(
     nervix_lint,
@@ -304,6 +296,17 @@ impl EmitterEntityBody for MongoDbCollectionEmitter {
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {
         EmitterValueMappings::values(&self.values)
+    }
+
+    /// BSON encodes a field name as a NUL-terminated string. Other characters retain their
+    /// external spelling; server-side query and index restrictions are separate contracts.
+    fn check_value_key(&self, key: &str) -> Result<(), ExternalNameError> {
+        if key.contains('\0') {
+            return Err(ExternalNameError::InvalidSequence {
+                sequence: "a NUL byte",
+            });
+        }
+        Ok(())
     }
 }
 

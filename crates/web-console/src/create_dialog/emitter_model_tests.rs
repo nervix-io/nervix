@@ -142,6 +142,10 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
             draft.values = mappings(&value.values);
             mongodb_conflict(&mut draft, &value.conflict_action);
         }
+        EmitterEntity::Snowflake(SnowflakeEmitter::Table(value)) => {
+            draft.locator = value.table.to_string();
+            draft.values = mappings(&value.values);
+        }
         EmitterEntity::Iceberg(IcebergEmitter::Table(value)) => {
             draft.locator = value.table.to_string();
             draft.values = mappings(&value.values);

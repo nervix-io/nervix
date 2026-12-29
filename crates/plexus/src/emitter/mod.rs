@@ -120,6 +120,7 @@ mod pulsar;
 mod rabbitmq;
 mod redis;
 mod sentry;
+mod snowflake;
 mod sqs;
 mod syslog;
 mod zeromq;
@@ -877,6 +878,7 @@ fn declared_creation<'src>()
         creation::<PostgresTableEmitter, _>(postgres::table_body()),
         creation::<MySqlTableEmitter, _>(mysql::table_body()),
         creation::<MongoDbCollectionEmitter, _>(mongodb::collection_body()),
+        creation::<SnowflakeTableEmitter, _>(snowflake::table_body()),
         creation::<IcebergTableEmitter, _>(iceberg::table_body()),
         creation::<PrometheusExpositionEmitter, _>(prometheus::exposition_body())
     )
@@ -944,6 +946,7 @@ fn declared_alteration<'src>()
         alteration::<PostgresTableEmitter, _, _>(postgres::table_body(), postgres::change()),
         alteration::<MySqlTableEmitter, _, _>(mysql::table_body(), mysql::change()),
         alteration::<MongoDbCollectionEmitter, _, _>(mongodb::collection_body(), mongodb::change()),
+        alteration::<SnowflakeTableEmitter, _, _>(snowflake::table_body(), snowflake::change()),
         alteration::<IcebergTableEmitter, _, _>(iceberg::table_body(), iceberg::change()),
         alteration::<PrometheusExpositionEmitter, _, _>(
             prometheus::exposition_body(),

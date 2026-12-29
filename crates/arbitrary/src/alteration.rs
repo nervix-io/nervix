@@ -330,6 +330,9 @@ impl Arbitrary<'_> {
             EmitterEntity::MongoDb(MongoDbEmitter::Collection(entity)) => {
                 self.mongodb_collection_emitter_change(entity)
             }
+            EmitterEntity::Snowflake(SnowflakeEmitter::Table(entity)) => {
+                self.snowflake_table_emitter_change(entity)
+            }
             EmitterEntity::Iceberg(IcebergEmitter::Table(entity)) => {
                 self.iceberg_table_emitter_change(entity)
             }
@@ -483,6 +486,16 @@ impl Arbitrary<'_> {
             0 => MongoDbCollectionEmitterChange::Collection(entity.collection),
             1 => MongoDbCollectionEmitterChange::OnConflict(entity.conflict_action),
             _ => MongoDbCollectionEmitterChange::Mode(entity.mode),
+        };
+        change.into()
+    }
+
+    /// A change to the body of `entity`, a `SNOWFLAKE TABLE` emitter.
+    fn snowflake_table_emitter_change(&mut self, entity: SnowflakeTableEmitter) -> EmitterChange {
+        let change = if self.entropy.flag() {
+            SnowflakeTableEmitterChange::Table(entity.table)
+        } else {
+            SnowflakeTableEmitterChange::Mode(entity.mode)
         };
         change.into()
     }

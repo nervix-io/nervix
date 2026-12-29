@@ -43,8 +43,9 @@ use nervix_models::{
     OtelMappings, OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter,
     PulsarTopicEmitter, RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
     RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter,
-    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
-    ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
+    SnowflakeEmitter, SnowflakeTableEmitter, SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter,
+    SyslogEmitter, UnmetPublishingRequirement, ZeroMqEmitter, ZeroMqPushEmitter,
+    parse_duration_text,
 };
 use nervix_vm::{
     SemanticScopePolicy, lower_route_construction,
@@ -514,6 +515,12 @@ pub(super) enum MongoDbEmitterPlan<Config = ResolvedClientConfig> {
     Collection(MongoDbCollectionEmitterPlan<Config>),
 }
 
+/// The table entity planned for Snowflake execution.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum SnowflakeEmitterPlan<Config = ResolvedClientConfig> {
+    Table(SnowflakeTableEmitterPlan<Config>),
+}
+
 /// The table entity planned for Iceberg execution.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum IcebergEmitterPlan<Config = ResolvedClientConfig> {
@@ -539,6 +546,7 @@ pub(super) enum EmitterConnectorPlan<Config = ResolvedClientConfig> {
     Postgres(PostgresEmitterPlan<Config>),
     MySql(MySqlEmitterPlan<Config>),
     MongoDb(MongoDbEmitterPlan<Config>),
+    Snowflake(SnowflakeEmitterPlan<Config>),
     /// Boxed because the Iceberg emitter carries two clients beside its table, mappings, location and
     /// commit cadence, which would otherwise set the size of every emitter variant.
     Iceberg(IcebergEmitterPlan<Config>),
@@ -703,6 +711,9 @@ impl<Config> EmitterConnectorPlan<Config> {
                 nervix_models::MongoDbCollectionEmitter,
                 _,
             >(plan.batch),
+            Self::Snowflake(SnowflakeEmitterPlan::Table(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::SnowflakeTableEmitter, _>(plan.batch)
+            }
             Self::Iceberg(IcebergEmitterPlan::Table(plan)) => {
                 PlannedEmitterDeclaration::of::<nervix_models::IcebergTableEmitter, _>(plan.batch)
             }
@@ -777,6 +788,9 @@ impl EmitterConnectorPlan<DeclaredClientConfig> {
             }
             Self::MongoDb(MongoDbEmitterPlan::Collection(plan)) => EmitterConnectorPlan::MongoDb(
                 MongoDbEmitterPlan::Collection(plan.resolve_clients(resolve)?),
+            ),
+            Self::Snowflake(SnowflakeEmitterPlan::Table(plan)) => EmitterConnectorPlan::Snowflake(
+                SnowflakeEmitterPlan::Table(plan.resolve_clients(resolve)?),
             ),
             Self::Iceberg(IcebergEmitterPlan::Table(plan)) => EmitterConnectorPlan::Iceberg(
                 IcebergEmitterPlan::Table(Box::new((*plan).resolve_clients(resolve)?)),
@@ -1334,6 +1348,28 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     collection: collection.clone(),
                     mapping: decide_values(values)?,
                     conflict_action: conflict_action.clone(),
+                },
+            )),
+            (
+                EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+                    client: expected,
+                    table,
+                    values,
+                    ..
+                })),
+                Model::ClientSnowflake(client),
+            ) => EmitterConnectorPlan::Snowflake(SnowflakeEmitterPlan::Table(
+                SnowflakeTableEmitterPlan {
+                    batch: required_batch(),
+                    max_requests: client.max_requests,
+                    client: EmitterClientSpec::declared(
+                        expected,
+                        &client.name,
+                        client.mount.as_ref(),
+                        &client.config,
+                    )?,
+                    table: table.clone(),
+                    mapping: decide_values(values)?,
                 },
             )),
             (

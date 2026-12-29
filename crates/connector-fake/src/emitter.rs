@@ -431,7 +431,7 @@ impl EmitterFamily for RowRequests {
 }
 impl EmitterFamily for RowWrites {
     const KIND: EmitterEntityKind =
-        EmitterEntityKind::ClickHouse(nervix_models::ClickHouseEmitterEntity::Table);
+        EmitterEntityKind::Snowflake(nervix_models::SnowflakeEmitterEntity::Table);
     type Write = Vec<RecordedRowWrite>;
     type Preparation = WritePlanning;
 }

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use arrow_array::cast::AsArray as _;
 use nervix_connector::{EmitterFinish, EmitterFinishResult, EmitterWriteResult};
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{ClickHouseEmitterEntity, ConnectorKind, EmitterEntityKind};
+use nervix_models::{ConnectorKind, EmitterEntityKind, SnowflakeEmitterEntity};
 use nervix_primitives::{
     sync::{StdArc, blocking::Mutex, mpsc, oneshot},
     unmodeled::sync::atomic::{AtomicBool, Ordering},
@@ -51,7 +51,7 @@ struct ModeledEmitter {
 #[async_trait]
 impl EmitterLifecycle for ModeledEmitter {
     fn kind(&self) -> EmitterEntityKind {
-        EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
+        EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table)
     }
 
     async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
@@ -165,7 +165,7 @@ fn an_attempt_cut_short_leaves_every_row_to_be_written_once() {
             let mut connector = MappedRowWriteEmitter::new(
                 Box::new(ModeledEmitter { destination }),
                 values_projection(
-                    ConnectorKind::ClickHouse,
+                    ConnectorKind::Snowflake,
                     &input_schema(),
                     &[("value", "input.value")],
                 ),

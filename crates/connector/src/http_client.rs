@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Building an HTTP client from a client's entries: the node DNS resolver, the
-//!   request deadline its `timeout_ms` sets, the shared TLS trust and client identity, the
+//!   request deadline its `timeout_ms` sets, the deadline of a new connection where the connector
+//!   declares one, the shared TLS trust and client identity, the
 //!   one proxy the client declares and the credentials it carries, refusing every redirect so the
 //!   connector that sends decides what a redirect means, sending no request again after a refusal
 //!   so the connector's retry policy is the only retry, and never reading a proxy from the
@@ -105,6 +106,7 @@ enum RequestDeadline {
 pub struct HttpClientConfig<'a> {
     reader: ClientConfigReader<'a>,
     proxy_key: Option<&'static ClientConfigKey>,
+    connect: Option<ConfiguredDeadline>,
     label: &'static str,
     dns: &'a DnsResolver,
     policy: &'a nervix_tls::OutwardTlsPolicy,
@@ -194,6 +196,7 @@ impl<'a> HttpClientConfig<'a> {
         Self {
             reader,
             proxy_key: None,
+            connect: None,
             label,
             dns,
             policy,
@@ -203,6 +206,14 @@ impl<'a> HttpClientConfig<'a> {
     /// Reads an optional proxy URL through `key`, which the connector's schema declares.
     pub fn with_proxy(mut self, key: &'static ClientConfigKey) -> Self {
         self.proxy_key = Some(key);
+        self
+    }
+
+    /// Bounds making a new connection by `deadline`: the lookup of the server's name, TCP and TLS
+    /// together. A connection that takes longer fails the request that needed it with a Reqwest
+    /// error that is both a connect error and a timeout, and nothing of the request was sent.
+    pub fn with_connect_deadline(mut self, deadline: ConfiguredDeadline) -> Self {
+        self.connect = Some(deadline);
         self
     }
 
@@ -283,6 +294,9 @@ impl<'a> HttpClientConfig<'a> {
             }
             (RequestDeadline::WholeExchange, None) | (RequestDeadline::CallerBound, _) => {}
         }
+        if let Some(connect) = self.connect {
+            builder = builder.connect_timeout(connect.bound());
+        }
 
         let tls = RustlsClientConfigProvider::new(self.reader, self.policy)
             .build_with_default_roots()
@@ -314,6 +328,7 @@ mod tests {
 
     const TEST_HTTP_SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
         &[
+            ClientConfigKey::CONNECT_TIMEOUT,
             ClientConfigKey::HTTP2_CONNECTION_WINDOW,
             ClientConfigKey::HTTP2_STREAM_WINDOW,
             TEST_PROXY,
@@ -694,6 +709,48 @@ mod tests {
             "the refused request is its caller's to send again: {described}"
         );
         assert_eq!(streams, 1, "the client sends a refused request once");
+        Ok(())
+    }
+
+    #[nervix_primitives::test]
+    async fn a_connection_whose_tls_never_completes_ends_at_its_own_deadline()
+    -> Result<(), Report<DnsConfigurationError>> {
+        let dns = DnsResolver::load(
+            DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await?;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("a loopback listener binds");
+        let address = listener.local_addr().assured("the listener has an address");
+        // The peer takes the connection, reads what the client sends and never answers.
+        let silent = nervix_primitives::task::spawn(async move {
+            let (mut stream, _) = listener.accept().await.assured("the client connects");
+            tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                .await
+                .assured("the client closes the connection it gave up")
+        });
+        let entries = [
+            entry("connect_timeout_ms", "200"),
+            entry("timeout_ms", "60000"),
+        ];
+        let reader = http_reader(&entries);
+        let deadline =
+            ConfiguredDeadline::connect(reader).assured("the entry is a positive duration");
+        let client = HttpClientConfig::new(reader, "HTTP", &dns, &Default::default())
+            .with_connect_deadline(deadline)
+            .build_for_arriving_bodies()
+            .assured("a client with a connect deadline builds");
+
+        let error = client
+            .get(format!("https://{address}/events"))
+            .send()
+            .await
+            .expect_err("the peer never completes TLS");
+        assert!(error.is_connect(), "{error:?}");
+        assert!(error.is_timeout(), "{error:?}");
+        silent.await.assured("the peer saw the connection end");
         Ok(())
     }
 

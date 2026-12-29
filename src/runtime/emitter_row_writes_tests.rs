@@ -90,7 +90,7 @@ fn contents(write: &RecordedRowWrite) -> Vec<WrittenRow> {
 /// told from one that was kept.
 fn drawing_projection() -> MappedValuesProjection {
     values_projection(
-        ConnectorKind::ClickHouse,
+        ConnectorKind::Snowflake,
         &input_schema(),
         &[("value", "input.value"), ("drawn", "uuid_v4()")],
     )
@@ -595,7 +595,7 @@ async fn computed_columns_count_as_held_until_the_last_write_that_shares_them_is
         writes_of_one_row(),
         script(),
         values_projection(
-            ConnectorKind::ClickHouse,
+            ConnectorKind::Snowflake,
             &input_schema(),
             &[("value", "input.value")],
         ),
@@ -617,7 +617,7 @@ async fn computed_columns_count_as_held_until_the_last_write_that_shares_them_is
         writes_of_one_row(),
         script(),
         values_projection(
-            ConnectorKind::ClickHouse,
+            ConnectorKind::Snowflake,
             &input_schema(),
             &[("value", "input.value"), ("doubled", "input.value * 2")],
         ),
@@ -1027,7 +1027,7 @@ struct ModelEmitter {
 #[async_trait]
 impl EmitterLifecycle for ModelEmitter {
     fn kind(&self) -> EmitterEntityKind {
-        EmitterEntityKind::ClickHouse(nervix_models::ClickHouseEmitterEntity::Table)
+        EmitterEntityKind::Snowflake(nervix_models::SnowflakeEmitterEntity::Table)
     }
 
     async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {

@@ -2,9 +2,10 @@
 //! Fakesnow cannot accurately emulate.
 //!
 //! - **Owns.** An in-process verified-TLS HTTP/1.1 server signed by a test CA that serves scripted
-//!   JSON responses, authentication/throttling refusals, truncated bodies, malformed metadata,
-//!   nanosecond pre-epoch timestamps and accurate structured `ARRAY` metadata (`ELEMENT_TYPES` and
-//!   query-bound `DESCRIBE RESULT`).
+//!   JSON responses, authentication/throttling refusals, truncated, stalled and missing answers,
+//!   malformed metadata, nanosecond pre-epoch timestamps and accurate structured `ARRAY` metadata
+//!   (`ELEMENT_TYPES` and query-bound `DESCRIBE RESULT`), and the record of each request a
+//!   Snowflake peer of this crate receives.
 //! - **Depends on.** `hyper`, `tokio-rustls`, `rcgen`, `nervix-crypto`, `nervix-primitives` and
 //!   `serde_json`.
 //! - **Must not know.** Nervix product connectors, Docker containers or live Snowflake accounts.
@@ -12,11 +13,12 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     convert::Infallible,
+    future::pending,
     io,
     net::{Ipv4Addr, SocketAddr},
 };
 
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, request::Parts};
 use http_body_util::{BodyExt as _, Full};
 use hyper::{body::Bytes, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -26,10 +28,14 @@ use nervix_primitives::{
     task::{AbortOnDropHandle, consume_budget, spawn},
 };
 use nervix_recovery::Discarded as _;
+use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_rustls::TlsAcceptor;
 
-/// A captured incoming HTTP request received by [`ScriptedSnowflakeServer`].
+/// The header that names the kind of credential a request carries.
+const TOKEN_TYPE: &str = "x-snowflake-authorization-token-type";
+
+/// A captured incoming HTTP request received by a Snowflake peer of this crate.
 ///
 /// The `Authorization` header value is recorded only as presence (`has_authorization`), never as a
 /// plaintext secret.
@@ -39,8 +45,35 @@ pub struct CapturedRequest {
     pub path: String,
     pub query: Option<String>,
     pub has_authorization: bool,
+    /// The kind of credential the request named, if it named one.
+    pub token_type: Option<String>,
+    /// How the client named itself, if it did.
+    pub user_agent: Option<String>,
     pub body: Vec<u8>,
 }
+
+impl CapturedRequest {
+    pub(super) fn of(parts: &Parts, body: Vec<u8>) -> Self {
+        let named = |name: &str| {
+            let value = parts.headers.get(name)?;
+            Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
+        };
+        Self {
+            method: parts.method.as_str().to_owned(),
+            path: parts.uri.path().to_owned(),
+            query: parts.uri.query().map(ToOwned::to_owned),
+            has_authorization: parts.headers.contains_key(http::header::AUTHORIZATION),
+            token_type: named(TOKEN_TYPE),
+            user_agent: named(http::header::USER_AGENT.as_str()),
+            body,
+        }
+    }
+}
+
+/// A peer ends a connection instead of answering, which `hyper` does for a service that fails.
+#[derive(Debug, Error)]
+#[error("the peer ended the connection before its answer")]
+pub(super) struct ConnectionEnded;
 
 /// One scripted response queued on [`ScriptedSnowflakeServer`].
 #[derive(Debug, Clone)]
@@ -64,9 +97,28 @@ pub enum ScriptedReply {
         advertised_length: usize,
         partial_bytes: Vec<u8>,
     },
+    /// The same beginning of a body, after which the connection stays open and silent.
+    StalledBody {
+        status: StatusCode,
+        advertised_length: usize,
+        partial_bytes: Vec<u8>,
+    },
+    /// The request is read whole, and the connection ends without an answer to it.
+    Disconnect,
+    /// The request is read whole and never answered.
+    Silence,
 }
 
 impl ScriptedReply {
+    /// The answer this reply gives to a request that was read whole.
+    pub(super) async fn answer(self) -> Result<http::Response<Full<Bytes>>, ConnectionEnded> {
+        match self {
+            Self::Disconnect => Err(ConnectionEnded),
+            Self::Silence => pending().await,
+            reply => Ok(build_http_response(reply)),
+        }
+    }
+
     /// Construct a JSON response with status and body.
     #[must_use]
     pub fn json(status: StatusCode, body: serde_json::Value) -> Self {
@@ -209,16 +261,25 @@ async fn serve_scripted_connection(
         return;
     };
 
-    let next_is_truncated = matches!(
+    let next_is_partial = matches!(
         queue.lock().front(),
-        Some(ScriptedReply::TruncatedBody { .. })
+        Some(ScriptedReply::TruncatedBody { .. } | ScriptedReply::StalledBody { .. })
     );
-    if next_is_truncated {
-        let Some(ScriptedReply::TruncatedBody {
-            status,
-            advertised_length,
-            partial_bytes,
-        }) = queue.lock().pop_front()
+    if next_is_partial {
+        let partial = queue.lock().pop_front();
+        let stalls = matches!(partial, Some(ScriptedReply::StalledBody { .. }));
+        let Some(
+            ScriptedReply::TruncatedBody {
+                status,
+                advertised_length,
+                partial_bytes,
+            }
+            | ScriptedReply::StalledBody {
+                status,
+                advertised_length,
+                partial_bytes,
+            },
+        ) = partial
         else {
             return;
         };
@@ -242,6 +303,10 @@ async fn serve_scripted_connection(
             .flush()
             .await
             .discarded("peer intentionally truncates the connection");
+        if stalls {
+            let _ended = tls_stream.read(&mut scratch).await;
+            return;
+        }
         tls_stream
             .shutdown()
             .await
@@ -260,13 +325,7 @@ async fn serve_scripted_connection(
                     Ok(collected) => collected.to_bytes().to_vec(),
                     Err(_) => Vec::new(),
                 };
-                captured.lock().push(CapturedRequest {
-                    method: parts.method.as_str().to_string(),
-                    path: parts.uri.path().to_string(),
-                    query: parts.uri.query().map(ToOwned::to_owned),
-                    has_authorization: parts.headers.contains_key(http::header::AUTHORIZATION),
-                    body: bytes,
-                });
+                captured.lock().push(CapturedRequest::of(&parts, bytes));
                 let reply = queue.lock().pop_front().unwrap_or_else(|| {
                     ScriptedReply::json(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -276,7 +335,7 @@ async fn serve_scripted_connection(
                         }),
                     )
                 });
-                Ok::<_, Infallible>(build_http_response(reply))
+                reply.answer().await
             }
         }),
     );
@@ -305,14 +364,8 @@ async fn serve_structured_array_connection(
                     Ok(collected) => collected.to_bytes().to_vec(),
                     Err(_) => Vec::new(),
                 };
-                captured.lock().push(CapturedRequest {
-                    method: parts.method.as_str().to_string(),
-                    path: parts.uri.path().to_string(),
-                    query: parts.uri.query().map(ToOwned::to_owned),
-                    has_authorization: parts.headers.contains_key(http::header::AUTHORIZATION),
-                    body: bytes.clone(),
-                });
                 let reply = handle_structured_array_statement(&bytes, &issued_queries);
+                captured.lock().push(CapturedRequest::of(&parts, bytes));
                 Ok::<_, Infallible>(build_http_response(reply))
             }
         }),
@@ -458,6 +511,7 @@ fn parse_describe_result_handle(statement: &str) -> Option<&str> {
     Some(&trimmed[start..end])
 }
 
+/// The HTTP response `reply` describes.
 fn build_http_response(reply: ScriptedReply) -> http::Response<Full<Bytes>> {
     match reply {
         ScriptedReply::Json {
@@ -484,7 +538,10 @@ fn build_http_response(reply: ScriptedReply) -> http::Response<Full<Bytes>> {
             apply_headers(response.headers_mut(), &headers);
             response
         }
-        ScriptedReply::TruncatedBody { .. } => {
+        ScriptedReply::TruncatedBody { .. }
+        | ScriptedReply::StalledBody { .. }
+        | ScriptedReply::Disconnect
+        | ScriptedReply::Silence => {
             let mut response = http::Response::new(Full::new(Bytes::new()));
             *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
             response

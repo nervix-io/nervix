@@ -93,6 +93,7 @@ pub enum ChoiceTarget {
     EmitterPostgresTableReference,
     EmitterMySqlTableReference,
     EmitterMongoDbCollectionReference,
+    EmitterSnowflakeTableReference,
     EmitterIcebergTableReference,
     EmitterPrometheusExpositionReference,
     EmitterIcebergCatalog,
@@ -168,6 +169,7 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     EmitterPostgresTableReference,
     EmitterMySqlTableReference,
     EmitterMongoDbCollectionReference,
+    EmitterSnowflakeTableReference,
     EmitterIcebergTableReference,
     EmitterPrometheusExpositionReference,
     EmitterIcebergCatalog,
@@ -247,6 +249,9 @@ impl ChoiceTarget {
             nervix_models::EmitterEntityKind::MongoDb(
                 nervix_models::MongoDbEmitterEntity::Collection,
             ) => Self::EmitterMongoDbCollectionReference,
+            nervix_models::EmitterEntityKind::Snowflake(
+                nervix_models::SnowflakeEmitterEntity::Table,
+            ) => Self::EmitterSnowflakeTableReference,
             nervix_models::EmitterEntityKind::Iceberg(
                 nervix_models::IcebergEmitterEntity::Table,
             ) => Self::EmitterIcebergTableReference,
@@ -329,6 +334,11 @@ impl ChoiceTarget {
             Self::EmitterMongoDbCollectionReference => {
                 Some(nervix_models::EmitterEntityKind::MongoDb(
                     nervix_models::MongoDbEmitterEntity::Collection,
+                ))
+            }
+            Self::EmitterSnowflakeTableReference => {
+                Some(nervix_models::EmitterEntityKind::Snowflake(
+                    nervix_models::SnowflakeEmitterEntity::Table,
                 ))
             }
             Self::EmitterIcebergTableReference => Some(nervix_models::EmitterEntityKind::Iceberg(
@@ -463,6 +473,7 @@ impl ChoiceTarget {
             | Self::EmitterPostgresTableReference
             | Self::EmitterMySqlTableReference
             | Self::EmitterMongoDbCollectionReference
+            | Self::EmitterSnowflakeTableReference
             | Self::EmitterIcebergTableReference
             | Self::EmitterPrometheusExpositionReference
             | Self::EmitterIcebergCatalog

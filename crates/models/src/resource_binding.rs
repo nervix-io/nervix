@@ -19,11 +19,11 @@ use crate::{
     CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
     CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
     CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
-    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateInferencer,
-    CreateLookup, CreateSignalingProtocol, CreateVhost, CreateWasmProcessor, Model,
-    RequestedResourceVersion, ResourceName, SignalingProtobufConfig, SignalingWireFormat,
-    VhostTlsResource,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry,
+    CreateClientSnowflake, CreateClientSqs, CreateClientSyslog, CreateClientWebsockets,
+    CreateClientZeroMq, CreateCodec, CreateInferencer, CreateLookup, CreateSignalingProtocol,
+    CreateVhost, CreateWasmProcessor, Model, RequestedResourceVersion, ResourceName,
+    SignalingProtobufConfig, SignalingWireFormat, VhostTlsResource,
 };
 
 /// One stored Model rebuilt with a different version of the resource it binds.
@@ -91,6 +91,7 @@ impl_client_resource_versions! {
     CreateClientSqs {};
     CreateClientSyslog {};
     CreateClientClickHouse { max_requests };
+    CreateClientSnowflake { max_requests };
     CreateClientS3 {};
     CreateClientGcs {};
     CreateClientAzureBlob {};

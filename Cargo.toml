@@ -86,6 +86,7 @@ shuttle = [
   "nervix-connector-rabbitmq/shuttle",
   "nervix-connector-redis/shuttle",
   "nervix-connector-sentry/shuttle",
+  "nervix-connector-snowflake/shuttle",
   "nervix-connector-sqs/shuttle",
   "nervix-connector-syslog/shuttle",
   "nervix-connector-websockets/shuttle",
@@ -209,6 +210,7 @@ nervix-connector-pulsar = { workspace = true }
 nervix-connector-rabbitmq = { workspace = true }
 nervix-connector-redis = { workspace = true }
 nervix-connector-sentry = { workspace = true }
+nervix-connector-snowflake = { workspace = true }
 nervix-connector-sqs = { workspace = true }
 nervix-connector-syslog = { workspace = true }
 nervix-connector-websockets = { workspace = true }
@@ -466,6 +468,8 @@ members = [
   "crates/connectors/redis/declarations",
   "crates/connectors/sentry",
   "crates/connectors/sentry/declarations",
+  "crates/connectors/snowflake",
+  "crates/connectors/snowflake/declarations",
   "crates/connectors/sqs",
   "crates/connectors/sqs/declarations",
   "crates/connectors/syslog",
@@ -804,6 +808,8 @@ nervix-connector-redis = { package = "nervix-connector-redis", path = "crates/co
 nervix-connector-redis-declarations = { package = "nervix-connector-redis-declarations", path = "crates/connectors/redis/declarations" }
 nervix-connector-sentry = { package = "nervix-connector-sentry", path = "crates/connectors/sentry" }
 nervix-connector-sentry-declarations = { package = "nervix-connector-sentry-declarations", path = "crates/connectors/sentry/declarations" }
+nervix-connector-snowflake = { package = "nervix-connector-snowflake", path = "crates/connectors/snowflake" }
+nervix-connector-snowflake-declarations = { package = "nervix-connector-snowflake-declarations", path = "crates/connectors/snowflake/declarations" }
 nervix-connector-sqs = { package = "nervix-connector-sqs", path = "crates/connectors/sqs" }
 nervix-connector-sqs-declarations = { package = "nervix-connector-sqs-declarations", path = "crates/connectors/sqs/declarations" }
 nervix-connector-syslog = { package = "nervix-connector-syslog", path = "crates/connectors/syslog" }
@@ -1004,6 +1010,9 @@ simd-json = { version = "0.19.0", features = ["known-key"] }
 simdutf8 = "0.1.5"
 socket2 = "0.6"
 sorted-vec = "0.8"
+sqlparser = { version = "0.64", default-features = false, features = [
+  "std",
+] }
 sqlx = { version = "0.9", default-features = false, features = [
   "postgres",
   "runtime-tokio",

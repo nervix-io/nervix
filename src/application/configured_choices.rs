@@ -159,6 +159,7 @@ impl<'a> ConfiguredQuery<'a> {
             | ChoiceTarget::EmitterPostgresTableReference
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference
+            | ChoiceTarget::EmitterSnowflakeTableReference
             | ChoiceTarget::EmitterIcebergTableReference
             | ChoiceTarget::EmitterPrometheusExpositionReference
             | ChoiceTarget::EmitterIcebergCatalog

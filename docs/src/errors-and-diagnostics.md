@@ -116,8 +116,12 @@ stays an initialization failure; a native TLS refusal retains the driver's typed
 configuration context, unless it is about what an identity file holds. The driver's error can then
 repeat the file, so the [failure of that file](#tls-files) stands in its place.
 Explicit files combined with `tls=false` fail offline under the value-free `addr` key context.
-The registry's `ConnectorDeclarationIssue::MongoDbFieldName` refuses a NUL byte in a mapped BSON
-key at CREATE and ALTER; its debug-formatted key escapes control characters in the diagnostic.
+
+The registry's `ConnectorDeclarationIssue::ValueKey` refuses a `VALUES` key its entity cannot write a
+value to, at CREATE and ALTER: a MongoDB field name holding a NUL byte, or a Snowflake column name
+outside the rule the vocabulary declares for Snowflake names. It names the entity, the key and the
+`ExternalNameError` that says what the entity's own rule refuses. Both the key and a refused character
+are shown escaped, so a control character is legible in the diagnostic.
 
 The ClickHouse declaration checks a required positive `timeout_ms` and the address/TLS pairing
 before inspecting mounted files or opening a client. Missing timeout or HTTPS trust is a

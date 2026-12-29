@@ -27,8 +27,9 @@ use nervix_models::{
     PulsarIngestorEntity, PulsarSubscriptionName, PulsarTopicName, RabbitMqEmitterEntity,
     RabbitMqExchangeName, RabbitMqIngestorEntity, RabbitMqQueueName, RedisChannelName,
     RedisEmitterEntity, RedisIngestorEntity, RuntimeCapability, SentryEmitterEntity,
-    SqsEmitterEntity, SqsIngestorEntity, SqsQueueName, SyslogEmitterEntity, SyslogIngestorEntity,
-    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity, defined_names,
+    SnowflakeEmitterEntity, SqsEmitterEntity, SqsIngestorEntity, SqsQueueName, SyslogEmitterEntity,
+    SyslogIngestorEntity, WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity,
+    defined_names,
 };
 use strum::IntoEnumIterator as _;
 
@@ -372,6 +373,9 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
             "mongodb_collection",
             conflict,
         ),
+        EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table) => {
+            located(ConnectorKind::Snowflake, "TABLE", "snowflake_table", &[])
+        }
         EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table) => EmitterSurface {
             reference: EmitterReferenceKind::StorageClient(&[
                 ConnectorKind::S3,
@@ -694,6 +698,19 @@ fn every_client_declares_its_pooling_and_its_current_key_schema() {
         option_shapes(websockets.options),
         [("WITH SIGNALING PROTOCOL", false)]
     );
+    for (connector, required) in [
+        (ConnectorKind::Http, false),
+        (ConnectorKind::ClickHouse, false),
+        (ConnectorKind::Snowflake, true),
+    ] {
+        let client = ClientDeclaration::of(connector).assured("the connector declares its client");
+        assert!(client.supports_request_limit(), "{connector}");
+        assert_eq!(
+            option_shapes(client.options),
+            [("MAX REQUESTS", required)],
+            "{connector}"
+        );
+    }
 }
 
 #[test]

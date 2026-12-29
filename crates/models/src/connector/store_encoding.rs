@@ -22,6 +22,8 @@ use std::borrow::Cow;
 
 #[cfg(feature = "arrow")]
 use arrow_schema::{DataType, TimeUnit};
+#[cfg(feature = "arrow")]
+use meticulous::OptionExt as _;
 
 use crate::{DecimalType, ParseAsType};
 
@@ -140,43 +142,69 @@ impl StoreScalar {
     /// list element, or absence for an Arrow type no Nervix type takes.
     #[cfg(feature = "arrow")]
     pub fn innermost_of(data_type: &DataType) -> Option<StoreTypePosition> {
-        let (position, _) = Self::inferred_position(data_type)?;
-        Some(position)
+        let inferred = InferredPosition::of(data_type)?;
+        Some(inferred.position())
     }
+}
 
-    #[cfg(feature = "arrow")]
-    fn inferred_position(data_type: &DataType) -> Option<(StoreTypePosition, &DataType)> {
-        let mut nested = false;
+/// Where the innermost scalar of an inferred Arrow type sits, and the Arrow type of that scalar.
+#[cfg(feature = "arrow")]
+struct InferredPosition<'a> {
+    scalar: StoreScalar,
+    scalar_type: &'a DataType,
+    /// How many lists lie around the scalar.
+    list_levels: usize,
+}
+
+#[cfg(feature = "arrow")]
+impl<'a> InferredPosition<'a> {
+    /// The position of the innermost scalar of `data_type`, or absence for an Arrow type no Nervix
+    /// type takes.
+    fn of(data_type: &'a DataType) -> Option<Self> {
+        let mut list_levels = 0_usize;
         let mut current = data_type;
         loop {
             let scalar = match current {
                 DataType::List(element) | DataType::FixedSizeList(element, _) => {
-                    nested = true;
+                    list_levels = list_levels
+                        .checked_add(1)
+                        .assured("every level of the type is held in memory");
                     current = element.data_type();
                     continue;
                 }
-                DataType::Boolean => Self::Bool,
-                DataType::UInt8 => Self::U8,
-                DataType::Int8 => Self::I8,
-                DataType::UInt16 => Self::U16,
-                DataType::Int16 => Self::I16,
-                DataType::UInt32 => Self::U32,
-                DataType::Int32 => Self::I32,
-                DataType::UInt64 => Self::U64,
-                DataType::Int64 => Self::I64,
-                DataType::Float32 => Self::F32,
-                DataType::Float64 => Self::F64,
-                DataType::Utf8 => Self::String,
-                DataType::Binary => Self::Bytes,
-                DataType::Timestamp(TimeUnit::Nanosecond, _) => Self::Datetime,
-                DataType::Duration(TimeUnit::Nanosecond) => Self::Duration,
+                DataType::Boolean => StoreScalar::Bool,
+                DataType::UInt8 => StoreScalar::U8,
+                DataType::Int8 => StoreScalar::I8,
+                DataType::UInt16 => StoreScalar::U16,
+                DataType::Int16 => StoreScalar::I16,
+                DataType::UInt32 => StoreScalar::U32,
+                DataType::Int32 => StoreScalar::I32,
+                DataType::UInt64 => StoreScalar::U64,
+                DataType::Int64 => StoreScalar::I64,
+                DataType::Float32 => StoreScalar::F32,
+                DataType::Float64 => StoreScalar::F64,
+                DataType::Utf8 => StoreScalar::String,
+                DataType::Binary => StoreScalar::Bytes,
+                DataType::Timestamp(TimeUnit::Nanosecond, _) => StoreScalar::Datetime,
+                DataType::Duration(TimeUnit::Nanosecond) => StoreScalar::Duration,
                 DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
                     crate::DecimalType::of_arrow(current)?;
-                    Self::Decimal
+                    StoreScalar::Decimal
                 }
                 _ => return None,
             };
-            return Some((StoreTypePosition { scalar, nested }, current));
+            return Some(Self {
+                scalar,
+                scalar_type: current,
+                list_levels,
+            });
+        }
+    }
+
+    fn position(&self) -> StoreTypePosition {
+        StoreTypePosition {
+            scalar: self.scalar,
+            nested: self.list_levels > 0,
         }
     }
 }
@@ -201,6 +229,16 @@ pub enum StoreTypeRefusal {
         maximum_digits: u8,
         nested: bool,
     },
+    DecimalScale {
+        decimal: DecimalType,
+        maximum_scale: u8,
+        nested: bool,
+    },
+    /// The type nests more lists inside one another than the store's emitter writes.
+    ListLevels {
+        levels: usize,
+        maximum_levels: usize,
+    },
 }
 
 /// The part of a type's values a native representation holds exactly. A value outside it is
@@ -221,6 +259,13 @@ pub enum StorePrecision {
     DestinationDecimal,
     /// Every value of a decimal type whose declared precision is at most this many digits.
     DecimalDigits { maximum: u8 },
+    /// Every decimal that fits the destination column's own precision and scale exactly, of a type
+    /// with at most `maximum_digits` digits and `maximum_scale` of them after the point: no column
+    /// of the store is wider, so a wider type is refused before any column is known.
+    BoundedDestinationDecimal {
+        maximum_digits: u8,
+        maximum_scale: u8,
+    },
 }
 
 impl StorePrecision {
@@ -240,13 +285,60 @@ impl StorePrecision {
                     && maximum > 0
                     && maximum <= crate::DecimalDigits::MAX_PRECISION
             }
+            Self::BoundedDestinationDecimal {
+                maximum_digits,
+                maximum_scale,
+            } => {
+                matches!(scalar, StoreScalar::Decimal)
+                    && maximum_digits > 0
+                    && maximum_digits <= crate::DecimalDigits::MAX_PRECISION
+                    && maximum_scale <= maximum_digits
+            }
         }
+    }
+
+    /// Why no value of `decimal` has a place in this domain, whatever the destination column is, or
+    /// absence for a type some column can hold.
+    #[cfg(feature = "arrow")]
+    fn decimal_refusal(self, decimal: DecimalType, nested: bool) -> Option<StoreTypeRefusal> {
+        let (maximum_digits, maximum_scale) = match self {
+            // A type's scale is never above its precision, so a limit of its digits limits both.
+            Self::DecimalDigits { maximum } => (maximum, maximum),
+            Self::BoundedDestinationDecimal {
+                maximum_digits,
+                maximum_scale,
+            } => (maximum_digits, maximum_scale),
+            Self::Exact
+            | Self::Finite
+            | Self::SignedSixtyFourBit
+            | Self::WholeMilliseconds
+            | Self::WholeMicroseconds
+            | Self::DestinationDecimal => return None,
+        };
+        if decimal.precision() > maximum_digits {
+            return Some(StoreTypeRefusal::DecimalPrecision {
+                decimal,
+                maximum_digits,
+                nested,
+            });
+        }
+        if decimal.scale() > maximum_scale {
+            return Some(StoreTypeRefusal::DecimalScale {
+                decimal,
+                maximum_scale,
+                nested,
+            });
+        }
+        None
     }
 
     /// The values the host's static row check refuses, as a diagnostic names them.
     pub const fn refused(self) -> Option<&'static str> {
         match self {
-            Self::Exact | Self::DestinationDecimal | Self::DecimalDigits { .. } => None,
+            Self::Exact
+            | Self::DestinationDecimal
+            | Self::DecimalDigits { .. }
+            | Self::BoundedDestinationDecimal { .. } => None,
             Self::Finite => Some("a NaN or infinite float"),
             Self::SignedSixtyFourBit => Some("a U64 above the signed 64-bit maximum"),
             Self::WholeMilliseconds => Some("a DATETIME finer than whole milliseconds"),
@@ -271,6 +363,17 @@ impl StorePrecision {
             Self::DecimalDigits { maximum } => {
                 return Cow::Owned(format!(
                     "types of up to {maximum} digits. CREATE and ALTER refuse wider types"
+                ));
+            }
+            Self::BoundedDestinationDecimal {
+                maximum_digits,
+                maximum_scale,
+            } => {
+                return Cow::Owned(format!(
+                    "types of up to {maximum_digits} digits with a scale of up to \
+                     {maximum_scale}, and of them the values that fit the destination column's \
+                     precision and scale exactly. CREATE and ALTER refuse wider types. A value \
+                     that does not fit refuses its row"
                 ));
             }
         };
@@ -346,6 +449,7 @@ pub struct StoreEncodings {
     top_level: [ScalarEncoding; StoreScalar::COUNT],
     list: &'static str,
     elements: [ScalarEncoding; StoreScalar::COUNT],
+    maximum_list_levels: Option<usize>,
 }
 
 impl StoreEncodings {
@@ -367,7 +471,14 @@ impl StoreEncodings {
             top_level,
             list,
             elements,
+            maximum_list_levels: None,
         }
+    }
+
+    /// This declaration for a store whose emitter writes at most `levels` lists inside one another.
+    pub const fn with_maximum_list_levels(mut self, levels: usize) -> Self {
+        self.maximum_list_levels = Some(levels);
+        self
     }
 
     const fn check(table: &[ScalarEncoding; StoreScalar::COUNT]) {
@@ -403,6 +514,11 @@ impl StoreEncodings {
         self.list
     }
 
+    /// The most lists one value may nest inside one another, where the store's emitter limits it.
+    pub const fn maximum_list_levels(&self) -> Option<usize> {
+        self.maximum_list_levels
+    }
+
     /// How the store holds the innermost scalar at `position`.
     pub const fn at(&self, position: StoreTypePosition) -> StoreEncoding {
         if position.nested {
@@ -417,30 +533,28 @@ impl StoreEncodings {
         self.at(StoreScalar::innermost(ty))
     }
 
-    /// A refusal based on the inferred type alone, including the precision of nested decimals.
+    /// A refusal based on the inferred type alone, including the precision of nested decimals and
+    /// how deep its lists nest.
     #[cfg(feature = "arrow")]
     pub fn type_refusal(&self, data_type: &DataType) -> Option<StoreTypeRefusal> {
-        let (position, scalar_type) = StoreScalar::inferred_position(data_type)?;
-        match self.at(position) {
+        let inferred = InferredPosition::of(data_type)?;
+        let position = inferred.position();
+        let precision = match self.at(position) {
             StoreEncoding::Rejected { reason } => {
-                Some(StoreTypeRefusal::Unsupported { position, reason })
+                return Some(StoreTypeRefusal::Unsupported { position, reason });
             }
-            StoreEncoding::Native {
-                precision: StorePrecision::DecimalDigits { maximum },
-                ..
-            } => {
-                let decimal = DecimalType::of_arrow(scalar_type)?;
-                if decimal.precision() <= maximum {
-                    return None;
-                }
-                Some(StoreTypeRefusal::DecimalPrecision {
-                    decimal,
-                    maximum_digits: maximum,
-                    nested: position.nested,
-                })
-            }
-            StoreEncoding::Native { .. } => None,
+            StoreEncoding::Native { precision, .. } => precision,
+        };
+        if let Some(maximum_levels) = self.maximum_list_levels
+            && inferred.list_levels > maximum_levels
+        {
+            return Some(StoreTypeRefusal::ListLevels {
+                levels: inferred.list_levels,
+                maximum_levels,
+            });
         }
+        let decimal = DecimalType::of_arrow(inferred.scalar_type)?;
+        precision.decimal_refusal(decimal, position.nested)
     }
 
     /// Every scalar's top-level encoding, in [`StoreScalar::ALL`]'s order.

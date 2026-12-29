@@ -338,6 +338,7 @@ mod session_leadership;
 mod session_protocol;
 mod session_settings;
 mod session_tls;
+mod snowflake_tables;
 mod standalone_transaction;
 mod start_placement;
 mod state_benchmark;
@@ -772,6 +773,7 @@ struct ScenarioWorld {
     /// The lookups of the scenario's collection, followed from its start marker on.
     mongodb_lookup_log: Option<mongodb_lookup_log::Collector>,
     mongodb_pool: Option<mongodb_pool::Fixture>,
+    snowflake: Option<snowflake_tables::SnowflakeTables>,
     domain: String,
     test_id: String,
     /// The address this scenario's nodes bind a ZeroMQ PULL socket to.
@@ -47229,6 +47231,13 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                     Some(fixture) => fixture.shutdown().await,
                     None => Ok(()),
                 };
+                if let Some(tables) = world.snowflake.take()
+                    && let Err(error) = tables.cleanup().await
+                {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: Snowflake tables: {error:#}"
+                    ));
+                }
                 world.enter_phase(
                     ScenarioPhase::Finished,
                     &format!("body={body} {cluster_cleanup}"),

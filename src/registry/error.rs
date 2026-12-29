@@ -220,8 +220,14 @@ pub(crate) enum ConnectorDeclarationIssue {
     InvalidPrometheusLabelName { key: String },
     #[error("Prometheus histogram label name '{key}' is reserved for bucket upper bounds")]
     ReservedPrometheusHistogramLabel { key: String },
-    #[error("{} VALUES key {key:?} contains a NUL byte", ConnectorKind::MongoDb)]
-    MongoDbFieldName { key: String },
+    /// A key of `VALUES` that cannot name what the entity writes the value to. The key is shown
+    /// escaped, because what the entity refuses can be a character without a visible form.
+    #[error("{entity} VALUES key {key:?} {reason}")]
+    ValueKey {
+        entity: EmitterEntityKind,
+        key: String,
+        reason: nervix_models::ExternalNameError,
+    },
     #[error(
         "{} FIFO queue '{queue}' takes no per-message DELAY",
         ConnectorKind::Sqs
@@ -289,6 +295,30 @@ pub(crate) enum ConnectorDeclarationIssue {
         decimal: nervix_models::DecimalType,
         maximum_digits: u8,
         nested: bool,
+    },
+    /// A decimal field or list element whose declared scale is above the store's limit.
+    #[error(
+        "{section} key '{key}' has {decimal}{elements}, but {entity} holds at most {maximum_scale} digits after the decimal point",
+        elements = if *nested { " elements" } else { "" }
+    )]
+    StoreDecimalScale {
+        section: nervix_models::MappedValueSection,
+        key: String,
+        entity: EmitterEntityKind,
+        decimal: nervix_models::DecimalType,
+        maximum_scale: u8,
+        nested: bool,
+    },
+    #[error(
+        "{section} key '{key}' nests {levels} lists inside one another, but {entity} writes at \
+         most {maximum_levels}"
+    )]
+    StoreListLevels {
+        section: nervix_models::MappedValueSection,
+        key: String,
+        entity: EmitterEntityKind,
+        levels: usize,
+        maximum_levels: usize,
     },
     #[error("{0}")]
     Envelope(nervix_models::EnvelopeDeclarationError),

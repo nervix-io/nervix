@@ -40,6 +40,7 @@ nervix-connector-pulsar-declarations = { workspace = true }
 nervix-connector-rabbitmq-declarations = { workspace = true }
 nervix-connector-redis-declarations = { workspace = true }
 nervix-connector-sentry-declarations = { workspace = true }
+nervix-connector-snowflake-declarations = { workspace = true }
 nervix-connector-sqs-declarations = { workspace = true }
 nervix-connector-syslog-declarations = { workspace = true }
 nervix-connector-websockets-declarations = { workspace = true }

@@ -2,11 +2,11 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The resolved configuration entries of a client and the resource mounts they read
-//!   files from, template rendering of configuration values, lookup of required, optional and
-//!   boolean keys, the TLS files a client names with the certificates and private keys they hold,
-//!   what an operator is shown for a TLS file the node cannot use, and the parsed retry policy with
-//!   its doubling delay.
+//! - **Owns.** The resolved configuration entries of a client, the resource mounts they read files
+//!   from and which files lie in them, template rendering of configuration values, lookup of
+//!   required, optional and boolean keys, the TLS files a client names with the certificates and
+//!   private keys they hold, what an operator is shown for a TLS file the node cannot use, and the
+//!   parsed retry policy with its doubling delay.
 //! - **Depends on.** The vocabulary's configuration entries, the template engine, the filesystem and
 //!   the shared reader of PEM texts.
 //! - **Must not know.** How a resource mount is resolved, how retry backoff is scheduled, or any
@@ -20,7 +20,12 @@
     )
 )]
 
-use std::{collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_connector_declarations::{
@@ -46,6 +51,12 @@ pub enum OfflineClientConfigError {
     Configuration,
     #[error("client config key '{key}' holds no certificate")]
     NoCertificate { key: String },
+    /// The cause beneath says what is wrong with the file, and nothing repeats what it holds.
+    #[error(
+        "client config key '{key}' names a file that does not hold one access token: a single \
+         line of visible ASCII characters, in at most {limit} bytes"
+    )]
+    NoAccessToken { key: String, limit: usize },
     #[error(
         "client config parameter '{key}' sizes the connection pool; declare POOL SIZE MIN ... MAX \
          ... on the client"
@@ -387,12 +398,13 @@ pub struct ResolvedClientConfig {
 /// The resource mounts a resolved client configuration reads its files from.
 ///
 /// The host resolves every mount into a directory under one temporary root and renders the
-/// resolved paths into the configuration entries. This value only keeps that root alive: while it
-/// is held, the rendered paths stay readable, and dropping it removes the root.
+/// resolved paths into the configuration entries. This value keeps that root alive: while it is
+/// held, the rendered paths stay readable, and dropping it removes the root. It also tells a file of
+/// a mounted resource from any other file of the node.
 #[derive(Debug)]
 pub struct ClientResourceMounts {
     _root: TempDir,
-    _aliases: BTreeMap<String, PathBuf>,
+    aliases: BTreeMap<String, PathBuf>,
 }
 
 impl ClientResourceMounts {
@@ -400,8 +412,26 @@ impl ClientResourceMounts {
     pub fn new(root: TempDir, aliases: BTreeMap<String, PathBuf>) -> Self {
         Self {
             _root: root,
-            _aliases: aliases,
+            aliases,
         }
+    }
+
+    /// Whether `path` is written as something beneath one of these mounts. The mount itself is not,
+    /// and neither is a path that leaves the mount through `..`.
+    pub fn holds(&self, path: &Path) -> bool {
+        for mount in self.aliases.values() {
+            let Ok(beneath) = path.strip_prefix(mount) else {
+                continue;
+            };
+            let names_something = beneath.components().next().is_some();
+            let stays_inside = beneath
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)));
+            if names_something && stays_inside {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -753,6 +783,44 @@ pub(crate) mod tests {
             interrupted().change_context(ClientConfigError::InvalidDeadline { key: "timeout_ms" });
         assert_eq!(ClientConfigError::unusable_tls_file(&another_key), None);
         assert_eq!(ClientConfigError::unusable_tls_file(&interrupted()), None);
+    }
+
+    /// A path is held by a mount only as it is written: beneath the mount, and never out of it
+    /// again, whatever the filesystem holds.
+    #[test]
+    fn a_mount_holds_only_what_is_written_beneath_it() {
+        let root = tempfile::tempdir().assured("a temporary directory can be created");
+        let identity = root.path().join("writer_identity");
+        let certificates = root.path().join("certificates");
+        let namesake = root.path().join("writer_identity_2").join("pat");
+        let beside = root.path().join("pat");
+        let mounts = ClientResourceMounts::new(
+            root,
+            BTreeMap::from([
+                ("writer_identity".to_owned(), identity.clone()),
+                ("certificates".to_owned(), certificates.clone()),
+            ]),
+        );
+        for held in [
+            identity.join("pat"),
+            identity.join("tokens/pat"),
+            identity.join("./pat"),
+            certificates.join("ca.pem"),
+        ] {
+            assert!(mounts.holds(&held), "{}", held.display());
+        }
+        for elsewhere in [
+            identity.clone(),
+            identity.join("../pat"),
+            identity.join("tokens/../pat"),
+            identity.join("../certificates/ca.pem"),
+            namesake,
+            beside,
+            PathBuf::from("writer_identity/pat"),
+            PathBuf::new(),
+        ] {
+            assert!(!mounts.holds(&elsewhere), "{}", elsewhere.display());
+        }
     }
 
     /// A required key a client leaves out names the client's connector by the kind's display, the

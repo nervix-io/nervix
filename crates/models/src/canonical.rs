@@ -46,7 +46,7 @@ use crate::{
     CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
     CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
     CreateEmitter, CreateEndpoint, CreateGenerator, CreateInferencer, CreateIngestor,
     CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement, CreateReingestor,
@@ -1497,6 +1497,7 @@ impl<Version: Display> Model<Version> {
             Self::ClientPostgres(client) => client.to_canonical_plexus(),
             Self::ClientMySql(client) => client.to_canonical_plexus(),
             Self::ClientMongoDb(client) => client.to_canonical_plexus(),
+            Self::ClientSnowflake(client) => client.to_canonical_plexus(),
             Self::ClientS3(client) => client.to_canonical_plexus(),
             Self::ClientGcs(client) => client.to_canonical_plexus(),
             Self::ClientAzureBlob(client) => client.to_canonical_plexus(),
@@ -1856,7 +1857,8 @@ impl AlterClient {
 
 /// Capacity clauses after a connector-headed client name, before its mount and configuration.
 ///
-/// A pool-capable client always declares both bounds in the order its grammar accepts.
+/// A pool-capable client always declares both bounds in the order its grammar accepts, and a client
+/// that must limit its requests always states the limit.
 macro_rules! client_capacity_clauses {
     ($client:expr, unpooled) => {
         Vec::new()
@@ -1873,6 +1875,12 @@ macro_rules! client_capacity_clauses {
             Some(maximum) => vec![Clause::line(format!("MAX REQUESTS {maximum}"))],
             None => Vec::new(),
         }
+    };
+    ($client:expr, required_request_limit) => {
+        vec![Clause::line(format!(
+            "MAX REQUESTS {}",
+            $client.max_requests
+        ))]
     };
 }
 
@@ -1925,6 +1933,7 @@ impl_standard_client_canonical! {
     CreateClientIcebergRest => unpooled;
     CreateClientSyslog => unpooled;
     CreateClientClickHouse => request_limit;
+    CreateClientSnowflake => required_request_limit;
     CreateClientRedis => pooled;
     CreateClientPostgres => pooled;
     CreateClientMySql => pooled;

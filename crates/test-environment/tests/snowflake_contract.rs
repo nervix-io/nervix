@@ -5,7 +5,8 @@
 //!   trust enforcement, external-origin refusal, Epic probe assertions, `requestId` + `retry=true`
 //!   idempotency after discarded replies, `NOT NULL` 422 refusal, column-metadata scale guard,
 //!   async status & deterministic cancellation (`SQLSTATE 57014`), 10,050-row gzip continuation,
-//!   array values/lengths/positions, cleanup on every ending and independent scripted HTTPS cases.
+//!   array values/lengths/positions, cleanup on every ending, the recording front and independent
+//!   scripted HTTPS cases.
 //! - **Depends on.** `nervix_test_environment` (`DependencyEnvironment` and `snowflake`).
 //! - **Must not know.** Nervix Snowflake connector plans, graph construction or runtime internals.
 
@@ -17,8 +18,9 @@ use nervix_primitives::task::JoinSet;
 use nervix_test_environment::{
     ContainerMode, DependencyEnvironment, SNOWFLAKE_ADDR,
     snowflake::{
-        BindingValue, ExecutionOptions, SYNTHETIC_BEARER_TOKEN, ScriptedReply,
-        ScriptedSnowflakeServer, SnowflakeClient, SnowflakeClientError, SnowflakeReadiness,
+        BindingValue, CompletedStatement, ExecutionOptions, FrontAnswer, InsertIntervention,
+        SYNTHETIC_BEARER_TOKEN, ScriptedReply, ScriptedSnowflakeServer, SnowflakeClient,
+        SnowflakeClientError, SnowflakeFront, SnowflakeOperation, SnowflakeReadiness,
         SnowflakeScope, SnowflakeService, SnowflakeTimestampNanos, StatementOutcome,
         StatementRequest, StructuredArrayExpectation, contains_secret, generate_scripted_tls,
         validate_exact_decimal_json_array, validate_structured_array_metadata,
@@ -51,6 +53,7 @@ async fn snowflake_ephemeral_contract_suite() {
         verify_epic_probe_and_idempotency(&service).await?;
         verify_async_cancellation_and_gzip_continuation(&service).await?;
         verify_live_array_coverage_and_documented_gaps(&service).await?;
+        verify_recording_front(&service).await?;
         verify_cleanup_after_failure(&service).await?;
         Ok::<(), Report<SnowflakeClientError>>(())
     }
@@ -772,6 +775,225 @@ async fn verify_live_array_coverage_and_documented_gaps(
     outcome?;
     cleanup?;
     Ok(())
+}
+
+/// The front passes everything on as it is, except what a test asks it to keep back or to add.
+async fn verify_recording_front(service: &SnowflakeService) -> Result<(), SnowflakeClientError> {
+    let front = SnowflakeFront::start(service).await.map_err(io_to_client)?;
+    let client = SnowflakeClient::new(&front.origin(), front.ca_pem(), SYNTHETIC_BEARER_TOKEN)?;
+    let scope = service.create_scope("front", 1).await?;
+    let outcome = async {
+        let table = scope.qualified_table("Front Cases")?;
+        scope
+            .execute_ok(StatementRequest::new(format!(
+                "CREATE TABLE {table} (ID INTEGER NOT NULL, \"Triple\" ARRAY)"
+            )))
+            .await?;
+        let insert = |id: u32| {
+            StatementRequest::new(format!("INSERT INTO {table} (ID) VALUES (?)"))
+                .with_bindings(vec![BindingValue::fixed(id.to_string())])
+        };
+        let named = |request_id: &Uuid, retry: bool| ExecutionOptions {
+            request_id: Some(request_id.to_string()),
+            retry,
+            ..ExecutionOptions::default()
+        };
+
+        // A lost answer: the service wrote the row, and the client hears nothing.
+        let lost = Uuid::new_v4();
+        front.intervene_in_insert(InsertIntervention::LoseAnswer);
+        let unanswered = client.execute(&insert(1), &named(&lost, false)).await;
+        assert!(
+            unanswered.is_err_and(|error| matches!(
+                error.current_context(),
+                SnowflakeClientError::Transport
+            )),
+            "the connection ends before the answer"
+        );
+        assert_eq!(stored_ids(&scope, &table).await?, ["1"]);
+        let repeated = client.execute(&insert(1), &named(&lost, true)).await?;
+        assert_eq!(
+            repeated.into_completed()?.data,
+            vec![vec![Some("1".into())]]
+        );
+        assert_eq!(stored_ids(&scope, &table).await?, ["1"]);
+
+        // An insert that still runs for two questions about it.
+        front.intervene_in_insert(InsertIntervention::KeepRunning { reads: 2 });
+        let started = client
+            .execute(&insert(2), &named(&Uuid::new_v4(), false))
+            .await?;
+        let StatementOutcome::Running(running) = started else {
+            panic!("the front answers that the insert still runs: {started:?}");
+        };
+        for _ in 0..2 {
+            let asked = client.statement_status(&running.statement_handle).await?;
+            assert!(matches!(asked, StatementOutcome::Running(_)), "{asked:?}");
+        }
+        let finished = finished_statement(&client, &running.statement_handle).await?;
+        assert_eq!(finished.data, vec![vec![Some("1".into())]]);
+        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2"]);
+
+        // An answer the service never gave, and none at all: neither insert reaches the service.
+        front.intervene_in_insert(InsertIntervention::Reply(ScriptedReply::json_with_headers(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![("Retry-After".to_string(), "2".to_string())],
+            serde_json::json!({"code": "390505", "message": "too many requests"}),
+        )));
+        let throttled = client
+            .execute(&insert(3), &named(&Uuid::new_v4(), false))
+            .await?
+            .into_rejected()?;
+        assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(throttled.retry_after.as_deref(), Some("2"));
+        front.intervene_in_insert(InsertIntervention::Reply(ScriptedReply::Silence));
+        let impatient = SnowflakeClient::with_timeout(
+            &front.origin(),
+            front.ca_pem(),
+            SYNTHETIC_BEARER_TOKEN,
+            Duration::from_millis(300),
+        )?;
+        let held = impatient
+            .execute(&insert(4), &named(&Uuid::new_v4(), false))
+            .await;
+        assert!(held.is_err(), "nobody answers the insert: {held:?}");
+        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2"]);
+
+        // The element type the service leaves out of a list column.
+        // Fakesnow describes a table only for a request that names its database and schema.
+        let describe = StatementRequest::new(format!("DESCRIBE TABLE {table}"))
+            .with_scope(scope.database(), scope.schema());
+        assert_eq!(
+            described_type(&client, &describe, "Triple").await?,
+            "VARIANT"
+        );
+        front.describe_list_column(&table, "Triple", "ARRAY(NUMBER(20,0))");
+        assert_eq!(
+            described_type(&client, &describe, "Triple").await?,
+            "ARRAY(NUMBER(20,0))"
+        );
+        assert_eq!(
+            described_type(&client, &describe, "ID").await?,
+            "NUMBER(38,0)"
+        );
+
+        // Another token is refused and never reaches the service.
+        front.accept_token("another-token");
+        let refused = client
+            .execute(&insert(5), &named(&Uuid::new_v4(), false))
+            .await?
+            .into_rejected()?;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2"]);
+
+        let mut inserts = Vec::new();
+        for request in front.requests() {
+            assert!(!contains_secret(&request.request.body));
+            assert!(request.request.has_authorization);
+            assert_eq!(
+                request.request.token_type, None,
+                "this client names no token type"
+            );
+            if let SnowflakeOperation::Submit {
+                keyword,
+                request_id,
+                retry,
+            } = request.operation
+                && keyword == "INSERT"
+            {
+                inserts.push((request_id, retry, request.answer));
+            }
+        }
+        let lost = Some(lost.to_string());
+        assert_eq!(
+            inserts[0],
+            (lost.clone(), false, Some(FrontAnswer::Lost(StatusCode::OK)))
+        );
+        assert_eq!(
+            inserts[1],
+            (lost, true, Some(FrontAnswer::Sent(StatusCode::OK)))
+        );
+        let answers = inserts[2..]
+            .iter()
+            .map(|(_, _, answer)| *answer)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            answers,
+            [
+                Some(FrontAnswer::Sent(StatusCode::ACCEPTED)),
+                Some(FrontAnswer::Sent(StatusCode::TOO_MANY_REQUESTS)),
+                None,
+                Some(FrontAnswer::Sent(StatusCode::UNAUTHORIZED)),
+            ]
+        );
+        Ok::<(), Report<SnowflakeClientError>>(())
+    }
+    .await;
+    let cleanup = scope.cleanup().await;
+    outcome?;
+    cleanup?;
+    Ok(())
+}
+
+/// The `ID` of every row of `table`, in order.
+async fn stored_ids(
+    scope: &SnowflakeScope,
+    table: &str,
+) -> Result<Vec<String>, SnowflakeClientError> {
+    let stored = scope
+        .execute_ok(StatementRequest::new(format!(
+            "SELECT ID FROM {table} ORDER BY ID"
+        )))
+        .await?;
+    let mut ids = Vec::new();
+    for row in stored.data {
+        ids.extend(row.into_iter().flatten());
+    }
+    Ok(ids)
+}
+
+/// Asks about a statement until the service says that it ended.
+async fn finished_statement(
+    client: &SnowflakeClient,
+    handle: &str,
+) -> Result<CompletedStatement, SnowflakeClientError> {
+    for _ in 0..100 {
+        nervix_primitives::task::consume_budget().await;
+        match client.statement_status(handle).await? {
+            StatementOutcome::Running(_) => {
+                nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+            }
+            ended => return ended.into_completed(),
+        }
+    }
+    panic!("statement {handle} still runs");
+}
+
+/// The type `DESCRIBE TABLE` shows for `column`.
+async fn described_type(
+    client: &SnowflakeClient,
+    describe: &StatementRequest,
+    column: &str,
+) -> Result<String, SnowflakeClientError> {
+    let described = client
+        .execute(describe, &ExecutionOptions::default())
+        .await?
+        .into_completed()?;
+    let position = |name: &str| {
+        described
+            .metadata
+            .row_type
+            .iter()
+            .position(|column| column.name == name)
+            .unwrap_or_else(|| panic!("DESCRIBE TABLE shows no '{name}'"))
+    };
+    let (name, data_type) = (position("name"), position("type"));
+    for row in &described.data {
+        if row[name].as_deref() == Some(column) {
+            return Ok(row[data_type].clone().expect("every column has a type"));
+        }
+    }
+    panic!("the table has no column '{column}'");
 }
 
 async fn verify_cleanup_after_failure(
