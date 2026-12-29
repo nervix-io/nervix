@@ -2707,16 +2707,18 @@ is a synchronous decision over two full-width incarnations, and the Kani proofs
 
 ### Periodically snapshotted branch state
 
-`ReplicatedBranchState<C>` is the shared data-plane owner for the published state of a
-deduplicator, window, stateful inferencer, reorderer, correlator or WASM processor branch. Its snapshot codec
-selects the immutable published value and implements persistence; the owner retains the placement,
-`PublishedGenerations`, `CheckpointReplication` and branch checkpoint-catalog registration together.
-Publishing replaces the generation before recording its revision in the catalog, and persistence
-advances only after the codec's write succeeds. Dropping the state drops its exact catalog
-registration. The concrete deduplicator, window, inferencer, reorderer, correlator and WASM guest
-state types are specializations of this carrier, and none wraps it in another allocation or shared
-handle. Their live state, snapshot codecs, branch-incarnation checks and restore/rebuild logic remain
-with their processor owners.
+[Saving State](./shutdown.md#saving-state) says when the state of a branch is saved and copied and
+what that protects against. This section describes who does it. `ReplicatedBranchState<C>` is the
+shared data-plane owner for the published state of a deduplicator, window, stateful inferencer,
+reorderer, correlator or WASM processor branch. Its snapshot codec selects the immutable published
+value and implements persistence; the owner retains the placement, `PublishedGenerations`,
+`CheckpointReplication` and branch checkpoint-catalog registration together. Publishing replaces the
+generation before recording its revision in the catalog, and persistence advances only after the
+codec's write succeeds. Dropping the state drops its exact catalog registration. The concrete
+deduplicator, window, inferencer, reorderer, correlator and WASM guest state types are
+specializations of this carrier, and none wraps it in another allocation or shared handle. Their
+live state, snapshot codecs, branch-incarnation checks and restore/rebuild logic remain with their
+processor owners.
 
 `PublishedBranchState` selects the concrete state at composition and forwards publication and
 persistence to that owner. The shared writer in `state_replication/tasks.rs` is woken by the
@@ -5754,9 +5756,17 @@ former owner back is this wait together with forced recovery's unit-boundary con
 before the recovery reads even the first lifecycle copy, the destination and every live source
 replica finish in-flight acknowledgements and hold back further confirmations to the former owner
 until the preparation is discarded or the new schedule is installed, and once the schedule names
-the next owner the replicas follow that one and confirm nothing more to the former one. What they
-confirmed before the hold began is in the copies the recovery selects, so a key forgotten on a
-replica's confirmation is never missing from the promoted unit.
+the next owner the replicas follow that one and confirm nothing more to the former one. What the
+replicas of a processor's unit or of a partition of the parametrizer confirmed before the hold began
+is in the copies the recovery selects. So a key forgotten on their confirmation is never missing
+from the promoted unit.
+
+The row of a materialized relay can be missing. A replica confirms the row once it holds it in
+memory, and [stores it with its next regular save](./shutdown.md#how-copies-reach-the-replicas). A
+recovery reads stored copies alone. If the claimant's server is lost in between, the promoted unit
+begins without the row, and no other unit has it any more. [Keep a relay's row in its old partition
+until the new partition's replicas have saved it](https://app.clickup.com/t/1k5v1m79n05) closes this
+gap.
 
 **Without replicas** the claimant asks once its own node has stored the key. Then the key is on that
 one server alone, like everything else its unit keeps, and is lost with it. Nor does anything hold a

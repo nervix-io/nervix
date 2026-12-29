@@ -920,12 +920,20 @@ pub(in crate::application) async fn build_test_service_inner(
         leading,
         "the single-node test consensus did not elect node '{expected_leader}'"
     );
+    let data_memory = std::num::NonZeroU64::new(runtime.executor().data_limits().data.as_u64())
+        .assured("the fixture's executor validates a positive Data limit");
+    let default_receive_bytes =
+        nervix_models::ClusterParameterValues::default().endpoint_websocket_receive_bytes();
+    // A deliberately small test executor keeps its budget by seeding the smallest receive limits.
+    let small_websocket_limit = (data_memory.get() < default_receive_bytes).then_some(1);
     consensus
         .proposer()
         .seed_cluster_parameters(
             nervix_models::ClusterParameterValues::resolve(
                 nervix_models::ClusterParameterSeedValues {
                     password_iterations: Some(nervix_models::PasswordIterations::MINIMUM),
+                    endpoint_websocket_max_message_bytes: small_websocket_limit,
+                    endpoint_websocket_max_frame_bytes: small_websocket_limit,
                     ..Default::default()
                 },
             )
@@ -1018,7 +1026,7 @@ pub(in crate::application) async fn build_test_service_inner(
                         control: std::num::NonZeroU64::MIN,
                     },
                     data_memory: nervix_models::DataMemoryCapabilities {
-                        data: std::num::NonZeroU64::MIN,
+                        data: data_memory,
                         completion_extra: std::num::NonZeroU64::MIN,
                         transfer_extra: std::num::NonZeroU64::MIN,
                         emitting_extra: std::num::NonZeroU64::MIN,

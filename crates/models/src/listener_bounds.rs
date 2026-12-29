@@ -45,8 +45,6 @@ pub struct ListenerBounds {
     pub http_body_copy_bytes: NonZeroU64,
     pub http_body_timeout: Duration,
     pub http_refusal_drain_timeout: Duration,
-    pub websocket_message_bytes: NonZeroU64,
-    pub websocket_frame_bytes: NonZeroU64,
     pub websocket_write_buffer_bytes: NonZeroU64,
     pub grpc_header_bytes: NonZeroU64,
     pub grpc_concurrency: NonZeroU32,
@@ -67,4 +65,26 @@ pub struct ListenerBounds {
     pub tcp_keepalive_time: Duration,
     pub tcp_keepalive_interval: Duration,
     pub tcp_keepalive_retries: NonZeroU32,
+}
+
+/// Native write allocation for a public WebSocket: its buffer, one more message and its header.
+pub fn websocket_write_capacity(write_buffer: u64, message: u64) -> Option<usize> {
+    /// RFC 6455 §5.2 allows two fixed bytes, eight length bytes and a four-byte masking key.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(fixed, reason = "RFC 6455 section 5.2 bounds the frame header")
+    )]
+    const MAX_FRAME_HEADER_BYTES: u64 = 14;
+    /// RFC 6455 §5.5 permits a 125-byte control payload independent of the data message bound.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(fixed, reason = "RFC 6455 section 5.5 bounds control payload bytes")
+    )]
+    const MAX_CONTROL_BYTES: u64 = 125;
+    let capacity = write_buffer
+        .checked_add(message.max(MAX_CONTROL_BYTES))?
+        .checked_add(MAX_FRAME_HEADER_BYTES)?;
+    usize::try_from(capacity)
+        .ok()
+        .filter(|value| isize::try_from(*value).is_ok())
 }

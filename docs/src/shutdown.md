@@ -80,7 +80,7 @@ Shutdown reports four phases in order. Each logs when it finishes and with what 
 | Phase | Log message | What it owns |
 | --- | --- | --- |
 | Stop admission | `shutdown admission phase finished` | Advertising the terminating incarnation, closing the public listeners and the client connections they had accepted, and ending the service work the node runs |
-| Save | `shutdown save phase finished` | Closing intake, letting the work in motion come to rest, cutting the held work that has no saved form yet, and writing the final checkpoints of every domain the node runs |
+| Save | `shutdown save phase finished` | Closing intake, letting the work in motion come to rest, cutting the held work, and writing the final checkpoints of every domain the node runs |
 | Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout, and telling the statements that change state on the node how far they came |
 | Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, failure detection, consensus, cluster membership, and the interconnect, and releasing its storage |
 
@@ -664,12 +664,12 @@ and one that keeps none loses it with the rest of its ingestor's in-flight input
 ## Saving What The Node Holds
 
 The save begins once stop admission ends. It brings every domain the node runs to rest by the rule a
-domain's `STOP` drains by, cuts the held work that has no saved form yet, and stops every domain's
-execution, which writes its final checkpoints, so what the node holds is on its storage when the
-save ends. It has no limit of its own: it waits only for work in motion, and never for held work.
-The node logs `closed local intake; saving what this node holds` with the number of domains it runs
-as the save begins, `the work in motion on this node rests` once it does, and `this node saved what
-it holds` at the end, each with the time it took.
+domain's `STOP` drains by, cuts the held work, and stops every domain's execution, which writes its
+final checkpoints, so what the node holds is on its storage when the save ends. It has no limit of
+its own: it waits only for work in motion, and never for held work. The node logs `closed local
+intake; saving what this node holds` with the number of domains it runs as the save begins, `the
+work in motion on this node rests` once it does, and `this node saved what it holds` at the end,
+each with the time it took.
 
 **Installing until the node rests.** While its work comes to rest, the node goes on installing the
 committed state, because work in motion can wait for an installation. A record whose partition moved
@@ -928,7 +928,7 @@ that ends. It counts with what the emitter still holds. The node reports each cu
 
 | Log message | Kinds | What was cut |
 | --- | --- | --- |
-| `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet, listed where it rests. The two kinds of batches name held work that moved on after its domain rested, such as a reorderer's rows whose time came, or records an emitter gave up while one of its error arms was at work on them |
+| `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `relay_batches`, `node_batches` | Held work, listed where it rests. The two kinds of batches name held work that moved on after its domain rested, such as a reorderer's rows whose time came, or records an emitter gave up while one of its error arms was at work on them |
 | `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer still retained at the stop, for a hold still open or from an earlier one |
 | `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | An attempt a retry began after its domain rested and whose destination had not answered when the domain drain timeout passed, so it may have taken the records reported as undelivered beside it, or a relay that took a batch while the node looked at what it would cut |
 
@@ -1630,16 +1630,24 @@ connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned
-until they finish; shutdown reports the retained and pending positions as unconfirmed. RabbitMQ
-`NO ACK` has no transport confirmation for the save to await; its already delivered input may be
-lost when the process ends.
+until they finish; shutdown reports the retained and pending positions as unconfirmed. Closing or
+suspending a RabbitMQ consumer sends AMQP `Connection.Close` and awaits `Connection.Close-Ok`
+within the client's `connect_timeout_ms` (falling back to shutting down the socket on timeout or
+error), so RabbitMQ removes the consumer and requeues unconfirmed deliveries before the ingestor
+finishes stopping. RabbitMQ `NO ACK` has no transport confirmation for the save to await; its
+already delivered input may be lost when the process ends.
 
 Work whose acknowledgement root is still unresolved when the save ends, because the save cut it, is
-negatively acknowledged, so the ingestor's own redelivery contract applies. An ingestor instance that
-stops while it still waits on such a batch logs `ingestor instance stopped before its transport
-confirmed positions it read; the transport presents them again` at `info`, with the count of
-positions. This is why a record the save cut leaves its Kafka offset uncommitted rather than
-advancing it.
+not confirmed on the transport, so the ingestor's own redelivery contract applies. When a cluster
+`STOP` commits and a remote node tears down held work before the ingestor's node installs the stop,
+the remote acknowledgement watcher reports the domain stop rather than a failed tree: a broker
+ingestor treats that outcome as a clean shutdown, leaves the position unconfirmed without rejecting
+it or reporting an ACK failure, and closes its consumer, while HTTP and WebSocket endpoints and
+client producers still report those cut records as rejected. An ingestor instance that stops while
+it still waits on such a batch logs
+`ingestor instance stopped before its transport confirmed positions it read; the transport presents them again`
+at `info`, with the count of positions. This is why a record the save cut leaves its Kafka offset
+uncommitted rather than advancing it.
 
 What that contract is depends on the ingestor, and three groups differ sharply:
 
@@ -2130,18 +2138,19 @@ cannot be written.
 ## What Survives
 
 Three persistence boundaries decide what a restart finds. Control-plane state is replicated and
-strongly consistent, selected runtime state is checkpointed, and the hot path is memory only.
+strongly consistent, selected runtime state is [saved and copied](#saving-state), and the hot path
+is memory only.
 
 | State | Graceful shutdown | Forced ending or `SIGKILL` |
 | --- | --- | --- |
 | Committed control-plane state: models, schedules, domain lifecycle, cordons, users, resources | Reopens from the committed generation | Reopens from the last committed generation; nothing acknowledged is lost |
 | Published consensus snapshots | Reopen from the current manifest; a marked installation is finished before state is exposed | Reopen from the current manifest; a marked installation is redone before state is exposed |
 | Durable handoff and forced-recovery preparations | Preserved, then reconciled or activated | Preserved, then reconciled or activated |
-| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, also when the limit of the node's termination ended it; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are written as segments synchronized before their header, from a staged file or, when the staging area has no room for one, straight from memory | Reopen at the last completed checkpoint, the last periodic one or a later one that a [`SYNC`](domains-and-time.md#saving-a-domain-on-request) had taken; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
+| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records, the list of each partition's branches, the metric totals of each graph node | Written once more before their domain's stop completes: Kafka domain offsets, metric totals and materialized relay records once the tasks that change them have ended, a branch list as its unit ends, and a deduplicator or window branch what it published last, also when the limit of the node's termination ended it | Reopen at the newest saved copy, whichever [occasion](#when-state-is-saved) saved it; a window continues without the rows it confirmed after that copy, which no source sends again |
 | Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, also when the limit of the node's termination ended it; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
 | Records a correlator holds | Cut, reported and negatively acknowledged, and each branch's copy is emptied before its stop completes, so a restart finds none of them | Wait again from the newest copy that survives, in the order and with the time they arrived; a record that arrived after that copy is lost unless its source sends it again. `START` after an enforced stop continues from the last copy too |
 | Rows a reorderer holds | Cut and negatively acknowledged; the branch's last snapshot is an empty one, so none returns beside the row its source sends again | Continue, in order, from the newest surviving snapshot. Rows taken in after it come again only from a source that waits for their acknowledgement; a row of the snapshot that such a source sends again is passed on twice |
-| WASM guest state | Each branch's newest state, which its guest saved after its last callback, is written before its domain's stop completes, also when the limit of the node's termination ended the branch; `STOP` and `START` retain it | Reopens at the last completed periodic checkpoint; the changes made after it are lost, although their inputs were acknowledged, and no source sends those again |
+| WASM guest state | Each branch's newest state, which its guest saved after its last callback, is written before its domain's stop completes, also when the limit of the node's termination ended the branch; `STOP` and `START` retain it | Reopens at the newest saved copy; the changes made after it are lost, although their inputs were acknowledged, and no source sends those again |
 | Restored backup state: materialized relay rows, WASM guest saves, Kafka domain offsets, branch lifecycle, deduplicator keys and window state | A restore synchronizes a complete chunked namespace and its atomic active-generation pointer before releasing the stopped domain's START gate or resuming its archived lifecycle | Reopens pointer and checkpoints from one complete database view on each assigned owner and replica; a durable pointer alone does not release an incomplete replicated installation gate. A resumed domain retains every restored kind. A normal START continues saved guest state, ingestor positions, branch incarnations, deduplicator keys and windows, and resets materialized rows |
 | External ingestor offsets and emitter commits | Complete when the drain succeeds | Only the external connector's own delivery and transaction guarantee applies |
 | Relay batches, queued payload attempts, suspended work, ACK guards, ACK tokens, ACK maps, handoff payloads, gate leases, clock progress | The drain tries to resolve them before its deadline | Volatile; lost |
@@ -2158,19 +2167,14 @@ branches a full idle lifetime while preserving their record event watermarks. A 
 retains its durable activation gate across restart. A normal `START` creates a new generation and clears materialized
 rows while retaining compatible WASM, offset, branch lifecycle, deduplicator, window and stateful
 inferencer state, and the records of the last copy an enforced stop left of a correlator's branch.
-Periodic materialized flushes write bounded database segments, from a staged file where the staging
-area has room for one, and synchronize their data before the replacement header, so a large relay
-has the same shutdown durability boundary. See
-[Generation Storage](backup-and-restore-architecture.md#generation-storage). A deduplicator or
-window backup likewise captures what each branch task publishes when the cut's lifecycle
-checkpoint asks it to, independently of the periodic interval, and a restore rebuilds each branch's
-native checkpoint from its archived Arrow groups and streams it through the same publisher, one
-bounded group at a time, including a keyspace or a window larger than the node's Data limit. A
-window whose retained rows exceed one 8 MiB snapshot section is persisted the way a materialized
-relay is: its periodic and stopping checkpoints are written in bounded pieces, through a staged file
-or straight into the state store, and its segments are synchronized before the header that selects
-them, so a restored window larger
-than Data survives a graceful restart with the rows it admitted afterwards.
+[What Is Forced To Disk](#what-is-forced-to-disk) describes how a large relay is saved, and
+[Generation Storage](backup-and-restore-architecture.md#generation-storage) how the store keeps it.
+A deduplicator or window backup likewise captures what each branch task publishes when the cut's
+lifecycle checkpoint asks it to, independently of the periodic interval, and a restore rebuilds each
+branch's native checkpoint from its archived Arrow groups and streams it through the same publisher,
+one bounded group at a time, including a keyspace or a window larger than the node's Data limit.
+Such a window is saved in pieces as well, so it survives a graceful restart with the rows it
+admitted after the restore.
 
 The graceful column does not hold for a domain's enforced `STOP`: a deduplicator, window, stateful
 inferencer or WASM processor branch it ends keeps the last snapshot it took before the stop, as
@@ -2191,25 +2195,16 @@ Durability is not uniform across those rows, and the difference is operationally
   range rather than per entry.
 - Every handoff and forced-recovery preparation, activation, and discard is synchronized the same
   way.
-- Periodic runtime checkpoints are written to the operating system without forcing a synchronization
-  on every update. They therefore survive the death of the process, including `SIGKILL`, but a host
-  power loss can lose the most recent ones. This is the boundary the crash qualification asserts:
-  exact counts are guaranteed only for checkpoints known durable before the kill. Segmented
-  checkpoints, those of materialized relays and of windows beyond one snapshot section, synchronize
-  their segments and then their header, so a power loss keeps the previous complete checkpoint.
-- A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) takes the same checkpoints at once, the
-  list of each unit's branches included. `SYNC DURABLE` then forces them to disk, on the owner of
-  each unit and on every replica it counts, so what it reports as reached survives a host power loss
-  on each of them. `SYNC IN MEMORY` forces nothing: like a periodic checkpoint, what it took
-  survives the death of the process and can be lost with the host's power. A disk that fails during
-  a `SYNC` stops its node at once, as [Local Database Failures](#local-database-failures) describes.
-  The `SYNC` then reports a lost owner, or waits for another replica in place of the one that
-  stopped.
-- WASM guest state is one of those periodic checkpoints, whatever its size, and no acknowledgement
-  waits for it. A replica synchronizes its copy before it reports that it holds it, as it does for
-  every kind of state. See [Failure At Each Boundary](wasm-state.md#failure-at-each-boundary) and
-  [WASM Processor Guests](wasm-processor-guests.md#recovery-replay-and-duplicates) for what a
-  recovered branch continues from and which inputs its ingestor redelivers.
+- Saved runtime state is not forced to disk each time. It survives the death of the process,
+  including `SIGKILL`, but a host power loss can take the newest copies. [What Is Forced To
+  Disk](#what-is-forced-to-disk) names the exceptions, and a `SYNC DURABLE` forces everything on
+  request. This is the boundary the crash qualification asserts: exact counts are guaranteed only
+  for checkpoints known durable before the kill.
+- WASM guest state is saved like the state of every other branch, whatever its size, and no
+  acknowledgement waits for it. See [Failure At Each
+  Boundary](wasm-state.md#failure-at-each-boundary) and [WASM Processor
+  Guests](wasm-processor-guests.md#recovery-replay-and-duplicates) for what a recovered branch
+  continues from and which inputs its ingestor redelivers.
 
 Branch-local processor state survives only to its latest publication. A branch task that an enforced
 stop or a forced exit ends keeps what it had published and loses the changes it made afterwards.
@@ -2252,6 +2247,269 @@ the recovery moved. When that node applies the recovery it flushes what its rout
 held behind a `FLUSH EACH` cadence can leave before the cadence. The flush sends it once, in its
 own branch. A route's flush bounds the hold from above only; see
 [Incremental Changes And Rebuilds](execution-plans.md#incremental-changes-and-rebuilds).
+
+## Saving State
+
+A running domain keeps what its graph nodes remember in memory: the keys a deduplicator has seen,
+the rows of an open window, what a WASM guest has counted. So that a crash does not lose it, the
+server that runs a partition, its *owner*, saves this state to its disk, and other servers, its
+*replicas*, keep copies of it. This section describes saving from end to end, and the other chapters
+link to it. *Server* means a cluster node here, to keep it apart from a graph node.
+
+For example, a deduplicator with one replica takes in a key at 12:00:00. About a second later both
+servers have stored it. If the owner is lost after that, the replica takes over and still drops a
+repeat of the key. Without a replica only the owner saves the key, up to 30 seconds after it
+arrived, and a crash before that forgets it.
+
+### When State Is Saved
+
+Each kind of state has one way to be saved and one way to be copied. Every occasion uses them:
+
+| Occasion | What the owner saves, and when |
+| --- | --- |
+| The regular save | What changed since the last save, once every [`RUNTIME_STATE_SNAPSHOT_INTERVAL`](sizing.md#membership-and-replication), 30 seconds by default |
+| A copy for a replica | What a replica asks for and the owner has not stored yet, before the replica gets it. With replicas, the state of a changing branch is therefore saved about once every [`--runtime-state-publication-interval`](node-settings.md#data-plane-runtime-policy-and-capacity), 1 second by default |
+| A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) | Everything that changed before the statement was sent, at once |
+| The last save of a stop | What changed last, once the tasks that change the state have ended. The stop of the domain, or [the save of a stopping node](#saving-what-the-node-holds), waits for it |
+
+An enforced `STOP` makes no last save of a processor's branches, because what a branch changed since
+its last copy can be the effect of work that the stop cut. Each of them keeps the copy it had.
+
+No message waits for any of these saves. [Periodically Snapshotted Branch
+State](data-plane-concurrency.md#periodically-snapshotted-branch-state) describes how a branch goes
+on while its state is written. A save that fails is logged at `warn` and leaves the copy before it
+in place. A disk that fails stops its server at once, as [Local Database
+Failures](#local-database-failures) describes.
+
+A partition that [moves to another server](control-plane.md#planned-ownership-handoffs-and-failover)
+and a key that [moves to another
+partition](data-plane-concurrency.md#partition-transitions-and-key-claims) take their state along
+under the rules of the move.
+
+### How Copies Reach The Replicas
+
+Each partition has as many replicas as
+[`RUNTIME_STATE_REPLICA_COUNT`](sizing.md#membership-and-replication) says, 1 by default, as long as
+the cluster has servers for them. How soon a change reaches them, and what a replica has done once
+it confirms a copy, depends on the state:
+
+| State | When a change reaches the replicas | What a replica has done once it confirms |
+| --- | --- | --- |
+| What a processor keeps for its branches: a deduplicator's keys, open windows, an inferencer's tensors, the rows a reorderer holds, the records a correlator holds, a WASM guest's saves | About one publication interval later at most | Stored the copy and forced it to disk |
+| The list of a partition's branches, and the metric totals of a graph node | About one publication interval later at most. The one branch of an unparametrized processor is named at once | Stored the copy and forced it to disk |
+| The positions of a Kafka ingestor with `OFFSET BY DOMAIN` | Before the commit completes, from the owner's memory | Taken the position into memory. It stores it with its own next regular save |
+| The materialized rows of a relay | After each save of the owner: the regular one, a `SYNC`'s, or the one that a key which moved to the partition asks for | Taken the rows into memory. It stores them with its own next regular save |
+
+A commit of `OFFSET BY DOMAIN` completes once every replica has confirmed the position. No other
+message waits for a confirmation. A partition that gave a key away keeps its copy of the key until
+[every replica of the key's new
+partition](data-plane-concurrency.md#a-forget-waits-for-the-claimants-replicas) has confirmed it.
+
+When the owner is lost, the partition goes on from the newest copy that is stored on a server it is
+still assigned to, as [When The Former Owner Is Gone](#when-the-former-owner-is-gone) describes. The
+rows of a relay that a replica has confirmed but not stored yet are not in that copy. A row whose key
+has just moved to the partition is then gone, because the key's former partition dropped its copy on
+that confirmation. A replica that takes over a Kafka ingestor itself counts the position it has in
+memory as well.
+
+### What Is Forced To Disk
+
+A stored copy is not always on the disk yet. The write goes to the operating system first, which
+puts it on the disk later. Such a copy survives the death of the process, `SIGKILL` included, but a
+host that loses power can lose the newest ones. The regular save is written this way, that of a WASM
+guest of any size included, and so is the last save of a domain's `STOP`. Forced to disk are:
+
+- every copy that a replica confirms in the first two rows of the table above;
+- the materialized rows of a relay, and the copy of a window processor's, a reorderer's or a
+  correlator's branch when it is larger than one 8 MiB snapshot section. Such a copy is written in
+  pieces, through a file in the [staging area](backup-and-restore.md#staging-room) or, without room
+  there, straight into the state store. The pieces are forced to disk before the header that selects
+  them, so a power failure leaves the complete copy before it;
+- what a `SYNC DURABLE` saved, on the owner and on every replica it counted;
+- everything a server has stored once it ended in order, because it forces its databases to disk
+  [before it releases them](#terminal-teardown).
+
+### What Each Level Protects Against
+
+A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) answers once every partition of the
+domain is as safe as its level asks. The level counts for every partition of every graph node on its
+own, and a graph node without partitions counts as one:
+
+| Level | A partition reaches it once | It then survives | What can still lose it |
+| --- | --- | --- | --- |
+| `DURABLE TO OWNER` | its owner has its state on disk | A crash of the owner or a power failure of its host, once the owner is back. A server that takes the partition over before that goes on from a copy of its own, or from nothing | The loss of the owner or of its disk |
+| `DURABLE TO <n> REPLICAS` | its owner and at least `<n>` of its replicas have its state on disk | A crash or a power failure of all of these servers, and the loss of any `<n>` of them | The loss of all of them |
+| `IN MEMORY TO <n> REPLICAS` | at least `<n>` of its replicas have stored its state, forced to disk or not | A crash of the owner and of these replicas, and the loss of any `<n>` of these servers | The loss of all of them, or a power failure of all their hosts at once |
+
+On disk means that the state was written and forced to disk, so it survives a power failure. `IN
+MEMORY` is the least a `SYNC` waits for: a replica stores its copy as it always does, and the
+statement does not wait until the disk has it. The owner saves at both levels that ask for replicas,
+so the state is then on at least `<n>` + 1 servers. Different partitions can have their replicas on
+different servers.
+
+No level covers what changes after the statement was sent, nor a state [without a saved
+form](#what-has-no-saved-form). A `SYNC` is no backup either: each save replaces the one before it,
+so a mistaken `DELETE ... STATE` is saved like every other change.
+
+### What A Sync Covers
+
+A `SYNC` covers every change the domain's graph nodes had made to their state before the statement
+was sent. A branch that had only just appeared is covered as well, and so is what an operator
+[changed in the state](state-inspection.md#changing-state): no loss that the level covers brings
+back a row that a `DELETE ... STATE` removed, or undoes what an `UPDATE ... STATE` corrected. What
+changes after the statement was sent may be saved with it or not. Each partition is saved at a
+moment of its own, so the saves together are no picture of the domain at one instant; a
+[backup](backup-and-restore.md) takes one. A graph node created after the request is not covered,
+and one that is dropped meanwhile is left out of the answer. [What Each Graph Node
+Keeps](control-plane.md#what-each-graph-node-keeps) lists the states.
+
+A graph node that runs on every server, such as the ingestor of an HTTP endpoint, keeps a state of
+its own on each of them, and no other server copies it. No replica is asked for it, whatever the
+level: `DURABLE` saves it on its own server, and `IN MEMORY` has nothing to do. The answer has one
+entry for each server that ran the graph node at the request. A cordoned server goes on running it,
+so it saves its part like every other one. A server that leaves meanwhile takes its part with it,
+and that part fails, whether the server crashed or was shut down.
+
+A relay's materialized state is covered as a read would show it. A row the relay took and still has
+queued for the state is not in it yet, so the statement does not cover that row.
+
+The rows a reorderer holds back and the records a correlator holds until their partner arrives are
+covered too, and a crash or a lost server leaves them as it leaves their regular copies. A `STOP` or
+a move cuts them all the same, whatever was saved before: a source that waits for their
+acknowledgement sends them again, and a `MODE NO ACK` source loses them ([Held Rows When A Node Is
+Lost](processors.md#held-rows-when-a-node-is-lost), [Held Records And
+Recovery](processors.md#held-records-and-recovery)).
+
+Of a WASM guest a `SYNC` covers what the guest [saved of
+itself](wasm-state.md#what-survives-a-failure) after each of its callbacks. Input that a guest keeps
+for later without putting it into its save is in no copy. If the guest is lost, a source that waits
+for the acknowledgement of that input sends it again, and a `MODE NO ACK` source loses it.
+
+### What Has No Saved Form
+
+Some states have no saved form, so no save of any kind has them, and they end with the server that
+holds them. The last line of a `SYNC`'s answer names each graph node that keeps one, and the
+statement succeeds beside it:
+
+| In the answer | What the graph node keeps |
+| --- | --- |
+| `required_wait_messages` | Messages a `REQUIRED WAIT` holds until their state is present |
+| `emitter_uncommitted_records` | Records an emitter has not completed |
+| `iceberg_staged_rows` | Rows an Iceberg emitter staged for its next commit |
+| `rate_limit_allowances` | What an ingestor's `RATE LIMIT` still allows |
+
+What an emitter has delivered is no state of the graph, and the answer does not name it. The series
+that a [Prometheus exposition emitter](emitters.md#prometheus) serves are such output: they start
+from nothing when its server restarts or another server takes the emitter over.
+
+### What A Sync Waits For
+
+A `SYNC` holds nothing up: no input is paused, no transaction and no other change of the domain
+waits for it, and the regular saves keep their schedule. It has no time limit of its own. What
+cannot be saved or copied yet is waited for, and the statement goes on by itself once it can be. It
+follows a partition that moves to another server, and a replica that takes the place of another.
+
+[`SHOW OPERATIONS`](domains-and-time.md#ending-a-waiting-operation-by-hand) lists what a `SYNC`
+waits for, one row for each graph node, server and reason with the number of its partitions.
+`DESCRIBE DOMAIN` lists the same as `sync waits for`, below the `sync` with its id, and `SHOW
+CLUSTER STATUS` under `[syncs]`. The leader runs every `SYNC`, so another node answers `known to the
+leader` there.
+
+| What it waits for | When |
+| --- | --- |
+| `a server to run it` | No server runs the partition |
+| `its owner to begin` | The owner takes the partition over, starts it or hands it to another server, has not answered yet, or is no longer among the servers the cluster sees as live. Or another server is being prepared to take the partition over |
+| `its owner to save <states>` | The owner saves these states. A processor that could not bring its branches back on that server has nothing to save there: the server's log says why, and the statement waits until the processor moves |
+| `capacity on its owner to save <states>` | The owner has no free worker or no memory for the save until other work returns some |
+| `more servers to keep copies (<n> assigned)` | The cluster has too few servers for the replicas the level asks for. A cluster of one server waits for a second one, for example |
+| `replicas on <servers>` | These servers have not confirmed their copies |
+| `a majority of the cluster to confirm its leader` | Every partition reached the level, and the leader makes sure that it still leads before it answers |
+
+What a partition waits for is what its owner said last. The leader keeps showing it while it cannot
+reach that server, until the server answers again or the cluster no longer sees it as live.
+
+A server that the cluster [counts as lost](interconnect.md#judging-a-run-lost) may still answer
+while another one is being prepared to take its partitions over. That one goes on from a copy which
+may be older than what the first server saves now, so these partitions wait. If the first server
+keeps them after all, the statement goes on with it. If the other one takes a partition over, the
+statement fails.
+
+The confirmations a `SYNC` waits for are answers to questions of its own. The ordinary ones of the
+table [above](#how-copies-reach-the-replicas) do not count, because a replica gives two of them
+before it has stored its copy. A replica that a `SYNC` asks stores first, and for `DURABLE` it also
+forces its copy to disk.
+
+A replica counts from its confirmation until the cluster no longer sees it as live. One that is lost
+just before the answer may therefore still be counted, like one that is lost right after it. A
+replica stores its copy before it confirms, so one that only restarts still has it.
+
+While the keys of a repartitioned parametrizer move to their new partitions, the partitions they
+leave are covered as well. A key could move from a partition that has not saved it yet to one that
+already did, so the statement then asks the partitions once more. A key that moves after the answer
+is as safe as [its move](partitioned-branches.md#guarantees-and-failures) leaves it.
+
+### How A Sync Ends
+
+A `SYNC` succeeds once every partition has reached the level. It fails in two cases, and its answer
+then says how far each partition came:
+
+- **It is called off.** `CANCEL '<id>'` does that, and so does its `CANCEL AFTER`. The client that
+  sent it calls it off by interrupting it or by closing its session. It also ends when the domain
+  begins to stop, because a `STOP` does not wait for a `SYNC`, and when the server that runs it
+  loses the leadership.
+- **A partition can no longer reach the level.** The first such partition ends the statement. The
+  answer says of each other partition whether it had reached the level or what it still waited for.
+
+A partition fails for one of two reasons:
+
+- `its owner was lost`: the server that ran the partition left or restarted, or a failover or a
+  forced recovery put another one in its place. What took its place may have started from an older
+  copy, one without a change the `SYNC` covers. The statement cannot know, so it fails even when
+  nothing is missing: it may fail without need, but it never reports a safety that was not reached.
+  No other server has a copy of the part a graph node keeps on every server, so that part fails with
+  its server: once the server restarted, or once the cluster counts it as lost. A server that [runs
+  no graph](control-plane.md#a-node-that-runs-no-graph) loses its partitions like one that is down.
+  A planned move hands the whole state over and fails nothing, unless the server that the partition
+  left restarts at the same moment. A server that cannot write to its disk [stops
+  itself](#local-database-failures), so a failed disk shows as a lost owner as well.
+- `its owner could not save it`: the save failed on a server that goes on. The log of that server
+  says why.
+
+Whichever way it ends, what was saved stays saved, and running the statement again is safe. Nothing
+of a `SYNC` is stored, neither the request nor how it ended. A client that lost its connection to a
+running `SYNC` sends the statement again.
+
+### Adding A Kind Of State
+
+A change that gives a graph node a new kind of state, or a saved form to a kind that has none, does
+all of this at once:
+
+1. **Declare it** in `crates/models/src/node_state.rs`: which graph nodes keep it and under which
+   configuration, whether replicas keep a copy, whether an archive carries it and which tables show
+   it. Every match there names every state, so nothing compiles until the new one has its answers.
+   Forced recovery, planned handoffs, backups, `SYNC` and `DESCRIBE` read that declaration and keep
+   no list of their own.
+2. **Name what is stored** in `crates/interconnect/src/runtime_state.rs`: the stored kind, its place
+   in `RuntimeStateKind::of_component`, and the identity its copies are stored under, with the
+   fingerprint of the schemas that lay it out.
+3. **Save it in the one way.** The state of a branch joins `ReplicatedBranchState` with a snapshot
+   codec, and the branch's snapshot task saves it. A state that a unit keeps once gets its writer
+   from `StateSnapshotTasks::spawn_checkpoint_writer`. Either writer serves the regular save, a
+   `SYNC` and the last save of a stop.
+4. **Copy it in the one way.** The owner stores a change before a replica gets it, and a replica
+   stores its copy and forces it to disk before it confirms it.
+5. **Tell the clients its name** in the session schema and in every [host
+   library](client-host-bindings.md), because the answer of a `SYNC` can name it.
+6. **Show it and archive it**, as [Adding A Readable
+   State](state-inspection.md#adding-a-readable-state) and [Backup And Restore
+   Architecture](backup-and-restore-architecture.md) describe.
+7. **Prove it.** A scenario changes the state, runs `SYNC` and loses the owner. Nothing else shows
+   that the state of a branch was left out, because a `SYNC` [counts the writers that
+   joined](data-plane-concurrency.md#saves-on-request) and cannot miss one that never did. A chaos
+   scenario and a qualification ledger hold what the state promises after a loss.
+8. **Describe it** in the tables of this section and of [What Each Graph Node
+   Keeps](control-plane.md#what-each-graph-node-keeps), and say in the graph node's own chapter what
+   the loss of its owner does to it.
 
 ## Restart And Recovery
 

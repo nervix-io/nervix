@@ -409,6 +409,8 @@ Feature: Materialized backup and archived lifecycle resumption
   @restore_installation @deloxide_stress_restore @long_running @slots_6
   Scenario Outline: Materialized generations larger than Data restore every record and resume on every assigned owner and replica
     Given bounded-1 starts with execution-data-memory-bytes = 24MiB
+    And bounded-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And bounded-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And bounded-1 starts with execution-relay-encoded-bytes = 2MiB
     And bounded-1 starts with execution-relay-decoded-bytes = 2MiB
     And bounded-1 starts with execution-relay-scratch-bytes = 2MiB

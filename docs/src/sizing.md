@@ -208,11 +208,20 @@ serves any number of such consumers, and their deliveries wait on the emitter's 
 client reads.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
-state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`
-of each runtime thread, for example, is not part of any pool. Neither are the public listeners'
-transport buffers, which their [listener bounds](node-settings.md#listener-bounds) cap instead:
-gRPC clients hold at most `--public-listener-max-connections` times `--client-session-grpc-server-connection-receive-window-bytes` of
-input on a node, 1 GiB at the defaults. Nor are the databases' memtables, the buffers that collect
+state, engines and the 8 MiB `--execution-thread-stack-bytes` of each runtime thread need memory
+beside them. HTTP endpoint bodies and WebSocket endpoint messages count in Data. With the
+default WebSocket limits, one node must be able to admit 144 MiB for a fragmented message,
+covering one frame and two assembly buffers during growth.
+
+Size the uncharged client transport buffers using the [listener limits](node-settings.md#listener-bounds).
+At the defaults the HTTP/2 receive windows alone hold up to 1 GiB of unread bytes per node.
+For each open gRPC stream add its decoder buffers, backings retained by submitted producer
+batches and its send queue. The stream limit and the connection limit bound how many can
+coexist. For each console WebSocket add its frame and assembly buffers and its write queue.
+The transport queues also carry encoded copies of consumer deliveries. The emitter's charge
+covers the delivery itself until settlement.
+
+The databases also use memtables, the buffers that collect
 new writes before they reach disk. Each of the 15 keyspaces, 11 in the node database and 4 in the
 consensus database, fills one up to 64 MiB, and a keyspace whose writes outpace its disk writes
 keeps up to four full ones waiting before its writers pause. Nervix does not limit them, so a
@@ -366,7 +375,7 @@ precision. The tables give the other bounds.
 | --- | --- | --- | --- |
 | `NODE_UNAVAILABILITY_TIMEOUT` | `10s` | | How long a member may go unobserved before the cluster treats it as unavailable. Node-to-node connections ping every half of it, wait a quarter of it for the answer, and give an application health probe a tenth of it |
 | `RUNTIME_STATE_REPLICA_COUNT` | `1` | 0 to 4,294,967,295 | How many nodes besides its owner hold a replica of each piece of runtime state. `0` disables replicas; existing clusters keep whatever value they already committed |
-| `RUNTIME_STATE_SNAPSHOT_INTERVAL` | `30s` | | How often the owner of runtime state publishes a snapshot of it to its replicas |
+| `RUNTIME_STATE_SNAPSHOT_INTERVAL` | `30s` | | How often a server saves the runtime state it holds to its own disk. The materialized rows of a relay reach its replicas with that save. Other copies [do not wait for it](shutdown.md#how-copies-reach-the-replicas) |
 
 `NODE_UNAVAILABILITY_TIMEOUT` must exceed every admitted node's
 `--control-plane-health-probe-interval`, 1 second by default, plus the probe timeout, a tenth of
@@ -384,10 +393,12 @@ Raising `RUNTIME_STATE_REPLICA_COUNT` also gives the graphs that already run the
 as soon as there are nodes for them. Lowering it takes none away from a graph node that stays where
 it is; see [Placement](placement.md#runtime-behavior).
 
-What most graph nodes changed since their last snapshot is in their owner's memory alone, so a
-longer `RUNTIME_STATE_SNAPSHOT_INTERVAL` leaves more to a crash.
+Without a replica, what changed since the last save is in the owner's memory alone, so a longer
+`RUNTIME_STATE_SNAPSHOT_INTERVAL` leaves more to a crash. With a replica, a second server has most
+changes about a second after they were made, whatever the interval. [Saving
+State](shutdown.md#saving-state) describes both, and
 [`SYNC`](domains-and-time.md#saving-a-domain-on-request) saves and copies what a domain holds at
-once, whatever the interval.
+once.
 
 #### Cost Of The Default Replica
 
@@ -418,12 +429,13 @@ relay, physical block writeback `write_bytes` was also `3.15 MiB/s`); and replic
 | Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 120.6 MiB / 47.2 MiB (0 B held `state`) |
 | Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 1 | 1.44 MiB/s (+1.43 MiB/s) | 3.45 MiB/s | 189.5 MiB / 89.2 MiB (+68.9 MiB RSS; 2.23 MiB held `state`) |
 
-With the default `RUNTIME_STATE_SNAPSHOT_INTERVAL = 30s`, periodic snapshot network and disk write
-rates for deduplicators, windows, and WASM processors scale down roughly in proportion to the
-longer interval; replica memory is dominated by live replicated state plus the replica node's
-database caches and memtables. Window processors carry the largest snapshot traffic because each
-open window copies its buffered input rows; lengthening `RUNTIME_STATE_SNAPSHOT_INTERVAL` or sizing
-window widths accordingly bounds that bandwidth.
+The copies of deduplicators, windows and WASM processors follow
+[`--runtime-state-publication-interval`](node-settings.md#data-plane-runtime-policy-and-capacity), 1
+second by default, so the default `RUNTIME_STATE_SNAPSHOT_INTERVAL = 30s` does not lower their
+rates. Those of a materialized relay follow the snapshot interval and fall with a longer one.
+Replica memory is dominated by live replicated state plus the replica node's database caches and
+memtables. Window processors carry the largest copy traffic because each open window copies its
+buffered input rows; a longer publication interval or narrower windows bound that bandwidth.
 
 Only a Kafka topic ingestor using `OFFSET BY DOMAIN` waits for its replica before advancing its
 acknowledged position. Measuring 300 back-to-back queued messages on a single-partition Kafka topic
@@ -434,11 +446,11 @@ acknowledged position. Measuring 300 back-to-back queued messages on a single-pa
 | `RUNTIME_STATE_REPLICA_COUNT = 0` | 1.70 ms | 7.78 ms | 8.68 ms | 587 msg/s |
 | `RUNTIME_STATE_REPLICA_COUNT = 1` | 10.36 ms (+8.65 ms) | 13.64 ms | 14.74 ms | 96.6 msg/s |
 
-Each sequential `OFFSET BY DOMAIN` commit adds one local store write plus one mTLS replica
-confirmation round-trip (`+8.65 ms` on local loopback; expect network RTT plus disk write latency
-across hosts). Use `MODE ACK PARALLEL` or a consumer group (`OFFSET BY CONSUMER GROUP`) when higher
-single-partition throughput is needed. A WASM processor callback does not wait for its replica, so
-enabling the default replica adds no wait to WASM callback latency.
+Each sequential `OFFSET BY DOMAIN` commit waits until the replica has fetched the new position over
+mTLS and confirmed it (`+8.65 ms` on local loopback; expect the network's round trips on top between
+hosts). It waits for no regular save. Use `MODE ACK PARALLEL` or a consumer group (`OFFSET BY
+CONSUMER GROUP`) when higher single-partition throughput is needed. A WASM processor callback does
+not wait for its replica, so enabling the default replica adds no wait to WASM callback latency.
 
 ### Domain Lifecycle And Coordination
 

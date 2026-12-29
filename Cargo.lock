@@ -10988,7 +10988,7 @@ dependencies = [
 [[package]]
 name = "pulsar"
 version = "6.9.0"
-source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=8e600fb8f26f7ea67d81107c3030a2871ddc1090#8e600fb8f26f7ea67d81107c3030a2871ddc1090"
+source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3#cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -14590,8 +14590,7 @@ dependencies = [
 [[package]]
 name = "tungstenite"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5b8366ee7a95b16d32197d0b2604b43a0be89dc5fac9f8e96ccafbaedda8a"
+source = "git+https://github.com/nervix-io/tungstenite-rs.git?rev=5c1755437f07fd05aa0b3acce5d7f7a79d0e3085#5c1755437f07fd05aa0b3acce5d7f7a79d0e3085"
 dependencies = [
  "byteorder",
  "bytes",

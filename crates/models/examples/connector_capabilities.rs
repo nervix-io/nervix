@@ -413,6 +413,9 @@ fn buffer_bound(bound: BufferBound) -> String {
         BufferCapacity::Bytes(bytes) => format!("at most {bytes} bytes"),
         BufferCapacity::Setting(setting) => format!("set by {setting}"),
         BufferCapacity::NodeSetting(setting) => format!("set by node setting `--{setting}`"),
+        BufferCapacity::ClusterParameter(parameter) => {
+            format!("set by cluster parameter `{}`", parameter.keyword())
+        }
         BufferCapacity::Driver(default) => format!("driver default, {default}"),
     };
     let overflow = match overflow {

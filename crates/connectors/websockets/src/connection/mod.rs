@@ -33,5 +33,6 @@ pub use signaling::{
     CompiledSignalingProtocol, SignalingFrameEncodeError, SignalingPlan, SignalingPlanStep,
     SignalingPlanWait, SignalingProgram, SignalingProtobufDescriptors,
     SignalingProtocolCompileError, SignalingRejectionReason, SignalingWire, UnsatisfiedMatchers,
-    WebsocketSessionSocket, WebsocketSignalingError, WebsocketSignalingSession,
+    WebsocketSessionMessage, WebsocketSessionSocket, WebsocketSessionTransport,
+    WebsocketSignalingError, WebsocketSignalingSession,
 };

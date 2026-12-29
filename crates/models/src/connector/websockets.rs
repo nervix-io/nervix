@@ -229,15 +229,27 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "an incoming frame payload, per session",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("endpoint-websocket-max-frame-bytes"),
+                capacity: BufferCapacity::ClusterParameter(
+                    crate::ClusterParameterKey::EndpointWebsocketMaxFrameBytes,
+                ),
                 overflow: BufferOverflow::CloseSession,
             },
         },
         DeclaredBuffer {
             holds: "an incoming message assembled from frames, per session",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("endpoint-websocket-max-message-bytes"),
+                capacity: BufferCapacity::ClusterParameter(
+                    crate::ClusterParameterKey::EndpointWebsocketMaxMessageBytes,
+                ),
                 overflow: BufferOverflow::CloseSession,
+            },
+        },
+        DeclaredBuffer {
+            holds: "incoming endpoint WebSocket data, including frame and assembly buffers, \
+                    across all connections on the node",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::NodeSetting("execution-data-memory-bytes"),
+                overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
