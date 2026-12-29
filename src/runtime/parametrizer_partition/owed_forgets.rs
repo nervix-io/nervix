@@ -168,7 +168,11 @@ impl ParametrizerPartitionService {
     /// A replacement maintenance task consumes a worker that finished while none was listening.
     pub(super) fn has_completed_forget(&self) -> bool {
         let completed = self.forget_finished.borrow().clone();
-        let pending = self.forget_request.lock();
+        let pending = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "a replacement maintenance task reads its one pending forget worker once at startup",
+            self.forget_request.lock(),
+        );
         let Some(request) = pending.as_ref() else {
             return false;
         };
