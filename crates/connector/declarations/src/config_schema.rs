@@ -735,9 +735,7 @@ impl ClientConfigValue {
             }
             Self::Url(_) | Self::Origin(_) | Self::HostPortUrl(_) => {
                 let parsed = Url::parse(value).change_context(invalid())?;
-                if !self.admits_url(&parsed)
-                    || matches!(self, Self::Origin(_)) && !Self::writes_only_origin(value)
-                {
+                if !self.admits_url(value, &parsed) {
                     return Err(Report::new(invalid()));
                 }
             }
@@ -767,10 +765,9 @@ impl ClientConfigValue {
         Ok(())
     }
 
-    /// Whether a parsed `address` has one of this kind's schemes and the parts the kind requires: a
-    /// host for a URL, and only a host and a nonzero port for a host-and-port URL. No other kind
-    /// admits a URL.
-    fn admits_url(self, address: &Url) -> bool {
+    /// Whether the scheme and address fit this URL kind. An origin also checks the written value
+    /// for extra parts the URL parser can normalize away.
+    fn admits_url(self, written: &str, address: &Url) -> bool {
         match self {
             Self::Url(schemes) => {
                 schemes.contains(&address.scheme()) && address.host_str().is_some()
@@ -781,7 +778,9 @@ impl ClientConfigValue {
                     && Self::names_only_origin(address)
             }
             Self::Origin(schemes) => {
-                schemes.contains(&address.scheme()) && Self::names_only_origin(address)
+                schemes.contains(&address.scheme())
+                    && Self::names_only_origin(address)
+                    && Self::writes_only_origin(written)
             }
             Self::String
             | Self::PercentEncodedHeaders
