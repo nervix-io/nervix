@@ -230,6 +230,9 @@ impl ParametrizerPartitionService {
         let former = former.filter(|former| former.view.load().branches.order() == &order);
         self.confirmation
             .enter_change(former.map(|former| &former.confirmation));
+        if former.is_some() && transition.needs_key_lookup() && transition.is_current_unit() {
+            self.confirmation.need_given_branches_check();
+        }
         let departures = Departures::begin(Arc::new(transition), order);
         let mut next = BranchTableView::clone(&view);
         next.departures = Some(departures);
@@ -245,6 +248,7 @@ impl ParametrizerPartitionService {
     /// partition's table [needs an answer](Self::need_answer) before the first one leaves.
     pub(super) fn leave_transition(&self) {
         self.settling.end();
+        self.confirmation.given_branches_checked();
         let Some(_updating) = self.view_updates.begin() else {
             return;
         };
