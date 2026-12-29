@@ -1683,6 +1683,14 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "SQS QUEUE INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "An SQS ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "An SQS ingestor honors a measured bytes PAUSE clause without losing or throttling messages" },
+]
+
+[[capability]]
 capability = "metadata.message_id"
 entity = "SQS QUEUE INGESTOR"
 scenarios = [

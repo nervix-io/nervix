@@ -325,16 +325,19 @@ node's physical clock, not the domain clock, so a paced or stopped domain clock 
 
 Entities that declare `PAUSE` handle it in one of three ways:
 
-- **Stop and return (`KAFKA TOPIC`):** The ingestor reads its delivery mode's full window without a
-  pre-read budget, judges each payload in read order against the clauses in written order, accepts
-  or skips leading payloads, and stops at the first payload a `PAUSE` clause refuses. That payload
-  and every payload read after it return to the transport unconsumed, their held bytes are released
-  immediately, and the ingestor waits for the refusing clause's allowance before reading again.
-  Both counting and measured (`OF …`) `PAUSE` clauses work in every delivery mode (`NO ACK`,
-  `ACK SEQUENTIAL`, `ACK PARALLEL`) and offset mode (`OFFSET BY DOMAIN`,
-  `OFFSET BY CONSUMER GROUP`). Under `ACK PARALLEL MAX n`, returning the suffix after a pause
-  sends back at most `n - 1` records behind an accepted prefix, costing only repeated fetches when
-  the pause ends.
+- **Stop and return (`KAFKA TOPIC`, `SQS QUEUE`):** The ingestor reads its delivery mode's full
+  window without a pre-read budget, judges each payload in read order against the clauses in
+  written order, accepts or skips leading payloads, and stops at the first payload a `PAUSE` clause
+  refuses. That payload and every payload read after it return to the transport unconsumed, their
+  held bytes are released immediately, and the ingestor waits for the refusing clause's allowance
+  before reading again. Both counting and measured (`OF …`) `PAUSE` clauses work in every declared
+  delivery mode (`NO ACK`, `ACK SEQUENTIAL`, and `ACK PARALLEL` on `KAFKA TOPIC`, under both
+  `OFFSET BY DOMAIN` and `OFFSET BY CONSUMER GROUP`; `ACK SEQUENTIAL` and `ACK PARALLEL` on
+  `SQS QUEUE`). Under `ACK PARALLEL MAX n`, returning the suffix after a pause sends back at most
+  `n - 1` messages behind an accepted prefix. On Kafka, returning costs only repeated fetches when
+  the pause ends; on SQS, returning makes those messages visible again immediately via
+  `ChangeMessageVisibilityBatch`, which counts as one receive toward any dead-letter rule on the
+  queue.
 - **Per-row judgement and "not taken" return (`CLIENT PRODUCER`):** Rows are the messages and are
   judged in submission order against the clauses in written order:
   - Under `SKIP`, each row a clause refuses is consumed as a `THROTTLED` error (offered to the
@@ -354,7 +357,7 @@ Entities that declare `PAUSE` handle it in one of three ways:
     `NotTaken`.
   - A row over a clause's `BURST` or whose measure fails keeps its `LIMIT` or `EVALUATION` error and
     receives the `Rejected` row result.
-- **Pre-read budget (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in
+- **Pre-read budget (`PULSAR TOPIC`, `NATS STREAM`, and `RABBITMQ QUEUE` in
   `ACK SEQUENTIAL` or `ACK PARALLEL`):** Counting `PAUSE` clauses budget each read before reading
   so the ingestor reads no more messages than its `PAUSE` clauses admit now, and pauses before
   reading while any `PAUSE` clause has no room. Measured clauses (`OF …`) with `PAUSE` remain
@@ -421,7 +424,7 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 | `REDIS PUBSUB` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
 | `PROMETHEUS QUERY` | Refused | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
 | `ZEROMQ PULL` | Refused | `NO ACK` | None | A message that was read cannot go back to its sender |
-| `SQS QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `SQS QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors. |
 | `WEBSOCKETS CONNECTION` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
 | `WEBSOCKETS ENDPOINT` | Refused | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
 | `SYSLOG LISTENER` | Refused | `NO ACK` | None | A message that was read cannot go back to its sender |
@@ -3942,7 +3945,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: every returned message has been made visible again at once via ChangeMessageVisibilityBatch (up to ten per request) once the queue service answered, with no receive outstanding during the pause. |
 | Metadata | metadata.message_id: STRING OPTIONAL<br>metadata.sent_at: DATETIME OPTIONAL<br>metadata.receive_count: U32 OPTIONAL<br>metadata.first_received_at: DATETIME OPTIONAL<br>metadata.group_id: STRING OPTIONAL<br>metadata.deduplication_id: STRING OPTIONAL<br>metadata.sequence_number: STRING OPTIONAL<br>metadata.sender_id: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -4059,6 +4062,21 @@ one `ChangeMessageVisibilityBatch` request for each ten of its messages makes th
 once, and the ingestor polls again after its `RETRY POLICY` delay, so it receives them again then
 instead of after the queue's visibility timeout. Under `INSTANCES` greater than one, another
 instance can receive them sooner.
+
+When a `RATE LIMIT … PAUSE` clause stops a batch, the ingestor always receives what its delivery
+mode asks for, sends the messages before the first refused message into the graph, and makes the
+refused message and every message read after it visible in the queue again at once with one
+`ChangeMessageVisibilityBatch` request for each ten of them, waiting until the queue service has
+answered. Returning messages reports no failure and is not paced by `RETRY POLICY`, and while the
+ingestor waits out the limiter's pause no `ReceiveMessage` request is outstanding, so no message
+stays hidden on the ingestor's account. Both counting and measured (`OF …`) `PAUSE` clauses are
+accepted in `ACK SEQUENTIAL` and `ACK PARALLEL`. With `ACK PARALLEL MAX n`, a pause can return up
+to `n - 1` messages behind an accepted prefix. Each return counts as one receive toward the
+queue's dead-letter rule (`maxReceiveCount`), where the queue has one, which moves a message away
+once its receive count reaches that limit; operators with a dead-letter rule therefore choose
+`ACK SEQUENTIAL` or a small `MAX`. In a FIFO queue, a returned message keeps its place in its
+message group. Under `INSTANCES` greater than one, another instance can receive a returned message,
+each instance judging by its own allowance. Returning needs `sqs:ChangeMessageVisibility`.
 
 A successful `DeleteMessageBatch` request can still report individual deletes that failed. The
 acknowledgement then fails with a typed error that reports how many deletes failed and the first
