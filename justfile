@@ -6276,6 +6276,11 @@ test-chaos-wasm-replica-loss:
 test-chaos-wasm-reset-owner-loss:
     exec bash scripts/chaos/tests/wasm-reset-owner-loss-self-test.sh
 
+# Run the wasm-change-before-failover option checks, its ungrouped fixture, its rounds, how it
+# recognizes takeover, and its strict verdict without the other external harness checks.
+test-chaos-wasm-change-before-failover:
+    exec bash scripts/chaos/tests/wasm-change-before-failover-self-test.sh
+
 # Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
 # it requires of the former owner, its expected results and its strict verdict without the other
 # external harness checks.

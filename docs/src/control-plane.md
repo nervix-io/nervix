@@ -1478,7 +1478,12 @@ promotes a live replica or chooses a fresh owner. Failover does not wait for the
 If a former owner disappears while a planned hold is active, that hold aborts without publishing its
 candidate; ordinary failover then relocates from the last committed schedule. A placement or model
 change planned after a run was recorded lost moves none of that run's units: its schedule keeps them
-where the committed schedule places them, and failover moves them once the change ends. A planned
+where the committed schedule places them — owner, copies, ownership transition and WASM guest-state
+generations alike, aside from an intentional module rebinding or reset — and failover moves them
+once the change ends. Leaving a lost owner's WASM processor unmoved without speculatively failing it
+over ensures an unrelated change neither pauses the processor nor advances its guest-state
+generation ahead of failover, so surviving replicas keep their stored checkpoints for forced
+recovery. A planned
 handoff from that run could not complete, since the run can neither drain nor hand its state over,
 and its hold would first wait, until the gate deadline, for work in motion to the run, which no
 answer ends. The leader starts no failover of a domain while a transaction or an alteration of that
