@@ -537,8 +537,8 @@ impl SessionShared {
     }
 
     /// Encodes a reply. A reply carrying an impact report or the partitions of a sync can be large,
-    /// so it is encoded behind the control semaphore under the bulk memory class; every other reply
-    /// is small and encoded in place.
+    /// so it is encoded behind the control semaphore within the session transfer limit. Other
+    /// replies are small and encoded in place.
     async fn encode_reply(
         &self,
         reply: Reply,
@@ -575,7 +575,7 @@ impl SessionShared {
         // produces is bounded by the session transfer limit, which the encoder enforces as the
         // reply grows. A charge taken here would wait for room while the report holds part of the
         // same class.
-        let reservation = executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = executor.charge_nothing(MemoryClass::Commands);
         let limits = *self.limits();
         let encoded = executor
             .run(

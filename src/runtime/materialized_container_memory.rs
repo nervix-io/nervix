@@ -178,8 +178,8 @@ pub(super) fn identity_decoded_bound(
     length.checked_mul(expansion.decoded).ok_or_else(too_large)
 }
 
-/// What decoding an identity section of `length` bytes takes on the bulk class: the aligned copy
-/// of the section rkyv reads from, and the remote identities it decodes into.
+/// The temporary memory for decoding an identity section of `length` bytes: the aligned copy of
+/// the section rkyv reads from and the remote identities it decodes into.
 pub(super) fn identity_decode_scratch(
     length: u64,
 ) -> Result<u64, Report<MaterializedSnapshotError>> {
@@ -637,6 +637,12 @@ pub(super) struct GroupFill {
     open: bool,
 }
 
+/// The file footprint and the largest simultaneous charge of sealing one group.
+pub(super) struct SealedGroupBound {
+    pub(super) framed: u64,
+    pub(super) working: u64,
+}
+
 impl GroupFill {
     /// Groups records of `schema`, whose empty column section takes `framing` bytes, within the
     /// identity record bound `identity_limit` and the section bound `section_limit`.
@@ -661,13 +667,13 @@ impl GroupFill {
     }
 
     /// Adds `record`. When it closes the open group and starts the next one, the answer is the most
-    /// bytes the closed group's framed sections take.
+    /// bytes and working memory the closed group takes.
     pub(super) fn add(
         &mut self,
         record: &MaterializedGenerationRecord,
-    ) -> Result<Option<u64>, Report<MaterializedSnapshotError>> {
+    ) -> Result<Option<SealedGroupBound>, Report<MaterializedSnapshotError>> {
         if self.open && !self.fits(record)? {
-            let closed = self.framed()?;
+            let closed = self.bound()?;
             self.start(record)?;
             return Ok(Some(closed));
         }
@@ -679,12 +685,23 @@ impl GroupFill {
         Ok(None)
     }
 
-    /// The most bytes the open group's two sections take behind their frames.
-    pub(super) fn framed(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
-        framed_sections(
-            self.identities.section()?,
-            section_bound(&self.columns, self.framing)?,
-        )
+    /// Counts the two encoders in order. Only one section and its encoder coexist.
+    pub(super) fn bound(&self) -> Result<SealedGroupBound, Report<MaterializedSnapshotError>> {
+        let too_large = || Report::new(MaterializedSnapshotError::Admission);
+        let identities = self.identities.seal()?;
+        let columns = column_encoding(&self.columns, self.framing)?;
+        let identity_bytes = identities
+            .working
+            .checked_add(identities.section)
+            .ok_or_else(too_large)?;
+        let column_working = columns.working().ok_or_else(too_large)?;
+        let column_bytes = column_working
+            .checked_add(columns.encoded)
+            .ok_or_else(too_large)?;
+        Ok(SealedGroupBound {
+            framed: framed_sections(identities.section, columns.encoded)?,
+            working: identity_bytes.max(column_bytes),
+        })
     }
 
     /// Whether `record` joins the open group within both bounds, leaving the group with it as the

@@ -133,7 +133,10 @@ impl CountedBlocks {
 
 async fn charged(executor: &Executor, bytes: &[u8]) -> ChargedBytes {
     executor
-        .charge_owned(MemoryClass::Bulk, bytes.to_vec())
+        .charge_owned(
+            executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+            bytes.to_vec(),
+        )
         .await
         .assured("a block fits the bulk class")
 }
@@ -149,8 +152,15 @@ impl LaidOutCheckpoint for CountedBlocks {
         HEADER_BYTES.arch_into()
     }
 
-    fn working_bytes(&self) -> u64 {
-        0
+    fn working_bytes(&self, _executor: &Executor) -> Option<u64> {
+        Some(
+            self.blocks
+                .iter()
+                .map(|block| block.len().arch_into())
+                .max()
+                .unwrap_or(0)
+                .max(HEADER_BYTES.arch_into()),
+        )
     }
 
     async fn write_into<D: StagedDestination>(
@@ -436,7 +446,7 @@ async fn a_save_is_the_same_checkpoint_with_and_without_a_file() {
     let direct = CountedBlocks::of(10, 3, RESTORE_STATE_CHUNK_BYTES).stopping_in(WRITING);
     let held = async {
         direct.stop().reached.notified().await;
-        let held = executor.memory(MemoryClass::StateRead).reserved_bytes;
+        let held = executor.reserved(DataKind::Quiesce);
         direct.stop().left.notify_one();
         held
     };
@@ -444,7 +454,7 @@ async fn a_save_is_the_same_checkpoint_with_and_without_a_file() {
     saved.assured("a save needs no room");
     assert_eq!(direct.runs(), WRITING);
     assert_eq!(node.stored(), Some(direct.at(2)));
-    let beside_its_blocks: u64 = (RESTORE_STATE_CHUNK_BYTES + HEADER_BYTES).arch_into();
-    assert_eq!(held, beside_its_blocks);
-    assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
+    let encoding_and_write: u64 = (2 * RESTORE_STATE_CHUNK_BYTES + HEADER_BYTES).arch_into();
+    assert_eq!(held, encoding_and_write);
+    assert_eq!(executor.reserved(DataKind::Quiesce), 0);
 }

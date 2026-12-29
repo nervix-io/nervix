@@ -3,8 +3,7 @@
 //! Layer: control plane.
 //! - **Owns.** Decoding each archived key or row group under the exact shape the restored models
 //!   give it, one bounded group at a time, and converting them into the native keyspace or window
-//!   checkpoint, each conversion within its own bulk share and the restore metadata room its restore
-//!   has for it.
+//!   checkpoint. The conversion and the archive description share the restore's Data reservation.
 //! - **Depends on.** Archive-owned records, the decision layer's restored shapes, the runtime's
 //!   keyspace and window checkpoint codecs, and the bounded executor.
 //! - **Must not know.** Database keys, placement ownership or consensus activation, or what a
@@ -24,7 +23,7 @@ use nervix_backup::{
     BRANCH_STATE_GROUP_BYTES, DeduplicatorStateDescriptor, DescribedSection, DescribedWindowGroup,
     WindowAccumulatorRecord, WindowCopyRecord, WindowStateDescriptor,
 };
-use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation, Shortfall};
+use nervix_execution::{ChargedBytes, Executor, Reservation, Shortfall};
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
 
@@ -36,20 +35,17 @@ use crate::{
     registry::{WindowAccumulatorShape, WindowStateSchemas},
     runtime::{
         ArchivedDeduplicatorKeys, ArchivedRows, ArchivedWindow, BranchKey,
-        DeduplicatorArchiveError, SnapshotStagingError, StagedDestination, WindowAccumulatorState,
-        WindowArchiveError, WindowArgumentsBuilder, WindowCheckpointBuilder, WindowConversion,
-        WindowCopy, WindowDelayedRemoval,
+        DeduplicatorArchiveError, SnapshotStagingError, StagedDestination, StagedSnapshotWriter,
+        WindowAccumulatorState, WindowArchiveError, WindowArgumentsBuilder,
+        WindowCheckpointBuilder, WindowConversion, WindowCopy, WindowDelayedRemoval,
     },
     runtime_schema::{ArrowBodyError, RuntimeRecordBatch},
 };
 
-/// Where a restore's deduplicator keyspaces take the restore metadata their keys occupy while they
-/// convert: at once, from what the class has free or from the room the restore waited for together
-/// with its archive's description.
+/// Data admitted for conversion together with the archive description.
 pub(super) struct ConversionRoom {
     executor: Executor,
-    /// What the largest of the keyspaces can take, up to everything the class holds beside the
-    /// archive's description.
+    /// The most Data one conversion can use beside the archive description.
     largest: u64,
 }
 
@@ -58,23 +54,24 @@ impl ConversionRoom {
         Self { executor, largest }
     }
 
-    /// Why a keyspace conversion that failed with `failure` ended: for want of room for its keys
-    /// now, for more keys than the class could ever hold beside the archive's description, or for
-    /// what `failure` already says.
+    /// Distinguishes room the restore can still admit from a conversion whose working set cannot
+    /// fit beside the archive description.
     fn judged(&self, failure: Report<BranchStateRestoreError>) -> Report<BranchStateRestoreError> {
         let Some(shortfall) = Shortfall::beneath(&failure) else {
             return failure;
         };
-        if shortfall.charge != MemoryClass::RestoreMetadata.into() {
+        if shortfall.charge != nervix_execution::DataKind::Source.into() {
             return failure;
         }
         let context = if shortfall.needed > self.largest {
-            BranchStateRestoreError::KeyspaceTooLarge {
+            BranchStateRestoreError::ConversionTooLarge {
                 needed: shortfall.needed,
                 room: self.largest,
             }
         } else {
-            BranchStateRestoreError::MissingRoom { room: self.largest }
+            BranchStateRestoreError::MissingRoom {
+                room: shortfall.needed,
+            }
         };
         failure.change_context(context)
     }
@@ -84,18 +81,16 @@ impl ConversionRoom {
 pub(super) enum BranchStateRestoreError {
     #[error("deduplicator or window restore conversion could not be admitted")]
     Admission,
-    /// The restore gives back everything it holds of restore metadata, and runs again within
-    /// `room` beside its archive's description.
+    /// The restore releases its Data and admits `room` beside its archive description.
     #[error(
-        "the node has no room now for the keys of an archived keyspace, which can take {room} \
-         bytes of restore metadata"
+        "the archived branch conversion needs {room} bytes of Data beside the archive description"
     )]
     MissingRoom { room: u64 },
     #[error(
-        "the keys of an archived keyspace take at least {needed} bytes of restore metadata, and \
-         the node has room for {room} beside the archive's description"
+        "the archived branch conversion needs at least {needed} bytes of Data, and the node can \
+         hold {room} beside the archive description"
     )]
-    KeyspaceTooLarge { needed: u64, room: u64 },
+    ConversionTooLarge { needed: u64, room: u64 },
     #[error("deduplicator or window restore conversion was cancelled")]
     Cancelled,
     #[error("an archived deduplicator or window group is longer than its bound")]
@@ -118,14 +113,26 @@ pub(super) enum BranchStateRestoreError {
 
 impl BranchStateRestoreError {
     /// The room a restore that failed with `failure` waits for, when it failed only because a
-    /// keyspace conversion found no room for its keys now.
+    /// branch conversion ran out of room.
     pub(super) fn missing_room<C>(failure: &Report<C>) -> Option<u64> {
         for frame in failure.frames() {
             if let Some(Self::MissingRoom { room }) = frame.downcast_ref::<Self>() {
                 return Some(*room);
             }
+            if let Some(Self::ConversionTooLarge { .. }) = frame.downcast_ref::<Self>() {
+                return None;
+            }
         }
-        None
+        Self::source_shortfall(failure)
+    }
+
+    fn source_shortfall<C>(failure: &Report<C>) -> Option<u64> {
+        let shortfall = Shortfall::beneath(failure)?;
+        if shortfall.charge == nervix_execution::DataKind::Source.into() {
+            Some(shortfall.needed)
+        } else {
+            None
+        }
     }
 }
 
@@ -234,7 +241,7 @@ async fn decode_bytes(
     }
 }
 
-/// Charges what a decoded group keeps alive while it converts, from the conversion's bulk share:
+/// Charges what a decoded group keeps alive while it converts, from the admitted Data:
 /// the group's archived bytes are already held, so the charge never waits, and a share without
 /// room for it ends the attempt with the share the conversion needs.
 async fn retain_group(
@@ -243,45 +250,17 @@ async fn retain_group(
 ) -> Result<Reservation, Report<BranchStateRestoreError>> {
     let bytes = batch.estimated_bytes().max(1);
     executor
-        .reserve(MemoryClass::Bulk, bytes)
+        .reserve(nervix_execution::DataKind::Source, bytes)
         .await
         .change_context(BranchStateRestoreError::Admission)
-}
-
-/// The bulk share a branch state conversion starts from: its largest archived group with the
-/// batch it decodes into and that batch's charge, about three times the group, or the native
-/// checkpoint's encoding working set when that is larger, up to the whole class. A conversion
-/// that needs more gives everything back and runs again within a larger share.
-fn conversion_bulk_share<'a>(
-    executor: &Executor,
-    sections: impl IntoIterator<Item = &'a DescribedSection>,
-) -> u64 {
-    let mut largest = 0_u64;
-    for section in sections {
-        largest = largest.max(section.length);
-    }
-    let encoding = VerifiedArchive::native_checkpoint_encoding_bytes(executor);
-    nervix_primitives::expect_lint!(
-        nervix::clamped_arithmetic,
-        "a first share beyond u64 bytes is capped at the class below",
-        largest.saturating_mul(3)
-    )
-    .max(encoding)
-    .min(executor.memory(MemoryClass::Bulk).capacity_bytes)
 }
 
 /// One archived deduplicator branch as its native keyspace checkpoint, every key normalized as the
 /// restored branch task normalizes the fields its key program constructs.
 ///
-/// Groups decode and admit one at a time. The resident keyspace grows under its restore metadata
-/// charge, and the checkpoint streams from it with a fixed bulk working set, so a keyspace larger
-/// than the bulk budget converts.
-///
-/// The keyspace's groups and its encoding convert within its own share of bulk memory, which it
-/// waits for while it holds nothing of the class. Its keys take their restore metadata from `room`
-/// and never wait for it, because the restore holds its archive's description in the same class: a
-/// keyspace that finds no room ends with [`BranchStateRestoreError::MissingRoom`], and its restore
-/// gives back everything it holds and waits for the description and the room together.
+/// The resident keys, one decoded group at a time and the streaming encoder draw from `room`.
+/// When a conversion needs more, the restore releases its description and the conversion's
+/// holdings before waiting for room for both together.
 pub(super) struct KeyspaceConversion<'a> {
     pub(super) archive: &'a VerifiedArchive,
     pub(super) room: &'a ConversionRoom,
@@ -301,15 +280,7 @@ impl CheckpointConversion for KeyspaceConversion<'_> {
         &self,
         outputs: &O,
     ) -> Result<Option<Converted<O>>, Report<BranchStateRestoreError>> {
-        let executor = &self.room.executor;
-        let share = conversion_bulk_share(executor, self.groups);
-        let converted = executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                convert_keyspace(self, &bulk, outputs).await
-            })
-            .await
-            .change_context(BranchStateRestoreError::Admission)
-            .and_then(|converted| converted);
+        let converted = convert_keyspace(self, &self.room.executor, outputs).await;
         match converted {
             Ok(checkpoint) => Ok(Some(checkpoint)),
             Err(failure) => Err(self.room.judged(failure)),
@@ -318,7 +289,7 @@ impl CheckpointConversion for KeyspaceConversion<'_> {
 }
 
 /// One attempt to convert an archived keyspace, charging everything through `executor`, which
-/// draws from the conversion's bulk share and its room. Everything it holds ends with it.
+/// draws from the admitted conversion room. Everything it holds ends with it.
 async fn convert_keyspace<O: CheckpointOutputs>(
     conversion: &KeyspaceConversion<'_>,
     executor: &Executor,
@@ -359,7 +330,10 @@ async fn convert_keyspace<O: CheckpointOutputs>(
         // The archived bytes were released by the decode; the group's charge is drawn from the
         // conversion's share.
         let charge = executor
-            .reserve(MemoryClass::Bulk, batch.estimated_bytes().max(1))
+            .reserve(
+                nervix_execution::DataKind::Source,
+                batch.estimated_bytes().max(1),
+            )
             .await
             .change_context(BranchStateRestoreError::Admission)?;
         // The conversion runs on this task in cooperative units of rows, yielding between them;
@@ -385,6 +359,7 @@ async fn convert_keyspace<O: CheckpointOutputs>(
             nervix_execution::yield_unit().await;
         }
         drop(charge);
+        keys.release_spare(executor);
     }
     let found = u64::try_from(keys.len()).verified("an addressable key count fits 64 bits");
     if found != descriptor.keys {
@@ -395,11 +370,17 @@ async fn convert_keyspace<O: CheckpointOutputs>(
     }
     keys.admit_encoding()
         .change_context(BranchStateRestoreError::Admission)?;
+    keys.release_spare(executor);
     let output = outputs
         .open(ExpectedLength::of(keys.encoded_bound()))
         .await
         .change_context(BranchStateRestoreError::Storage)?;
-    let charge = VerifiedArchive::reserve_native_checkpoint_encoding(executor)
+    // The resident keys already cover serializer allocations. Only the writer's chunk is extra.
+    let charge = executor
+        .reserve(
+            nervix_execution::DataKind::Source,
+            StagedSnapshotWriter::encoding_buffer_bytes(executor),
+        )
         .await
         .change_context(BranchStateRestoreError::Admission)?;
     let incarnation = descriptor.incarnation;
@@ -447,10 +428,10 @@ async fn read_rows(
 ///
 /// The checkpoint holds the input rows of every group and then their argument columns, so the
 /// conversion goes through the archived groups twice. Each section is written as it is admitted, so
-/// only one decoded group is held at a time and a window larger than the bulk budget converts.
+/// only one decoded group is held at a time and a window larger than Data converts.
 ///
-/// The window converts within its own share of bulk memory, which it waits for while it holds
-/// nothing of the class, and every group releases its charges back into the share before the next.
+/// The window converts within the Data a restore admits with its description, and every group
+/// releases its charges back into the share before the next.
 /// A window that needs more than the share gives everything back and is converted again from its
 /// first group within a larger one, so a full class holds the conversion back and never refuses
 /// it.
@@ -530,15 +511,9 @@ impl CheckpointConversion for WindowStateConversion<'_> {
         outputs: &O,
     ) -> Result<Option<Converted<O>>, Report<BranchStateRestoreError>> {
         let expected = self.expected_length()?;
-        let share = conversion_bulk_share(self.executor, self.sections());
-        self.executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                convert_window(self, expected, &bulk, outputs)
-                    .await
-                    .map(Some)
-            })
+        convert_window(self, expected, self.executor, outputs)
             .await
-            .change_context(BranchStateRestoreError::Admission)?
+            .map(Some)
     }
 }
 

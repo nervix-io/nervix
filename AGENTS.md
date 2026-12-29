@@ -523,8 +523,8 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   continuation for a short page) and never reruns an operation within an allowance. Release all
   holdings before admitting a larger or newly known size, such as from a descriptor naming
   bodies. Synchronous work that outgrows its charge reruns via `Executor::run_growing`.
-  Take state-read and restore metadata classes before bulk and before opening the bulk stream.
-  Charge what survives later waits to the first class taken. Derive sizes from actual work
+  Give the stream's Transfer charges back before waiting for Data to decode a staged copy.
+  Account for retained inputs when admitting the next working set. Derive sizes from actual work
   (such as lengths supplied before bytes) and the spending owner's charge rule. Keep derived
   invariants executable and use bounded units and backpressure when size is unknown.
   [Panics and recovery](#panics-and-recovery)
@@ -1274,7 +1274,6 @@ apply throughout the transition.
 | Current mechanism | Removed by |
 | --- | --- |
 | The `state_read` and `state_read_cache` pools | [Node Memory 06](https://app.clickup.com/t/86bd821t8) |
-| The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |

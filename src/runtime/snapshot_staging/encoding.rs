@@ -167,7 +167,7 @@ impl Write for EncodingWriter<'_> {
 }
 
 impl StagedArtifact {
-    /// Read the `length` bytes at an exact position whole, charged to the bulk budget through
+    /// Reads `length` bytes at an exact position, charged through
     /// `executor`, which may draw from its caller's allowance. The charge is the section's own
     /// bytes, taken before the read allocates them, and stays with the returned bytes.
     pub(crate) async fn read_section(
@@ -181,7 +181,10 @@ impl StagedArtifact {
         artifact.contains(position, length)?;
         let size: usize = length.arch_into();
         let charge = executor
-            .reserve(nervix_execution::MemoryClass::Bulk, length.max(1))
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Source),
+                length.max(1),
+            )
             .await
             .change_context(SnapshotStagingError::Admission)?;
         let block_bytes: usize = executor.limits().bulk_chunk_bytes.as_u64().arch_into();
@@ -241,8 +244,8 @@ impl StagedArtifact {
         Ok(reader)
     }
 
-    /// Read at most one transfer chunk at an exact position. The reservation covers the read
-    /// buffer and its outgoing transport copy and stays with the returned bytes.
+    /// Reads at most one transfer chunk, including a fixed-size stored checkpoint segment when
+    /// its wire frames are smaller. The charge follows the allocation until the sender takes it.
     pub(crate) async fn read_window(
         artifact: Arc<Self>,
         position: u64,
@@ -250,7 +253,14 @@ impl StagedArtifact {
     ) -> Result<nervix_execution::ChargedBytes, Report<SnapshotStagingError>> {
         use std::io::Read as _;
 
-        if length > artifact.executor.limits().bulk_chunk_bytes.as_u64() {
+        let stored: u64 = crate::runtime::RESTORE_STATE_CHUNK_BYTES.arch_into();
+        let limit = artifact
+            .executor
+            .limits()
+            .bulk_chunk_bytes
+            .as_u64()
+            .max(stored);
+        if length > limit {
             return Err(Report::new(SnapshotStagingError::Window {
                 position,
                 length,
@@ -258,13 +268,9 @@ impl StagedArtifact {
             }));
         }
         artifact.contains(position, length)?;
-        let working = length
-            .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(1))
-            .verified("the validated window is capped at the node's bulk chunk size");
         let executor = artifact.executor.clone();
         let charge = executor
-            .reserve(nervix_execution::MemoryClass::Bulk, working)
+            .reserve(nervix_execution::DataKind::Transfer, length)
             .await
             .change_context(SnapshotStagingError::Admission)?;
         executor
@@ -297,7 +303,7 @@ impl StagedArtifact {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass, Reservation};
+    use nervix_execution::{ChargedBytes, DataKind, ExecutionConfig, Executor, Reservation};
 
     use super::*;
     use crate::runtime::snapshot_staging::{
@@ -329,7 +335,7 @@ mod tests {
             let observer = executor.clone();
             let (_, reserved) = writer
                 .encode_artifact_with_result(charge, move |output, _| {
-                    let reserved = observer.memory(MemoryClass::Bulk).reserved_bytes;
+                    let reserved = observer.reserved(DataKind::Source);
                     output
                         .write_all(b"state")
                         .change_context(SnapshotStagingError::Encode)?;
@@ -337,8 +343,8 @@ mod tests {
                 })
                 .await
                 .assured("the staged encoding job finishes");
-            assert_eq!(reserved, expected, "bulk bytes held by the encoding job");
-            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+            assert_eq!(reserved, expected, "Data bytes held by the encoding job");
+            assert_eq!(executor.reserved(DataKind::Source), 0);
         }
     }
 
@@ -354,14 +360,14 @@ mod tests {
             SnapshotStagingLimits::default(),
         );
         let mut writer = staging.stage(4096).await.assured("disk quota is available");
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.budget_capacity(DataKind::Source);
         let held = executor
-            .try_reserve(MemoryClass::Bulk, capacity - 8192)
+            .try_reserve(DataKind::Source, capacity - 8192)
             .assured("the fixture leaves room for its chunk");
         let chunk = executor
-            .try_charge_owned(MemoryClass::Bulk, vec![7; 4096])
+            .try_charge_owned(DataKind::Source, vec![7; 4096])
             .assured("the received chunk fits");
-        let waiting = executor.reserve(MemoryClass::Bulk, 8192);
+        let waiting = executor.reserve(DataKind::Source, 8192);
         let mut waiting = std::pin::pin!(waiting);
         assert!(waiting.as_mut().now_or_never().is_none());
         // The write takes no charge of its own beside the chunk's, so it never waits behind the
@@ -375,7 +381,7 @@ mod tests {
             .assured("the written chunk gave its charge back");
         drop(admitted);
         drop(held);
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.reserved(DataKind::Source), 0);
     }
 
     #[nervix_primitives::test]
@@ -392,7 +398,7 @@ mod tests {
             .await
             .assured("disk quota is available");
         let charge = executor
-            .reserve(MemoryClass::Bulk, 2 * 1024 * 1024)
+            .reserve(nervix_execution::DataKind::Source, 2 * 1024 * 1024)
             .await
             .assured("the fixed working set is available");
         let (artifact, revision) = writer
@@ -422,17 +428,14 @@ mod tests {
             artifact.digest(),
             *blake3::hash(&vec![71; 3 * 1024 * 1024]).as_bytes()
         );
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
         let chunk = StagedArtifact::read_window(artifact.clone(), 64 * 1024, 64 * 1024)
             .await
             .assured("one bounded window reads");
         assert_eq!(chunk.as_ref(), &vec![71; 64 * 1024]);
-        assert_eq!(
-            executor.snapshot().bulk_memory.reserved_bytes,
-            128 * 1024 + 1
-        );
+        assert_eq!(executor.data_memory().total_bytes, 64 * 1024);
         drop(chunk);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
         for (position, length) in [(artifact.length(), 1), (0, 64 * 1024 + 1), (u64::MAX, 1)] {
             let failure = StagedArtifact::read_window(artifact.clone(), position, length)
                 .await
@@ -466,7 +469,7 @@ mod tests {
             .await
             .assured("disk quota is available");
         let charge = executor
-            .reserve(MemoryClass::Bulk, length)
+            .reserve(nervix_execution::DataKind::Source, length)
             .await
             .assured("the encoded bytes are admitted");
         let encoded = written.clone();
@@ -490,7 +493,7 @@ mod tests {
             (length, 0),
         ] {
             let share = executor
-                .reserve_allowance(MemoryClass::Bulk, length.max(1))
+                .reserve_allowance(nervix_execution::DataKind::Source, length.max(1))
                 .await
                 .assured("the section's share is admitted");
             let read = StagedArtifact::read_section(artifact.clone(), &share, position, length)
@@ -502,12 +505,12 @@ mod tests {
                 .assured("a test section is addressable");
             assert_eq!(read.as_ref(), &written[start..end]);
             assert_eq!(
-                executor.memory(MemoryClass::Bulk).reserved_bytes,
+                executor.reserved(nervix_execution::DataKind::Source),
                 length.max(1),
                 "the section holds its share and nothing beside it"
             );
             drop((share, read));
-            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+            assert_eq!(executor.reserved(nervix_execution::DataKind::Source), 0);
         }
         assert!(written.len() > 4 * chunk_length, "sections span chunks");
         for (position, length) in [(length, 1), (0, length + 1), (u64::MAX, 1)] {
@@ -522,7 +525,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            executor.memory(MemoryClass::Bulk).reserved_bytes,
+            executor.reserved(nervix_execution::DataKind::Source),
             0,
             "a refused section charges nothing"
         );
@@ -544,7 +547,7 @@ mod tests {
             .await
             .assured("the first artifact owns the disk quota");
         let charge = executor
-            .reserve(MemoryClass::Bulk, 64 * 1024)
+            .reserve(nervix_execution::DataKind::Source, 64 * 1024)
             .await
             .assured("encoding is admitted");
         let error = writer
@@ -561,7 +564,7 @@ mod tests {
             error.current_context(),
             SnapshotStagingError::Encode
         ));
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
         let mut writer = staging
             .reserve_now(10)
             .assured("ten bytes are a possible size")
@@ -570,7 +573,7 @@ mod tests {
             .await
             .assured("the staging file opens");
         let charge = executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve(nervix_execution::DataKind::Source, 1)
             .await
             .assured("the chunk is charged");
         writer
@@ -578,7 +581,7 @@ mod tests {
             .await
             .assured("the writer has started");
         let charge = executor
-            .reserve(MemoryClass::Bulk, 64 * 1024)
+            .reserve(nervix_execution::DataKind::Source, 64 * 1024)
             .await
             .assured("encoding is admitted");
         let error = writer
@@ -593,7 +596,7 @@ mod tests {
                 declared: 0
             }
         ));
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     #[nervix_primitives::test]
@@ -612,7 +615,7 @@ mod tests {
             .await
             .assured("one artifact owns the disk quota");
         let charge = executor
-            .reserve(MemoryClass::Bulk, 2 * 1024 * 1024)
+            .reserve(nervix_execution::DataKind::Source, 2 * 1024 * 1024)
             .await
             .assured("the fixed working set is admitted");
         let (started, running) = nervix_primitives::sync::oneshot::channel();
@@ -637,10 +640,7 @@ mod tests {
             .assured("the encoding job owns its quota and memory");
         task.abort();
         assert!(task.await.is_err(), "the encoding future was cancelled");
-        assert_eq!(
-            executor.snapshot().bulk_memory.reserved_bytes,
-            2 * 1024 * 1024
-        );
+        assert_eq!(executor.data_memory().total_bytes, 2 * 1024 * 1024);
         assert!(
             staging
                 .reserve_now(10)
@@ -655,7 +655,7 @@ mod tests {
             .stage(10)
             .await
             .assured("the cancelled job returns its disk quota on exit");
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
         drop(writer);
         assert_eq!(
             std::fs::read_dir(directory.path())

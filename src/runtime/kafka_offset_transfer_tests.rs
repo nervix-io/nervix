@@ -242,19 +242,44 @@ async fn copied(
         .assured("the owner's offsets copy whole");
 }
 
-/// The node that runs the ingestor has no staging room. It answers its replica from memory, so a
-/// commit that waits for the replica's copy never waits for whatever fills the owner's disk area.
+/// A full owner saves the offsets in the state store. Its replica still gets the complete
+/// checkpoint while ordinary Data and the staging area on the owner remain occupied.
 #[nervix_primitives::test]
-async fn an_owner_without_staging_room_sends_its_offsets_from_memory() {
-    let offsets = CopiedOffsets::between(Runtime::with_staging_area(1, None), Runtime::new()).await;
+async fn an_owner_at_data_and_out_of_staging_room_copies_its_stored_offsets() {
+    let dir = tempfile::tempdir().assured("the owner has a database directory");
+    let db = fjall::Database::builder(dir.path())
+        .open()
+        .assured("the owner opens its database");
+    let offsets =
+        CopiedOffsets::between(Runtime::with_staging_area(1, Some(db)), Runtime::new()).await;
     let filled = offsets.owner.fill_staging().await;
+    let executor = offsets.owner.runtime.executor();
+    let data = executor
+        .try_reserve(
+            DataKind::Source,
+            executor.data_memory().available_bytes(DataKind::Source),
+        )
+        .assured("the fixture fills the owner's Data");
     copied(
         offsets.start_copy(),
-        "the owner answers while its staging area is full",
+        "the owner copies with full Data and staging",
     )
     .await;
     offsets.assert_copied();
-    drop(filled);
+    let stored = offsets
+        .owner
+        .runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the owner has a state store")
+        .selected_copy(offsets.originator.read().placement())
+        .assured("the store opens the checkpoint");
+    assert!(
+        stored.is_some(),
+        "the full staging area sends the checkpoint through the store"
+    );
+    drop((stored, data, filled));
     offsets.shut_down().await;
 }
 

@@ -32,7 +32,7 @@ fn shuttle_a_working_set_waiting_for_its_turn_leaves_room_for_source_control() {
 
 #[test]
 fn shuttle_a_bulk_working_set_waiting_for_its_turn_leaves_room_for_snapshot_progress() {
-    check_working_set_progress(StorageCharge::Bulk, 4096);
+    check_working_set_progress(StorageCharge::Snapshot, 4096);
 }
 
 fn check_working_set_progress(charge: StorageCharge, progress_bytes: u64) {
@@ -63,7 +63,7 @@ fn check_working_set_progress(charge: StorageCharge, progress_bytes: u64) {
                 let control_executor = executor.clone();
                 let control = nervix_primitives::task::spawn(async move {
                     control_executor
-                        .try_reserve(charge.memory_class(), progress_bytes)
+                        .try_reserve(charge.charge(), progress_bytes)
                         .assured(
                             "a working set waiting for its turn leaves room for the class's other \
                              work",
@@ -82,7 +82,7 @@ fn check_working_set_progress(charge: StorageCharge, progress_bytes: u64) {
                     .assured("the control call finishes without waiting");
                 drop(control);
                 drop(next);
-                assert_eq!(executor.memory(charge.memory_class()).reserved_bytes, 0);
+                assert_eq!(executor.reserved(charge.charge()), 0);
             });
     });
 }

@@ -86,7 +86,10 @@ struct OrderedCopy {
 /// Orders a stored copy whose rows belong to `keys`.
 fn ordered(keys: &[Option<&BranchKey>]) -> ReadResult<OrderedCopy> {
     let mut memory = Executor::default()
-        .try_reserve(MemoryClass::Bulk, StoredBranches::slot_bytes(keys.len())?)
+        .try_reserve(
+            MemoryClass::Commands,
+            StoredBranches::slot_bytes(keys.len())?,
+        )
         .assured("an idle node has room for a few slots");
     let branches = StoredBranches::of(
         &tenant_order(),

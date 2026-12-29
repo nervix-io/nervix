@@ -20,7 +20,9 @@ use serde_json::Value;
 
 use crate::{
     ScenarioWorld, docstring, expand_placeholders,
-    materialized_state_inspection::{DescribedCounts, describe_entity, table_cell_json},
+    materialized_state_inspection::{
+        DescribedCounts, describe_entity, named_state_entity, table_cell_json,
+    },
     state_reads_in_key_order::reply,
 };
 
@@ -1059,8 +1061,8 @@ async fn read_at_default_limit(
     client: &str,
     kind: &str,
     name: &str,
+    limit: usize,
 ) -> DefaultLimitRead {
-    let limit = default_row_bound();
     let stmt_kind = statement_kind(kind);
     let table_name = primary_table(kind);
     let mut rows = Vec::new();
@@ -1152,23 +1154,28 @@ async fn every_node_holds(
 
 /// Reads a processor's state from a client of each cluster node at the node's default row bound,
 /// and requires each read to return every row once although its owner answered it in several pages.
-/// A page whose rows the owner's bulk memory cannot hold whole carries what fits, and the read goes
-/// on with the next page, whether the owner presents the rows or sends them to another node.
+/// A page carries the rows that fit its bounds. The read goes on with the next page, whether the
+/// owner presents the rows locally or sends them to another node.
 #[then(
-    expr = "a client of every node reads {word} {string} state at the default limit with every \
-            row once from more than one page of its owner"
+    expr = "a client of every node reads {word} {string} state at the default limit of {int} rows \
+            with every row once from more than one page of its owner"
 )]
-async fn every_node_reads_in_owner_pages(world: &mut ScenarioWorld, kind: String, name: String) {
+async fn every_node_reads_in_owner_pages(
+    world: &mut ScenarioWorld,
+    kind: String,
+    name: String,
+    limit: usize,
+) {
     let name = expand_placeholders(world, &name);
-    let entity = last_state(world)
-        .entity
+    let entity = named_state_entity(world, &kind, &name);
+    let entity = entity
         .domain_node()
         .assured("a processor inspection names a domain node")
         .clone();
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
         world.fault_injection.count_examined_state(entity.clone());
-        let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let read = read_at_default_limit(world, &client, &kind, &name, limit).await;
         let examined = world.fault_injection.examined_state(&entity);
         assert!(
             examined.pages > 1,
@@ -1188,7 +1195,7 @@ async fn every_node_reads_every_row(world: &mut ScenarioWorld, kind: String, nam
     let name = expand_placeholders(world, &name);
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
-        let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let read = read_at_default_limit(world, &client, &kind, &name, default_row_bound()).await;
         read.assert_every_row_once(&client);
     }
 }
@@ -1211,7 +1218,7 @@ async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: 
     world
         .fault_injection
         .count_examined_state(read_entity.clone());
-    let read = read_at_default_limit(world, &client, &kind, &name).await;
+    let read = read_at_default_limit(world, &client, &kind, &name, default_row_bound()).await;
     let examined = world.fault_injection.examined_state(&read_entity);
     assert_eq!(examined.pages, 1, "the complete page fits on its owner");
     read.assert_every_row_once(&client);
@@ -1231,7 +1238,9 @@ async fn away_from_processor_owner(world: &mut ScenarioWorld, name: String) {
 /// Holds every byte of bulk memory but `room` on the node that owns the one unit of the processor
 /// the last read inspected, so that node's pages end where its memory runs out while every node
 /// that reads them keeps the room it takes to receive them.
-#[when(expr = "bulk memory on the owner of the last read processor keeps only {string} bytes free")]
+#[when(
+    expr = "commands memory on the owner of the last read processor keeps only {string} bytes free"
+)]
 async fn owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
     let room = expand_placeholders(world, &room)
         .parse::<u64>()
@@ -1242,7 +1251,7 @@ async fn owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
         .single_or_first_owner();
     world.fault_injection.hold_memory_leaving_room_on(
         &owner,
-        nervix_execution::MemoryClass::Bulk,
+        nervix_execution::MemoryClass::Commands,
         room,
     );
 }

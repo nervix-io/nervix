@@ -112,9 +112,9 @@ async fn a_stream_request_envelope_waits_for_room_while_its_caller_holds_nothing
     use futures_util::FutureExt as _;
 
     let executor = Executor::default();
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
     let held = executor
-        .try_reserve(MemoryClass::Bulk, capacity - 1024)
+        .try_reserve(MemoryClass::Commands, capacity - 1024)
         .assured("the fixture leaves less room than the encoding's first charge");
     let request = crate::request::StreamRequestEnvelope {
         receive: crate::PeerReceiveSettings::default().bounds(),
@@ -133,15 +133,18 @@ async fn a_stream_request_envelope_waits_for_room_while_its_caller_holds_nothing
     let encoded = encoding
         .await
         .assured("the envelope encodes once its class has room");
-    let (decoded, charge) =
-        decode_rkyv::<crate::request::StreamRequestEnvelope>(&executor, MemoryClass::Bulk, encoded)
-            .await
-            .assured("the encoded envelope decodes")
-            .into_parts();
+    let (decoded, charge) = decode_rkyv::<crate::request::StreamRequestEnvelope>(
+        &executor,
+        MemoryClass::Commands,
+        encoded,
+    )
+    .await
+    .assured("the encoded envelope decodes")
+    .into_parts();
     assert_eq!(decoded, request);
     drop(decoded);
     drop(charge);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
 
 /// The complete current envelope reaches the receiver through the stream's production encoding
@@ -168,7 +171,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
             let payload_bytes = u64::try_from(request.request.payload.len())
                 .assured("the bounded property input fits the byte budget");
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, payload_bytes)
+                .try_reserve(MemoryClass::Commands, payload_bytes)
                 .assured("the bounded payload fits the untouched class");
             runtime.block_on(async {
                 // The caller gives the payload's charge back before the envelope's encoding.
@@ -177,13 +180,13 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
                     .await
                     .assured("the bounded envelope encodes");
                 assert_eq!(
-                    executor.memory(MemoryClass::Bulk).reserved_bytes,
+                    executor.memory(MemoryClass::Commands).reserved_bytes,
                     u64::try_from(encoded.len()).assured("the bounded envelope length fits"),
                     "the encoded envelope keeps only its own charge"
                 );
                 let (decoded, charge) = decode_rkyv::<crate::request::StreamRequestEnvelope>(
                     &executor,
-                    MemoryClass::Bulk,
+                    MemoryClass::Commands,
                     encoded,
                 )
                 .await
@@ -192,7 +195,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
                 assert_eq!(decoded, request);
                 drop(decoded);
                 drop(charge);
-                assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+                assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
             });
         });
 }

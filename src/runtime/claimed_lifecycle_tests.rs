@@ -27,7 +27,7 @@ use crate::runtime::{
     RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
     branch_lru_state::{decode_branch_lru_snapshot, encode_branch_lru_snapshot},
     test_fixtures::{
-        domain, install_unpaced_test_domain, named, publish_state_identity, small_bulk_executor,
+        domain, install_unpaced_test_domain, named, publish_state_identity, small_quiesce_executor,
         string_branch_key,
     },
 };
@@ -152,10 +152,12 @@ struct FullBulkClass {
 impl FullBulkClass {
     /// Leaves the class one byte, which the next charge takes as it begins to wait.
     fn of(executor: &Executor) -> Self {
-        let free = executor.memory(MemoryClass::Bulk).available_bytes();
+        let free = executor
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Quiesce);
         let held = executor
             .try_reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 free.checked_sub(1)
                     .expect("an idle bulk class has more than one byte free"),
             )
@@ -168,7 +170,9 @@ impl FullBulkClass {
     }
 
     fn free_bytes(&self) -> u64 {
-        self.executor.memory(MemoryClass::Bulk).available_bytes()
+        self.executor
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Quiesce)
     }
 
     async fn until_a_save_waits(&self) {
@@ -545,7 +549,12 @@ async fn a_save_that_still_waits_for_memory_is_withdrawn_as_its_unit_ends() {
     assert_eq!(unit.stored(), None, "a withdrawn save stores nothing");
     assert_eq!(unit.held(), None, "a withdrawn save leaves nothing behind");
     let (executor, free) = full.release();
-    assert_eq!(executor.memory(MemoryClass::Bulk).available_bytes(), free);
+    assert_eq!(
+        executor
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Quiesce),
+        free
+    );
 }
 
 /// A save can wait for its memory while its node learns that a later history of the same owner
@@ -642,7 +651,7 @@ async fn a_save_that_exceeds_the_whole_bulk_class_says_that_its_lifecycle_is_too
     const BRANCHES: u64 = 8_000;
 
     let directory = tempfile::tempdir().expect("the state directory opens");
-    let unit = SavingUnit::new(small_bulk_executor(), Some(&directory));
+    let unit = SavingUnit::new(small_quiesce_executor(), Some(&directory));
     let mut save = ClaimedLifecycleSave::default();
     save.start(
         &unit.runtime,

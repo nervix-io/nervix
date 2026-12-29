@@ -20,7 +20,7 @@ use arrow_array::{
     ArrayRef, RecordBatch,
     builder::{TimestampNanosecondBuilder, UInt64Builder},
 };
-use nervix_execution::{Cancellation, CooperativeUnits, CpuForm, CpuSemaphore};
+use nervix_execution::{Cancellation, CooperativeUnits, CpuForm, CpuSemaphore, MemoryClass};
 
 use super::*;
 use crate::{
@@ -230,10 +230,10 @@ impl HeldPortion {
         });
     }
 
-    /// Whether the bulk class can hold everything encoding this portion in memory takes at once.
+    /// Whether Quiesce can hold everything encoding this portion in memory takes at once.
     pub(super) fn fits_in_memory(&self, executor: &Executor) -> bool {
         let section = executor.limits().snapshot_section_bytes.as_u64();
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         self.bytes <= section
             && match self.encoding_bytes(executor) {
                 Some(bytes) => bytes <= capacity,
@@ -241,10 +241,10 @@ impl HeldPortion {
             }
     }
 
-    /// The share of the bulk class encoding this portion in memory starts from. An encoding that
+    /// The Quiesce share encoding this portion in memory starts from. An encoding that
     /// needs more gives everything back and runs again within what it needed.
     pub(super) fn resident_share(&self, executor: &Executor) -> u64 {
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         match self.encoding_bytes(executor) {
             Some(bytes) => bytes.min(capacity),
             None => capacity,
@@ -262,7 +262,7 @@ impl HeldPortion {
     /// Lay the portion's rows and their order out as two row-aligned generations at `revision`.
     ///
     /// The order columns and the row views are charged to the state-read class before either is
-    /// allocated, while the caller holds nothing of it and nothing of the bulk class.
+    /// allocated, before the caller takes the memory to encode them.
     pub(super) async fn lay_out(
         self,
         generation: &ReordererGeneration,
@@ -298,8 +298,7 @@ impl HeldPortion {
     /// Lay one side of `portion` out at `revision`, for a copy that seals every row before it seals
     /// any of their order.
     ///
-    /// What the side holds is charged to the state-read class before any of it is allocated, while
-    /// the caller holds nothing of it and nothing of the bulk class.
+    /// Charges the side to the save's Quiesce allowance before any of it is allocated.
     pub(super) async fn lay_out_side(
         portion: &Arc<Self>,
         side: PortionSide,
@@ -310,7 +309,10 @@ impl HeldPortion {
         let layout = SideLayout::of(generation, revision);
         let bytes = portion.side_bytes(side, &layout.schemas).await?;
         let charge = executor
-            .reserve(MemoryClass::StateRead, bytes)
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                bytes,
+            )
             .await
             .change_context(ReordererSnapshotError::Admission)?;
         let portion = Arc::clone(portion);

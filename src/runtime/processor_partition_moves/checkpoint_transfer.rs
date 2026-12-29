@@ -136,7 +136,7 @@ pub(super) struct ProcessorKeyClaim<'a> {
 
 impl Runtime {
     /// Claims `key` for the claimant `subject` names, whose unit executes in `transition`: asks its
-    /// holder to release it at `time`, fetches each released checkpoint over the bulk pool and
+    /// holder to release it at `time`, fetches each released checkpoint over a bulk stream and
     /// installs it under the claimant's placement as that placement's newest revision. A branch that
     /// the holder's partition goes on with after all stays there, and the holder resumes it. `ended`,
     /// the end of the claimant's moves, ends a fetch that waits for a connection to the holder.

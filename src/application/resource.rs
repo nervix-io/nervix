@@ -164,7 +164,7 @@ impl UploadResumption {
     /// Resumes from a failed read of this node's installed copy of `id`. A refusal by the node's
     /// executor or a cancellation decided nothing, and any other failure leaves the copy unusable.
     fn from_unreadable_copy(error: Report<ResourceStoreError>, id: &ResourceId) -> Self {
-        if let ResourceStoreError::BulkAdmission
+        if let ResourceStoreError::Admission
         | ResourceStoreError::JoinBlockingTask
         | ResourceStoreError::Cancelled = error.current_context()
         {
@@ -193,6 +193,8 @@ impl UploadResumption {
 
 /// A resource version a restore imports under its archived number.
 pub(in crate::application) struct ImportedResourceVersion<'a> {
+    /// The restore's admitted working memory beside its archive description.
+    pub(in crate::application) conversions: &'a nervix_execution::Executor,
     /// The execution reference of the restore that imports it.
     pub(in crate::application) restore: &'a nervix_models::CommandExecutionReference,
     /// The upload identity the version is recorded under.
@@ -1604,6 +1606,7 @@ impl SessionServiceImpl {
         import: ImportedResourceVersion<'_>,
     ) -> Result<(), Report<ResourceUploadError>> {
         let ImportedResourceVersion {
+            conversions,
             restore,
             key,
             resource,
@@ -1642,6 +1645,7 @@ impl SessionServiceImpl {
                     .inner
                     .resource_store
                     .install_replica_from_archive_section(
+                        conversions,
                         resource.clone(),
                         archive_path,
                         offset,
@@ -2642,10 +2646,8 @@ mod tests {
             .assured("the test resource name is identifier-shaped");
         let id = ResourceId::new(domain, resource, 1);
 
-        let refused = UploadResumption::from_unreadable_copy(
-            Report::new(ResourceStoreError::BulkAdmission),
-            &id,
-        );
+        let refused =
+            UploadResumption::from_unreadable_copy(Report::new(ResourceStoreError::Admission), &id);
         let UploadResumption::Deferred(refused) = refused else {
             panic!("an executor's refusal of the read decides nothing: {refused:?}");
         };

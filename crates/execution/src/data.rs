@@ -298,6 +298,31 @@ pub struct DataSnapshot {
 }
 
 impl DataSnapshot {
+    /// Room of one kind when the snapshot was taken, after requests already in line.
+    pub fn available_bytes(&self, kind: DataKind) -> u64 {
+        if DataKind::ALL.into_iter().any(|ahead| {
+            self.waiting_of(ahead) != 0 && (ahead == kind || ahead.order() < kind.order())
+        }) {
+            return 0;
+        }
+        let limit = self.limits.data.as_u64();
+        let data_held = self.total_bytes.min(limit);
+        let data = limit
+            .checked_sub(data_held)
+            .verified("the normal budget holds at most its limit");
+        let extra = if let Some(extra) = kind.extra() {
+            self.limits
+                .extra(extra)
+                .as_u64()
+                .checked_sub(self.extra_used(extra))
+                .verified("a Data extra is granted only within its configured size")
+        } else {
+            0
+        };
+        data.checked_add(extra)
+            .verified("the executor validated Data and its extras")
+    }
+
     /// The part of the total above Data that `extra` stands for now.
     pub fn extra_used(&self, extra: DataExtra) -> u64 {
         self.extras_used[extra.index()]
@@ -492,6 +517,9 @@ impl DataAbove {
 pub(crate) struct DataRequest<'a> {
     pub(crate) kind: DataKind,
     pub(crate) quiesce: Option<&'a QuiesceScope>,
+    /// A receive window may remain open until another node sends. It leaves this many
+    /// bytes of its extra available for a response this node may need to send first.
+    pub(crate) receive_headroom: Option<u64>,
 }
 
 impl DataRequest<'_> {
@@ -605,6 +633,8 @@ struct AdmissionState {
     /// The requests that wait, one line for each kind, by [`DataKind::index`], each in the order
     /// they asked.
     lines: [VecDeque<Arc<Waiter>>; KINDS],
+    /// Windows wait behind already admitted transfer work that can free them.
+    receive_windows: VecDeque<Arc<Waiter>>,
     next_ticket: u64,
     waits: [u64; KINDS],
     waited: [Duration; KINDS],
@@ -617,6 +647,7 @@ struct Waiter {
     bytes: u64,
     kind: DataKind,
     quiesce: Option<QuiesceScope>,
+    receive_headroom: Option<u64>,
     /// Where the request stands. The admission moves it from waiting to granted under its own lock,
     /// and takes this one inside it.
     state: Mutex<WaiterState>,
@@ -960,7 +991,14 @@ impl Admission {
         bytes: u64,
         request: DataRequest<'_>,
     ) -> Option<DataAbove> {
-        if state.waits_ahead_of(request.kind) {
+        let waits_ahead = match request.receive_headroom {
+            Some(_) => {
+                !state.lines[DataKind::Transfer.index()].is_empty()
+                    || !state.receive_windows.is_empty()
+            }
+            None => state.waits_ahead_of(request.kind),
+        };
+        if waits_ahead {
             return None;
         }
         self.admit(state, fence, bytes, request)
@@ -985,11 +1023,12 @@ impl Admission {
             bytes,
             kind: request.kind,
             quiesce: request.quiesce.cloned(),
+            receive_headroom: request.receive_headroom,
             state: Mutex::new(WaiterState::Waiting),
             granted: Notify::new(),
             since: Instant::now(),
         });
-        state.lines[request.kind.index()].push_back(Arc::clone(&waiter));
+        state.line_mut(&waiter).push_back(Arc::clone(&waiter));
         // Every release ordered before the count is in the total the serving below reads, and
         // every release ordered after it sees this request waiting and serves it.
         fence.count_waiting();
@@ -1039,6 +1078,10 @@ impl Admission {
     ) -> Option<DataAbove> {
         let own = request.kind.extra()?;
         let own_room = self.room_of(state, own);
+        let own_room = match request.receive_headroom {
+            Some(headroom) => own_room.checked_sub(headroom)?,
+            None => own_room,
+        };
         if above <= own_room {
             return Some(DataAbove {
                 own: above,
@@ -1071,6 +1114,14 @@ impl Admission {
     fn serve(&self, state: &mut AdmissionState, fence: &Fence) {
         loop {
             if self.serve_accepted(state, fence) {
+                continue;
+            }
+            // Opening a receive leaves room for outgoing chunks. Other accepted kinds waiting
+            // on their own extras can still be waiting after a receive opens.
+            if state.lines[DataKind::Transfer.index()].is_empty()
+                && let Some(window) = state.receive_windows.front().cloned()
+                && self.serve_waiter(state, fence, window)
+            {
                 continue;
             }
             if state.accepted_waiting() {
@@ -1119,17 +1170,22 @@ impl Admission {
         let Some(head) = state.lines[kind.index()].front().cloned() else {
             return false;
         };
+        self.serve_waiter(state, fence, head)
+    }
+
+    fn serve_waiter(&self, state: &mut AdmissionState, fence: &Fence, head: Arc<Waiter>) -> bool {
         let request = DataRequest {
             kind: head.kind,
             quiesce: head.quiesce.as_ref(),
+            receive_headroom: head.receive_headroom,
         };
         let Some(above) = self.admit(state, fence, head.bytes, request) else {
             return false;
         };
-        state.lines[kind.index()].pop_front();
+        state.line_mut(&head).pop_front();
         fence.waiting_ended();
         self.granted.fetch_add(1, Ordering::AcqRel);
-        state.record_wait(kind, head.since.elapsed());
+        state.record_wait(head.kind, head.since.elapsed());
         *head.state.lock() = WaiterState::Granted(above);
         head.granted.notify_one();
         true
@@ -1148,8 +1204,16 @@ impl Admission {
         state.reconcile(above_data(total_bytes, self.data()));
         let mut waiting = [0_u64; KINDS];
         for kind in DataKind::ALL {
-            waiting[kind.index()] = u64::try_from(state.lines[kind.index()].len())
-                .assured("a line holds fewer than u64::MAX requests");
+            let count = if kind == DataKind::Transfer {
+                state.lines[kind.index()]
+                    .len()
+                    .checked_add(state.receive_windows.len())
+                    .assured("all waiting transfers fit in memory")
+            } else {
+                state.lines[kind.index()].len()
+            };
+            waiting[kind.index()] =
+                u64::try_from(count).assured("a line holds fewer than u64::MAX requests");
         }
         DataSnapshot {
             limits: self.limits,
@@ -1291,10 +1355,18 @@ impl AdmissionState {
 
     /// Take `waiter` out of its line, if it is still there.
     fn withdraw(&mut self, waiter: &Waiter) {
-        let line = &mut self.lines[waiter.kind.index()];
+        let line = self.line_mut(waiter);
         // A line is in the order its requests asked, so tickets rise along it.
         if let Ok(position) = line.binary_search_by_key(&waiter.ticket, |queued| queued.ticket) {
             line.remove(position);
+        }
+    }
+
+    fn line_mut(&mut self, waiter: &Waiter) -> &mut VecDeque<Arc<Waiter>> {
+        if waiter.receive_headroom.is_some() {
+            &mut self.receive_windows
+        } else {
+            &mut self.lines[waiter.kind.index()]
         }
     }
 
@@ -1442,6 +1514,38 @@ mod shuttle_checks {
     #[test]
     fn shuttle_a_withdrawn_request_racing_its_grant_gives_back_everything() {
         check_random_and_pct(a_withdrawn_request_gives_back_its_grant);
+    }
+
+    #[test]
+    fn shuttle_cancelling_a_waiting_receive_races_the_previous_stream_ending() {
+        check_random_and_pct(|| {
+            shuttle::future::block_on(async {
+                let executor = executor();
+                let data = executor
+                    .reserve(DataKind::Source, DATA)
+                    .await
+                    .assured("the node can hold Data full");
+                let window_bytes = EXTRA / 2;
+                let headroom = EXTRA / 4;
+                let active = executor
+                    .reserve_transfer_receive(window_bytes, headroom)
+                    .await
+                    .assured("the first stream can open");
+                let mut opening =
+                    Box::pin(executor.reserve_transfer_receive(window_bytes, headroom));
+                let pending = std::future::poll_fn(|context| {
+                    Poll::Ready(opening.as_mut().poll(context).is_pending())
+                })
+                .await;
+                assert!(pending, "the second window waits for the first to end");
+                let stream_end = nervix_primitives::task::spawn(async move { drop(active) });
+                nervix_primitives::task::consume_budget().await;
+                drop(opening);
+                stream_end.await.assured("the first stream ends");
+                drop(data);
+                assert_settled(&executor);
+            });
+        });
     }
 
     fn an_engagement_serves_the_work_it_holds() {

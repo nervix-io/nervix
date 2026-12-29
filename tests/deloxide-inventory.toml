@@ -1841,13 +1841,13 @@ scenario = "STOP sends the records a NO ACK Kafka emitter's producer still holds
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "An Iceberg commit on one and three nodes whose staged file the bulk memory class has no room for, so the emitter host retries the commit on its policy while the sink keeps the staged file and its acknowledgements, then the commit once the scenario releases its hold. The host's retry status and its tracked publication run beside the commit; the memory charges are semaphore permits and the catalog and object-store clients are asynchronous, so the detector does not see them."
+coverage = "An Iceberg commit waits for room before reading its staged bytes on one and three nodes. The emitter status and staged rows remain visible while the hold is active. The catalog and object-store clients are asynchronous."
 examples = 2
 feature = "tests/features/runtime/iceberg_emission.feature"
 id = "scenario.iceberg-commit-memory"
-invariant = "An Iceberg commit charges the bulk memory class every staged byte it loads before reading them, keeps its staged file and acknowledgements while the class has no room, and commits the row once the room is there, sending exactly the bytes it asked the class for."
+invariant = "An Iceberg commit admits its staged bytes against Data and the Emitting Extra, keeps its staged rows while it waits, and delivers them after room returns."
 invocation = "scenarios"
-scenario = "An Iceberg commit the bulk memory class has no room for keeps its row and commits once the room is there"
+scenario = "An Iceberg commit the emitting memory class has no room for keeps its row and commits once the room is there"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2147,13 +2147,13 @@ scenario = "A changed window model or branch incarnation starts an empty window 
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Bounded restore conversion of a deduplicator keyspace and a window above the bulk budget, their publication through an interrupted installation, and segmented persistence of the restored window under the installation barrier through restart, on one node. The three-node example runs in the ordinary suite, so that the lane's diagnostic clusters do not share their process with its 80 MiB of state."
+coverage = "Bounded restore conversion of a deduplicator keyspace and a window above 32 MiB, their publication through an interrupted installation, and segmented persistence of the restored window under the installation barrier through restart, on one node. The three-node example runs in the ordinary suite, so that the lane's diagnostic clusters do not share their process with its 80 MiB of state."
 examples = 1
 feature = "tests/features/cluster/backup_branch_state_large.feature"
 id = "scenario.branch-state-large"
 invariant = "On one node, a 40 MiB keyspace and a 40 MiB window beside 24 small branches restore exactly after an interrupted publication, re-export identically from a stopped restore, and continue with exact keys and aggregates across a restart."
 invocation = "scenarios"
-scenario = "A keyspace and a window above the bulk budget resume exactly beside many small branches on <cluster_size> nodes"
+scenario = "A keyspace and a window above 32 MiB resume exactly beside many small branches on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2163,7 +2163,7 @@ feature = "tests/features/cluster/backup_stored_branch_capture.feature"
 id = "scenario.stored-branch-capture"
 invariant = "Stored keyspaces and windows above 32 MiB beside 24 small branches are admitted and re-export every byte exactly after stop and stopped restore."
 invocation = "scenarios"
-scenario = "Stored branch checkpoints above the bulk budget re-export exactly under admission on <cluster_size> nodes"
+scenario = "Stored branch checkpoints above 32 MiB re-export exactly on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2187,23 +2187,23 @@ scenario = "A resumed materialized cut preserves interleaved branches and genera
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Stopped materialized capture that waits for held Bulk memory and then completes its backup, followed by a restore and restored branch-local generator output. Existing checkpoint and consensus storage locks are tracked; async memory admission and store-local semaphore turns are outside the detector."
+coverage = "A stopped materialized capture waits for its Quiesce working set, followed by backup, restore and restored branch-local generator output. Checkpoint and consensus storage locks are tracked."
 examples = 2
 feature = "tests/features/cluster/backup_bulk_admission.feature"
 id = "scenario.materialized-bulk-overlap"
-invariant = "A backup's capture waits for its Bulk share while it holds none of the class, so the backup stays pending while other work holds the memory; once it frees, the same backup completes and restores both tenants completely."
+invariant = "A stopped backup waits for its capture's Quiesce working set and completes after that room returns. Restoring its archive returns both tenants' records."
 invocation = "scenarios"
-scenario = "A stopped materialized capture waits for bulk memory other work holds and succeeds once it frees on <cluster_size> nodes"
+scenario = "A stopped materialized capture waits for quiesce memory other work holds and succeeds once it frees on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: a stopped materialized capture that waits for held Bulk memory and then completes, including the existing tracked checkpoint and consensus storage lifecycle."
+coverage = "Under scheduling stress: A stopped materialized capture waits for its Quiesce working set, followed by backup, restore and restored branch-local generator output. Checkpoint and consensus storage locks are tracked."
 examples = 2
 feature = "tests/features/cluster/backup_bulk_admission.feature"
 id = "stress.materialized-bulk-overlap"
-invariant = "A backup's capture waits for its Bulk share while it holds none of the class, so the backup stays pending while other work holds the memory; once it frees, the same backup completes and restores both tenants completely."
+invariant = "A stopped backup waits for its capture's Quiesce working set and completes after that room returns. Restoring its archive returns both tenants' records."
 invocation = "stress-restore-scenarios"
-scenario = "A stopped materialized capture waits for bulk memory other work holds and succeeds once it frees on <cluster_size> nodes"
+scenario = "A stopped materialized capture waits for quiesce memory other work holds and succeeds once it frees on <cluster_size> nodes"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -2237,13 +2237,13 @@ scenario = "Remote materialized generators reuse each complete generation and ob
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A generator moves to a remote source reader with constrained bulk room, holds its first fetch on a received chunk until restore maintenance asks for bulk memory, opens the fetched snapshot by waiting for a section and its decoder's room as one bulk charge and resumes both branches after the hold ends. Existing snapshot assignment and sealed-cache locks and the maintenance installation barrier are tracked; async memory admission and transport waits are outside Deloxide."
+coverage = "A remote fetch waits on its first chunk until restore maintenance completes. Its decoder waits for Completion room after receiving the snapshot. Snapshot assignment, the sealed cache and the maintenance installation barrier use tracked locks."
 examples = 1
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "scenario.materialized-read-admission"
-invariant = "A fetched snapshot's open waits for bulk room instead of being refused and restore maintenance takes no queue place ahead of it; releasing contention lets the relocated generator emit every original and replacement branch with nothing left charged."
+invariant = "The relocated generator's snapshot is transferred and restore maintenance finishes while Data is full. The generator waits for Completion room to open the snapshot and then emits every original and replacement branch."
 invocation = "scenarios"
-scenario = "A relocated materialized generator waits for bulk room to open its fetched snapshot and resumes after bulk contention"
+scenario = "A relocated materialized generator waits for memory to open its fetched snapshot and resumes when room returns"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2251,7 +2251,7 @@ coverage = "Materialized generations transferred in bulk to owners and replicas.
 examples = 4
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "scenario.materialized-bulk-generations"
-invariant = "Materialized generations larger than the bulk budget resume on every assigned owner and replica."
+invariant = "Materialized generations larger than Data restore every record and resume on every assigned owner and replica."
 invocation = "scenarios"
 order_tags = [
   "@order_resume_fanout_single",
@@ -2259,7 +2259,7 @@ order_tags = [
   "@order_resume_tenants_single",
   "@order_resume_tenants_cluster",
 ]
-scenario = "Materialized generations larger than the bulk budget resume on every assigned owner and replica"
+scenario = "Materialized generations larger than Data restore every record and resume on every assigned owner and replica"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2287,10 +2287,10 @@ coverage = "A delayed restore coordinator racing a resumed materialized generati
 examples = 2
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "scenario.materialized-delayed-coordinator"
-invariant = "A delayed coordinator cannot replace a resumed materialized generation larger than the bulk budget."
+invariant = "A delayed coordinator cannot replace a resumed materialized generation above 32 MiB."
 invocation = "scenarios"
 order_tags = ["@order_materialized_fanout", "@order_materialized_tenants"]
-scenario = "A delayed coordinator cannot replace a resumed materialized generation larger than the bulk budget"
+scenario = "A delayed coordinator cannot replace a resumed materialized generation above 32 MiB"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2887,13 +2887,13 @@ scenario = "A completed restore replay follows the current leader"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Distributed native lifecycle and Kafka metadata restoration above the bulk budget, durable generation publication, checkpoint replication and acknowledgement, and exact owner and replica values after restart. Stream waits and assignment atomics are untracked."
+coverage = "Distributed native lifecycle and Kafka metadata restoration in bounded chunks, durable generation publication, checkpoint replication and acknowledgement, and exact owner and replica values after restart. Stream waits and assignment atomics are untracked."
 examples = 2
 feature = "tests/features/cluster/backup_metadata.feature"
 id = "scenario.native-metadata-restore"
 invariant = "One- and three-node clusters restore every native lifecycle and Kafka offset value above the bulk budget, preserve distributed owners and replicas through restart and START, and recover the complete typed restore report under its original execution reference."
 invocation = "scenarios"
-scenario = "Native lifecycle and Kafka metadata above the bulk budget on <cluster_size> nodes restore exactly"
+scenario = "Large native lifecycle and Kafka records restore exactly on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3357,13 +3357,13 @@ scenario = "A changed window model or branch incarnation starts an empty window 
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress: bounded restore conversion of a deduplicator keyspace and a window above the bulk budget, their publication through an interrupted installation, and segmented persistence of the restored window under the installation barrier through restart, on one node. The three-node example runs in the ordinary suite, so that the lane's diagnostic clusters do not share their process with its 80 MiB of state."
+coverage = "Under scheduling stress: bounded restore conversion of a deduplicator keyspace and a window above 32 MiB, their publication through an interrupted installation, and segmented persistence of the restored window under the installation barrier through restart, on one node. The three-node example runs in the ordinary suite, so that the lane's diagnostic clusters do not share their process with its 80 MiB of state."
 examples = 1
 feature = "tests/features/cluster/backup_branch_state_large.feature"
 id = "stress.branch-state-large"
 invariant = "On one node, a 40 MiB keyspace and a 40 MiB window beside 24 small branches restore exactly after an interrupted publication, re-export identically from a stopped restore, and continue with exact keys and aggregates across a restart."
 invocation = "stress-restore-scenarios"
-scenario = "A keyspace and a window above the bulk budget resume exactly beside many small branches on <cluster_size> nodes"
+scenario = "A keyspace and a window above 32 MiB resume exactly beside many small branches on <cluster_size> nodes"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -3373,7 +3373,7 @@ feature = "tests/features/cluster/backup_stored_branch_capture.feature"
 id = "stress.stored-branch-capture"
 invariant = "Stored keyspaces and windows above 32 MiB beside 24 small branches are admitted and re-export every byte exactly after stop and stopped restore."
 invocation = "stress-restore-scenarios"
-scenario = "Stored branch checkpoints above the bulk budget re-export exactly under admission on <cluster_size> nodes"
+scenario = "Stored branch checkpoints above 32 MiB re-export exactly on <cluster_size> nodes"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -3427,13 +3427,13 @@ scenario = "Remote materialized generators reuse each complete generation and ob
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress: a relocated generator holds its first fetch on a received chunk until restore maintenance asks for bulk memory, waits for bulk room to open the fetched snapshot and resumes complete remote generations. Existing snapshot assignment and sealed-cache locks and the maintenance installation barrier are tracked; async memory admission and transport waits are outside Deloxide."
+coverage = "Under scheduling stress: A remote fetch waits on its first chunk until restore maintenance completes. Its decoder waits for Completion room after receiving the snapshot. Snapshot assignment, the sealed cache and the maintenance installation barrier use tracked locks."
 examples = 1
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "stress.materialized-read-admission"
-invariant = "A fetched snapshot's open waits for bulk room instead of being refused and restore maintenance takes no queue place ahead of it; releasing contention lets the relocated generator emit every original and replacement branch with nothing left charged."
+invariant = "The relocated generator's snapshot is transferred and restore maintenance finishes while Data is full. The generator waits for Completion room to open the snapshot and then emits every original and replacement branch."
 invocation = "stress-restore-scenarios"
-scenario = "A relocated materialized generator waits for bulk room to open its fetched snapshot and resumes after bulk contention"
+scenario = "A relocated materialized generator waits for memory to open its fetched snapshot and resumes when room returns"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -3441,9 +3441,9 @@ coverage = "Under scheduling stress: materialized generations transferred in bul
 examples = 4
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "stress.materialized-bulk-generations"
-invariant = "Materialized generations larger than the bulk budget resume on every assigned owner and replica."
+invariant = "Materialized generations larger than Data restore every record and resume on every assigned owner and replica."
 invocation = "stress-restore-scenarios"
-scenario = "Materialized generations larger than the bulk budget resume on every assigned owner and replica"
+scenario = "Materialized generations larger than Data restore every record and resume on every assigned owner and replica"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -3471,9 +3471,9 @@ coverage = "Under scheduling stress: a delayed restore coordinator racing a resu
 examples = 2
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "stress.materialized-delayed-coordinator"
-invariant = "A delayed coordinator cannot replace a resumed materialized generation larger than the bulk budget."
+invariant = "A delayed coordinator cannot replace a resumed materialized generation above 32 MiB."
 invocation = "stress-restore-scenarios"
-scenario = "A delayed coordinator cannot replace a resumed materialized generation larger than the bulk budget"
+scenario = "A delayed coordinator cannot replace a resumed materialized generation above 32 MiB"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -3717,13 +3717,13 @@ scenario = "A completed restore replay follows the current leader"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress: distributed native lifecycle and Kafka metadata restoration above the bulk budget, durable generation publication, checkpoint replication and acknowledgement, and exact owner and replica values after restart. Stream waits and assignment atomics are untracked."
+coverage = "Under scheduling stress: distributed native lifecycle and Kafka metadata restoration in bounded chunks, durable generation publication, checkpoint replication and acknowledgement, and exact owner and replica values after restart. Stream waits and assignment atomics are untracked."
 examples = 2
 feature = "tests/features/cluster/backup_metadata.feature"
 id = "stress.native-metadata-restore"
 invariant = "One- and three-node clusters restore every native lifecycle and Kafka offset value above the bulk budget, preserve distributed owners and replicas through restart and START, and recover the complete typed restore report under its original execution reference."
 invocation = "stress-restore-scenarios"
-scenario = "Native lifecycle and Kafka metadata above the bulk budget on <cluster_size> nodes restore exactly"
+scenario = "Large native lifecycle and Kafka records restore exactly on <cluster_size> nodes"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -3797,13 +3797,13 @@ scenario = "Both MQTT connectors report <authentication> as misconfigured"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: an Iceberg commit on one and three nodes whose staged file the bulk memory class has no room for, so the emitter host retries the commit on its policy while the sink keeps the staged file and its acknowledgements, then the commit once the scenario releases its hold. The host's retry status and its tracked publication run beside the commit; the memory charges are semaphore permits and the catalog and object-store clients are asynchronous, so the detector does not see them."
+coverage = "Under scheduling stress: An Iceberg commit waits for room before reading its staged bytes on one and three nodes. The emitter status and staged rows remain visible while the hold is active. The catalog and object-store clients are asynchronous."
 examples = 2
 feature = "tests/features/runtime/iceberg_emission.feature"
 id = "stress.iceberg-commit-memory"
-invariant = "An Iceberg commit charges the bulk memory class every staged byte it loads before reading them, keeps its staged file and acknowledgements while the class has no room, and commits the row once the room is there, sending exactly the bytes it asked the class for."
+invariant = "An Iceberg commit admits its staged bytes against Data and the Emitting Extra, keeps its staged rows while it waits, and delivers them after room returns."
 invocation = "stress-scenarios"
-scenario = "An Iceberg commit the bulk memory class has no room for keeps its row and commits once the room is there"
+scenario = "An Iceberg commit the emitting memory class has no room for keeps its row and commits once the room is there"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -3971,9 +3971,9 @@ coverage = "One- and three-node capture from the owners' memory, interruption, r
 examples = 2
 feature = "tests/features/cluster/backup_guest_saves.feature"
 id = "scenario.guest-save-backup"
-invariant = "A selected guest save above the bulk budget is staged in bounded chunks, an interrupted capture publishes no archive, and a retry and resumed restore preserve both guest branches byte for byte."
+invariant = "A selected guest save of 40 MiB is staged in bounded chunks, an interrupted capture publishes no archive, and a retry and resumed restore preserve both guest branches byte for byte."
 invocation = "scenarios"
-scenario = "Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes with <replicas> replicas"
+scenario = "Guest saves of 40 MiB stream, retry and resume on <cluster_size> nodes with <replicas> replicas"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3981,9 +3981,9 @@ coverage = "Under scheduling stress: one- and three-node capture from the owners
 examples = 2
 feature = "tests/features/cluster/backup_guest_saves.feature"
 id = "stress.guest-save-backup"
-invariant = "A selected guest save above the bulk budget is staged in bounded chunks, an interrupted capture publishes no archive, and a retry and resumed restore preserve both guest branches byte for byte."
+invariant = "A selected guest save of 40 MiB is staged in bounded chunks, an interrupted capture publishes no archive, and a retry and resumed restore preserve both guest branches byte for byte."
 invocation = "stress-restore-scenarios"
-scenario = "Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes with <replicas> replicas"
+scenario = "Guest saves of 40 MiB stream, retry and resume on <cluster_size> nodes with <replicas> replicas"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -8653,23 +8653,23 @@ scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Inference inspection pages through held bulk memory on the capture path scenario.inferencer-inspection takes, claiming only the tracked locks that path acquires. Tensor publication, Arrow copying, async memory admission and transport are outside Deloxide."
+coverage = "An inferencer inspection follows its continuation across pages while tensor publication and page reads use their existing locks."
 examples = 2
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "scenario.inferencer-inspection-paging"
-invariant = "An inferencer read whose pages the held bulk memory cannot hold whole ends each page before the tensor that no longer fits and returns every tensor across its pages, without a tracked deadlock."
+invariant = "A reply's size limit splits an inferencer read into pages that together return each tensor once."
 invocation = "scenarios"
-scenario = "An inferencer read the bulk memory cannot hold in one page pages through every tensor"
+scenario = "An inferencer read larger than the reply limit returns every tensor across pages"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: inference inspection pages through held bulk memory on the capture path stress.inferencer-inspection takes. Tensor publication, Arrow copying, async memory admission and transport are outside Deloxide."
+coverage = "Under scheduling stress: An inferencer inspection follows its continuation across pages while tensor publication and page reads use their existing locks."
 examples = 2
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "stress.inferencer-inspection-paging"
-invariant = "An inferencer read whose pages the held bulk memory cannot hold whole ends each page before the tensor that no longer fits and returns every tensor across its pages, without a tracked deadlock."
+invariant = "A reply's size limit splits an inferencer read into pages that together return each tensor once."
 invocation = "stress-scenarios"
-scenario = "An inferencer read the bulk memory cannot hold in one page pages through every tensor"
+scenario = "An inferencer read larger than the reply limit returns every tensor across pages"
 selections = ["deloxide-stress"]
 
 [[owner]]

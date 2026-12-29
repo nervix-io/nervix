@@ -747,20 +747,7 @@ impl Runtime {
         let mut forget_finished = service.forget_finished.subscribe();
         // A worker publishes its identity just before it returns. A maintenance restart can
         // subscribe in that gap, after the notification but before the task is finished.
-        let resume_forget = {
-            let completed = forget_finished.borrow().clone();
-            let pending = service.forget_request.lock();
-            match pending.as_ref() {
-                Some(request) => {
-                    let signaled = match completed.as_ref() {
-                        Some(identity) => Arc::ptr_eq(&request.identity, identity),
-                        None => false,
-                    };
-                    signaled || request.task.is_finished()
-                }
-                None => false,
-            }
-        };
+        let resume_forget = service.has_completed_forget();
         #[cfg_attr(
             nervix_lint,
             nervix::context(

@@ -84,9 +84,10 @@ identity and the live branches: those the active lifecycle names, and those whos
 before a lifecycle names them. The saves of TTL or LRU evicted branches are omitted; they remain
 available for local branch reappearance without preventing a backup of the current lifecycle. The
 owner checks the committed generation before it selects a save, and stages one save at a time. It
-reads a stored one from the cut's database view under an admitted `restore_metadata` charge
-for the inline checkpoint and a bulk charge of two 64 KiB buffers beside the staged writer's output
-buffer of one resolved bulk chunk, so an accepted guest save can exceed the node's bulk budget. A
+reads a stored one from the cut's database view under an admitted Data charge
+for the inline checkpoint and Quiesce working memory for two 64 KiB buffers beside the staged
+writer's output buffer of one configured chunk. A staged guest save can be larger than those
+buffers. A
 save taken from memory needs no charge to read, because the node's state memory already counts it;
 the cut keeps it until its section is staged, so a branch can hold that one save more while its
 backup is written. The raw section and its descriptor take their bytes and revision from the same
@@ -416,7 +417,7 @@ for the checkpoint in its next round. The owner stores its newest save before it
 disk already holds what it offered last, so a replica never learns of a save the owner could lose,
 and describes the stored checkpoint by its revision, length and digest.
 
-The replica then fetches exactly that revision through the bulk pool in configured bulk chunks, 64
+The replica then fetches exactly that revision over a Bulk stream in configured transfer chunks, 64
 KiB by default, and writes each chunk to its own store as it arrives. The checkpoint is installed
 once its byte count and digest match. A save up to the host's 64 MiB guest buffer can therefore
 cross the 2 MiB replication-message limit, and no side reserves memory for all of it. The owner
@@ -1203,7 +1204,7 @@ every write back and a replica that declines every offer are harness-only faults
 | Recovery budget | `wasm_state_recovery.feature`: preserve, recover once, and a failed fresh initialization that spends the attempt across a restart |
 | Restart | `wasm_processor.feature`: guest state restored after a cluster restart and not resurrected by a returning former owner; `wasm_state_qualification.feature`: a reset committed but not usable across a cluster restart |
 | Large backup and restore | `backup_guest_saves.feature`: two 40 MiB branch saves on one and three nodes, bounded bulk capture, interrupted capture cleanup, exact restored bytes and the next guest callback |
-| Large saves reach their replicas | `large_wasm_state_replication.feature`: 40 MiB saves of interleaved branches reach the replica on three nodes with one replica; the interconnect check that a bulk response puts one whole bulk receive window in flight before its reader reads, backed by exactly one `bulk_window` reservation |
+| Large saves reach their replicas | `large_wasm_state_replication.feature`: 40 MiB saves of interleaved branches reach the replica on three nodes with one replica; the interconnect check that a bulk response puts one whole bulk receive window in flight before its reader reads, backed by exactly one Transfer reservation |
 
 The [WASM state qualification ledger](https://github.com/nervix-io/nervix/blob/main/tests/wasm-state-qualification-ledger.md)
 names the executable evidence for every guarantee and what each failure leaves of a branch's state.

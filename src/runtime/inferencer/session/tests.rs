@@ -342,7 +342,7 @@ async fn a_model_loads_and_runs_behind_the_data_path_semaphore() {
     let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
     assert_eq!(data_path.admitted, 2);
     assert_eq!(data_path.completed, 2);
-    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
     // The model run's working reservation is gone; only the loaded session stays in the total.
     assert_eq!(
         snapshot.data.total_bytes,

@@ -1235,7 +1235,6 @@ impl TransportState {
                 reason: "peer receive bounds exceed the supplied executor".to_string(),
             })
         })?;
-        Self::validate_bulk_receive_window(&peer_receive, &executor)?;
         tls.validate_local_as(&cluster_id, &node_id, &advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
 
@@ -1997,10 +1996,48 @@ impl TransportState {
     ) -> Result<StreamLease, Report<TransportError>> {
         let mut lease = self.lease_slot(node_id, class, subquota, deadline).await?;
         if class.grants_bulk_receive_window() {
-            lease._receive_window =
-                Some(self.reserve_bulk_receive_window(node_id, deadline).await?);
+            lease._receive_window = Some(
+                self.reserve_transfer_receive(node_id, deadline, self.bulk_receive_window_bytes())
+                    .await?,
+            );
         }
         Ok(lease)
+    }
+
+    /// Reserve the window and the reader's simultaneous buffers before a byte stream opens.
+    pub(crate) async fn lease_byte_stream(
+        &self,
+        node_id: &ClusterNodeName,
+        class: PoolClass,
+        subquota: RequestSubquota,
+        deadline: Option<crate::ExchangeDeadline>,
+        buffer_bytes: u64,
+    ) -> Result<(StreamLease, Option<Reservation>, Reservation), Report<TransportError>> {
+        let mut lease = self.lease_slot(node_id, class, subquota, deadline).await?;
+        if !class.grants_bulk_receive_window() {
+            let buffer = self
+                .reserve_transfer_receive(node_id, deadline, buffer_bytes)
+                .await?;
+            return Ok((lease, None, buffer));
+        }
+        let chunk = self.local_receive_bounds().bulk_chunk_bytes.get();
+        let window = self.bulk_receive_window_bytes();
+        let too_large = || TransportError::BulkReceiveWindowRefused {
+            peer: node_id.clone(),
+        };
+        let receive = window.checked_add(chunk).ok_or_else(too_large)?;
+        let working = receive.checked_add(buffer_bytes).ok_or_else(too_large)?;
+        let reservation = self
+            .reserve_transfer_receive(node_id, deadline, working)
+            .await?;
+        let (window, scratch) = reservation
+            .split(window)
+            .verified("the admission included its window");
+        let (chunk, buffer) = scratch
+            .split(chunk)
+            .verified("the admission included both buffers");
+        lease._receive_window = Some(window);
+        Ok((lease, Some(chunk), buffer))
     }
 
     #[cfg_attr(

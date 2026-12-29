@@ -492,9 +492,11 @@ async fn a_forget_that_comes_during_a_save_waits_for_the_one_after_it() {
     let holder = StoredHolder::start(executor.reporting_waits_to(&waits)).await;
     let relay = holder.relay();
     let hooks = &holder.runtime.inner.fault_injection;
-    let free = executor.memory(MemoryClass::Bulk).available_bytes();
+    let free = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Quiesce);
     let memory = executor
-        .try_reserve(MemoryClass::Bulk, free)
+        .try_reserve(nervix_execution::DataKind::Quiesce, free)
         .assured("the idle bulk class admits all its free room");
 
     let beta = holder.forget(&["beta"]);

@@ -1044,7 +1044,7 @@ impl WasmRuntime {
         // processor holds the module, which no transient budget can stand for, so the compilation
         // takes only the admission token behind the control semaphore.
         let reservation = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(MemoryClass::Commands)
             .await
             .change_context(WasmProcessorError::CompileExecution)?;
         let compiled = executor
@@ -7291,7 +7291,7 @@ mod tests {
         let snapshot = executor.snapshot();
         assert_eq!(snapshot.control.admitted, 1);
         assert_eq!(snapshot.control.completed, 1);
-        assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+        assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
     }
 
     /// A guest with one page of linear memory and a table of one slot, whose batch callback grows

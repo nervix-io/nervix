@@ -36,7 +36,6 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::StreamExt as _;
 use meticulous::ResultExt as _;
 use nervix_branches::ClaimOrigin;
-use nervix_execution::MemoryClass;
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime,
     ReleasedKey, ReleasedRow, RemoteOperationFailure, RemoteOperationSubject,
@@ -1724,7 +1723,7 @@ impl Runtime {
     ) -> error_stack::Result<RuntimeRow, ReleasedRowError> {
         let executor = &self.inner.executor;
         let section = executor
-            .charge_owned(MemoryClass::Bulk, released.batch)
+            .charge_owned(nervix_execution::DataKind::Quiesce, released.batch)
             .await
             .change_context(ReleasedRowError::Admission)?;
         let batch = RuntimeRecordBatch::decode_arrow_snapshot_section(executor, schema, section)

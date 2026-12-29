@@ -69,7 +69,7 @@ use nervix_backup::{
 use nervix_consensus::{
     CommandExecution, ConfigurationCapture, ConsensusError, LeadershipObservation,
 };
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{BudgetedBuffer, ChargedBytes, DataKind, Executor};
 use nervix_models::{
     ArchiveDigest, Backup, BackupArchiveSummary, BackupCapture, BackupCut, BackupDomainSummary,
     BackupQuiesceCounters, BackupResources, BackupScope, ClusterNodeName,
@@ -1429,7 +1429,7 @@ impl SessionServiceImpl {
         Ok(sections)
     }
 
-    /// Receives the sections another node captured over the bulk pool, one stream after another,
+    /// Receives the sections another node captured over the interconnect, one stream after another,
     /// into `volume`, and verifies each before it becomes part of the archive.
     async fn receive_captured_sections(
         &self,
@@ -1453,7 +1453,7 @@ impl SessionServiceImpl {
         let mut parts = Vec::with_capacity(share.sections.len());
         for section in &share.sections {
             nervix_primitives::task::consume_budget().await;
-            // The cut has ended. Its immutable section waits for the bulk pool's shared stream and
+            // The cut has ended. Its immutable section waits for the bulk connection's shared stream and
             // admission as long as its owner lives, independently of replica snapshot traffic.
             let mut body = self
                 .inner
@@ -1960,18 +1960,22 @@ fn backup_counter_delta(
 struct StagingEmitter {
     archive: StagedAssemblyBuilder,
     executor: Executor,
-    buffer: Vec<u8>,
+    buffer: Option<BudgetedBuffer>,
     chunk_bytes: usize,
 }
 
 impl StagingEmitter {
     fn new(archive: StagedAssemblyBuilder, executor: Executor) -> Self {
-        let chunk_bytes: usize = executor.limits().bulk_chunk_bytes.as_u64().arch_into();
-        let chunk_bytes = chunk_bytes.max(1);
+        let chunk = executor
+            .limits()
+            .bulk_chunk_bytes
+            .as_u64()
+            .min(executor.data_limits().data.as_u64());
+        let chunk_bytes = chunk.arch_into();
         Self {
             archive,
             executor,
-            buffer: Vec::new(),
+            buffer: None,
             chunk_bytes,
         }
     }
@@ -1979,23 +1983,34 @@ impl StagingEmitter {
     async fn write(&mut self, mut bytes: &[u8]) -> error_stack::Result<(), BackupError> {
         while !bytes.is_empty() {
             nervix_primitives::task::consume_budget().await;
+            if self.buffer.is_none() {
+                let limit: u64 = self.chunk_bytes.arch_into();
+                let charge = self
+                    .executor
+                    .reserve(DataKind::Source, limit)
+                    .await
+                    .change_context(BackupError::Staging)?;
+                self.buffer = Some(BudgetedBuffer::with_limit(charge, limit));
+            }
+            let buffer = self.buffer.as_mut().assured("the frame buffer is admitted");
             let room = self
                 .chunk_bytes
-                .checked_sub(self.buffer.len())
-                .verified("the buffer is flushed whenever it reaches the chunk size");
+                .checked_sub(buffer.len())
+                .verified("a full buffer is flushed");
             let taken = room.min(bytes.len());
-            self.buffer.extend_from_slice(&bytes[..taken]);
+            buffer
+                .try_extend_from_slice(&bytes[..taken])
+                .change_context(BackupError::Staging)?;
             bytes = &bytes[taken..];
-            if self.buffer.len() >= self.chunk_bytes {
+            if buffer.len() == self.chunk_bytes {
                 self.flush().await?;
             }
         }
         Ok(())
     }
 
-    /// Writes a chunk the caller already holds under a charge, after what is buffered. A caller
-    /// flushes what is buffered before it holds its first chunk, so this never waits for room for
-    /// buffered bytes while the chunk holds part of the class.
+    /// Writes an already charged chunk. The resource reader takes each chunk after the
+    /// frame buffer has been flushed.
     async fn write_charged(&mut self, chunk: ChargedBytes) -> error_stack::Result<(), BackupError> {
         self.flush().await?;
         self.archive
@@ -2021,20 +2036,13 @@ impl StagingEmitter {
             .change_context(BackupError::Staging)
     }
 
-    /// Writes what is buffered, which waits for its room in the bulk class.
+    /// Writes the framed portion that fits in one bounded chunk.
     async fn flush(&mut self) -> error_stack::Result<(), BackupError> {
-        if self.buffer.is_empty() {
+        let Some(buffer) = self.buffer.take() else {
             return Ok(());
-        }
-        let bytes = std::mem::take(&mut self.buffer);
-        let length: u64 = bytes.len().arch_into();
-        let reservation = self
-            .executor
-            .reserve(MemoryClass::Bulk, length)
-            .await
-            .change_context(BackupError::Staging)?;
+        };
         self.archive
-            .write(ChargedBytes::from_owned(bytes, reservation))
+            .write(ChargedBytes::from_buffer(buffer))
             .await
             .change_context(BackupError::Staging)
     }

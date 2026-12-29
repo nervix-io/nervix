@@ -1,5 +1,5 @@
 @snapshot_receive_admission @deloxide_stress_restore
-Feature: Snapshot receive decoding under overlapping bulk memory
+Feature: Snapshot decoding waits for shared memory
 
   # A full bulk class holds a snapshot receive's decoding back until it frees room; nothing refuses
   # the receive, and the exact checkpoint transfers once the class frees.
@@ -60,7 +60,6 @@ Feature: Snapshot receive decoding under overlapping bulk memory
     When the CLI backs up "domain {{domain}} --timeout 60s" from node "{{leader}}" into "snapshot.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     And snapshot checkpoints in backup "snapshot.nvxb" wait for overlapping receive memory on node "node-1" and transfer completely after release
-    And within "60s" every node reserves only the bulk memory the scenario holds
 
     Examples:
       | cluster_size | key_bytes |

@@ -792,6 +792,27 @@ impl RemoteDispatcher {
         self.interconnect.request_stream(node_id, message).await
     }
 
+    /// Opens a stream with the reader's buffer admitted alongside its receive window.
+    pub(super) async fn request_stream_with_buffer<M>(
+        &self,
+        node_id: &ClusterNodeName,
+        message: M,
+        buffer_bytes: u64,
+    ) -> error_stack::Result<
+        (
+            nervix_interconnect::IncomingByteStream,
+            nervix_execution::Reservation,
+        ),
+        nervix_interconnect::RequestError,
+    >
+    where
+        M: nervix_interconnect::InterconnectStreamRequest,
+    {
+        self.interconnect
+            .request_stream_with_buffer(node_id, message, buffer_bytes)
+            .await
+    }
+
     /// Send `payload` to `node_id` and wait for its runtime admission there, and return the
     /// receiver run that admitted it.
     ///

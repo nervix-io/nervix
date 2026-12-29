@@ -823,7 +823,7 @@ impl Runtime {
         let executor = self.executor();
         let wasm = executor
             .run_blocking(
-                executor.charge_nothing(nervix_execution::MemoryClass::Bulk),
+                executor.charge_nothing(nervix_execution::DataKind::Quiesce),
                 move |_charge, _cancellation| module.read_all(),
             )
             .await

@@ -3,9 +3,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The stream and connection windows each pool's client connections advertise, the
-//!   check that the executor's `bulk_window` budget backs one bulk receive window, and the window
 //!   reservation every bulk stream and every bulk connection's binding exchange holds.
-//! - **Depends on.** The transport's options, the pool classes and the executor's memory classes.
+//! - **Depends on.** The transport's options, the pool classes and the executor's transfer admission.
 //! - **Must not know.** What a bulk response carries, or how its reader consumes it.
 
 #![cfg_attr(
@@ -27,15 +26,16 @@ pub(super) struct ReceiveWindows {
 }
 
 impl TransportState {
-    /// How many concurrent bulk transfer streams this node's `bulk_window` memory budget backs at
-    /// once without exceeding HTTP/2's connection receive window.
+    /// How many bulk streams could back their receive windows within the node's total and HTTP/2's
+    /// connection window. Opening each stream still waits for its own reservation.
     ///
-    /// Every open bulk stream reserves one [`Self::bulk_receive_window_bytes`] window from
-    /// `MemoryClass::BulkWindow`, and `validate_bulk_receive_window` guarantees at least one
-    /// window fits both the budget and HTTP/2's 31-bit window ceiling.
     pub(crate) fn bulk_transfer_streams(&self) -> usize {
         let window = self.bulk_receive_window_bytes();
-        let budget = self.executor.memory(MemoryClass::BulkWindow).capacity_bytes;
+        let budget = self
+            .executor
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .assured("validated Data and the transfer extra fit a byte count");
         let by_budget = budget / window;
         let by_http2 = crate::MAX_HTTP2_WINDOW_BYTES / window;
         let streams = by_budget.min(by_http2).max(1);
@@ -45,9 +45,8 @@ impl TransportState {
     }
 
     /// The windows a client connection of `class` advertises. A bulk connection grants each of
-    /// its streams the bulk receive window, and itself room for every stream its `bulk_window`
-    /// budget can open at once, so no stream waits for another's credit; every other pool
-    /// advertises the initial windows.
+    /// its streams the bulk receive window and its connection room for every bulk transfer slot,
+    /// so a stream with a backed window can use it even when other streams stall.
     pub(super) fn receive_windows(&self, class: PoolClass) -> ReceiveWindows {
         if !class.grants_bulk_receive_window() {
             return ReceiveWindows {
@@ -72,23 +71,6 @@ impl TransportState {
 }
 
 impl TransportState {
-    /// Refuse a transport whose `bulk_window` budget cannot back even one bulk receive window,
-    /// before it binds: every bulk stream would otherwise wait for a window that never comes.
-    pub(super) fn validate_bulk_receive_window(
-        receive: &crate::PeerReceiveSettings,
-        executor: &Executor,
-    ) -> Result<(), Report<TransportError>> {
-        let window = receive.bulk_window_bytes.value().as_u64();
-        let budget = executor.memory(MemoryClass::BulkWindow).capacity_bytes;
-        if budget < window {
-            return Err(Report::new(TransportError::BulkReceiveWindowUnbacked {
-                window,
-                budget,
-            }));
-        }
-        Ok(())
-    }
-
     /// Back the receive window a connection's binding exchange grants its peer. The exchange is the
     /// connection's first stream, so a bulk connection grants it the bulk receive window like every
     /// stream after it. The connection's setup deadline bounds the wait.
@@ -101,7 +83,10 @@ impl TransportState {
         }
         let window = self
             .executor
-            .reserve(MemoryClass::BulkWindow, self.bulk_receive_window_bytes())
+            .reserve_transfer_receive(
+                self.bulk_receive_window_bytes(),
+                self.executor.limits().bulk_chunk_bytes.as_u64(),
+            )
             .await
             .map_err(|error| {
                 error.change_context(TransportError::BulkReceiveWindowRefused {
@@ -111,9 +96,8 @@ impl TransportState {
         Ok(Some(window))
     }
 
-    /// Reserve one bulk stream's receive window, waiting behind the streams that hold the class
-    /// until one returns its window. A stream holding a window needs nothing more from the class
-    /// to finish, so the wait ends when one does, or at a deadline the request's caller named.
+    /// Reserve a stream's advertised window against the node's total before sending its request.
+    /// Ending the request while it waits releases its place in the admission line.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -121,12 +105,15 @@ impl TransportState {
             reason = "every bulk stream request reserves its receive window before it is sent"
         )
     )]
-    pub(super) async fn reserve_bulk_receive_window(
+    pub(super) async fn reserve_transfer_receive(
         &self,
         node_id: &ClusterNodeName,
         deadline: Option<crate::ExchangeDeadline>,
+        working_set: u64,
     ) -> Result<Reservation, Report<TransportError>> {
-        let window = self.bulk_receive_window_bytes();
+        if working_set == 0 {
+            return Ok(self.executor.charge_nothing(DataKind::Transfer));
+        }
         nervix_primitives::select! {
             _ = self.admission_closed.cancelled() => {
                 Err(Report::new(TransportError::ShuttingDown))
@@ -137,7 +124,10 @@ impl TransportState {
                     deadline,
                 }))
             }
-            reserved = self.executor.reserve(MemoryClass::BulkWindow, window) => {
+            reserved = self.executor.reserve_transfer_receive(
+                working_set,
+                self.executor.limits().bulk_chunk_bytes.as_u64(),
+            ) => {
                 reserved.map_err(|error| {
                     error.change_context(TransportError::BulkReceiveWindowRefused {
                         peer: node_id.clone(),

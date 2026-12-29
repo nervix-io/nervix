@@ -61,6 +61,18 @@ pub(super) struct ForgetRequest {
     pub(super) task: AbortOnDropHandle<FormerPartitionForget>,
 }
 
+impl ForgetRequest {
+    /// A worker can publish its signal just before it returns, or end before maintenance sees the
+    /// signal. Either case lets maintenance take its one pending result.
+    fn completion_ready(&self, announced: Option<&Arc<()>>) -> bool {
+        let signaled = match announced {
+            Some(identity) => Arc::ptr_eq(&self.identity, identity),
+            None => false,
+        };
+        signaled || self.task.is_finished()
+    }
+}
+
 /// What an owner does about a key that the catalog of another partition names for it.
 enum CatalogedStep {
     /// The owner lacks the key, so it takes the key over.
@@ -153,6 +165,16 @@ impl ParametrizerPartitionService {
             .send_modify(|awaited| *awaited = since.max(*awaited));
     }
 
+    /// A replacement maintenance task consumes a worker that finished while none was listening.
+    pub(super) fn has_completed_forget(&self) -> bool {
+        let completed = self.forget_finished.borrow().clone();
+        let pending = self.forget_request.lock();
+        let Some(request) = pending.as_ref() else {
+            return false;
+        };
+        request.completion_ready(completed.as_ref())
+    }
+
     /// Takes only a finished worker. Its watch identity signals ordinary completion; a task that
     /// ended before publishing the signal can also be taken and reported by maintenance.
     pub(super) fn take_completed_forget(&self) -> Option<ForgetRequest> {
@@ -163,11 +185,7 @@ impl ParametrizerPartitionService {
             self.forget_request.lock(),
         );
         let request = pending.as_ref()?;
-        let signaled = match completed.as_ref() {
-            Some(identity) => Arc::ptr_eq(&request.identity, identity),
-            None => false,
-        };
-        if signaled || request.task.is_finished() {
+        if request.completion_ready(completed.as_ref()) {
             pending.take()
         } else {
             None

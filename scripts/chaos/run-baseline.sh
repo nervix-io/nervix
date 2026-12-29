@@ -978,9 +978,9 @@ case "${scenario}" in
     backup-cycles | restore-fresh-cluster | restore-fault | restore-volume) backup_state_graph=true ;;
 esac
 # The restore scenarios also install fixtures/restore-state.plexus, a WASM processor whose guest
-# saves this many padded bytes for every branch: a restore-fault archive's guest saves hold its
-# staging long enough under the hold delay, and a restore-volume archive's exceed the node's 32 MiB
-# bulk budget.
+# saves this many padded bytes for every branch. A restore-fault archive holds its staging long
+# enough to inject the fault. A restore-volume archive measures staging during concurrent restores
+# of 40 MiB guest saves.
 restore_guest_bytes=""
 case "${scenario}" in
     restore-fault) restore_guest_bytes=$((2 * 1024 * 1024)) ;;

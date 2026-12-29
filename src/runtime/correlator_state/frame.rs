@@ -21,8 +21,7 @@
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    BudgetedBuffer, ChargedBytes, CooperativeUnits, Executor, HeldBytes, HeldLine, MemoryClass,
-    Reservation,
+    BudgetedBuffer, ChargedBytes, CooperativeUnits, Executor, HeldBytes, HeldLine, Reservation,
 };
 use nervix_models::CorrelatorSide;
 use nervix_primitives::sync::StdArc;
@@ -255,7 +254,7 @@ impl SavedCopy {
     }
 
     /// The copy whole in memory, with the charge of its bytes. Everything the encoding holds beside
-    /// them is drawn from `executor`, whose caller took one share of the bulk class for all of it.
+    /// them is drawn from `executor`, whose caller admitted the complete Quiesce working set.
     pub(super) async fn encode(
         &self,
         executor: &Executor,
@@ -297,7 +296,7 @@ impl SavedCopy {
                 .ok_or_else(|| Report::new(CorrelatorSnapshotError::Admission))?;
         }
         let charge = executor
-            .reserve(MemoryClass::Bulk, length)
+            .reserve(nervix_execution::DataKind::Quiesce, length)
             .await
             .change_context(CorrelatorSnapshotError::Admission)?;
         let mut buffer = BudgetedBuffer::with_limit(charge, length);
@@ -450,8 +449,13 @@ impl LaidOutCheckpoint for PlannedCorrelatorCopy<'_> {
         self.late
     }
 
-    fn working_bytes(&self) -> u64 {
-        0
+    fn working_bytes(&self, _executor: &Executor) -> Option<u64> {
+        let containers = self.left.working_bytes().max(self.right.working_bytes());
+        let mut peak = self.header_len;
+        for section in &self.sections.sections {
+            peak = peak.max(section.working_bytes()?);
+        }
+        Some(containers.max(peak.checked_add(self.index_len)?))
     }
 
     async fn write_into<D: StagedDestination>(
@@ -477,7 +481,13 @@ impl LaidOutCheckpoint for PlannedCorrelatorCopy<'_> {
         } else {
             None
         };
-        let mut index = SectionIndex::default();
+        let kind = executor.working_data_kind(nervix_execution::DataKind::Quiesce);
+        let index_charge = executor
+            .reserve(kind, self.index_len)
+            .await
+            .change_context(CorrelatorSnapshotError::Admission)?;
+        let capacity: usize = self.index_len.arch_into();
+        let mut index = SectionIndex(Vec::with_capacity(capacity));
         for plan in &self.sections.sections {
             nervix_primitives::task::consume_budget().await;
             let rows = plan.rows();
@@ -498,7 +508,10 @@ impl LaidOutCheckpoint for PlannedCorrelatorCopy<'_> {
             executor,
         )?;
         let header = executor
-            .charge_owned(MemoryClass::Bulk, header)
+            .charge_owned(
+                executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                header,
+            )
             .await
             .change_context(CorrelatorSnapshotError::Admission)?;
         output
@@ -506,10 +519,7 @@ impl LaidOutCheckpoint for PlannedCorrelatorCopy<'_> {
             .await
             .change_context(CorrelatorSnapshotError::Staging)?;
         if let Some(index_slot) = index_slot {
-            let index = executor
-                .charge_owned(MemoryClass::Bulk, index.0)
-                .await
-                .change_context(CorrelatorSnapshotError::Admission)?;
+            let index = ChargedBytes::from_owned(index.0, index_charge);
             output
                 .fill_slot(index_slot, index)
                 .await
@@ -533,8 +543,14 @@ impl LaidOutCheckpoint for SealedCorrelatorCopy<'_> {
         0
     }
 
-    fn working_bytes(&self) -> u64 {
-        0
+    fn working_bytes(&self, executor: &Executor) -> Option<u64> {
+        Some(
+            executor
+                .limits()
+                .bulk_chunk_bytes
+                .as_u64()
+                .min(self.bound()),
+        )
     }
 
     async fn write_into<D: StagedDestination>(
@@ -546,7 +562,10 @@ impl LaidOutCheckpoint for SealedCorrelatorCopy<'_> {
         for chunk in self.0.chunks(chunk_bytes) {
             nervix_primitives::task::consume_budget().await;
             let charge = executor
-                .reserve(MemoryClass::Bulk, chunk.len().arch_into())
+                .reserve(
+                    executor.working_data_kind(nervix_execution::DataKind::Quiesce),
+                    chunk.len().arch_into(),
+                )
                 .await
                 .change_context(CorrelatorSnapshotError::Admission)?;
             let chunk = copy_in_units(chunk, charge, SavedPart::Sections).await?;

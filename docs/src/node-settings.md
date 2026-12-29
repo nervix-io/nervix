@@ -475,19 +475,13 @@ Each runs when an input it reads changes and at the exact instant something it k
 Retention](backup-and-restore-architecture.md#archive-retention) and [Restore Staging
 Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) describe, so none of
 them works on a node where nothing changes and nothing is due. A failure whose end nothing announces
-keeps a retry of its own, armed only while one is owed. A restore staging round is skipped while the
-executor's `bulk` memory class has no room for its fixed working set: it never waits in that class's
-queue, because a queued charge would hold every other bulk charge on the node behind it. Nothing
-announces that room returned, so the skipped round runs again after
-`--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node Memory
-07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
+keeps a retry of its own, armed only while one is owed. Restore staging maintenance uses bounded deletion batches and does not wait for Data.
 
 | Capability | Default |
 | --- | --- |
 | Scheduling and application-health rounds | 1s |
 | Retry after a resource fetch or local installation failed | 1s |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
-| Restore staging retry after bulk memory had no room | 1s |
 | Leader's Kafka partition watch | 1s |
 | Inferencer model inspection deadline | 30s |
 | Concurrent transaction recoveries / resource replications | 8 / 4 |
@@ -1350,10 +1344,10 @@ A connector's declared intake capacity also applies when it is smaller than the 
 Kafka partition watching follows `--control-plane-kafka-partition-watch-interval`, among the
 [control-plane capabilities](#control-plane-and-session-capabilities).
 
-Materialized row-view metadata derives its ceiling from Data at both capture and restore. Capture metadata retains its Bulk admission; reopened metadata retains its
-State Read admission, preserving isolation between those owners. Provision both the metadata
-reservation and its streaming working set in the relevant pools. Streaming snapshot and transfer
-chunks use the executor's `bulk_chunk_bytes`.
+Materialized row-view metadata derives its ceiling from Data at both capture and restore. Capture
+metadata uses Quiesce admission, and reopened metadata uses State Read. Provision room for the
+metadata reservation and one streaming working set. Streaming snapshot and transfer chunks use
+the executor's `bulk_chunk_bytes`.
 Catalog pages derive their entry and variable-key byte allowance from the replication frame limit;
 they preserve ordered cursor progress without materializing the entire catalog. No task has a stop
 limit of its own: a graceful stop waits for each task it ends until the task has finished the work
@@ -1377,7 +1371,7 @@ segment sizes remain fixed contracts, with their owning code and format chapters
 A sleep-forever sentinel is not a maintenance cadence. No setting bounds the size of a state
 checkpoint copy: a copy travels between nodes in `bulk_chunk_bytes` chunks, which each side reads
 from or writes to its state store one at a time, and only a node that decodes a copy reserves its
-exact size, once, from its `restore_metadata` pool (see [Cluster
+exact size, once, from its Data limit (see [Cluster
 Interconnect](interconnect.md#membership-consensus-and-bulk-transfer)).
 
 ## The Startup Preflight
@@ -1539,6 +1533,11 @@ whenever memory frees and the extras' use adds up to more than the total holds a
 leaks back into Data, the extra taken first first.
 [Execution Primitives](execution-primitives.md#data-admission) owns the admission.
 
+At startup the Transfer Extra must be able to hold an advertised bulk receive window, one
+incoming chunk, one 64 KiB checkpoint storage buffer, and one configured outgoing chunk at the
+same time. This gives a copy room to proceed when Data is full. A startup refusal names the
+settings and the sizes the node needs.
+
 Each remaining pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
 
 | Pool | Memory fraction | Minimum working set |
@@ -1547,14 +1546,11 @@ Each remaining pool has `--execution-<pool>-memory-bytes`. With known memory, de
 | `commands` | 1/32 | 24 MiB |
 | `state-read` | 1/16 | Enough for two relay operations |
 | `state-read-cache` | 1/16 | Enough for two relay operations |
-| `bulk` | 1/32 | 32 MiB |
-| `bulk-window` | 1/64 | 16 MiB |
-| `restore-metadata` | 1/8 | Positive |
 | `credentials` | 1/256 | 19 MiB |
 
 Derived pools are capped at the 32-bit byte-permit representation. Explicit values are never
 silently reduced. With unknown memory, which only a standalone executor runs with, defaults are
-respectively 8, 24, 192, 192, 32, 16, 2,048 and 19 MiB. Credentials keeps room for mounted NATS
+respectively 8, 24, 192, 192 and 19 MiB. Credentials keeps room for mounted NATS
 files; PBKDF2's operation charge stays 64 bytes and its creation policy remains the committed
 `USER_PASSWORD_PBKDF2_ITERATIONS` parameter.
 
@@ -1572,19 +1568,16 @@ to the request that describes the batch's rows to its receiver; a batch of sever
 either travels in parts ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
 `--execution-resident-replication-batches` defaults
 to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`
-defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes the staged
-snapshot encoder's output buffer. Stored branch captures and native restore conversions include
-that buffer in their bulk admission before encoding. Captured-section reads group sixteen
-bulk quanta, capped at half the immutable bulk pool so a preceding transport buffer and the next
-read can coexist; the default read remains 1 MiB. A hash map that reads its resource file line by
+defaults to 64 KiB. It sizes archive reads, snapshot staging and outgoing transfer chunks.
+Restores and uploads admit each piece in Data. State captures admit their working memory in
+Data or the Quiesce Extra. State transfers use Data or the Transfer Extra on both nodes. A hash map that reads its resource file line by
 line reads it through a buffer of one chunk, and reserves a longer line in Data, as a source's new
 work, while it holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
 limits derive from these final limits before transport construction.
 
 Client producers and consumers have no memory budget of their own. A producer's credit is reserved
-in Data batch by batch, as new work from a source, and a batch prepared for a consumer is charged to
-the `bulk` pool until the application settles it; committed per-session windows keep their own
-policy ([Client Session Protocol](client-session-protocol.md#producers)). The full startup total
+in Data batch by batch, as new work from a source, and a batch prepared for a consumer counts in the emitter's held memory until the emitter takes
+the application's answer. Per-session windows keep their committed policy ([Client Session Protocol](client-session-protocol.md#producers)). The full startup total
 counts Data, the four extras and both database caches, and not the pools. A 1 GiB node uses
 716.8 MiB for Data and the extras and 64 MiB for the database caches, 780.8 MiB in total. These are
 ceilings, not eagerly allocated buffers; graph state, engines and thread stacks need additional
@@ -2373,10 +2366,11 @@ transport construction. Its one default is 1 MiB, the HTTP/2 window each
 stream of a bulk connection grants its sender. `--interconnect-bulk-receive-window` overrides it.
 The value must be nonzero and at most the 2^31-1 bytes HTTP/2 can advertise for a window; the
 definition checks both. The connection's concurrent bulk transfer streams are derived directly from
-how many windows fit the executor's `bulk_window` memory budget (capped by HTTP/2's 2^31-1-byte
-connection window), and the bulk connection receive window is that derived transfer count times the
-stream window. A transport refuses to bind when the executor's `bulk_window` memory budget cannot
-back one window. The fixed constant for the HTTP/2 maximum names RFC 9113.
+how many windows fit Data and the Transfer Extra, up to HTTP/2's connection window limit.
+Before sending a request, Nervix admits the advertised window and the stream's working buffers
+together. The node refuses startup unless its Transfer Extra can hold one receive window, one
+incoming chunk and one 64 KiB storage segment while leaving room for one outgoing chunk. The
+refusal reports the extra, window and chunk settings to adjust.
 
 A Kafka consumer's single control-operation turn is an ordering invariant rather than an
 operator capacity. Its fixed constant states that a cancelled native mutation cannot be

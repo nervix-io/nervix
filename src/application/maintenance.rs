@@ -29,4 +29,4 @@ pub(in crate::application) use failure::{ApplyingRefusal, StepFailure};
 pub(in crate::application) use leader::{
     LeaderPass, LeaderWork, LeaderWorkKind, PassInputs, run_leader_maintenance,
 };
-pub(in crate::application) use staging::{StagingRound, run_restore_staging_maintenance};
+pub(in crate::application) use staging::run_restore_staging_maintenance;

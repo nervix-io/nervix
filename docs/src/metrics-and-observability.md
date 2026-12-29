@@ -505,8 +505,7 @@ aggregated by dimensions whose value sets are fixed: `class`, `semaphore`, `dire
 identifier.
 
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
-or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
-`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
+or `bulk` — and the execution class on admission series — `management`, `commands`, `state_read`, `state_read_cache` and `credentials` for memory.
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `transfer`,
@@ -695,7 +694,7 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `scheduling`, `health`, `runtime_state_retry` and `restore_staging_memory_retry`. The default
+  `scheduling`, `health`, and `runtime_state_retry`. The default
   values are respectively 1, 1, 0.5 and 1 seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
   and restore staging maintenance follow changes and due instants. When an operation has a failure
   retry delay, it arms that delay only while a retry is owed. Resource replication has a separate
@@ -834,8 +833,8 @@ reclaimed: what completed sweeps removed, the released and purged chunk sets it 
 sweep, and the chunk sets a newer checkpoint replaced, which its header switch removed. Archive
 retention publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this
 node retains for a restore to read or resume, at its last pass. Backups have no metric family of
-their own: their transfers appear in the interconnection series and their conversions in the `bulk`
-and `restore_metadata` memory classes. [Backup And
+their own. Their transfers appear in the interconnection series, and their memory appears in
+`nervix_held_memory_bytes` and the Data admission series. [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) defines each series.
 
 <a id="connector-interactions"></a>

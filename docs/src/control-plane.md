@@ -998,14 +998,14 @@ drain can reach zero while their branch tasks remain paused.
 ## Restoring A Backup
 
 Before admission, restore verification measures the manifest and obtains a separate retained
-`restore_metadata` reservation for archive descriptions, parsing, planning copies and native
-conversion scratch. The default per-node ceiling is 2 GiB; raw resources and guest saves stay on
+Data reservation for archive descriptions, parsing, planning copies and native
+conversion scratch. Its ceiling is the node's configured Data limit. Raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
 retain until they finish, including cancellation. Parsing and the pure restore planner run behind
 the node's control semaphore. Native checkpoints are converted in the staging room the restore was
 promised before it read its archive, and use the same bounded installation path as guest saves. The
-ordinary bulk budget stays at 32 MiB, with fixed
-2 MiB conversion I/O and installation jobs. [Restore Intake And
+description and conversion buffers are admitted together in Data. Installation uses fixed
+2 MiB storage jobs. [Restore Intake And
 Preparation](backup-and-restore-architecture.md#restore-intake-and-preparation) owns the preparation
 estimate, and [Backup And Restore](backup-and-restore.md#limits) its allocation limits.
 

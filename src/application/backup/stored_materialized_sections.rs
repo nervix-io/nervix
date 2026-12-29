@@ -20,7 +20,7 @@ use nervix_backup::{
     MaterializedIdentitiesRecord, MaterializedRecordIdentity, MaterializedRelayDescriptor,
     SectionContent, SectionPath, StateField,
 };
-use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
 use nervix_models::ScheduledDomain;
 
@@ -99,7 +99,10 @@ impl SessionServiceImpl {
                 })?
             {
                 let charge = executor
-                    .reserve(MemoryClass::Bulk, 4 * MATERIALIZED_IDENTITIES_BYTES)
+                    .reserve(
+                        nervix_execution::DataKind::Quiesce,
+                        4 * MATERIALIZED_IDENTITIES_BYTES,
+                    )
                     .await
                     .change_context_lazy(|| {
                         failure_context(&request.domain, "backup state section operation failed")

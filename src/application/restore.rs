@@ -588,9 +588,9 @@ impl SessionServiceImpl {
     /// order, from the archive this node retains for it.
     ///
     /// A step that finds no room for a keyspace it converts ends the run of the steps. The restore
-    /// then gives back everything it holds of restore metadata, its archive's description and its
-    /// plan included, waits for all of it together with the room the step needs, and goes on from
-    /// that keyspace. So a full class holds a restore back, and never behind what the restore holds.
+    /// then releases its archive description and plan, admits them together with the room the
+    /// step needs, and continues from that keyspace. It waits for Data with its previous charge
+    /// released.
     pub(in crate::application) async fn execute_restore(
         &self,
         execution: &CommandExecution,
@@ -655,6 +655,7 @@ impl SessionServiceImpl {
                 }
                 RestoreRunEnd::LeadershipLost(redirect) => {
                     drop(plan);
+                    archive.release_conversion_room(self.inner.runtime.executor());
                     self.inner
                         .restore_archives
                         .put_back(&execution.reference, &file, archive);

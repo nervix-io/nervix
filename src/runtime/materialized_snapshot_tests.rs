@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 
 use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
-use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{ExecutionConfig, OperationLimits};
 use nervix_models::FieldName;
 use ubyte::ByteUnit;
 
@@ -200,7 +200,7 @@ async fn an_open_waits_for_state_read_room_while_it_holds_no_bulk_charge() {
         .await
         .assured("the open waits for state-read room");
     assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
+        executor.reserved(nervix_execution::DataKind::Quiesce),
         0,
         "an open waits for state-read room while it holds nothing of the bulk class"
     );
@@ -224,11 +224,11 @@ async fn an_open_waits_for_bulk_room_while_it_holds_none_of_the_class() {
         indexed_records(4, |index| format!("tenant-{index}")),
     )
     .await;
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
     // Room for the container's framing and header, none for the header's decoder.
     let held = executor
         .try_reserve(
-            MemoryClass::Bulk,
+            nervix_execution::DataKind::Quiesce,
             capacity
                 .checked_sub(1024)
                 .assured("the bulk class holds more than a kibibyte"),
@@ -307,9 +307,8 @@ async fn a_container_in_memory_declares_what_its_opening_keeps() {
 }
 
 #[nervix_primitives::test]
-async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input() {
+async fn snapshot_decoder_refuses_quiesce_wait_while_retaining_its_metadata_input() {
     let config = ExecutionConfig::default();
-    let bulk_bytes = config.budgets.bulk.as_u64();
     let limit = config.limits.snapshot_header_bytes.as_u64();
     let executor = Executor::new(config).assured("the default executor is valid");
     let expected = SealedSnapshotHeader {
@@ -319,44 +318,43 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
         groups: 0,
     };
     let charge = executor
-        .reserve(MemoryClass::Bulk, header_bytes())
+        .reserve(nervix_execution::DataKind::Quiesce, header_bytes())
         .await
         .assured("an idle pool admits the header's encoding");
     let input = encode_header_within(&executor, expected.clone(), charge)
         .await
         .assured("the current snapshot header encodes");
-    let input_bytes: u64 = input.len().arch_into();
-    let occupied_bytes = bulk_bytes
-        .checked_sub(input_bytes)
-        .assured("the header is smaller than the bulk budget");
+    let occupied_bytes = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Quiesce);
     let occupied = executor
-        .try_reserve(MemoryClass::Bulk, occupied_bytes)
+        .try_reserve(nervix_execution::DataKind::Quiesce, occupied_bytes)
         .assured("the test occupies the memory outside the decoder's input");
 
     let result = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit).now_or_never();
     assert!(
         result.is_some(),
-        "a snapshot decoder must refuse rather than wait while its input holds bulk memory"
+        "the decoder returns immediately while its input holds quiesce memory"
     );
     let error = result
         .verified("the decoder returned without waiting for its own input to be released")
-        .expect_err("the full bulk budget cannot admit metadata decoding");
+        .expect_err("the full quiesce budget cannot admit metadata decoding");
     assert_eq!(
         error.downcast_ref::<AdmissionError>(),
         Some(&AdmissionError::BudgetExhausted {
-            class: "bulk",
+            class: "data (quiesce)",
             requested: limit,
         })
     );
     assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
+        executor.reserved(nervix_execution::DataKind::Quiesce),
         occupied.bytes(),
         "refusal releases the complete input charge"
     );
     drop(occupied);
 
     let charge = executor
-        .reserve(MemoryClass::Bulk, header_bytes())
+        .reserve(nervix_execution::DataKind::Quiesce, header_bytes())
         .await
         .assured("an idle pool admits the header's encoding");
     let input = encode_header_within(&executor, expected.clone(), charge)
@@ -364,10 +362,10 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
         .assured("the current snapshot header encodes after contention ends");
     let (decoded, scratch) = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit)
         .await
-        .assured("the complete header remains readable once bulk room is available");
+        .assured("the complete header remains readable once quiesce room is available");
     drop(scratch);
     assert_eq!(decoded, expected);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
 }
 
 #[test]
@@ -659,11 +657,15 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
 /// rather than as one large one.
 fn narrow_executor() -> Executor {
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            bulk: ByteUnit::Mebibyte(32),
-            ..MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Byte((ByteUnit::Mebibyte(32)).as_u64() / 2),
+            quiesce_extra: ubyte::ByteUnit::Byte((ByteUnit::Mebibyte(32)).as_u64().div_ceil(2)),
+            ..nervix_execution::ExecutionConfig::default().data
         },
         limits: OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
             snapshot_section_bytes: ByteUnit::Mebibyte(1),
             snapshot_record_bytes: ByteUnit::Kibibyte(256),
             snapshot_header_bytes: ByteUnit::Kibibyte(64),
@@ -965,10 +967,20 @@ async fn a_snapshot_larger_than_the_transfer_budget_moves_through_bounded_chunks
         .await
         .assured("a complete transfer matches the length and digest it declared");
 
-    let restored =
-        RestoredMaterializedSnapshot::open_relay(&executor, &schema, SealedSource::staged(staged))
-            .await
-            .assured("a staged snapshot opens one bounded section at a time");
+    let data = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Source);
+    let held_data = executor
+        .try_reserve(nervix_execution::DataKind::Source, data)
+        .assured("the test holds the rest of normal Data memory");
+    let restored = nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(30),
+        RestoredMaterializedSnapshot::open_relay(&executor, &schema, SealedSource::staged(staged)),
+    )
+    .await
+    .assured("a staged snapshot opens while normal Data memory is full")
+    .assured("a staged snapshot opens one bounded section at a time");
+    drop(held_data);
 
     assert_eq!(restored.revision, 7);
     assert_eq!(restored.branch_generation, 5);
@@ -1222,7 +1234,10 @@ mod shuttle_checks {
                         .await
                         .assured("a class grants a charge of its whole capacity");
                     let bulk = executor
-                        .reserve(MemoryClass::Bulk, capacity(MemoryClass::Bulk))
+                        .reserve(
+                            nervix_execution::DataKind::Quiesce,
+                            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
+                        )
                         .await
                         .assured("a class grants a charge of its whole capacity");
                     drop(bulk);
@@ -1241,7 +1256,7 @@ mod shuttle_checks {
                 .await
                 .assured("a failing model participant fails the entire execution");
             assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+            assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
         });
     }
 
