@@ -3935,6 +3935,7 @@ inventory read the same declaration. These entities declare a partial transfer:
 | `SYSLOG COLLECTOR` | `MODE NO ACK` | `tcp` and `tls`, the choices of the client's `protocol` key | The frames of the current batch written on one connection, a partly written frame included |
 | `NATS SUBJECT` | `MODE NO ACK` | Every client transport | The records one Core NATS write handed to its client before the same connection finished flushing them |
 | `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE` | `MODE NO ACK` | Every client transport | The messages of one write whose round-trip answer was lost or late, a partly written message included |
+| `ELASTICSEARCH INDEX` | `MODE ACK` | HTTPS | Documents offered to the HTTP upload for which no trustworthy outcome arrived |
 | `CLICKHOUSE TABLE` | `MODE ACK` | Every client transport | The rows of one insert whose upload began before its connection broke or its `timeout_ms` expired without an answer |
 
 Every other entity declares that its emitters take no `ON LOST IN FLIGHT`, because none of its
@@ -4059,7 +4060,7 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 | NATS SUBJECT | Nothing after a write whose connection flushed; after a failed or timed-out write, its pending count and connection expectation until the client's buffer is settled | Drains and flushes the Core NATS client by the deadline, then verifies the pending write's connection. A connection change fails finish with the uncertain record count; a driver failure retains its typed cause; an expired deadline reports the pending count. Only a flush on the expected connection answers Flushed |
 | NATS STREAM | Nothing a completed publish reported delivered: JetStream answers each record | Nothing to send |
 | ZeroMQ | Nothing a publish reported delivered: a completed send has flushed its frame to a peer's socket, and a send that ran out of `timeout_ms` failed its record | Nothing to send |
-| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
+| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
 | Prometheus exposition | Nothing: a publish updates the in-memory exposition series and republishes the snapshot before returning | Nothing to send (`NothingHeld`); `close` clears the snapshot and unregisters the collector from the endpoint's exposition registry before subsequent scrapes read it, removing its descriptor metadata so `ALTER` or `DROP`/`CREATE` can immediately re-register the metric name |
 | Iceberg | Rows it staged and has not committed, which only a commit publishes | Nothing to send: a stop commits the staged rows before it finishes, and teardown leaves them uncommitted, as [Shutdown And Recovery](./shutdown.md#emitters) describes |
 
@@ -5664,6 +5665,23 @@ scheduled, so a capped hint reads shorter there.
   it names, no buffer between its transport and the host, one wait, for a request, which the
   required `timeout_ms` bounds, and the 1,000,000-byte event limit.
   [Sentry emission](./emitters.md#sentry) defines the public behavior.
+- **Elasticsearch index.** `ELASTICSEARCH INDEX` accepts a host-projected Arrow batch.
+  The client declaration owns the verified origin, connection deadline, whole-request deadline
+  and file roles. The composition root supplies the named client's request places, DNS and TLS
+  policy. Client validation reads the mounted credential and trust anchor offline. The connector
+  sends the credential only in the authorization header. It resolves the target and checks mapping
+  and effective settings using read-only requests, with one place per exchange. No lookup creates
+  an index or writes a probe document.
+  The connector sizes the two JSON lines per document directly from the projected Arrow columns.
+  The shared row request divider enforces the declared limits before the connector acquires Emitting
+  Extra for the request. The connector admits the position buffers and the whole projected reply
+  through Data Completion Extra before opening the request. The reply asks for settlement fields
+  and error types. A synchronized prefix records documents offered to the HTTP client. The reply parser checks ordered items
+  against that request, keeping a trustworthy prefix across connection failures or invalid replies.
+  The host owns retry, the disposition of unanswered documents, and acknowledgement release.
+  The connector reports shard shortfall as a declared event on an otherwise successful create.
+  [Elasticsearch emission](./emitters.md#elasticsearch) describes the public behavior.
+
 - **ClickHouse table.** `CLICKHOUSE TABLE` is an emitter; the crate has no ingestor. It implements
   `EmitterConnector` and `RowEmitter`, and the composition root asserts at compile time that its
   `KIND` is the vocabulary's table entity. Its plan carries configuration only: its client's
@@ -6158,6 +6176,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | None. The emitter sends its first insert or upsert directly, allowing MongoDB to create a missing collection. A later `NamespaceNotFound` answer fails the write and is retried without a lookup. | Permission to insert, and to update under `ON CONFLICT`; server authorization determines whether the write may create a missing collection. |
+| `ELASTICSEARCH INDEX` | The emitter resolves one open concrete index and reads its mapping and effective settings. | `view_index_metadata` on the provisioned index. |
 | `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |

@@ -476,6 +476,7 @@ whether they are sent again, counted as delivered or failed.
 | SQS | `ACK` | Successful per-record or per-entry service response |
 | Sentry | `ACK` | A `2xx` answer to the event's one-event envelope |
 | OTEL | `ACK` | Successful OTLP Export response; `partial_success` is acknowledged with a warning |
+| Elasticsearch INDEX | `ACK` with a required `ON LOST IN FLIGHT` action | One checked Elasticsearch Bulk create result for each document. |
 | ClickHouse TABLE | `ACK` with a required `ON LOST IN FLIGHT` action | A successful insert result. If an upload starts and the result is lost, the declared action settles that insert's rows. |
 | Postgres, MySQL | `ACK` | Successful insert/write result |
 | MongoDB | `ACK` | The server's answer that it applied the document, from a successful write or from a failed one, such as a write whose write concern the deployment could not satisfy |
@@ -525,6 +526,7 @@ mode and keeps the rest of it.
 | RabbitMQ QUEUE and EXCHANGE | `MODE NO ACK` | The messages written before the channel was lost or the round-trip answer missed its deadline, including a message whose write had started |
 | Syslog COLLECTOR | `MODE NO ACK` over a `tcp` or `tls` client | The frames of one write on one connection, a partly written frame included |
 | NATS SUBJECT | `MODE NO ACK` over Core NATS | The records one write handed to the client before it lost its connection or timed out without completing its flush |
+| Elasticsearch INDEX | `MODE ACK` over HTTPS | Documents handed to the HTTP upload whose corresponding create result is unknown |
 | ClickHouse TABLE | `MODE ACK` over HTTP or HTTPS | The rows of one insert that started uploading before its connection broke or its reply timed out |
 
 Every other emitter takes no `ON LOST IN FLIGHT`.
@@ -1236,7 +1238,7 @@ CREATE KAFKA TOPIC EMITTER kafka_notifications
 | Emitters | Clause |
 | --- | --- |
 | Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry, Syslog, OTEL, Iceberg | Optional |
-| ClickHouse, Postgres, MySQL, MongoDB | Required: bounds each native insert or bulk write, including a singleton |
+| ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB | Required: bounds each native insert or bulk write, including a singleton |
 | Client consumers | Required: bounds each native Arrow IPC delivery |
 | HTTP | Unavailable: each request contains one source record |
 
@@ -1245,7 +1247,7 @@ A statement is rejected, naming the offending value, when:
 - `MAX MESSAGES` is zero, exceeds its representation, or exceeds the committed batch-count cap;
 - `MAX SIZE` is zero, fractional, written without a unit, or past the 64-bit byte range;
 - `MAX SIZE` is above 1 MiB on an SQS emitter, the largest SQS message Nervix sends;
-- the clause is absent on a ClickHouse, Postgres, MySQL, MongoDB or client consumer emitter;
+- the clause is absent on a ClickHouse, Elasticsearch, Postgres, MySQL, MongoDB or client consumer emitter;
 - the clause is present on a Sentry emitter whose codec declares no `ON EMITTING BATCH`
   transformation, because one Sentry envelope carries at most one event and only that
   transformation can say where the members go;
@@ -1463,6 +1465,7 @@ destination schema changes.
 
 | Emitter | One write | `MAX SIZE` measures |
 | --- | --- | --- |
+| Elasticsearch | One scoped Bulk request with one `create` action and one document per record | All UTF-8 JSON lines, including escapes and both newlines per document |
 | ClickHouse | One `INSERT INTO <table> (<columns>) FORMAT RowBinaryWithNamesAndTypes` request | The column names and types followed by the binary rows, before the driver compresses the body with LZ4 |
 | Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement with native typed arrays and the table's column-type check | The statement text and the encoded parameters. These include the table name, mapped column names and types, values, and the slice bounds and strides used to reconstruct list values. Each parameter array includes its 20-byte header and a four-byte length per element |
 | MySQL | One multi-row `INSERT ... VALUES (...), (...)` statement | The statement text and every bound value as the binary protocol encodes it |
@@ -1790,7 +1793,7 @@ Each emitter that writes transport headers declares a
 | `NATS STREAM` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `SQS QUEUE` | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
 
-`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` refuse `write_header`: their records write no headers of their own.
+`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE`, `ELASTICSEARCH INDEX` refuse `write_header`: their records write no headers of their own.
 <!-- connector-matrix:emit-headers:end -->
 
 Where an emitter keeps one value per name, a second `write_header` whose name is a string literal equal,
@@ -4363,6 +4366,119 @@ it as [`error.external_code`](#the-outside-systems-code): the ClickHouse excepti
 `VIOLATED_CONSTRAINT`, the SQLSTATE, such as `23514`, or the MySQL error number with its SQLSTATE,
 such as `3819 (HY000)`. Destination response text can quote a bound value, so it is not included in
 diagnostics. Connection and pool failures retain their causes for diagnosing a retry.
+
+### Elasticsearch
+
+<!-- connector-matrix:emit-elasticsearch-index:start -->
+```plexus,ignore
+CREATE ELASTICSEARCH INDEX EMITTER <name>
+  FROM <relay>
+  TO <client> INDEX 'device-readings' PROVISIONED
+  [DOCUMENT ID input.event_id]
+    MODE <mode>
+    ON LOST IN FLIGHT <action>
+    VALUES { '<field>' = <expression>, ... }
+  <construction>
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
+  FLUSH IMMEDIATE;
+```
+
+Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
+
+| Capability | Declaration |
+| --- | --- |
+| Reference | ELASTICSEARCH client |
+| Locator and validation rule | INDEX 'device-readings' (elasticsearch_index) |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |
+| Options in statement order | `PROVISIONED` (required keyword); required<br>`DOCUMENT ID input.event_id` (required STRING expression); optional; omitted when unset |
+| Headers | Not offered: The emitter uses the named client's mounted credential. Field mappings contain document data. |
+| Connector events | `elasticsearch_create_with_shard_shortfall` |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| BATCH | required |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
+| Batch transformation required | no |
+| Envelope | Not offered: DOCUMENT ID supplies create metadata separately from document VALUES. |
+| PROPERTIES keys and exact types | Not offered: Document fields belong in VALUES. |
+| External code (`error.external_code`) | Elasticsearch error type: the structured error type identifier; for example `version_conflict_engine_exception` |
+| ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is Elasticsearch documents the HTTP client took for upload and the bulk reply did not settle; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | `text containing version_conflict_engine_exception`: record rejection<br>`text containing content_too_long_exception`: record rejection<br>`text containing request_entity_too_large_exception`: record rejection<br>`text containing document_parsing_exception`: record rejection<br>`text containing mapper_parsing_exception`: record rejection<br>`text containing invalid_index_name_exception`: misconfigured<br>`text containing index_not_found_exception`: misconfigured<br>`text containing resource_not_found_exception`: misconfigured<br>`text containing security_exception`: misconfigured<br>`text containing cluster_block_exception`: misconfigured<br>`text containing strict_dynamic_mapping_exception`: misconfigured<br>`text containing es_rejected_execution_exception`: transient<br>`text containing too_many_requests_exception`: transient<br>`text containing circuit_breaking_exception`: transient<br>`text containing unavailable_shards_exception`: transient |
+| Buffers | one encoded bulk request and its document positions: set by BATCH MAX SIZE and BATCH MAX MESSAGES; when exceeded, refuses the request as too large; the same request sent again is refused again<br>one bulk reply and its checked item results: at most 16777216 bytes; when full, fails the publish for the host to retry<br>one index metadata reply: at most 4194304 bytes; when full, fails the publish for the host to retry |
+| Network waits | a place on the named client: unbounded<br>name resolution, connection and TLS negotiation: `connect_timeout_ms`; required<br>the entire metadata or bulk request through the last response byte: `timeout_ms`; required |
+| Driver limits | A request holds only as many documents as can fit their verified answers into the 16 MiB reply limit. |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |
+| VALUES held in a list (Elasticsearch stored JSON arrays) | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |
+
+See the [ELASTICSEARCH INDEX capability and mirror reference](connector-capabilities.md#elasticsearch-index-emit).
+<!-- connector-matrix:emit-elasticsearch-index:end -->
+
+Use an Elasticsearch index emitter to save relay records as new documents in an existing index.
+Elasticsearch can confirm one document and refuse the next in the same reply. Nervix tracks each
+answer independently so a refusal does not repeat a create that already succeeded.
+
+```plexus
+CREATE ELASTICSEARCH CLIENT readings_writer MAX REQUESTS 4
+  MOUNT writer_identity VERSION 1
+  CONFIG {
+    endpoint = 'https://search.example.com',
+    api_key_file = '{{ writer_identity }}/encoded-api-key',
+    connect_timeout_ms = 5000
+  }
+  EMITTER { timeout_ms = 30000 };
+
+CREATE ELASTICSEARCH INDEX EMITTER save_readings
+  FROM readings
+  TO readings_writer INDEX 'readings' PROVISIONED
+    DOCUMENT ID input.event_id
+    MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
+    VALUES { 'device' = input.device, 'value' = input.value, 'tags' = input.tags }
+  BATCH MAX MESSAGES 500 MAX SIZE 512KiB
+  FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+```
+
+Create and map one open, ordinary index before starting the emitter. Give the mounted, encoded API
+key only `create_doc` and `view_index_metadata` on that index. The client connects to the HTTPS
+origin in `endpoint`. For a private service, mount the trust anchor and add `tls_ca_file` to
+`CONFIG`. The API key file can hold up to 4 KiB and the CA bundle up to 1 MiB. Keep mounted credentials and resource-inclusive archives under restricted access. To
+rotate the key, upload a new version of the resource and use `REBIND RESOURCE` to bind that version.
+Nervix checks the replacement files before switching. Client inspection redacts the key setting.
+
+`MAX REQUESTS` limits concurrent requests from this named client on each Nervix node.
+`connect_timeout_ms` covers DNS, connecting and TLS. `timeout_ms` covers sending the request and
+receiving its complete answer, after admission. A missing index, denied grant or incompatible
+mapping is visible on the emitter. Repair the destination so the emitter can retry pending work.
+
+Use a required `STRING` for an explicit `DOCUMENT ID`. It must be 1 to 512 UTF-8 bytes, and a
+sensitive expression needs explicit `leak_sensitive`. Elasticsearch chooses an ID for each
+create when the clause is omitted. A create with an existing ID refuses that document even after
+a lost answer, since the conflict cannot prove who created it. Use `SET DOCUMENT ID <expression>`
+or `DROP DOCUMENT ID` in a kinded `ALTER ELASTICSEARCH INDEX EMITTER` to change this choice.
+
+`VALUES` names literal, provisioned fields and excludes the reserved `_id`. Keep original
+`_source`, with its fields included, and avoid ingest pipelines and custom routing. The encoder
+keeps lists as arrays and preserves order, repetitions, dimensions, nulls and empty lists.
+`BOOL` uses `boolean`. Strings use `keyword` or `text`, and `BYTES` uses `binary` with
+standard padded Base64. `I8` uses `byte`, `I16` and `U8` use `short`, `I32` and `U16` use
+`integer`, `I64` and `U32` use `long`, and `U64` uses `unsigned_long`. Finite `F32` and
+`F64` use `float` and `double` and preserve signed zero. A `DATETIME` uses `date_nanos` for
+nonnegative nanoseconds or `date` for exact milliseconds. For exact decimal text, explicitly cast
+to `STRING` and map it to `keyword`. Sort order then follows the text. `DURATION` and `DECIMAL`
+have no native exact mapping through this emitter.
+
+A Bulk request sends one `create` action and one document line per record to the configured
+index. `BATCH MAX SIZE` counts the exact uncompressed bytes, including each final newline.
+Nervix rejects a document that cannot fit alone. It also bounds the number of documents in each
+request so their replies can fit its 16 MiB response budget. It retries only unapplied records
+after a known transient refusal. A confirmed create settles even if replicas fall short. Search visibility
+depends on Elasticsearch refresh. A real-time lookup by ID can see an accepted document sooner.
+
+With `ATTACHED`, Nervix holds upstream acknowledgements until settlement. `DETACHED` answers
+when the record fans out and applies the same delivery rules in the background. If the reply
+breaks, verified results still settle and only offered documents with unknown results use the
+configured loss action. `RESEND` can repeat an applied document with a server-generated ID.
+`ASSUME DELIVERED` can leave an unapplied document missing. `FAIL` reports the uncertainty for
+that record.
 
 ### Postgres
 

@@ -392,7 +392,7 @@ pub struct ResolvedClientConfig {
 #[derive(Debug)]
 pub struct ClientResourceMounts {
     _root: TempDir,
-    _aliases: BTreeMap<String, PathBuf>,
+    aliases: BTreeMap<String, PathBuf>,
 }
 
 impl ClientResourceMounts {
@@ -400,8 +400,22 @@ impl ClientResourceMounts {
     pub fn new(root: TempDir, aliases: BTreeMap<String, PathBuf>) -> Self {
         Self {
             _root: root,
-            _aliases: aliases,
+            aliases,
         }
+    }
+
+    /// Confirm that the rendered path names a file within a declared mount. Check the resolved
+    /// path as well so a link or a parent component cannot name a file outside the resource.
+    pub fn contains_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        for mount in self.aliases.values() {
+            if !path.starts_with(mount) {
+                continue;
+            }
+            let root = mount.canonicalize()?;
+            let resolved = path.canonicalize()?;
+            return Ok(resolved.starts_with(root) && resolved.is_file());
+        }
+        Ok(false)
     }
 }
 

@@ -61,6 +61,7 @@ impl OtelMappings {
             attributes: &self.attributes,
             resource: &self.resource,
             labels: &[],
+            document_id: None,
         }
     }
 }

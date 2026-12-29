@@ -1079,6 +1079,34 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly<br>`DECIMAL`: decimal(P, S); types of up to 38 digits. CREATE and ALTER refuse wider types |  |
 | VALUES held in a list (list) | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly<br>`DECIMAL`: decimal(P, S); types of up to 38 digits. CREATE and ALTER refuse wider types |  |
 
+### ELASTICSEARCH INDEX emit
+
+| Capability | Declaration | Mirror and transport reason |
+| --- | --- | --- |
+| Entity | ELASTICSEARCH INDEX | No ingest entity is declared. Nervix appends to a provisioned index and settles each Bulk create independently. See [Elasticsearch emission](emitters.md#elasticsearch). |
+| Reference | ELASTICSEARCH client |  |
+| Locator and validation rule | INDEX 'device-readings' (elasticsearch_index) |  |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |  |
+| Options in statement order | `PROVISIONED` (required keyword); required<br>`DOCUMENT ID input.event_id` (required STRING expression); optional; omitted when unset |  |
+| Headers | Not offered: The emitter uses the named client's mounted credential. Field mappings contain document data. |  |
+| Connector events | `elasticsearch_create_with_shard_shortfall` |  |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| BATCH | required |  |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
+| Batch transformation required | no |  |
+| Envelope | Not offered: DOCUMENT ID supplies create metadata separately from document VALUES. |  |
+| PROPERTIES keys and exact types | Not offered: Document fields belong in VALUES. |  |
+| External code (`error.external_code`) | Elasticsearch error type: the structured error type identifier; for example `version_conflict_engine_exception` |  |
+| ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is Elasticsearch documents the HTTP client took for upload and the bulk reply did not settle; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |  |
+| External outcomes | `text containing version_conflict_engine_exception`: record rejection<br>`text containing content_too_long_exception`: record rejection<br>`text containing request_entity_too_large_exception`: record rejection<br>`text containing document_parsing_exception`: record rejection<br>`text containing mapper_parsing_exception`: record rejection<br>`text containing invalid_index_name_exception`: misconfigured<br>`text containing index_not_found_exception`: misconfigured<br>`text containing resource_not_found_exception`: misconfigured<br>`text containing security_exception`: misconfigured<br>`text containing cluster_block_exception`: misconfigured<br>`text containing strict_dynamic_mapping_exception`: misconfigured<br>`text containing es_rejected_execution_exception`: transient<br>`text containing too_many_requests_exception`: transient<br>`text containing circuit_breaking_exception`: transient<br>`text containing unavailable_shards_exception`: transient |  |
+| Buffers | one encoded bulk request and its document positions: set by BATCH MAX SIZE and BATCH MAX MESSAGES; when exceeded, refuses the request as too large; the same request sent again is refused again<br>one bulk reply and its checked item results: at most 16777216 bytes; when full, fails the publish for the host to retry<br>one index metadata reply: at most 4194304 bytes; when full, fails the publish for the host to retry |  |
+| Network waits | a place on the named client: unbounded<br>name resolution, connection and TLS negotiation: `connect_timeout_ms`; required<br>the entire metadata or bulk request through the last response byte: `timeout_ms`; required |  |
+| Driver limits | A request holds only as many documents as can fit their verified answers into the 16 MiB reply limit. |  |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |  |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |  |
+| VALUES held in a list (Elasticsearch stored JSON arrays) | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |  |
+
 ## Clients
 
 ### HTTP client
@@ -1643,3 +1671,22 @@ Delegated property namespaces: adls.*. Reserved keys: none.
 | `warehouse` | without quotes | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
 
 Delegated property namespaces: header.*, s3.*, client.*, gcs.*, adls.*. Reserved keys: none.
+
+### ELASTICSEARCH client
+
+| Capability | Declaration |
+| --- | --- |
+| Kind | ELASTICSEARCH |
+| Connection pooling | unpooled |
+| CONFIG owner class | Nervix |
+| Statement options | `MAX REQUESTS 16` (positive count); required |
+
+| Key | Written | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `api_key_file` | without quotes | `CONFIG` | every use of this block | required | file path, with resource mount templates resolved before use | Nervix; strict | yes | driver file |
+| `connect_timeout_ms` | without quotes | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `endpoint` | without quotes | `CONFIG` | every use of this block | required | origin URL with only a scheme, host and optional port | Nervix; strict | no | none |
+| `timeout_ms` | without quotes | `EMITTER` | `ELASTICSEARCH INDEX` emitter | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+
+Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.

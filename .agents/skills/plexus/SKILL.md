@@ -1186,6 +1186,14 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   cause as its transient error until the request is delivered. Sent counters count each delivered
   record once and never a refused one, and a `WITHOUT BODY` emitter sends zero payload bytes; see
   [HTTP inspection](../../../docs/src/emitters.md#http-inspection-and-metrics).
+- Append to an existing ordinary Elasticsearch index with `CREATE ELASTICSEARCH INDEX EMITTER`.
+  Use `TO <client> INDEX '<literal index name>' PROVISIONED`, then optional `DOCUMENT ID <required
+  STRING expression>`, `MODE ACK RETRY POLICY` with a loss action, and literal field names in
+  `VALUES`. Keep `_id` out of `VALUES`. Each emitter needs `BATCH` and `FLUSH`.
+  A named `ELASTICSEARCH CLIENT` requires `MAX REQUESTS`, a pinned `MOUNT`, a verified HTTPS
+  `endpoint`, mounted `api_key_file`, `connect_timeout_ms`, and `EMITTER { timeout_ms = ... }`.
+  See [Elasticsearch emission](../../../docs/src/emitters.md#elasticsearch) for field types and
+  delivery behavior.
 - Write a supported emitter's optional `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` after the complete
   emitter clause and route construction, before `FLUSH`; it is required for CLIENT, ClickHouse,
   Postgres, MySQL, and MongoDB emitters and limited to `1MiB` for SQS. A batching Sentry emitter needs a
