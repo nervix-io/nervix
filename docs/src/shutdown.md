@@ -1574,16 +1574,24 @@ separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned
-until they finish; shutdown reports the retained and pending positions as unconfirmed. RabbitMQ
-`NO ACK` has no transport confirmation for the save to await; its already delivered input may be
-lost when the process ends.
+until they finish; shutdown reports the retained and pending positions as unconfirmed. Closing or
+suspending a RabbitMQ consumer sends AMQP `Connection.Close` and awaits `Connection.Close-Ok`
+within the client's `connect_timeout_ms` (falling back to shutting down the socket on timeout or
+error), so RabbitMQ removes the consumer and requeues unconfirmed deliveries before the ingestor
+finishes stopping. RabbitMQ `NO ACK` has no transport confirmation for the save to await; its
+already delivered input may be lost when the process ends.
 
 Work whose acknowledgement root is still unresolved when the save ends, because the save cut it, is
-negatively acknowledged, so the ingestor's own redelivery contract applies. An ingestor instance that
-stops while it still waits on such a batch logs `ingestor instance stopped before its transport
-confirmed positions it read; the transport presents them again` at `info`, with the count of
-positions. This is why a record the save cut leaves its Kafka offset uncommitted rather than
-advancing it.
+not confirmed on the transport, so the ingestor's own redelivery contract applies. When a cluster
+`STOP` commits and a remote node tears down held work before the ingestor's node installs the stop,
+the remote acknowledgement watcher reports the domain stop rather than a failed tree: a broker
+ingestor treats that outcome as a clean shutdown, leaves the position unconfirmed without rejecting
+it or reporting an ACK failure, and closes its consumer, while HTTP and WebSocket endpoints and
+client producers still report those cut records as rejected. An ingestor instance that stops while
+it still waits on such a batch logs
+`ingestor instance stopped before its transport confirmed positions it read; the transport presents them again`
+at `info`, with the count of positions. This is why a record the save cut leaves its Kafka offset
+uncommitted rather than advancing it.
 
 What that contract is depends on the ingestor, and three groups differ sharply:
 

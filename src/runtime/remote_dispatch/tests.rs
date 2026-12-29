@@ -337,6 +337,7 @@ async fn remote_ack_watcher_memory_is_released_when_the_registrar_run_differs() 
     let timing = nervix_models::RemoteAckTiming::default();
     runtime.spawn_remote_ack_watchers(
         named::<DomainName>("watcher"),
+        None,
         dispatcher.clone(),
         vec![RemoteAckWatch::new(completion, registration, timing)],
         runtime.charged_ack_watches(NonZeroUsize::MIN),
@@ -384,6 +385,7 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
     );
     runtime.spawn_remote_ack_watchers(
         named::<DomainName>("watcher"),
+        None,
         dispatcher,
         watches,
         charge,
@@ -429,7 +431,8 @@ async fn an_outcome_reached_while_the_live_view_misses_the_registrar_is_returned
         nervix_models::RemoteAckTiming::default(),
     );
     let start = Instant::now();
-    let RemoteAckWatchReport::Send(first) = watch.next_report(None, Some(run), true, start) else {
+    let RemoteAckWatchReport::Send(first) = watch.next_report(None, Some(run), true, false, start)
+    else {
         panic!("a watch reports to a registrar its live view shows");
     };
     assert!(first.is_progress());
@@ -439,7 +442,7 @@ async fn an_outcome_reached_while_the_live_view_misses_the_registrar_is_returned
     assert_eq!(progress, AckProgress::Complete(AckOutcome::Ack));
     let missing = after(start, Duration::from_secs(20));
     assert!(matches!(
-        watch.next_report(Some(progress), None, true, missing),
+        watch.next_report(Some(progress), None, true, false, missing),
         RemoteAckWatchReport::Send(RemoteAckOutcome::Ack)
     ));
 }
@@ -457,7 +460,7 @@ async fn a_negative_outcome_is_returned_as_the_root_decided_it() {
     acks.no_ack("the attached emitter refused the record");
     let progress = watch.completion.wait_for_progress().await;
     let RemoteAckWatchReport::Send(outcome) =
-        watch.next_report(Some(progress), Some(run), true, Instant::now())
+        watch.next_report(Some(progress), Some(run), true, false, Instant::now())
     else {
         panic!("a watch reports to a registrar its live view shows");
     };
@@ -465,6 +468,60 @@ async fn a_negative_outcome_is_returned_as_the_root_decided_it() {
         outcome,
         RemoteAckOutcome::NoAck("the attached emitter refused the record".to_string())
     );
+}
+
+/// A negative outcome while the domain generation has stopped becomes `RemoteAckOutcome::Stopped`,
+/// a multi-hop `AckOutcome::Stopped` stays `RemoteAckOutcome::Stopped` even before the
+/// intermediate node stops, and an `Ack` stays `Ack` even after the domain stopped.
+#[nervix_primitives::test]
+async fn next_report_maps_stopped_domain_teardown_and_propagates_multi_hop_stopped() {
+    let run = ClusterNodeIncarnation::new(7);
+    let now = Instant::now();
+
+    let (acks, completion) = AckSet::root();
+    let mut watch = RemoteAckWatch::new(
+        completion,
+        registered_by(run),
+        nervix_models::RemoteAckTiming::default(),
+    );
+    acks.no_ack("emitter dropped buffered batch");
+    let progress = watch.completion.wait_for_progress().await;
+    let RemoteAckWatchReport::Send(outcome) =
+        watch.next_report(Some(progress), Some(run), true, true, now)
+    else {
+        panic!("a watch reports to a registrar its live view shows");
+    };
+    assert_eq!(outcome, RemoteAckOutcome::Stopped);
+
+    let (acks, completion) = AckSet::root();
+    let mut watch = RemoteAckWatch::new(
+        completion,
+        registered_by(run),
+        nervix_models::RemoteAckTiming::default(),
+    );
+    acks.stopped();
+    let progress = watch.completion.wait_for_progress().await;
+    let RemoteAckWatchReport::Send(outcome) =
+        watch.next_report(Some(progress), Some(run), true, false, now)
+    else {
+        panic!("a watch propagates Stopped from a downstream node");
+    };
+    assert_eq!(outcome, RemoteAckOutcome::Stopped);
+
+    let (acks, completion) = AckSet::root();
+    let mut watch = RemoteAckWatch::new(
+        completion,
+        registered_by(run),
+        nervix_models::RemoteAckTiming::default(),
+    );
+    acks.ack_success();
+    let progress = watch.completion.wait_for_progress().await;
+    let RemoteAckWatchReport::Send(outcome) =
+        watch.next_report(Some(progress), Some(run), true, true, now)
+    else {
+        panic!("an already-acknowledged record stays Ack even when the domain stopped");
+    };
+    assert_eq!(outcome, RemoteAckOutcome::Ack);
 }
 
 /// Once membership removes the registrar's node, nothing the watch could still send reaches a
@@ -480,13 +537,13 @@ async fn an_outcome_whose_registrar_left_the_cluster_is_given_up() {
     );
     let start = Instant::now();
     assert!(matches!(
-        watch.next_report(None, Some(run), true, start),
+        watch.next_report(None, Some(run), true, false, start),
         RemoteAckWatchReport::Send(_)
     ));
     acks.ack_success();
     let progress = watch.completion.wait_for_progress().await;
     assert!(matches!(
-        watch.next_report(Some(progress), None, false, start),
+        watch.next_report(Some(progress), None, false, false, start),
         RemoteAckWatchReport::Release
     ));
 }

@@ -71,7 +71,7 @@ fn shuttle_a_new_registrar_keeps_its_terminal_ack_while_its_live_view_publicatio
                 let live = reading.load().as_deref().copied();
                 assert!(
                     matches!(
-                        watch.next_report(Some(progress), live, true, Instant::now()),
+                        watch.next_report(Some(progress), live, true, false, Instant::now()),
                         RemoteAckWatchReport::Send(RemoteAckOutcome::Ack)
                     ),
                     "a delayed preceding incarnation never retires the admitted registrar's \
@@ -80,6 +80,81 @@ fn shuttle_a_new_registrar_keeps_its_terminal_ack_while_its_live_view_publicatio
             });
             publish.join().assured(JOINED);
             report.join().assured(JOINED);
+        },
+        Some(1000),
+    );
+}
+
+/// Installing `DomainStatus::Stopped` before tearing down a held `AckSet` happens-before the
+/// remote acknowledgement watcher receives that teardown outcome, so every interleaving sees
+/// `generation_stopped()` and emits `RemoteAckOutcome::Stopped` rather than a spurious `NoAck`.
+#[test]
+fn shuttle_a_stopped_domain_teardown_reports_stopped_never_no_ack() {
+    use std::collections::BTreeMap;
+
+    use nervix_models::{
+        ClusterNodeIdentity, ClusterNodeIncarnation, DomainName, DomainStatus, RemoteAckOutcome,
+        RemoteAckRegistration,
+    };
+
+    use super::{RemoteAckWatch, RemoteAckWatchReport};
+    use crate::runtime::{
+        Runtime,
+        test_fixtures::{named, unpaced_domain_state},
+    };
+
+    nervix_model_harness::shuttle::check_dfs(
+        || {
+            let runtime = Arc::new(Runtime::default());
+            let domain = named::<DomainName>("default");
+            let mut state = unpaced_domain_state(domain.as_str());
+            state.status = DomainStatus::Running;
+            runtime.sync_domains(&BTreeMap::from([(domain.clone(), state.clone())]));
+            let clock = runtime
+                .bind_domain_clock(&domain)
+                .assured("running domain binds its clock");
+
+            let (acks, completion) = AckSet::root();
+            let registration = RemoteAckRegistration {
+                ack_id: 1,
+                registrar: ClusterNodeIdentity::new(receiver(), ClusterNodeIncarnation::new(1)),
+            };
+
+            let teardown_runtime = runtime.clone();
+            let teardown_domain = domain.clone();
+            let teardown = thread::spawn(move || {
+                state.status = DomainStatus::Stopped;
+                teardown_runtime.sync_domains(&BTreeMap::from([(teardown_domain, state)]));
+                acks.no_ack("emitter dropped buffered batch");
+            });
+
+            let watcher = thread::spawn(move || {
+                let mut watch = RemoteAckWatch::new(
+                    completion,
+                    registration,
+                    nervix_models::RemoteAckTiming::default(),
+                );
+                let progress =
+                    nervix_primitives::future::block_on(watch.completion.wait_for_progress());
+                let domain_stopped = clock.generation_stopped();
+                let report = watch.next_report(
+                    Some(progress),
+                    Some(ClusterNodeIncarnation::new(1)),
+                    true,
+                    domain_stopped,
+                    Instant::now(),
+                );
+                assert!(
+                    matches!(
+                        report,
+                        RemoteAckWatchReport::Send(RemoteAckOutcome::Stopped)
+                    ),
+                    "teardown after installing DomainStatus::Stopped must report Stopped"
+                );
+            });
+
+            teardown.join().assured(JOINED);
+            watcher.join().assured(JOINED);
         },
         Some(1000),
     );

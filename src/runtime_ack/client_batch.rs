@@ -291,6 +291,10 @@ impl ClientRowAck {
     pub(super) fn no_ack(&self) {
         self.batch.reject(self.state());
     }
+
+    pub(super) fn stopped(&self) {
+        self.batch.reject(self.state());
+    }
 }
 
 #[cfg(test)]
@@ -383,5 +387,43 @@ mod tests {
         assert_eq!(batch.completed(), expected(None));
         assert_eq!(tracker.outstanding(), 0);
         assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_stopped_domain_outcome_rejects_single_and_multi_row_client_batches() {
+        let rejected = ClientRowResult::failed(ClientProcessingFailure::Rejected);
+
+        // Single-row batch (`BatchAcks::One`).
+        let tracker = Arc::new(AckRootTracker::default());
+        let (root, completion) = AckSet::tracked_root(tracker.clone());
+        let batch = root.attach_client_batch(NonZeroU32::new(1).assured("one row"));
+        let [only]: [AckSet; 1] = batch
+            .row_sets()
+            .try_into()
+            .assured("one ACK set for one row");
+        root.ack_success();
+        only.stopped();
+        assert_eq!(completion.wait().await, AckOutcome::Stopped);
+        assert_eq!(
+            batch.completed(),
+            ClientSubmissionOutcome::from_row_results(std::iter::once(Some(rejected.clone())))
+        );
+        assert_eq!(tracker.outstanding(), 0);
+
+        // Multi-row batch (`BatchAcks::Many`).
+        let tracker = Arc::new(AckRootTracker::default());
+        let (root, completion) = AckSet::tracked_root(tracker.clone());
+        let batch = root.attach_client_batch(NonZeroU32::new(2).assured("two rows"));
+        let [first, second]: [AckSet; 2] =
+            batch.row_sets().try_into().assured("one ACK set per row");
+        root.ack_success();
+        first.ack_success();
+        second.stopped();
+        assert_eq!(completion.wait().await, AckOutcome::Ack);
+        assert_eq!(
+            batch.completed(),
+            ClientSubmissionOutcome::from_row_results([None, Some(rejected)].into_iter())
+        );
+        assert_eq!(tracker.outstanding(), 0);
     }
 }

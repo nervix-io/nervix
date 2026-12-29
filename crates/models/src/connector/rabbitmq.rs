@@ -189,6 +189,14 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
+            wait: "closing or suspending the consumer: awaiting AMQP Connection.Close-Ok before \
+                   shutting down the socket",
+            bound: WaitBound::Key {
+                key: ClientConfigKey::CONNECT_TIMEOUT,
+                omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+            },
+        },
+        DeclaredWait {
             wait: "a silent connection",
             bound: WaitBound::Driver("twice the negotiated heartbeat"),
         },

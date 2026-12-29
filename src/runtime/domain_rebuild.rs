@@ -887,7 +887,8 @@ impl Runtime {
                             relay.partitioning,
                             self.domain_ack_root_tracker(domain),
                         )
-                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts),
+                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts)
+                        .with_domain_clock(domain_clock.clone()),
                     ),
                 )
             })

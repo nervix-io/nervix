@@ -629,6 +629,7 @@ checks = [
   "runtime::remote_dispatch::shuttle_tests::shuttle_registration_deadlines_survive_a_racing_sweep",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_report_racing_the_sweep_of_an_ended_run_never_keeps_its_share",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_new_registrar_keeps_its_terminal_ack_while_its_live_view_publication_catches_up",
+  "runtime::remote_dispatch::shuttle_tests::shuttle_a_stopped_domain_teardown_reports_stopped_never_no_ack",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends",
   "runtime::remote_dispatch::shuttle_tests::shuttle_delayed_events_cannot_resolve_a_reused_delivery_position",
   "runtime::remote_dispatch::shuttle_tests::shuttle_registration_racing_shutdown_leaves_no_unresolved_accepted_share",
