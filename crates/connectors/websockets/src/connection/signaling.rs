@@ -644,6 +644,13 @@ pub struct WebsocketSessionMessage {
 
 /// The socket operations the signaling protocol uses. A transport that waits for receive
 /// admission can pause the signaling deadline for that wait.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the session receives and sends messages throughout signaling and data delivery"
+    )
+)]
 pub trait WebsocketSessionTransport: Send {
     fn receive(
         &mut self,

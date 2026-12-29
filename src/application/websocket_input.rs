@@ -90,14 +90,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> WebsocketSessionTransport for End
                             None => Poll::Pending,
                         }
                     }
-                    result => Poll::Ready(Receive::Message(result.map(|read| {
+                    Err(error) => Poll::Ready(Receive::Message(Err(error))),
+                    Ok(read) => {
                         let (message, allocation) = read.into_parts();
                         let allocation = self.credit.finish(&message, allocation);
-                        WebsocketSessionMessage {
+                        let received = WebsocketSessionMessage {
                             message,
                             allocation,
-                        }
-                    }))),
+                        };
+                        Poll::Ready(Receive::Message(Ok(received)))
+                    }
                 }
             })
             .await;

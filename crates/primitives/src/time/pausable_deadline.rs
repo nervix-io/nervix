@@ -62,13 +62,16 @@ impl PausableDeadline {
                 .remaining
                 .checked_sub(clock.started.elapsed())
                 .unwrap_or_default();
-            let elapsed = crate::declare_timer!(
-                deadline,
-                "Time left for the operation to make progress outside its admission waits",
-                timeout(remaining, changes.changed())
-            )
-            .await;
-            match elapsed {
+            #[cfg_attr(
+                nervix_lint,
+                nervix::timer(
+                    deadline,
+                    reason = "Time left for the operation to make progress outside its admission \
+                              waits"
+                )
+            )]
+            let wait = timeout(remaining, changes.changed());
+            match wait.await {
                 Ok(change) => change.assured("the deadline still owns its sender"),
                 Err(elapsed) => return elapsed,
             }
