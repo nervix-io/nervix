@@ -24,7 +24,6 @@ use nervix_primitives::{
     sync::{StdArc, blocking::Mutex, mpsc, oneshot},
     unmodeled::sync::atomic::{AtomicBool, Ordering},
 };
-use nervix_recovery::NoReceiver as _;
 
 use super::*;
 use crate::runtime::test_fixtures::{
