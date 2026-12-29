@@ -13,7 +13,7 @@ Feature: Elasticsearch index emission
       CREATE UNPACED DOMAIN {{domain}};
       CREATE RESOURCE es_identity;
       """
-    And these Plexus commands are executed through the client on the leader node
+    When these Plexus commands are executed through the client on the leader node
       """
       UPLOAD RESOURCE es_identity VERSION "{{es_identity}}";
       """
@@ -24,7 +24,7 @@ Feature: Elasticsearch index emission
       CREATE PARAMETRIZER by_device SCHEMA device_key TTL 5m MAX BRANCHES 64 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_device;
       CREATE SCHEMA refused_reading (id STRING, external_code STRING OPTIONAL);
-      CREATE RELAY refused_readings SCHEMA refused_reading UNPARAMETRIZED;
+      CREATE RELAY refused_readings SCHEMA refused_reading PARAMETRIZED BY by_device;
       CREATE CLIENT PRODUCER INGESTOR measurements FROM SCHEMA reading
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
@@ -38,13 +38,12 @@ Feature: Elasticsearch index emission
         TO writer INDEX '{{es_index}}' PROVISIONED DOCUMENT ID input.id
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
         VALUES { 'device' = input.device, 'reading' = input.reading }
-        BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH EACH 250ms MAX BATCH SIZE 1MiB
-        ON ANY ERROR SEND TO refused_readings SET id = input.id, external_code = error.external_code;
+        BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION refused_reading_subscription TO refused_readings;
       START;
       """
-    And client "app" is connected to the leader node
-    And within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64"
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64"
     And producer "measurements" submits batch "readings" with rows
       | id    | device | reading |
       | one   | alpha  | 10      |
@@ -52,10 +51,6 @@ Feature: Elasticsearch index emission
       | one   | alpha  | 99      |
       | three | beta   | 30      |
     Then batch "readings" reports only row 3 rejected
-    And within "30s" the relay subscription receives payloads containing all fragments
-      """
-      "id":"one" | "external_code":"version_conflict_engine_exception"
-      """
     And within "30s" DESCRIBE EMITTER "stored" on the leader node contains
       """
       event="elasticsearch_create_with_shard_shortfall"} total=3
@@ -67,6 +62,20 @@ Feature: Elasticsearch index emission
     And the Elasticsearch index contains exactly these documents
       """
       [{"device":"alpha","reading":10},{"device":"beta","reading":20},{"device":"beta","reading":30}]
+      """
+
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER ELASTICSEARCH INDEX EMITTER stored
+        SET ON ANY ERROR SEND TO refused_readings SET id = input.id, external_code = error.external_code;
+      """
+    And producer "measurements" submits batch "routed refusal" with rows
+      | id  | device | reading |
+      | one | alpha  | 99      |
+    Then batch "routed refusal" completes
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "id":"one" | "external_code":"version_conflict_engine_exception"
       """
 
     When valid and invalid Elasticsearch writer replacements are prepared
@@ -98,7 +107,7 @@ Feature: Elasticsearch index emission
     Then batch "replacement binding" completes
     And Elasticsearch received exactly these create attempts by document ID
       """
-      {"one":2,"two":1,"three":1,"four":1,"five":1}
+      {"one":3,"two":1,"three":1,"four":1,"five":1}
       """
     And the Elasticsearch index contains exactly these documents
       """
@@ -117,7 +126,7 @@ Feature: Elasticsearch index emission
       CREATE UNPACED DOMAIN {{domain}};
       CREATE RESOURCE es_identity;
       """
-    And these Plexus commands are executed through the client on the leader node
+    When these Plexus commands are executed through the client on the leader node
       """
       UPLOAD RESOURCE es_identity VERSION "{{es_identity}}";
       """
@@ -143,8 +152,8 @@ Feature: Elasticsearch index emission
         BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       START;
       """
-    And client "app" is connected to the leader node
-    And within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64"
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64"
     And Elasticsearch's next bulk answer keeps only its first item
     And producer "measurements" submits batch "unfinished answer" with rows
       | id  | device | reading |
@@ -185,7 +194,7 @@ Feature: Elasticsearch index emission
       CREATE UNPACED DOMAIN {{domain}};
       CREATE RESOURCE es_identity;
       """
-    And these Plexus commands are executed through the client on the leader node
+    When these Plexus commands are executed through the client on the leader node
       """
       UPLOAD RESOURCE es_identity VERSION "{{es_identity}}";
       """
@@ -222,7 +231,7 @@ Feature: Elasticsearch index emission
       CREATE UNPACED DOMAIN {{domain}};
       CREATE RESOURCE es_identity;
       """
-    And these Plexus commands are executed through the client on the leader node
+    When these Plexus commands are executed through the client on the leader node
       """
       UPLOAD RESOURCE es_identity VERSION "{{es_identity}}";
       """
@@ -246,8 +255,8 @@ Feature: Elasticsearch index emission
         BATCH MAX MESSAGES 2 MAX SIZE 512KiB FLUSH IMMEDIATE;
       START;
       """
-    And client "app" is connected to the leader node
-    And within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64"
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64"
     And Elasticsearch refuses its next bulk request before processing any documents
     And producer "measurements" submits batch "busy" with rows
       | id   | device | reading |

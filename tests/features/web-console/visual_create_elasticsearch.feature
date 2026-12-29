@@ -12,7 +12,7 @@ Feature: Web Console creation of an Elasticsearch index writer
       CREATE SCHEMA reading (id STRING, device STRING, reading I64);
       CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
       """
-    And these Plexus commands are executed through the client on the leader node
+    When these Plexus commands are executed through the client on the leader node
       """
       UPLOAD RESOURCE es_identity VERSION "{{es_identity}}";
       """
