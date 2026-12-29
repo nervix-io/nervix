@@ -263,7 +263,7 @@ impl PeerFixture {
             metadata,
             _metadata_memory: self
                 .executor
-                .try_reserve(MemoryClass::Relay, 256)
+                .try_reserve(nervix_execution::DataKind::Arriving, 256)
                 .assured("the fixture's retained metadata fits"),
             choice: AdmissionChoice::new(),
             state: Mutex::new(RelayAdmissionProtocol {
@@ -297,7 +297,7 @@ impl PeerFixture {
                 .assured("the fixture grant fits the clock"),
             reservation: self
                 .executor
-                .try_reserve(MemoryClass::Relay, 1)
+                .try_reserve(nervix_execution::DataKind::Arriving, 1)
                 .assured("one fixture byte fits"),
             ack_watches: None,
             admission: record.clone(),
@@ -315,14 +315,14 @@ impl PeerFixture {
         record
     }
 
-    /// One channel watermark's charge, as a grant reserves it from the fixture's relay memory.
+    /// One channel watermark's charge, as a grant reserves it from the fixture's Data.
     fn watermark_charge(&self) -> Reservation {
         self.executor
             .try_reserve(
-                MemoryClass::Relay,
+                nervix_execution::DataKind::Arriving,
                 RelayChannelWatermarks::watermark_charge(),
             )
-            .assured("the fixture's relay memory holds a watermark's charge")
+            .assured("the fixture's Data holds a watermark's charge")
     }
 
     /// Admit `channel`'s batch at `sequence` and retire it, as a delivery that completed would.
@@ -447,7 +447,7 @@ impl PeerFixture {
             .status
     }
 
-    /// Assert that the relay memory the owner's watermarks are charged for is exactly what their
+    /// Assert that the Data the owner's watermarks are charged for is exactly what their
     /// entries and the rejection reasons they keep take.
     fn assert_watermarks_charged(&self) {
         let state = self.owner.state.lock();
@@ -463,7 +463,7 @@ impl PeerFixture {
         self.owner.sweep(now, default_retention())
     }
 
-    /// The relay memory the owner's retired-channel floors are charged for, which they keep until
+    /// The Data the owner's retired-channel floors are charged for, which they keep until
     /// the peer binds another process epoch or ends.
     fn floor_bytes(&self) -> u64 {
         let state = self.owner.state.lock();
@@ -483,7 +483,7 @@ fn ending_a_peer_releases_capacity_even_when_an_intake_keeps_the_record() {
     assert_eq!(fixture.items.available_permits(), 2);
     assert_eq!(fixture.terminals.available_permits(), 2);
     assert_eq!(fixture.owner.snapshot().attempts, 0);
-    assert_eq!(fixture.executor.snapshot().relay_memory.reserved_bytes, 512);
+    assert_eq!(fixture.executor.snapshot().data.total_bytes, 512);
     assert_eq!(
         intake_of(admitted).admit(),
         RelayAdmissionDecision::Admitted
@@ -493,7 +493,7 @@ fn ending_a_peer_releases_capacity_even_when_an_intake_keeps_the_record() {
         RelayAdmissionDecision::Cancelled
     );
     assert!(!fixture.owner.bind_epoch(202, 2, true));
-    assert_eq!(fixture.executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(fixture.executor.snapshot().data.total_bytes, 0);
 }
 
 /// An intake that holds its received batch back before deciding admission learns when the attempt
@@ -574,7 +574,7 @@ fn remote_relay_frame_cost_with_another_peers_guard_held() {
             assert_eq!(fixture.terminals.available_permits(), 1);
             // Only the channel's one watermark stays charged.
             assert_eq!(
-                fixture.executor.snapshot().relay_memory.reserved_bytes,
+                fixture.executor.snapshot().data.total_bytes,
                 RelayChannelWatermarks::watermark_charge()
             );
             timings.push(frame_start.elapsed().as_nanos());
@@ -589,7 +589,7 @@ fn remote_relay_frame_cost_with_another_peers_guard_held() {
             timings[timings.len() / 2],
             timings[timings.len() * 95 / 100],
             timings[timings.len() * 99 / 100],
-            fixture.executor.snapshot().relay_memory.reserved_bytes,
+            fixture.executor.snapshot().data.total_bytes,
         );
         fixture.owner.end();
     });
@@ -647,8 +647,8 @@ fn a_late_connection_binding_cannot_restore_a_previous_peer_epoch() {
     let record = fixture.register(1, 1);
     assert!(fixture.owner.bind_epoch(102, 3, true));
     assert!(!fixture.owner.bind_epoch(101, 2, true));
-    assert!(fixture.owner.accepts_epoch(102));
-    assert!(!fixture.owner.accepts_epoch(101));
+    assert_eq!(fixture.owner.standing(102), PeerRunStanding::Live);
+    assert_eq!(fixture.owner.standing(101), PeerRunStanding::Ended);
     assert_eq!(record.status(), RelayAdmissionStatus::Cancelled);
     assert_eq!(fixture.items.available_permits(), 1);
     assert!(fixture.owner.bind_epoch(102, 1, true));
@@ -796,7 +796,7 @@ fn a_cancellation_fences_the_next_position_before_the_outcome_of_the_one_before_
 }
 
 /// Retiring a resolved attempt for its channel's next grant or cancellation records the attempt's
-/// outcome as any retirement does: its channel's watermark keeps it, charged to relay memory, on the
+/// outcome as any retirement does: its channel's watermark keeps it, charged to Data, on the
 /// registration and the cancellation path alike, and no other channel's watermark gives way to it.
 #[test]
 fn retiring_a_resolved_attempt_for_the_next_position_records_its_outcome() {
@@ -913,14 +913,16 @@ fn grant_expiry_and_idle_reconciliation_reclaim_every_protocol_collection() {
 fn discovery_can_bind_before_membership_but_relay_work_waits_for_the_live_run() {
     let capacity = RelayPeerCapacity { attempts: 1 };
     let owner = RelayPeerOwner::new(capacity);
+    assert_eq!(owner.standing(101), PeerRunStanding::Ended);
     assert!(owner.bind_epoch(101, 1, false));
-    assert!(!owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::AwaitingMembership);
+    assert_eq!(owner.standing(100), PeerRunStanding::Ended);
     assert!(owner.awaiting_membership());
     owner.activate();
-    assert!(owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::Live);
     owner.end();
     owner.activate();
-    assert!(!owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::Ended);
 
     // An owner still awaiting membership ends once the committed retention has passed since it
     // was created, the committed retention whatever it is.
@@ -940,6 +942,115 @@ fn discovery_can_bind_before_membership_but_relay_work_waits_for_the_live_run() 
     unobserved.sweep(expiry, committed);
     assert!(unobserved.closed.is_cancelled());
     assert!(!unobserved.bind_epoch(102, 3, true));
+}
+
+/// How the standing of a peer run that awaits live membership is decided.
+#[derive(Clone, Copy)]
+enum Settlement {
+    /// Membership lists the peer, as applying a live membership does.
+    Listed,
+    /// A connection binds a newer run of the peer, which membership does not list either.
+    NewerRunBound,
+    /// The owner ends, as the sweep ends one that awaited membership for its whole retention. That
+    /// republishes nothing.
+    OwnerEnded,
+}
+
+impl Settlement {
+    /// Decide the standing of the run `owner` is bound to, and republish the peer runs of `owners`
+    /// where the transport does.
+    fn apply(
+        self,
+        owner: &RelayPeerOwner,
+        runs: &PeerRuns,
+        owners: &ArcSwap<RelayOwnersPublication>,
+    ) {
+        match self {
+            Self::Listed => owner.activate(),
+            Self::NewerRunBound => assert!(
+                owner.bind_epoch(UnlistedPeer::NEXT_RUN, 3, false),
+                "a later binding replaces the run"
+            ),
+            Self::OwnerEnded => {
+                owner.end();
+                return;
+            }
+        }
+        runs.republish(owners);
+    }
+
+    /// How the run stands once this has decided it.
+    fn standing(self) -> PeerRunStanding {
+        match self {
+            Self::Listed => PeerRunStanding::Live,
+            Self::NewerRunBound | Self::OwnerEnded => PeerRunStanding::Ended,
+        }
+    }
+}
+
+/// A peer whose run a connection bound before live membership lists the peer, with the published
+/// runs a grant of that run waits on.
+struct UnlistedPeer {
+    owner: StdArc<RelayPeerOwner>,
+    owners: ArcSwap<RelayOwnersPublication>,
+    runs: PeerRuns,
+}
+
+impl UnlistedPeer {
+    /// The run that asks for a grant.
+    const RUN: u64 = 101;
+    /// The peer's next run, which a later connection binds.
+    const NEXT_RUN: u64 = 202;
+
+    fn bound() -> Self {
+        let peer = ClusterNodeName::parse("node-a")
+            .assured("the test node name follows the public node-name grammar");
+        let owner = StdArc::new(RelayPeerOwner::new(RelayPeerCapacity { attempts: 1 }));
+        assert!(
+            owner.bind_epoch(Self::RUN, 1, false),
+            "a new owner accepts its first run"
+        );
+        let mut publication = RelayOwnersPublication::default();
+        publication.owners.insert(peer, StdArc::clone(&owner));
+        let owners = ArcSwap::from_pointee(publication);
+        let runs = PeerRuns::default();
+        runs.republish(&owners);
+        Self {
+            owner,
+            owners,
+            runs,
+        }
+    }
+
+    /// Another pooled connection binds the same run while membership still does not list the peer.
+    fn bind_again(&self) {
+        assert!(
+            self.owner.bind_epoch(Self::RUN, 2, false),
+            "a second connection binds the same run"
+        );
+        self.runs.republish(&self.owners);
+    }
+}
+
+/// A grant of a run that awaits membership waits until the run's standing is decided. Another
+/// connection of the same run republishes the peer runs and decides nothing.
+#[nervix_primitives::test]
+async fn a_wait_for_membership_ends_only_once_the_runs_standing_is_decided() {
+    for settlement in [
+        Settlement::Listed,
+        Settlement::NewerRunBound,
+        Settlement::OwnerEnded,
+    ] {
+        let peer = UnlistedPeer::bound();
+        let settled = peer.runs.settled(&peer.owner, UnlistedPeer::RUN);
+        tokio::pin!(settled);
+        assert!(futures_util::poll!(settled.as_mut()).is_pending());
+        peer.bind_again();
+        assert!(futures_util::poll!(settled.as_mut()).is_pending());
+
+        settlement.apply(&peer.owner, &peer.runs, &peer.owners);
+        assert_eq!(settled.await, settlement.standing());
+    }
 }
 
 #[test]
@@ -1278,9 +1389,9 @@ fn bolero_relay_owner_sequences_preserve_verdicts_and_bounded_capacity() {
             assert_eq!(fixture.terminals.available_permits(), 2);
             drop(retained);
             assert_eq!(
-                fixture.executor.snapshot().relay_memory.reserved_bytes,
+                fixture.executor.snapshot().data.total_bytes,
                 0,
-                "an ended owner and its released attempts return all relay memory"
+                "an ended owner and its released attempts return all Data"
             );
         });
 }
@@ -1411,6 +1522,51 @@ fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_pee
     check_interleavings(|| {
         a_republication_after_a_waiters_read_ends_its_wait(RunEnd::ReceiverRetired);
     });
+}
+
+/// A grant waits for the standing of its sender's run while another connection binds that run,
+/// which wakes the wait and decides nothing, and `settlement` then decides it. A decision that
+/// lands between the waiter's read of the standing and its registration for the next republication
+/// must still end the wait: lost, the grant would wait for its whole bound, and Shuttle, whose
+/// timers never fire, would report the deadlock.
+#[cfg(feature = "shuttle")]
+fn a_decision_after_a_waiters_read_ends_its_wait(settlement: Settlement) {
+    const MODEL_TASK_JOINS: &str =
+        "Shuttle fails the whole execution when a model task panics, so no join observes one";
+
+    shuttle::future::block_on(async move {
+        let peer = Arc::new(UnlistedPeer::bound());
+        let waiter = nervix_primitives::task::spawn({
+            let peer = Arc::clone(&peer);
+            async move {
+                assert_eq!(
+                    peer.runs.settled(&peer.owner, UnlistedPeer::RUN).await,
+                    settlement.standing(),
+                    "a wait for the run's standing ends with the decision"
+                );
+            }
+        });
+        let transport = nervix_primitives::task::spawn(async move {
+            peer.bind_again();
+            settlement.apply(&peer.owner, &peer.runs, &peer.owners);
+        });
+        transport.await.assured(MODEL_TASK_JOINS);
+        waiter.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_grants_wait_for_membership_is_never_missed_when_its_sender_is_listed() {
+    use nervix_model_harness::shuttle::check_interleavings;
+    check_interleavings(|| a_decision_after_a_waiters_read_ends_its_wait(Settlement::Listed));
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_grants_wait_for_membership_is_never_missed_when_its_owner_ends() {
+    use nervix_model_harness::shuttle::check_interleavings;
+    check_interleavings(|| a_decision_after_a_waiters_read_ends_its_wait(Settlement::OwnerEnded));
 }
 
 /// A retained binding wakes once a relay needs a fresh binding and membership lists the peer
@@ -1548,7 +1704,7 @@ fn shuttle_the_next_grant_racing_the_outcome_return_before_it_takes_the_next_pos
 }
 
 /// A peer's owner keeps the watermark of every channel it admitted however many channels have
-/// turned over, each charged to relay memory, so no channel is forgotten to make room for another.
+/// turned over, each charged to Data, so no channel is forgotten to make room for another.
 #[test]
 fn a_peer_keeps_every_channel_watermark_however_many_channels_turned_over() {
     let fixture = PeerFixture::new(1);
@@ -1563,14 +1719,14 @@ fn a_peer_keeps_every_channel_watermark_however_many_channels_turned_over() {
         );
     }
     assert_eq!(
-        fixture.executor.snapshot().relay_memory.reserved_bytes,
+        fixture.executor.snapshot().data.total_bytes,
         5 * RelayChannelWatermarks::watermark_charge()
     );
     fixture.assert_watermarks_charged();
     assert_eq!(fixture.items.available_permits(), 1);
     assert_eq!(fixture.terminals.available_permits(), 1);
     fixture.owner.end();
-    assert_eq!(fixture.executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(fixture.executor.snapshot().data.total_bytes, 0);
 }
 
 /// A delivery on a channel whose watermark the owner already retains returns the charge its grant
@@ -1583,7 +1739,7 @@ fn a_continued_channel_keeps_one_watermark_charge() {
     }
     assert_eq!(fixture.owner.snapshot().watermarks, 1);
     assert_eq!(
-        fixture.executor.snapshot().relay_memory.reserved_bytes,
+        fixture.executor.snapshot().data.total_bytes,
         RelayChannelWatermarks::watermark_charge()
     );
     fixture.assert_watermarks_charged();
@@ -1614,7 +1770,7 @@ fn a_rejection_reason_is_charged_with_its_watermark() {
     drop(record);
     let reason_bytes = u64::try_from(reason.len()).assured("a fixture reason length fits u64");
     assert_eq!(
-        fixture.executor.snapshot().relay_memory.reserved_bytes,
+        fixture.executor.snapshot().data.total_bytes,
         RelayChannelWatermarks::watermark_charge() + reason_bytes
     );
     assert_eq!(
@@ -1624,7 +1780,7 @@ fn a_rejection_reason_is_charged_with_its_watermark() {
     fixture.assert_watermarks_charged();
     fixture.deliver(1, 1, 2);
     assert_eq!(
-        fixture.executor.snapshot().relay_memory.reserved_bytes,
+        fixture.executor.snapshot().data.total_bytes,
         RelayChannelWatermarks::watermark_charge()
     );
     fixture.assert_watermarks_charged();
@@ -1750,7 +1906,7 @@ fn each_watermark_keeps_the_longest_retention_its_deliveries_captured() {
     assert_eq!(fixture.sweep(after(default_retention())), None);
     assert_eq!(fixture.owner.snapshot().watermarks, 0);
     assert_eq!(
-        fixture.executor.snapshot().relay_memory.reserved_bytes,
+        fixture.executor.snapshot().data.total_bytes,
         fixture.floor_bytes()
     );
     fixture.assert_watermarks_charged();
@@ -1846,7 +2002,7 @@ fn an_outstanding_attempt_keeps_its_channel_known_below_the_floor() {
 }
 
 /// The idle sweep forgets a watermark once its retention has passed, under the floor its retention
-/// keeps, and returns its charge to relay memory, apart from that floor's.
+/// keeps, and returns its charge to Data, apart from that floor's.
 #[test]
 fn the_sweep_forgets_idle_watermarks_under_the_retired_channel_floor() {
     let fixture = PeerFixture::new(1);
@@ -1855,7 +2011,7 @@ fn the_sweep_forgets_idle_watermarks_under_the_retired_channel_floor() {
     assert_eq!(fixture.sweep(after(default_retention())), None);
     assert_eq!(fixture.owner.snapshot().watermarks, 0);
     assert_eq!(
-        fixture.executor.snapshot().relay_memory.reserved_bytes,
+        fixture.executor.snapshot().data.total_bytes,
         RelayChannelWatermarks::floor_charge()
     );
     assert!(matches!(
@@ -1875,7 +2031,7 @@ fn a_new_process_epoch_clears_the_retired_channel_floor() {
     fixture.sweep(after(RelayChannelRetention::captured_by(short_timing())));
     assert!(fixture.owner.bind_epoch(102, 2, true));
     assert_eq!(fixture.owner.snapshot().watermarks, 0);
-    assert_eq!(fixture.executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(fixture.executor.snapshot().data.total_bytes, 0);
     let ReservedAttempt { record: _, grant } = fixture.reserve(1, 0, 4, 102);
     assert!(matches!(
         fixture.owner.register(4, grant),
@@ -1884,7 +2040,7 @@ fn a_new_process_epoch_clears_the_retired_channel_floor() {
 }
 
 /// A cancellation that fences a channel's position before its grant records that position for the
-/// retention its delivery captured, charged to relay memory, and is answered as cancelled; the fence
+/// retention its delivery captured, charged to Data, and is answered as cancelled; the fence
 /// refuses the grant that follows. Without its charge, which only a closed budget leaves it, it
 /// records nothing and is answered `Unknown`, so its sender asks again.
 #[test]
@@ -1910,7 +2066,7 @@ fn a_cancellation_fence_records_its_position_for_the_retention_its_delivery_capt
     assert_eq!(fixture.sweep(Instant::now()), Some(short));
     assert_eq!(fixture.sweep(after(short)), None);
     assert_eq!(
-        fixture.executor.snapshot().relay_memory.reserved_bytes,
+        fixture.executor.snapshot().data.total_bytes,
         RelayChannelWatermarks::floor_charge()
     );
 }
@@ -2240,7 +2396,7 @@ impl TurnoverModel {
             Self::capacity().attempts
         );
         assert_eq!(
-            self.fixture.executor.snapshot().relay_memory.reserved_bytes,
+            self.fixture.executor.snapshot().data.total_bytes,
             0,
             "an ended peer returns every watermark's charge"
         );

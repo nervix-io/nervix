@@ -860,15 +860,15 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_ack_window, NX_ACK_SEQUENTIAL, NX_ACK_PARALLEL);
     DOMAIN(nx_admission, NX_ADMISSION_OPEN, NX_ADMISSION_SUSPENDED);
     DOMAIN(nx_submission_result, NX_SUBMISSION_NOT_ADMITTED, NX_SUBMISSION_COMPLETED,
-        NX_SUBMISSION_PROCESSING_FAILED, NX_SUBMISSION_OUTCOME_UNKNOWN);
+        NX_SUBMISSION_ROW_OUTCOMES, NX_SUBMISSION_OUTCOME_UNKNOWN);
     DOMAIN(nx_submission_refusal, NX_REFUSAL_INVALID_BATCH, NX_REFUSAL_SUSPENDED, NX_REFUSAL_BUSY,
         NX_REFUSAL_DRAINING, NX_REFUSAL_PRODUCER_ENDED, NX_REFUSAL_CREDIT_EXCEEDED);
     DOMAIN(nx_batch_defect, NX_DEFECT_MALFORMED, NX_DEFECT_UNEXPECTED_MESSAGE,
         NX_DEFECT_COMPRESSED, NX_DEFECT_SCHEMA_MISMATCH, NX_DEFECT_NOT_ONE_BATCH,
         NX_DEFECT_TOO_MANY_ROWS, NX_DEFECT_TOO_LARGE, NX_DEFECT_INVALID_DATA);
-    DOMAIN(nx_processing_failure, NX_FAILURE_ACK_TIMED_OUT, NX_FAILURE_REJECTED);
-    DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_INTERRUPTED, NX_UNCERTAINTY_OWNER_LOST,
-        NX_UNCERTAINTY_SESSION_LOST);
+    DOMAIN(nx_submission_row_result, NX_SUBMISSION_ROW_ACK_TIMED_OUT, NX_SUBMISSION_ROW_REJECTED,
+        NX_SUBMISSION_ROW_INTERRUPTED);
+    DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_OWNER_LOST, NX_UNCERTAINTY_SESSION_LOST);
     DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
         NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY,
         NX_INSPECTION_COLUMN_CORRELATION_KEY);
@@ -895,6 +895,7 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_state_change_failure, NX_STATE_CHANGE_FAILURE_CONDITION_FAILED,
         NX_STATE_CHANGE_FAILURE_ROWS_TOO_LARGE, NX_STATE_CHANGE_FAILURE_INTERRUPTED,
         NX_STATE_CHANGE_FAILURE_REFUSED, NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED);
+    DOMAIN(nx_unit_kind, NX_UNIT_SINGLE, NX_UNIT_PARTITION, NX_UNIT_INSTANCE);
 }
 #undef DOMAIN
 
@@ -1407,7 +1408,9 @@ static void test_node_preview_retains_committed_facts(void) {
     nx_node_inspection_json(nodes, &json, &json_len);
     REQUIRE(json_len > 0 && suite_contains(json, json_len, "\"architecture\":"));
     REQUIRE(suite_contains(json, json_len, "\"lost\":null"));
-    REQUIRE(suite_contains(json, json_len, "\"held_memory\":{\"Reported\":{\"total_bytes\":"));
+    REQUIRE(suite_contains(json, json_len, "\"physical_memory\":[{\"id\":\"host\","));
+    REQUIRE(suite_contains(json, json_len, "\"memory\":{\"Reported\":{\"incarnation\":"));
+    REQUIRE(suite_contains(json, json_len, "\"room\":{\"bytes\":"));
     suite_drop(nodes);
     // ANCHOR_END: node_inspection
     nodes = NULL;
@@ -1429,8 +1432,12 @@ static void test_cluster_status_names_the_node_and_the_graphs_it_loaded(void) {
     nx_cluster_status_node(status, &node, &node_len);
     REQUIRE(nx_cluster_status_loaded_revision(status, &loaded));
     REQUIRE(!nx_cluster_status_refused_graphs(status, NULL, NULL, NULL, NULL, NULL));
+    REQUIRE(nx_cluster_status_under_replicated_unit_count(status) == 0);
+    REQUIRE(!nx_cluster_status_under_replicated_unit(status, 0, NULL, NULL, NULL, NULL, NULL, NULL,
+                                                     NULL, NULL, NULL, NULL, NULL));
     nx_cluster_status_json(status, &json, &json_len);
     REQUIRE(suite_contains(json, json_len, "\"refused\":null"));
+    REQUIRE(suite_contains(json, json_len, "\"under_replicated_units\":[]"));
     // ANCHOR_END: cluster_status
     const uint8_t *message = NULL;
     size_t message_len = 0;
@@ -1920,6 +1927,102 @@ static void test_state_change_report_says_what_each_partition_changed(void) {
     nx_state_change_report *none = NULL;
     suite_kind(nx_outcome_state_change(other, &none), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(none == NULL);
+
+    /* Stateful inferencer UPDATE and DELETE in a dedicated domain so the suite domain keeps no resources. */
+    char infer_domain[256], create_domain[320], upload_query[1200];
+    int n = snprintf(infer_domain, sizeof infer_domain, "%s_c_infer", suite_env("NERVIX_PROBE_DOMAIN"));
+    REQUIRE(n > 0 && (size_t)n < sizeof infer_domain);
+    n = snprintf(create_domain, sizeof create_domain, "CREATE UNPACED DOMAIN %s;", infer_domain);
+    REQUIRE(n > 0 && (size_t)n < sizeof create_domain);
+    suite_completed(session, create_domain);
+    nx_session *infer = suite_connect(NULL, infer_domain);
+    suite_completed(infer, "CREATE RESOURCE inference;");
+    n = snprintf(upload_query, sizeof upload_query, "UPLOAD RESOURCE inference VERSION '%s';",
+                 suite_env("NERVIX_SUITE_ONNX_DIRECTORY"));
+    REQUIRE(n > 0 && (size_t)n < sizeof upload_query);
+    nx_execution *upload = suite_prepare(infer, upload_query);
+    nx_outcome *uploaded = NULL;
+    suite_check(nx_session_execute(infer, upload, suite_deadline(120000), &uploaded));
+    HOLD(nx_outcome, uploaded);
+    REQUIRE(nx_outcome_disposition(uploaded) == NX_DISPOSITION_COMPLETED);
+    suite_completed(infer, "CREATE SCHEMA feat ( sensor U32, x F32, y F32 );");
+    suite_completed(infer, "CREATE SCHEMA scored ( score ARRAY<F32, 1> );");
+    suite_completed(infer, "CREATE SCHEMA running_state ( total ARRAY<F32, 2> );");
+    suite_completed(infer, "CREATE SCHEMA sensor_key ( sensor U32 );");
+    suite_completed(infer,
+        "CREATE PARAMETRIZER by_sensor SCHEMA sensor_key TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;");
+    suite_completed(infer, "CREATE RELAY feats SCHEMA feat PARAMETRIZED BY by_sensor;");
+    suite_completed(infer, "CREATE RELAY scores SCHEMA scored PARAMETRIZED BY by_sensor;");
+    suite_completed(infer,
+        "CREATE CLIENT PRODUCER INGESTOR feats_in FROM SCHEMA feat "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO feats INHERIT ALL PARAMETRIZED BY by_sensor SET sensor = message.sensor FLUSH IMMEDIATE;");
+    suite_completed(infer,
+        "CREATE INFERENCER running FROM feats "
+        "USING RESOURCE inference VERSION 1 FILE 'running_sum.onnx' WORKING MEMORY RELEASED "
+        "INPUTS { 'features' DENSE TENSOR<F32>[2] = [input.x, input.y], 'state_in' DENSE TENSOR<F32>[2] = state.total } "
+        "STATE SCHEMA running_state INITIALIZE { total = [1.0, 10.0] } "
+        "SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } "
+        "OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } "
+        "PARAMETRIZED BY by_sensor TO scores SET score = score FLUSH IMMEDIATE;");
+    suite_completed(infer, "START;");
+    nx_fields *infer_fields = nx_fields_new();
+    HOLD(nx_fields, infer_fields);
+    suite_check(nx_fields_add(infer_fields, suite_bytes("sensor"), 6, NX_TYPE_U32, 0, false, false));
+    suite_check(nx_fields_add(infer_fields, suite_bytes("x"), 1, NX_TYPE_F32, 0, false, false));
+    suite_check(nx_fields_add(infer_fields, suite_bytes("y"), 1, NX_TYPE_F32, 0, false, false));
+    nx_producer *infer_producer = NULL;
+    suite_check(nx_session_open_ingestor(infer, suite_bytes(infer_domain), strlen(infer_domain),
+                  suite_bytes("feats_in"), 8, infer_fields, 1, 1u << 20,
+                  suite_deadline(120000), &infer_producer));
+    HOLD(nx_producer, infer_producer);
+    nx_schema *infer_schema = NULL;
+    suite_check(nx_producer_schema(infer_producer, &infer_schema));
+    HOLD(nx_schema, infer_schema);
+    nx_batch_builder *infer_builder = NULL;
+    suite_check(nx_batch_builder_new(infer_schema, 2, &infer_builder));
+    HOLD(nx_batch_builder, infer_builder);
+    uint32_t infer_sensors[] = {1, 2};
+    float infer_xs[] = {1.0f, 100.0f};
+    float infer_ys[] = {10.0f, 1000.0f};
+    suite_check(nx_batch_builder_fixed(infer_builder, 0, 0, infer_sensors, sizeof infer_sensors));
+    suite_check(nx_batch_builder_fixed(infer_builder, 1, 0, infer_xs, sizeof infer_xs));
+    suite_check(nx_batch_builder_fixed(infer_builder, 2, 0, infer_ys, sizeof infer_ys));
+    nx_batch *infer_batch = NULL;
+    suite_check(nx_batch_builder_finish(infer_builder, &infer_batch));
+    HOLD(nx_batch, infer_batch);
+    uint64_t infer_sub = suite_submit(infer_producer, infer_batch);
+    REQUIRE(nx_submission_outcome_result(suite_rejoin(infer_producer, infer_sub)) == NX_SUBMISSION_COMPLETED);
+    suite_check(nx_producer_close(infer_producer, suite_deadline(120000)));
+    suite_drop(infer_producer);
+    suite_await_state_rows(infer, "SHOW INFERENCER running STATE state FORMAT JSON;", 2);
+
+    nx_outcome *updated_infer = suite_completed(infer,
+        "UPDATE INFERENCER running STATE state SET total = [50.0, 500.0] WHERE branch.sensor = 1;");
+    report = NULL;
+    suite_check(nx_outcome_state_change(updated_infer, &report));
+    HOLD(nx_state_change_report, report);
+    nx_state_change_report_entity(report, &kind, &kind_len, &name, &name_len);
+    REQUIRE(suite_equal(kind, kind_len, "INFERENCER") && suite_equal(name, name_len, "running"));
+    nx_state_change_report_table(report, &name, &name_len);
+    REQUIRE(suite_equal(name, name_len, "state"));
+    REQUIRE(nx_state_change_report_operation(report) == NX_STATE_CHANGE_UPDATE);
+    REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_APPLIED) == 1);
+    REQUIRE(suite_state_rows(infer,
+        "SHOW INFERENCER running STATE state WHERE max(state.total) > 400.0 AND max(state.total) < 600.0 FORMAT JSON;") == 1);
+
+    nx_outcome *deleted_infer = suite_completed(infer,
+        "DELETE INFERENCER running STATE state WHERE branch.sensor = 2;");
+    report = NULL;
+    suite_check(nx_outcome_state_change(deleted_infer, &report));
+    HOLD(nx_state_change_report, report);
+    nx_state_change_report_entity(report, &kind, &kind_len, &name, &name_len);
+    REQUIRE(suite_equal(kind, kind_len, "INFERENCER") && suite_equal(name, name_len, "running"));
+    nx_state_change_report_table(report, &name, &name_len);
+    REQUIRE(suite_equal(name, name_len, "state"));
+    REQUIRE(nx_state_change_report_operation(report) == NX_STATE_CHANGE_DELETE);
+    REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_APPLIED) == 1);
+    REQUIRE(suite_state_rows(infer, "SHOW INFERENCER running STATE state FORMAT JSON;") == 1);
 }
 
 static void test_inspection_retains_typed_state_after_its_outcome_is_released(void) {
@@ -2494,16 +2597,29 @@ static void suite_failing_junction(nx_session *session, const char *prefix) {
     suite_completed(session, query);
 }
 
+static void suite_assert_rejected_rows(const nx_submission_outcome *outcome) {
+    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_ROW_OUTCOMES);
+    REQUIRE(nx_submission_outcome_row_count(outcome) == 2);
+    REQUIRE(nx_submission_outcome_incomplete_count(outcome) == 2);
+    for (uint32_t expected = 0; expected < 2; ++expected) {
+        uint32_t row = UINT32_MAX;
+        nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
+        const uint8_t *message = NULL;
+        size_t length = 0;
+        suite_check(nx_submission_outcome_row(outcome, expected, &row, &result, &message, &length));
+        REQUIRE(row == expected);
+        REQUIRE(result == NX_SUBMISSION_ROW_REJECTED);
+        REQUIRE(message != NULL && length > 0 && length <= 256);
+    }
+}
+
 /* Submits one batch to `<prefix>_in` and settles it. The junction's route logged the failure of
  * every row instead of acknowledging it, so the batch was admitted and its acknowledgement failed
  * as rejected downstream. */
 static void suite_submit_failing(nx_producer *producer, uint32_t first) {
     uint64_t submission = suite_submit(producer, suite_build(producer, first));
     nx_submission_outcome *outcome = suite_rejoin(producer, submission);
-    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_PROCESSING_FAILED);
-    nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
-    suite_check(nx_submission_outcome_failure(outcome, &failure));
-    REQUIRE(failure == NX_FAILURE_REJECTED);
+    suite_assert_rejected_rows(outcome);
     suite_drop(outcome);
     suite_check(nx_producer_close(producer, suite_deadline(120000)));
 }
@@ -2736,10 +2852,13 @@ static void test_b14_take_or_release_each_submission_and_read_its_outcome_class(
     nx_submission_outcome_message(outcome, &message, &message_len);
     REQUIRE(message_len == 0);
     nx_submission_refusal refusal = NX_REFUSAL_BUSY;
-    nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
+    uint32_t row = UINT32_MAX;
+    nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
     nx_submission_uncertainty uncertainty = NX_UNCERTAINTY_OWNER_LOST;
     suite_kind(nx_submission_outcome_refusal(outcome, &refusal), NX_ERROR_TYPE);
-    suite_kind(nx_submission_outcome_failure(outcome, &failure), NX_ERROR_TYPE);
+    REQUIRE(nx_submission_outcome_row_count(outcome) == 0);
+    REQUIRE(nx_submission_outcome_incomplete_count(outcome) == 0);
+    suite_kind(nx_submission_outcome_row(outcome, 0, &row, &result, NULL, NULL), NX_ERROR_TYPE);
     suite_kind(nx_submission_outcome_uncertainty(outcome, &uncertainty), NX_ERROR_TYPE);
     suite_check(nx_producer_pending(producer, NULL, NULL, 0, &count));
     REQUIRE(count == 0);
@@ -2770,9 +2889,7 @@ static void test_b14_take_or_release_each_submission_and_read_its_outcome_class(
                                     suite_deadline(120000), &settlement));
     REQUIRE(settlement == NX_SETTLEMENT_CONFIRMED);
     outcome = suite_rejoin(producer, submission);
-    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_PROCESSING_FAILED);
-    suite_check(nx_submission_outcome_failure(outcome, &failure));
-    REQUIRE(failure == NX_FAILURE_REJECTED);
+    suite_assert_rejected_rows(outcome);
     // ANCHOR_END: submission_classes
     submission = suite_submit(producer, suite_build(producer, 1407));
     outcome = NULL;

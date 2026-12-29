@@ -185,19 +185,6 @@ impl UnitSteps {
         unit || branches
     }
 
-    /// Whether a running step holds back the input of `key`'s branch: a step that holds all of the
-    /// unit's input, or a WASM reset whose scope reaches the key, in which no branch begins or
-    /// takes input until the reset's preparation or commit has ended.
-    pub(super) fn holds_back(&self, key: &Option<BranchKey>) -> bool {
-        if self.pauses_input() {
-            return true;
-        }
-        match self.reset_scope() {
-            Some(scope) => scope.contains(key.as_ref().map(BranchKey::fingerprint).as_ref()),
-            None => false,
-        }
-    }
-
     /// Whether a checkpoint visits every branch now.
     pub(super) fn visits_whole_unit(&self) -> bool {
         match &self.unit {
@@ -425,10 +412,14 @@ pub(super) fn start_checkpoint(
 
 /// Answers a checkpoint whose visit ended with the branch lifecycle it captured. Nothing changed
 /// which branches the unit has while the visit ran.
-pub(super) fn finish_checkpoint(parts: &ProcessorParts, checkpointed: Checkpointed) {
+pub(super) fn finish_checkpoint(
+    template: &BranchTemplate,
+    parts: &ProcessorParts,
+    checkpointed: Checkpointed,
+) {
     let Checkpointed { response, visited } = checkpointed;
     let result = match visited {
-        Ok(()) => checkpointed_lifecycle(parts),
+        Ok(()) => checkpointed_lifecycle(template, parts),
         Err(error) => Err(error),
     };
     response
@@ -437,11 +428,13 @@ pub(super) fn finish_checkpoint(parts: &ProcessorParts, checkpointed: Checkpoint
 }
 
 fn checkpointed_lifecycle(
+    template: &BranchTemplate,
     parts: &ProcessorParts,
 ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
     // Branches read on beside this, so the revision is read before what it has to cover.
     let lsm = parts.version();
-    let payload = encode_branch_lru_snapshot(&parts.snapshot_entries())
+    let transition = template.stored_transition(parts);
+    let payload = encode_branch_lru_snapshot(&parts.snapshot_entries(), transition)
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
@@ -450,9 +443,9 @@ fn checkpointed_lifecycle(
     })
 }
 
-/// Stop exactly the local handles whose lifetime the partition owner removed or replaced. Returns
-/// how many of those branches a restore had continued from a copy, without any list of branches
-/// known to have named them since.
+/// Stop exactly the local handles whose lifetime the partition owner removed or replaced, except one
+/// that a step or a reset is changing. Returns how many of those branches a restore had continued
+/// from a copy, without any list of branches known to have named them since.
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
@@ -482,6 +475,11 @@ fn begin_branch_stops(
         let Some(slot) = parts.get(&key) else {
             continue;
         };
+        // The step or the reset that changes a branch decides about its slot. The unit compares its
+        // branches with their partition's table again afterwards.
+        if slot.is_changing() {
+            continue;
+        }
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the branch ending or detach transition withdraws its exact metric identity",
@@ -493,13 +491,16 @@ fn begin_branch_stops(
             )
         );
         if slot.live().is_some() {
-            parts.replace_slot(&key, Arc::new(ProcessorBranchSlot::Changing));
+            parts.replace_slot(&key, Arc::new(slot.changing()));
             stopping.push(ChangingBranch { key, slot });
         } else {
             // A released slot holds no running branch, so it leaves at once, and no task of it ends
             // here to empty the state it kept for its claimant.
             parts.remove(&key);
-            if let Some(placement) = retained_state_placement(context, template, &key) {
+            let wasm_generation = slot.wasm_generation();
+            if let Some(placement) =
+                retained_state_placement(context, template, &key, wasm_generation)
+            {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "a released branch leaving its unit withdraws the exact state kept for its \
@@ -509,7 +510,7 @@ fn begin_branch_stops(
                         .withdraw_released_branch_state(&placement)
                 );
             }
-            leave_unit(context, template, &key);
+            leave_unit(context, template, &key, wasm_generation);
         }
     }
     if stopping.is_empty() {
@@ -547,7 +548,12 @@ pub(super) fn finish_branch_stops(
     let Stopped { branches } = stopped;
     for branch in branches {
         parts.remove(&branch.key);
-        leave_unit(context, template, &branch.key);
+        leave_unit(
+            context,
+            template,
+            &branch.key,
+            branch.slot.wasm_generation(),
+        );
         // The key can already have a new lifetime, whose part had to wait for this one to end.
         parts.follow_again(&branch.key);
     }
@@ -559,6 +565,7 @@ fn retained_state_placement(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     key: &Option<BranchKey>,
+    wasm_generation: Option<WasmStateGeneration>,
 ) -> Option<RuntimeStatePlacement> {
     let owner = &template.owner;
     let state = match owner.node.kind {
@@ -567,17 +574,31 @@ fn retained_state_placement(
         ModelKind::WasmProcessor => RuntimeStateKind::WasmProcessor,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         ModelKind::Reorderer => RuntimeStateKind::Reorderer,
+        ModelKind::Correlator => RuntimeStateKind::Correlator,
         _ => return None,
     };
     // A partitioned processor keeps each branch under the unit that owns it.
-    let placement = context.runtime_handle.owner_state_placement_for_unit(
-        &context.domain,
-        state,
-        owner.node.kind,
-        ModelName::from(&owner.node.identifier),
-        owner.unit,
-        key.clone(),
-    );
+    let processor = ModelName::from(&owner.node.identifier);
+    let placement = if state == RuntimeStateKind::WasmProcessor {
+        context
+            .runtime_handle
+            .owner_wasm_state_placement_for_branch(
+                &context.domain,
+                processor,
+                owner.unit,
+                key.clone(),
+                wasm_generation,
+            )
+    } else {
+        context.runtime_handle.owner_state_placement_for_unit(
+            &context.domain,
+            state,
+            owner.node.kind,
+            processor,
+            owner.unit,
+            key.clone(),
+        )
+    };
     match placement {
         Ok(placement) => Some(placement),
         Err(error) => {
@@ -595,9 +616,10 @@ pub(super) fn leave_unit(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     key: &Option<BranchKey>,
+    wasm_generation: Option<WasmStateGeneration>,
 ) {
     let processor = ModelName::from(&template.owner.node.identifier);
-    if let Some(placement) = retained_state_placement(context, template, key) {
+    if let Some(placement) = retained_state_placement(context, template, key, wasm_generation) {
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "a branch leaving its unit withdraws its exact retained state placement",

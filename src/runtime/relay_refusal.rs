@@ -15,9 +15,11 @@
 )]
 
 use error_stack::Report;
+use meticulous::OptionExt as _;
 use thiserror::Error;
 
-use super::{RelayPartitionError, RelayRecordBatch};
+use super::{RelayPartitionError, RelayRecordBatch, remote_dispatch::RemoteDispatchError};
+use crate::runtime_ack::AckSet;
 
 /// The outcome of handing a batch to a relay: every row taken, or the rows the relay did not take
 /// and why.
@@ -34,6 +36,8 @@ pub(in crate::runtime) enum RelayRefusal {
     NoAttachedConsumerOnNode,
     #[error("the relay's reader ended before it took the batch")]
     ReaderEnded,
+    #[error("a consumer of the relay has no assigned node")]
+    ConsumerUnplaced,
     #[error("the batch's relay partition cannot be resolved")]
     Partition,
     #[error("the batch's branch cannot be resolved on this node")]
@@ -42,6 +46,9 @@ pub(in crate::runtime) enum RelayRefusal {
     ProducerLifetimeEnded,
     #[error("relay channel was retired")]
     ChannelRetired,
+    #[cfg(test)]
+    #[error("relay channel lifetime ended")]
+    ChannelLifetimeEnded,
     #[error("relay service lifetime ended")]
     ServiceLifetimeEnded,
     #[error("relay owner is unavailable")]
@@ -52,10 +59,18 @@ pub(in crate::runtime) enum RelayRefusal {
     OwnerDispatcherUnavailable,
     #[error("remote dispatcher unavailable for attached delivery")]
     RemoteDispatcherUnavailable,
+    #[error("could not store the acknowledgements of a delivery to another node")]
+    RemoteAcknowledgements,
+    #[error("could not encode a delivery to another node")]
+    RemoteEncoding,
     #[error("a delivery to another node was not admitted")]
     RemoteAdmission,
     #[error("this branch holds no part of the relay")]
     MissingBranchPart,
+    #[error(
+        "another node has gone on from an earlier copy of the state the relay's rows end in here"
+    )]
+    StateLeftBehind,
     #[cfg(feature = "testing")]
     #[error("the fault injector refused the forward")]
     InjectedForwardRefusal,
@@ -110,6 +125,20 @@ impl RelayRejection {
         Self::new(batch.clone(), cause)
     }
 
+    /// Refuses `rows` for `refusal`, since their delivery to another node failed with `failure`,
+    /// and answers each share they hold as not processed, with the failure as the reason.
+    pub(super) fn undelivered(
+        rows: RelayRecordBatch,
+        failure: Report<RemoteDispatchError>,
+        refusal: RelayRefusal,
+    ) -> Box<Self> {
+        let reason = format!("{failure:#}");
+        for ack in &rows.acks {
+            ack.no_ack(reason.clone());
+        }
+        Self::new(rows, failure.change_context(refusal))
+    }
+
     /// The dispatch outcome that refuses every row of `batch` for `refusal`, answering its shares
     /// as [`Self::refused`] does.
     pub(in crate::runtime) fn refuse(
@@ -117,5 +146,21 @@ impl RelayRejection {
         refusal: RelayRefusal,
     ) -> RelayDispatchResult {
         Err(Self::refused(batch, refusal))
+    }
+
+    /// Answers the dispatcher's shares of the rows the relay took before it refused the rest, and
+    /// returns its shares of the refused rows, which the dispatcher answers as it reports the
+    /// refusal. `dispatched` are its shares of the whole batch. Whoever took the first rows holds
+    /// shares of its own, so the dispatcher's say nothing more about them.
+    pub(in crate::runtime) fn release_taken<'a>(&self, dispatched: &'a [AckSet]) -> &'a [AckSet] {
+        let taken = dispatched
+            .len()
+            .checked_sub(self.rows.acks.len())
+            .assured("a relay refuses the whole batch or the suffix it left");
+        let (taken, refused) = dispatched.split_at(taken);
+        for ack in taken {
+            ack.ack_success();
+        }
+        refused
     }
 }

@@ -24,11 +24,15 @@
 use error_stack::ResultExt as _;
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use nervix_execution::{Executor, HeldBytes};
+use nervix_models::ScheduledUnit;
 
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
 use super::{signaling_protocols::DomainSignalingProtocols, state_change::StateChangeCounters, *};
-use crate::runtime_schema::{ArrowBackings, HeldArrowPool};
+use crate::{
+    registry::NodePartitionTransition,
+    runtime_schema::{ArrowBackings, HeldArrowPool},
+};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum DomainRoutingError {
@@ -72,10 +76,9 @@ pub(crate) struct DomainRoutingSnapshot {
     /// Where the owner of each unit of every materialized relay runs, which materialized reads ask
     /// for the state of a key's unit.
     pub(super) materialized_stream_owner_nodes: HashMap<RelayName, RelayOwnerRoutes>,
-    /// How the previous partition count placed the keys of every relay whose parametrizer is in a
-    /// partition transition, which materialized reads consult for a key's row that its unit has
-    /// not claimed yet.
-    pub(super) relay_transitions: HashMap<RelayName, RelayPartitioning>,
+    /// The partition transitions of relays in this routing revision. A materialized read consults
+    /// the previous layout and the epoch of its branch tables when its unit has not claimed a row.
+    pub(super) relay_transitions: HashMap<RelayName, NodePartitionTransition>,
     pub(super) codecs: HashMap<CodecName, Arc<CompiledCodec>>,
     pub(super) signaling_protocols: DomainSignalingProtocols,
     pub(super) processor_plans: HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
@@ -139,7 +142,9 @@ impl DomainRoutingSnapshot {
         &self,
         relay: &RelayName,
     ) -> Option<RelayPartitioning> {
-        self.relay_transitions.get(relay).copied()
+        self.relay_transitions
+            .get(relay)
+            .map(|transition| RelayPartitioning::of_partitions(transition.previous))
     }
 
     /// Where the schedule places the owner of `unit` of the materialized relay `relay`, if it
@@ -226,6 +231,73 @@ impl DomainRoutings {
             }
             changed.await;
         }
+    }
+}
+
+type PublishedDomainStatuses =
+    GenericHashMap<DomainName, (u64, nervix_models::DomainStatus), RandomState, DefaultSharedPtr>;
+
+/// Lock-free table of each installed domain's committed lifecycle revision and status.
+/// `sync_committed_domains` publishes every addition, status update and removal here so recurring
+/// data-plane reads can detect a stopped or removed domain without acquiring `RuntimeInner::domains`.
+pub(super) struct DomainStatuses {
+    published: ArcSwap<PublishedDomainStatuses>,
+}
+
+impl Default for DomainStatuses {
+    fn default() -> Self {
+        Self {
+            published: ArcSwap::from_pointee(PublishedDomainStatuses::default()),
+        }
+    }
+}
+
+impl DomainStatuses {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers inspect an immutable table of domain lifecycle \
+                      statuses without locking RuntimeInner::domains"
+        )
+    )]
+    pub(super) fn get(&self, domain: &DomainName) -> Option<nervix_models::DomainStatus> {
+        self.published
+            .load()
+            .get(domain)
+            .map(|(_, status)| status.clone())
+    }
+
+    pub(super) fn apply_revision(
+        &self,
+        revision: u64,
+        removed: &[DomainName],
+        updated: &[(DomainName, nervix_models::DomainStatus)],
+    ) {
+        if removed.is_empty() && updated.is_empty() {
+            return;
+        }
+        self.published.rcu(|current| {
+            let mut next = (**current).clone();
+            for domain in removed {
+                if next
+                    .get(domain)
+                    .is_some_and(|(current_revision, _)| *current_revision < revision)
+                {
+                    next.remove(domain);
+                }
+            }
+            for (domain, status) in updated {
+                if next
+                    .get(domain)
+                    .is_some_and(|(current_revision, _)| *current_revision > revision)
+                {
+                    continue;
+                }
+                next.insert(domain.clone(), (revision, status.clone()));
+            }
+            next
+        });
     }
 }
 
@@ -319,9 +391,12 @@ pub(super) struct DomainExecution {
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
     pub(super) node_tasks: HashMap<NodeUnitRef, ScheduledNodeTask>,
     /// The newest committed runtime revision under which this node told the units of `node_tasks` to
-    /// run on. A drain question about a pause of that revision or an earlier one is about a pause that
-    /// is over.
+    /// run on. A drain question about a pause or stop of that revision or an earlier one is about an
+    /// operation that is over.
     pub(super) units_run_on_since: Option<u64>,
+    /// The newest committed runtime revision whose stop confirmation put the timed units of
+    /// `node_tasks` to rest. Cleared once a revision at or after it lets the domain run on.
+    pub(super) units_rest_since: Option<u64>,
     pub(super) emitter_tasks: HashMap<NodeUnitRef, ScheduledEmitterTask>,
     pub(super) generator_tasks: HashMap<NodeUnitRef, GeneratorTask>,
     pub(super) reingestor_tasks: HashMap<NodeRef, Vec<ReingestorTask>>,
@@ -360,11 +435,28 @@ impl RelayUnitRef {
 }
 
 impl DomainExecution {
+    /// The units of `relay` this execution owns, in unit order.
+    pub(super) fn relay_owner_units(&self, relay: &RelayName) -> impl Iterator<Item = Unit> {
+        self.relay_unit_owners
+            .range(RelayUnitRef::units_of(relay))
+            .map(|(owned, _)| owned.unit)
+    }
+
     /// Keeps every record that fails in an emitter from now on from that emitter's error arms, so
     /// the emitter's answer to the teardown counts it.
     pub(super) fn keep_emitter_failures(&self) {
         for emitter_task in self.emitter_tasks.values() {
             emitter_task.cut_report.keep_failures();
+        }
+    }
+
+    /// Stops every reingestor of this execution from resuming parked `REQUIRED WAIT` batches once
+    /// a stop's teardown or a node's save is about to record what it cuts.
+    pub(super) fn freeze_reingestor_required_waits(&self) {
+        for tasks in self.reingestor_tasks.values() {
+            for task in tasks {
+                task.freeze_required_waits();
+            }
         }
     }
 
@@ -473,6 +565,9 @@ pub(super) struct RuntimeDomainState {
     pub(super) lifecycle_revision: u64,
     pub(super) clock: DomainClockLifecycle,
     pub(super) progress: watch::Sender<Option<ObservedDomainTick>>,
+    /// The committed runtime revision at which the present stop began, while the domain is
+    /// stopping.
+    pub(super) stopping_began_at: Option<u64>,
     /// How this node tears the domain down for the stop that just ended it, while that stop's
     /// report is not committed.
     pub(super) stop_teardown: Option<super::domain_stop::StopTeardown>,
@@ -512,6 +607,14 @@ impl RuntimeDomainState {
             && self.start_version == state.start_version
             && self.last_start == state.last_start
             && self.mapping == state.clock
+            && self.stopping_began_at == Self::stopping_began_at(state)
+    }
+
+    fn stopping_began_at(state: &DomainState) -> Option<u64> {
+        match &state.stop {
+            Some(nervix_models::DomainStop::Stopping(stopping)) => Some(stopping.began_at_revision),
+            Some(nervix_models::DomainStop::Ended(_)) | None => None,
+        }
     }
 }
 
@@ -563,8 +666,44 @@ impl Runtime {
         self.domain_routing(domain).map(DomainRoutingCache::new)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers subscribe to domain lifecycle changes so a stop \
+                      ends retries on an unreachable owner"
+        )
+    )]
     pub(crate) fn subscribe_domain_state(&self) -> watch::Receiver<u64> {
         self.inner.domain_status_changed.subscribe()
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers subscribe to installed routing revisions so a \
+                      move away from an unreachable owner ends the stale retry without locking \
+                      RuntimeInner::domains"
+        )
+    )]
+    pub(super) fn subscribe_installed_routing_revisions(&self) -> watch::Receiver<u64> {
+        self.inner.installed_routing_revisions.subscribe()
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers read published domain lifecycle status without \
+                      locking RuntimeInner::domains"
+        )
+    )]
+    pub(super) fn published_domain_status(
+        &self,
+        domain: &DomainName,
+    ) -> Option<nervix_models::DomainStatus> {
+        self.inner.domain_statuses.get(domain)
     }
 
     /// Waits until this node has installed the cluster's committed domains since it started.
@@ -643,6 +782,7 @@ impl Runtime {
         domains: &BTreeMap<DomainName, DomainState>,
         authorities: &BTreeMap<DomainName, DomainClockAuthority>,
     ) {
+        let mut removed_domains = Vec::new();
         for domain in self
             .inner
             .domains
@@ -661,6 +801,7 @@ impl Runtime {
             else {
                 continue;
             };
+            removed_domains.push(domain.clone());
             removed.clock.mark_missing();
             self.inner.domain_routings.remove(&domain);
             self.inner.domain_instantiation_errors.remove(&domain);
@@ -680,6 +821,7 @@ impl Runtime {
         // Domains whose clock says something else of where they stop, whose client emitters look at
         // it again once the loop has released every domain entry.
         let mut stopping_changed = std::collections::BTreeSet::new();
+        let mut updated_statuses = Vec::new();
         for (domain, state) in domains {
             let authority = authorities
                 .get(domain)
@@ -690,7 +832,7 @@ impl Runtime {
                 // A saving node marks every clock it already holds. A clock it creates afterwards
                 // reads the mark here, while its entry is not yet visible to that pass.
                 clock.mark_node_saving(self.inner.node_save.borrow().stopping_of(domain));
-                clock.synchronize(state, &authority);
+                clock.synchronize_at_revision(revision, state, &authority);
                 RuntimeDomainState {
                     config: state.config.clone(),
                     status: state.status.clone(),
@@ -701,6 +843,7 @@ impl Runtime {
                     lifecycle_revision: revision,
                     clock,
                     progress: watch::channel(None).0,
+                    stopping_began_at: RuntimeDomainState::stopping_began_at(state),
                     stop_teardown: super::domain_stop::StopTeardown::of(state),
                     stop_enforced: super::domain_stop::StopTeardown::was_enforced(state),
                     installed_revisions: watch::channel(0).0,
@@ -719,11 +862,14 @@ impl Runtime {
             entry.mapping = state.clock.clone();
             entry.clock_authority = authority.clone();
             entry.lifecycle_revision = revision;
+            entry.stopping_began_at = RuntimeDomainState::stopping_began_at(state);
             // A branch ends on its own once its clock stops, so how the stop ended is installed
             // before the clock.
             entry.stop_teardown = super::domain_stop::StopTeardown::of(state);
             entry.stop_enforced = super::domain_stop::StopTeardown::was_enforced(state);
-            entry.clock.synchronize(state, &authority);
+            entry
+                .clock
+                .synchronize_at_revision(revision, state, &authority);
             if entry.clock.stopping() != stopped_before {
                 stopping_changed.insert(domain.clone());
             }
@@ -733,7 +879,11 @@ impl Runtime {
             if generation_changed {
                 self.forget_stop_ledger(domain, state.start_version);
             }
+            updated_statuses.push((domain.clone(), state.status.clone()));
         }
+        self.inner
+            .domain_statuses
+            .apply_revision(revision, &removed_domains, &updated_statuses);
         if !stopping_changed.is_empty() {
             for endpoint in self.inner.client_emitters.iter() {
                 if stopping_changed.contains(&endpoint.key().domain) {
@@ -781,10 +931,15 @@ impl Runtime {
                 .get(domain)
                 .cloned()
                 .unwrap_or_else(DomainClockAuthority::initial);
-            if entry.clock_authority != authority {
+            let authority_changed = entry.clock_authority != authority;
+            if authority_changed {
                 entry.clock_authority = authority.clone();
-                entry.clock.synchronize(state, &authority);
                 fences_changed = true;
+            }
+            if authority_changed || entry.clock.stop_units_rest().is_some() {
+                entry
+                    .clock
+                    .synchronize_at_revision(revision, state, &authority);
             }
             entry.lifecycle_revision = revision;
         }
@@ -806,6 +961,36 @@ impl Runtime {
         installation
     }
 
+    /// Whether this node has installed `unit` of `domain` where and as `placed` says the committed
+    /// state has it, so that what it keeps of the unit is the unit's state and not a copy from
+    /// before the unit moved.
+    pub(crate) fn has_installed_unit(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        placed: &ScheduledUnit,
+    ) -> bool {
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return false;
+        };
+        let Some(node) = execution.revision.nodes.get(&unit.node) else {
+            return false;
+        };
+        match node.units.get(&unit.unit) {
+            Some(installed) => installed.is_placed_as(placed),
+            None => false,
+        }
+    }
+
+    /// Whether `domain` is stopped on this node. Its execution runs nothing then, and what the node
+    /// last stored is all there is of its state.
+    pub(super) fn has_stopped_execution(&self, domain: &DomainName) -> bool {
+        self.inner
+            .executions
+            .get(domain)
+            .is_some_and(|execution| execution.passive_only)
+    }
+
     /// Announces that this node installed a new execution revision of `domain`, to every wait that
     /// reads what the installed revision commits for it. Each place that installs a revision calls
     /// it once the revision is installed, never while it holds the domain's execution.
@@ -819,6 +1004,14 @@ impl Runtime {
                 .checked_add(1)
                 .assured("a node installs fewer than 2^64 revisions of one domain");
         });
+        drop(state);
+        self.inner
+            .installed_routing_revisions
+            .send_modify(|announced| {
+                *announced = announced
+                    .checked_add(1)
+                    .assured("a node installs fewer than 2^64 revisions");
+            });
     }
 
     /// The announcements of the execution revisions of `domain` this node installs, absent while
@@ -1161,6 +1354,7 @@ impl Runtime {
                         domain,
                         shutdown_tx: &shutdown_tx,
                         codecs: &codecs,
+                        endpoint_routes: &endpoint_routes,
                         deps,
                     },
                     emitter,
@@ -1229,6 +1423,10 @@ impl Runtime {
                 endpoint_routes,
                 node_tasks,
                 units_run_on_since: None,
+                units_rest_since: self
+                    .domain_clock_lifecycle(domain)
+                    .ok()
+                    .and_then(|clock| clock.stop_units_rest()),
                 emitter_tasks,
                 generator_tasks,
                 reingestor_tasks,

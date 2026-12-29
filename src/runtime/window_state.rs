@@ -14,9 +14,6 @@
 
 pub(in crate::runtime) mod layout;
 
-use std::io::Write as _;
-
-use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -149,8 +146,20 @@ pub(super) enum WindowPublishedSnapshot {
     Sealed(SealedWindowSnapshot),
 }
 
-/// The checkpoint stays sealed for readers until the branch publishes its next live copy.
-/// Opening it for a branch adds the resident measurement without replacing the checkpoint.
+impl WindowPublishedSnapshot {
+    /// The window's rows, when the publication holds them: a live copy does, and a checkpoint does
+    /// once its branch has continued from it.
+    pub(super) fn rows(&self) -> Option<&WindowProcessorStateSnapshot> {
+        match self {
+            Self::Live(window) => Some(window),
+            Self::Sealed(sealed) => sealed.restored.as_ref(),
+        }
+    }
+}
+
+/// A checkpoint a branch continues from. Its bytes stay as they are until the branch publishes its
+/// next live copy. Opening them for the branch adds the branch's own copy of its rows, which readers
+/// use from then on.
 #[derive(Debug)]
 pub(super) struct SealedWindowSnapshot {
     payload: StdArc<SealedWindowBytes>,
@@ -307,11 +316,13 @@ impl WindowGenerations {
                 _identity: None,
                 branch: entry.key.clone(),
                 row: entry.record.clone(),
+                standing: Default::default(),
             });
             argument_records.push(MaterializedGenerationRecord {
                 _identity: None,
                 branch: None,
                 row: entry.arguments.clone(),
+                standing: Default::default(),
             });
         }
         Self {
@@ -607,16 +618,14 @@ async fn encode_window_processor_snapshot_within(
         .await
         .change_context(WindowSnapshotError::Encode {
             section: WindowSnapshotSection::Input,
-        })?
-        .bytes;
+        })?;
     let arguments = generations
         .arguments
         .encode_resident_container(executor)
         .await
         .change_context(WindowSnapshotError::Encode {
             section: WindowSnapshotSection::Arguments,
-        })?
-        .bytes;
+        })?;
     let typed = WindowTypedSections::of(&snapshot.accumulators, executor)?;
     let typed_count = typed.count()?;
     let mut typed_sections = Vec::with_capacity(typed.sections.len());
@@ -716,14 +725,10 @@ async fn write_in_units(
     bytes: &[u8],
     section: WindowSnapshotSection,
 ) -> Result<(), Report<WindowSnapshotError>> {
-    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
-    for chunk in bytes.chunks(unit) {
-        buffer
-            .write_all(chunk)
-            .change_context(WindowSnapshotError::Encode { section })?;
-        nervix_execution::yield_unit().await;
-    }
-    Ok(())
+    buffer
+        .extend_in_units(bytes)
+        .await
+        .change_context(WindowSnapshotError::Encode { section })
 }
 
 /// A window checkpoint staged group by group on quota-owned disk.
@@ -1070,6 +1075,48 @@ impl WindowOpening {
     }
 }
 
+/// What opening a sealed window takes of the node's memory beside its parsed layout, by the
+/// opener's own charge rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct WindowOpeningNeed {
+    /// What the rows of both sections keep of the state-read class.
+    pub(in crate::runtime) kept: u64,
+    /// The most the opening holds of the bulk class at once, since it opens one section after the
+    /// other.
+    pub(in crate::runtime) working: u64,
+}
+
+impl WindowOpeningNeed {
+    /// What opening the sealed window `payload`, whose sections `layout` names, takes on
+    /// `executor`, read in place from the lengths the sections declare.
+    pub(in crate::runtime) fn of(
+        payload: &[u8],
+        executor: &Executor,
+        schemas: &WindowSnapshotSchemas<'_>,
+        layout: &layout::WindowCheckpointLayout,
+    ) -> Result<Self, Report<WindowSnapshotError>> {
+        let WindowOpening { input, arguments } = WindowOpening::of_sections(
+            executor,
+            schemas,
+            &payload[layout.input.clone()],
+            &payload[layout.arguments.clone()],
+        )?;
+        let rows = input
+            .kept()
+            .change_context(WindowSnapshotError::Admission)?;
+        let columns = arguments
+            .kept()
+            .change_context(WindowSnapshotError::Admission)?;
+        let kept = rows
+            .checked_add(columns)
+            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
+        Ok(Self {
+            kept,
+            working: input.working.max(arguments.working),
+        })
+    }
+}
+
 /// The state-read share the restore of the stored window `payload` admits as one charge before it
 /// opens either section: what both sections' openings declare their rows keep, a bound the opened
 /// rows give back the rest of.
@@ -1084,24 +1131,9 @@ pub(in crate::runtime) fn window_restore_share(
     let layout = layout::WindowCheckpointLayout::parse(payload, executor, None)
         .assured("a stored test window's layout parses")
         .assured("a stored test window has a lifetime");
-    let opening = WindowOpening::of_sections(
-        executor,
-        schemas,
-        &payload[layout.input.clone()],
-        &payload[layout.arguments.clone()],
-    )
-    .assured("a stored test window declares its opening");
-    let input = opening
-        .input
-        .kept()
-        .assured("a test window's input rows fit u64");
-    let arguments = opening
-        .arguments
-        .kept()
-        .assured("a test window's argument rows fit u64");
-    input
-        .checked_add(arguments)
-        .assured("a test window's rows fit u64")
+    WindowOpeningNeed::of(payload, executor, schemas, &layout)
+        .assured("a stored test window declares its opening")
+        .kept
 }
 
 /// Retains decoded input and argument admission while an observer holds their Arrow views.
@@ -1213,6 +1245,26 @@ pub(in crate::runtime) async fn decode_window_processor_layout(
     })
 }
 
+impl Generation<Option<WindowPublishedSnapshot>> {
+    /// Adds what the branch keeps in memory for the window it published.
+    pub(super) fn measure_memory(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+        match &self.value {
+            Some(WindowPublishedSnapshot::Live(snapshot)) => {
+                memory.add_private(snapshot.live_private_bytes);
+                snapshot.measure_columns(memory);
+            }
+            Some(WindowPublishedSnapshot::Sealed(sealed)) => {
+                memory.add_private(sealed.private_bytes());
+                if let Some(restored) = &sealed.restored {
+                    memory.add_private(restored.live_private_bytes);
+                    restored.measure_columns(memory);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 impl ReplicatedWindowProcessorState {
     pub(super) fn counted(
         placement: RuntimeStatePlacement,
@@ -1220,23 +1272,8 @@ impl ReplicatedWindowProcessorState {
         runtime: &super::Runtime,
     ) -> Self {
         let line = super::state_memory::line(runtime.executor());
-        Self::from_checkpoint(placement, initial, Some(&line)).account(
-            runtime,
-            |generation, memory| match &generation.value {
-                Some(WindowPublishedSnapshot::Live(snapshot)) => {
-                    memory.add_private(snapshot.live_private_bytes);
-                    snapshot.measure_columns(memory);
-                }
-                Some(WindowPublishedSnapshot::Sealed(sealed)) => {
-                    memory.add_private(sealed.private_bytes());
-                    if let Some(restored) = &sealed.restored {
-                        memory.add_private(restored.live_private_bytes);
-                        restored.measure_columns(memory);
-                    }
-                }
-                None => {}
-            },
-        )
+        Self::from_checkpoint(placement, initial, Some(&line))
+            .account(runtime, Generation::measure_memory)
     }
 
     /// The window state of `placement`, publishing `initial` as its sealed snapshot. The snapshot
@@ -2668,7 +2705,7 @@ pub(super) mod tests {
     }
 
     /// A window may retain more rows than one relay's row-view metadata ceiling, and a branch
-    /// reopens all of them, charged to the relay memory class while it does.
+    /// reopens all of them, reserved in the node's total while it does.
     #[nervix_primitives::test]
     async fn a_window_beyond_one_relays_row_view_ceiling_reopens() {
         use meticulous::{OptionExt as _, ResultExt as _};
@@ -2687,7 +2724,7 @@ pub(super) mod tests {
         assert_eq!(restored.entries.len(), 100_000);
         assert_eq!(restored.entries[99_999].sequence, 100_099);
         drop(restored);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
     }
 
     /// A window whose rows alone exceed the whole bulk budget is refused by the resident encoding

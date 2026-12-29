@@ -36,7 +36,7 @@ use ahash::{HashMap, HashMapExt};
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, DataKind, Executor, MemoryClass};
 use nervix_models::{
     HeldMemoryHolder, InferencerExecutionMode, InferencerTensorDeclaration, InferencerWorkingMemory,
 };
@@ -342,6 +342,10 @@ impl InferenceSession {
         self.carried.as_ref()
     }
 
+    pub(in crate::runtime) fn carried_mut(&mut self) -> Option<&mut CarriedState> {
+        self.carried.as_mut()
+    }
+
     /// Binds the branch to its node's session of the model `identity` names, which keeps the
     /// working memory the inferencer states, and resolves each of the session's ports to the
     /// declaration it serves. The first branch on the node to need the session loads the model at
@@ -602,7 +606,7 @@ impl InferenceSession {
         // The run's working memory counts in the node's held memory and in its unit's figures for
         // as long as the job that runs it lives.
         let charge = executor
-            .reserve(MemoryClass::Relay, chunk.charge.max(1))
+            .reserve(DataKind::Completion, chunk.charge.max(1))
             .await
             .change_context(InferencerError::RunExecution)?
             .held_as(&executor.held_memory().line(HeldMemoryHolder::Runs));

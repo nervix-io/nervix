@@ -74,14 +74,17 @@ impl FollowedDecisions {
             revision,
         } = self;
         let node = &template.owner.node;
-        let mut followed = Followed::default();
+        let mut followed = Followed {
+            created: None,
+            ended: view.has_undecided(),
+        };
         for change in previous.branches.diff(&view.branches) {
             nervix_primitives::task::consume_budget().await;
             let (key, entry) = match change {
-                DiffItem::Add(key, entry) => (key.key(), entry),
+                DiffItem::Add(_, entry) => (entry.key(), entry),
                 DiffItem::Update {
                     old: (_, old),
-                    new: (key, entry),
+                    new: (_, entry),
                 } => {
                     followed.ended = true;
                     let reachable = |parts: &BranchParts| {
@@ -91,14 +94,14 @@ impl FollowedDecisions {
                     if let Some(parts) = old.parts().holding(node)
                         && !reachable(&parts)
                     {
-                        end_unreachable(&context, &template, key.key(), &parts).await;
+                        end_unreachable(&context, &template, entry.key(), &parts).await;
                     }
-                    (key.key(), entry)
+                    (entry.key(), entry)
                 }
-                DiffItem::Remove(key, old) => {
+                DiffItem::Remove(_, old) => {
                     followed.ended = true;
                     if let Some(parts) = old.parts().holding(node) {
-                        end_unreachable(&context, &template, key.key(), &parts).await;
+                        end_unreachable(&context, &template, old.key(), &parts).await;
                     }
                     continue;
                 }
@@ -155,6 +158,7 @@ impl FollowedDecisions {
                             prepared.start(std::collections::VecDeque::new()),
                         )),
                         activity: BranchActivity::begin(branch.clone(), created_at, &revision),
+                        claimed_in: None,
                     })
                 },
                 |_| (),
@@ -203,7 +207,7 @@ async fn end_unreachable(
         )
         .await;
     }
-    leave_unit(context, template, &branch);
+    leave_unit(context, template, &branch, part.slot.wasm_generation());
 }
 
 #[cfg(test)]

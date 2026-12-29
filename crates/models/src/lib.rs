@@ -51,6 +51,7 @@ mod entity_labels;
 mod error_arm;
 mod execution_unit;
 mod expression;
+mod gpu_memory;
 mod held_memory;
 mod http_request;
 mod inferencer_model_fingerprint;
@@ -60,6 +61,7 @@ mod json_path;
 mod listener_bounds;
 mod local_database;
 pub use local_database::*;
+mod memory_reading;
 mod message_error;
 mod model_index;
 mod name_spelling;
@@ -81,6 +83,7 @@ mod operation;
 mod partition_epoch;
 mod partition_topology;
 mod password_credential;
+mod physical_memory;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
@@ -115,7 +118,9 @@ mod show_wasm_state;
 mod state_branch_selection;
 mod state_change;
 mod state_inspection;
+mod state_inspection_catalog;
 mod state_inspection_settings;
+mod state_table_position;
 mod statement;
 mod timestamp;
 mod udf;
@@ -146,12 +151,16 @@ pub use client_producer::{
     ClientAttachmentId, ClientBatchDefect, ClientEndpointContract, ClientOutcomeUncertainty,
     ClientProcessingFailure, ClientProducerAdmission, ClientProducerDescription,
     ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
-    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
-    MAX_CLIENT_PRODUCER_BATCHES, MAX_CLIENT_PRODUCERS_PER_SESSION,
+    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
+    ClientSubmissionRefusal, ClientSubmissionRows, MAX_CLIENT_PRODUCER_BATCHES,
+    MAX_CLIENT_PRODUCERS_PER_SESSION, MAX_CLIENT_ROW_DETAIL_BYTES,
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
-pub use cluster_status::{ClusterStatus, NodeGraphs, RefusedGraphs};
+pub use cluster_status::{
+    ClusterStatus, NodeGraphs, RefusedGraphs, UnderReplicatedUnit, domain_under_replicated_units,
+    under_replicated_units,
+};
 pub use command::{
     CommandExecutionReference, CommandExecutionReferenceError,
     CommandExecutionReferenceTimestampError,
@@ -160,8 +169,6 @@ pub use completion::{
     BuiltinFunctionScope, CodecDirection, KeyedProcessor, RelayQuestion, RelayRule,
     SemanticReference, StateTableTarget, WindowRouteValue,
 };
-/// The required receive limit of a Pulsar client.
-pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
     AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES,
@@ -172,54 +179,55 @@ pub use connector::{
     ClickHouseTablePublishingMode, ClickHouseValueMapping, ClientConfig, ClientConfigAlias,
     ClientConfigBlock, ClientConfigChoice, ClientConfigEntity, ClientConfigEntry, ClientConfigFile,
     ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigReaders, ClientConfigSchema, ClientConfigSchemaError, ClientConfigStatementKey,
-    ClientConfigStrippedPrefix, ClientConfigValue, ClientConsumerEmitter,
+    ClientConfigReader, ClientConfigReaders, ClientConfigSchema, ClientConfigSchemaError,
+    ClientConfigStatementKey, ClientConfigStrippedPrefix, ClientConfigValue, ClientConsumerEmitter,
     ClientConsumerEmitterChange, ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError,
     ClientDeclaration, ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode,
     ClientIngestMode, ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds,
     ClientPoolBoundsError, ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange,
-    ClientResourceMount, ConfiguredClientRef, ConnectorEvent, ConnectorKind, ConnectorOutcome,
+    ClientResourceMount, ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration,
+    ConnectorDeclarations, ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome,
     CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
     CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
     CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
-    DEFAULT_REDIS_COMMAND_TIMEOUT, DeadlineKey, DeclaredBounds, DeclaredBuffer, DeclaredDelivery,
+    DEFAULT_REDIS_COMMAND_TIMEOUT, DeclaredBounds, DeclaredBuffer, DeclaredDelivery,
     DeclaredEvents, DeclaredIntakeBatch, DeclaredPolls, DeclaredPublishing, DeclaredQuiesce,
     DeclaredValueMapping, DeclaredWait, DriverUrl, EmitterBodyForm, EmitterChange,
     EmitterClientReference, EmitterDeclaration, EmitterEntity, EmitterEntityBody,
-    EmitterEntityCapabilities, EmitterEntityChange, EmitterEntityKind, EmitterEntityMetadata,
-    EmitterEntityModel, EmitterModeChange, EmitterPayloadFormat, EmitterPublication,
+    EmitterEntityCapabilities, EmitterEntityChange, EmitterEntityKind, EmitterEntityModel,
+    EmitterModeChange, EmitterPayloadFormat, EmitterPropertiesDeclaration, EmitterPublication,
     EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
-    EndpointIngestMode, EndpointPauseResponse, EnvelopeClauseForm, EnvelopeClauseKind,
-    EnvelopeValueType, ExternalAnswers, ExternalCodeDeclaration, ExternalName,
+    EmitterValuesDeclaration, EndpointIngestMode, EndpointPauseResponse, EnvelopeClauseForm,
+    EnvelopeClauseKind, EnvelopeValueType, ExternalAnswers, ExternalCodeDeclaration, ExternalName,
     ExternalNameDeclaration, ExternalNameError, ExternalOutcomeDeclaration, ExternalResponseCode,
     FirstPoll, GcsConfigEntry, HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE,
-    HTTP_CLIENT_SECRET_KEY_PREFIX, HTTP_DEFAULT_MAX_BODY_SIZE, HTTP_HIGHEST_STATUS,
-    HTTP_LOWEST_STATUS, HTTP_MAX_BODY_SIZE_CLAUSE, HTTP_MAX_RESPONSE_SIZE_CLAUSE,
-    HTTP_RESPONSE_ARM_CLAUSE, HTTP_RESPONSE_FORMAT_CLAUSE, HeaderLayout, HeaderModel, HeaderNames,
-    HeaderPair, HeaderPairsError, HeaderValueType, HeaderValues, HostPort, HostPortError,
-    HttpBodyCondition, HttpBodyReading, HttpConfigEntry, HttpEmitter, HttpEmitterChange,
-    HttpEmitterEntity, HttpEndpointIngestor, HttpEndpointIngestorChange, HttpIngestor,
-    HttpIngestorEntity, HttpJudgedBody, HttpRequestEmitter, HttpRequestEmitterChange,
-    HttpRequestEmitterMode, HttpRequestHeader, HttpRequestHeaderValue, HttpRequestHeadersError,
-    HttpRequestIngestMode, HttpRequestIngestor, HttpRequestIngestorAlteration,
-    HttpRequestIngestorChange, HttpRequestPublishingMode, HttpResponseArm, HttpResponseFormat,
-    HttpResponseOutcome, HttpResponseReader, HttpResponseRules, HttpResponseRulesError,
-    HttpStatusPattern, HttpStatusPatternError, ICEBERG_STORE_ENCODINGS, IcebergCatalog,
-    IcebergCatalogProperties, IcebergEmitter, IcebergEmitterChange, IcebergEmitterEntity,
-    IcebergFileIoEntry, IcebergLocationError, IcebergNamespace, IcebergPropertyCollision,
-    IcebergRestConfigEntry, IcebergStorageBackend, IcebergStorageBackendError, IcebergTableEmitter,
-    IcebergTableEmitterChange, IcebergTableEmitterMode, IcebergTableName,
-    IcebergTablePublishingMode, IcebergValueMapping, IngestAcknowledgement, IngestDeliveryKind,
-    IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow, IngestStartPosition,
-    IngestorAlteration, IngestorDeclaration, IngestorDrive, IngestorEntity, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorEntityChange, IngestorEntityKind, IngestorEntityMetadata,
-    IngestorEntityModel, IngestorExecution, IngestorExternalPartitions, IngestorHostPolicy,
-    IngestorInstances, IngestorInstancingCapability, IngestorMetadataDeclaration,
-    IngestorMetadataField, IngestorMetadataType, IngestorPayloadDeclaration, IngestorPayloadField,
-    IngestorReference, IngestorReferenceKind, IntakeFlush, JSON_TEXT_ELEMENTS,
+    HTTP_DEFAULT_MAX_BODY_SIZE, HTTP_HIGHEST_STATUS, HTTP_LOWEST_STATUS, HTTP_MAX_BODY_SIZE_CLAUSE,
+    HTTP_MAX_RESPONSE_SIZE_CLAUSE, HTTP_RESPONSE_ARM_CLAUSE, HTTP_RESPONSE_FORMAT_CLAUSE,
+    HeaderLayout, HeaderModel, HeaderNames, HeaderPair, HeaderPairsError, HeaderValueType,
+    HeaderValues, HostPort, HostPortError, HttpBodyCondition, HttpBodyReading, HttpConfigEntry,
+    HttpEmitter, HttpEmitterChange, HttpEmitterEntity, HttpEndpointIngestor,
+    HttpEndpointIngestorChange, HttpIngestor, HttpIngestorEntity, HttpJudgedBody,
+    HttpRequestEmitter, HttpRequestEmitterChange, HttpRequestEmitterMode, HttpRequestHeader,
+    HttpRequestHeaderValue, HttpRequestHeadersError, HttpRequestIngestMode, HttpRequestIngestor,
+    HttpRequestIngestorAlteration, HttpRequestIngestorChange, HttpRequestPublishingMode,
+    HttpResponseArm, HttpResponseFormat, HttpResponseOutcome, HttpResponseReader,
+    HttpResponseRules, HttpResponseRulesError, HttpStatusPattern, HttpStatusPatternError,
+    ICEBERG_STORE_ENCODINGS, IcebergCatalog, IcebergCatalogProperties, IcebergEmitter,
+    IcebergEmitterChange, IcebergEmitterEntity, IcebergFileIoEntry, IcebergLocationError,
+    IcebergNamespace, IcebergPropertyCollision, IcebergRestConfigEntry, IcebergStorageBackend,
+    IcebergStorageBackendError, IcebergTableEmitter, IcebergTableEmitterChange,
+    IcebergTableEmitterMode, IcebergTableName, IcebergTablePublishingMode, IcebergValueMapping,
+    IngestAcknowledgement, IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode,
+    IngestQuiesceOverflow, IngestStartPosition, IngestorAlteration, IngestorDeclaration,
+    IngestorDrive, IngestorEntity, IngestorEntityBody, IngestorEntityCapabilities,
+    IngestorEntityChange, IngestorEntityKind, IngestorEntityModel, IngestorExecution,
+    IngestorExternalPartitions, IngestorHostPolicy, IngestorInstances,
+    IngestorInstancingCapability, IngestorMetadataDeclaration, IngestorMetadataField,
+    IngestorMetadataType, IngestorPayloadDeclaration, IngestorPayloadField, IngestorReference,
+    IngestorReferenceKind, IntakeFlush, InvalidDeclaredBool, JSON_TEXT_ELEMENTS,
     KAFKA_AUTHENTICATION_REFUSALS, KAFKA_COMMIT_ANSWER_DEADLINE, KafkaConfigEntry,
     KafkaConsumerGroupName, KafkaEmitter, KafkaEmitterChange, KafkaEmitterEntity, KafkaIngestMode,
     KafkaIngestor, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter,
@@ -232,71 +240,71 @@ pub use connector::{
     MQTT_EMITTER_INCOMING_PACKET_BYTES, MQTT_EMITTER_REASON_CODES, MQTT_MAX_REMAINING_LENGTH,
     MQTT_MAXIMUM_PACKET_BYTES, MQTT_SHARED_SUBSCRIPTION_LEVEL,
     MQTT_SHARED_SUBSCRIPTIONS_UNAVAILABLE, MYSQL_MAX_PLACEHOLDERS, MYSQL_SERVER_ERROR_CODES,
-    MYSQL_STORE_ENCODINGS, MappedValueField, MappedValueSection, MappedValueType, MappedValueTypes,
-    MongoDbCollectionEmitter, MongoDbCollectionEmitterChange, MongoDbCollectionEmitterMode,
-    MongoDbCollectionName, MongoDbCollectionPublishingMode, MongoDbConfigEntry,
-    MongoDbConflictAction, MongoDbConflictError, MongoDbEmitter, MongoDbEmitterChange,
-    MongoDbEmitterEntity, MongoDbValueMapping, MqttBroker, MqttClientConfig, MqttClientConfigError,
-    MqttConfigEntry, MqttConnectRefusal, MqttEmitter, MqttEmitterChange, MqttEmitterEntity,
-    MqttIngestMode, MqttIngestor, MqttIngestorEntity, MqttPassword, MqttQos, MqttSession,
-    MqttTlsFiles, MqttTlsIdentity, MqttTopicEmitter, MqttTopicEmitterChange, MqttTopicEmitterMode,
-    MqttTopicFilter, MqttTopicIngestor, MqttTopicIngestorAlteration, MqttTopicIngestorChange,
-    MqttTopicName, MqttTopicPublishingMode, MqttTransport, MySqlConfigEntry, MySqlConflictAction,
-    MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity, MySqlTableEmitter,
-    MySqlTableEmitterChange, MySqlTableEmitterMode, MySqlTableName, MySqlTablePublishingMode,
-    MySqlValueMapping, NATS_AUTHORIZATION_VIOLATION, NATS_MAX_PAYLOAD_EXCEEDED, NATS_NO_RESPONDERS,
-    NATS_PUBLISH_PERMISSION_VIOLATION, NATS_STREAM_EMITTER_CODES,
-    NATS_SUBSCRIPTION_PERMISSION_VIOLATION, NatsConfigEntry, NatsConsumerName, NatsEmitter,
-    NatsEmitterChange, NatsEmitterEntity, NatsEmitterMode, NatsIngestMode, NatsIngestor,
-    NatsIngestorEntity, NatsPublishSubjectName, NatsQueueGroupName, NatsStreamEmitter,
-    NatsStreamEmitterChange, NatsStreamIngestMode, NatsStreamIngestor, NatsStreamIngestorChange,
-    NatsStreamName, NatsStreamPublishingMode, NatsSubjectEmitter, NatsSubjectEmitterChange,
-    NatsSubjectIngestor, NatsSubjectIngestorAlteration, NatsSubjectIngestorChange, NatsSubjectName,
-    NatsSubjectPublishingMode, NodeResolverUse, OTEL_ATTRIBUTES_ENCODING,
-    OTEL_EXPORT_RESPONSE_BYTES, OTEL_EXPORT_STATUS_CODES, OTEL_HEADERS_FORMAT,
-    OTEL_HISTOGRAM_VALUE_FIELDS, OTEL_HISTOGRAM_VALUE_TYPES, OTEL_LOG_VALUE_FIELDS,
-    OTEL_LOG_VALUE_TYPES, OTEL_NUMBER_VALUE_FIELDS, OTEL_NUMBER_VALUE_TYPES,
-    OTEL_RESOURCE_ENCODING, OTEL_TLS_ENDPOINT_RULE, OTEL_TRACE_VALUE_FIELDS,
-    OTEL_TRACE_VALUE_TYPES, OTEL_UNSUPPORTED_FEATURES, OmittedDeadline, OptionChoice,
+    MYSQL_STORE_ENCODINGS, MappedValueSection, MappedValueType, MappedValueTypes,
+    MissingDeclaredKey, MissingSecretKey, MongoDbCollectionEmitter, MongoDbCollectionEmitterChange,
+    MongoDbCollectionEmitterMode, MongoDbCollectionName, MongoDbCollectionPublishingMode,
+    MongoDbConfigEntry, MongoDbConflictAction, MongoDbConflictError, MongoDbEmitter,
+    MongoDbEmitterChange, MongoDbEmitterEntity, MongoDbValueMapping, MqttBroker, MqttClientConfig,
+    MqttClientConfigError, MqttConfigEntry, MqttConnectRefusal, MqttEmitter, MqttEmitterChange,
+    MqttEmitterEntity, MqttIngestMode, MqttIngestor, MqttIngestorEntity, MqttPassword, MqttQos,
+    MqttSession, MqttTlsFiles, MqttTlsIdentity, MqttTopicEmitter, MqttTopicEmitterChange,
+    MqttTopicEmitterMode, MqttTopicFilter, MqttTopicIngestor, MqttTopicIngestorAlteration,
+    MqttTopicIngestorChange, MqttTopicName, MqttTopicPublishingMode, MqttTransport,
+    MySqlConfigEntry, MySqlConflictAction, MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity,
+    MySqlTableEmitter, MySqlTableEmitterChange, MySqlTableEmitterMode, MySqlTableName,
+    MySqlTablePublishingMode, MySqlValueMapping, NATS_AUTHORIZATION_VIOLATION,
+    NATS_MAX_PAYLOAD_EXCEEDED, NATS_NO_RESPONDERS, NATS_PUBLISH_PERMISSION_VIOLATION,
+    NATS_STREAM_EMITTER_CODES, NATS_SUBSCRIPTION_PERMISSION_VIOLATION, NatsConfigEntry,
+    NatsConsumerName, NatsEmitter, NatsEmitterChange, NatsEmitterEntity, NatsEmitterMode,
+    NatsIngestMode, NatsIngestor, NatsIngestorEntity, NatsPublishSubjectName, NatsQueueGroupName,
+    NatsStreamEmitter, NatsStreamEmitterChange, NatsStreamIngestMode, NatsStreamIngestor,
+    NatsStreamIngestorChange, NatsStreamName, NatsStreamPublishingMode, NatsSubjectEmitter,
+    NatsSubjectEmitterChange, NatsSubjectIngestor, NatsSubjectIngestorAlteration,
+    NatsSubjectIngestorChange, NatsSubjectName, NatsSubjectPublishingMode, NodeResolverUse,
+    OTEL_EXPORT_RESPONSE_BYTES, OTEL_EXPORT_STATUS_CODES, OmittedDeadline, OptionChoice,
     OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelAggregationTemporality,
     OtelConfigEntry, OtelEmitter, OtelEmitterChange, OtelEmitterEntity, OtelEmitterMode,
     OtelLogsEmitter, OtelLogsEmitterChange, OtelLogsPublishingMode, OtelMappingChange,
     OtelMappings, OtelMetric, OtelMetricKind, OtelMetricsEmitter, OtelMetricsEmitterChange,
     OtelMetricsPublishingMode, OtelScope, OtelTracesEmitter, OtelTracesEmitterChange,
-    OtelTracesPublishingMode, OtelUnsupportedFeature, OtelValueField, OtelValueMapping,
-    OtelValuePresence, OtelValueRule, OwnedQueryOption, POSTGRES_ADDRESS_KEY, POSTGRES_DRIVER_URL,
+    OtelTracesPublishingMode, OtelValueMapping, OwnedQueryOption, POSTGRES_DRIVER_URL,
     POSTGRES_MESSAGE_SIZE_MAXIMUM, POSTGRES_SQLSTATE_CODES, POSTGRES_STORE_ENCODINGS,
-    PROMETHEUS_DEFAULT_MAX_BODY_SIZE, PROMETHEUS_VECTOR_RESULT, PULSAR_AUTHENTICATION_ERROR,
-    PULSAR_AUTHORIZATION_ERROR, PULSAR_DELIVERY_DELAY_REFUSAL, PULSAR_MAX_MESSAGE_SIZE_EXCEEDED,
-    PULSAR_NOT_ALLOWED_ERROR, PULSAR_OUTBOUND_CAPACITY, PULSAR_SUBSCRIPTION_NOT_FOUND,
-    PULSAR_TOPIC_EMITTER_CODES, PULSAR_TOPIC_NOT_FOUND, PULSAR_TOPIC_SIZE_REFUSAL,
-    PartialTransfers, PayloadArrival, PercentEncodedHeaders, PollIntakeBatch, PositionClass,
-    PostgresConfigEntry, PostgresConflictAction, PostgresConflictError, PostgresEmitter,
-    PostgresEmitterChange, PostgresEmitterEntity, PostgresSslMode, PostgresTableEmitter,
-    PostgresTableEmitterChange, PostgresTableEmitterMode, PostgresTableName,
-    PostgresTablePublishingMode, PostgresValueMapping, PrometheusApiRoot, PrometheusApiRootError,
-    PrometheusClientConfigError, PrometheusConfigEntry, PrometheusErrorType, PrometheusIngestMode,
-    PrometheusIngestor, PrometheusIngestorEntity, PrometheusNonFiniteValue,
-    PrometheusQueryIngestor, PrometheusQueryIngestorAlteration, PrometheusQueryIngestorChange,
-    PrometheusSample, PrometheusSampleValue, PrometheusSampleValueError,
-    PrometheusUnsupportedResult, PropertyDeclaration, PropertyType, PulsarConfigEntry,
-    PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, PulsarIngestMode, PulsarIngestor,
-    PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
-    PulsarSubscriptionType, PulsarTopicEmitter, PulsarTopicEmitterChange, PulsarTopicEmitterMode,
-    PulsarTopicIngestor, PulsarTopicIngestorAlteration, PulsarTopicIngestorChange, PulsarTopicName,
-    PulsarTopicPublishingMode, QuiescedIntake, RABBITMQ_MAX_MESSAGE_SIZE,
-    RABBITMQ_MESSAGE_SIZE_REFUSAL, RABBITMQ_NO_ACK_BUFFER_MESSAGES, RABBITMQ_REPLY_CODES,
+    PROMETHEUS_DEFAULT_MAX_BODY_SIZE, PROMETHEUS_DOMAIN_LABEL, PROMETHEUS_EMITTER_LABEL,
+    PROMETHEUS_HISTOGRAM_BUCKET_LABEL, PROMETHEUS_RESERVED_LABELS, PROMETHEUS_VECTOR_RESULT,
+    PULSAR_AUTHENTICATION_ERROR, PULSAR_AUTHORIZATION_ERROR, PULSAR_DELIVERY_DELAY_REFUSAL,
+    PULSAR_MAX_MESSAGE_SIZE_EXCEEDED, PULSAR_NOT_ALLOWED_ERROR, PULSAR_OUTBOUND_CAPACITY,
+    PULSAR_SUBSCRIPTION_NOT_FOUND, PULSAR_TOPIC_EMITTER_CODES, PULSAR_TOPIC_NOT_FOUND,
+    PULSAR_TOPIC_SIZE_REFUSAL, PartialTransfers, PayloadArrival, PercentEncodedHeaders,
+    PollIntakeBatch, PositionClass, PostgresConfigEntry, PostgresConflictAction,
+    PostgresConflictError, PostgresEmitter, PostgresEmitterChange, PostgresEmitterEntity,
+    PostgresSslMode, PostgresTableEmitter, PostgresTableEmitterChange, PostgresTableEmitterMode,
+    PostgresTableName, PostgresTablePublishingMode, PostgresValueMapping, PrometheusApiRoot,
+    PrometheusApiRootError, PrometheusClientConfigError, PrometheusConfigEntry, PrometheusEmitter,
+    PrometheusEmitterChange, PrometheusEmitterEntity, PrometheusEmitterMode, PrometheusErrorType,
+    PrometheusExpositionEmitter, PrometheusExpositionEmitterChange, PrometheusExpositionMetric,
+    PrometheusExpositionPublishingMode, PrometheusHistogramBuckets,
+    PrometheusHistogramBucketsError, PrometheusIngestMode, PrometheusIngestor,
+    PrometheusIngestorEntity, PrometheusLabelName, PrometheusMetricKind, PrometheusMetricName,
+    PrometheusNonFiniteValue, PrometheusQueryIngestor, PrometheusQueryIngestorAlteration,
+    PrometheusQueryIngestorChange, PrometheusSample, PrometheusSampleValue,
+    PrometheusSampleValueError, PrometheusUnsupportedResult, PropertyDeclaration, PropertyType,
+    PulsarConfigEntry, PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, PulsarIngestMode,
+    PulsarIngestor, PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName,
+    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicEmitter,
+    PulsarTopicEmitterChange, PulsarTopicEmitterMode, PulsarTopicIngestor,
+    PulsarTopicIngestorAlteration, PulsarTopicIngestorChange, PulsarTopicName,
+    PulsarTopicPublishingMode, QuiescedIntake, RABBITMQ_MESSAGE_SIZE_REFUSAL, RABBITMQ_REPLY_CODES,
     REDIS_PUBSUB_EXTERNAL_CODES, RabbitMqConfigEntry, RabbitMqEmitter, RabbitMqEmitterChange,
     RabbitMqEmitterEntity, RabbitMqEmitterMode, RabbitMqExchangeEmitter,
     RabbitMqExchangeEmitterChange, RabbitMqExchangeName, RabbitMqExchangePublishingMode,
     RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity, RabbitMqQueueEmitter,
     RabbitMqQueueEmitterChange, RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration,
     RabbitMqQueueIngestorChange, RabbitMqQueueName, RabbitMqQueuePublishingMode, RateLimit,
-    RateLimitDeclaration, RateLimitHandling, RateLimitRefusal, RateLimits, RatePeriodError,
-    RateQuantity, RateQuantityError, RedisChannelName, RedisChannelPattern, RedisConfigEntry,
-    RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration,
-    RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode,
-    RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
+    RateLimitBehavior, RateLimitDeclaration, RateLimitPauseRefusal, RateLimitRefusal, RateLimits,
+    RatePeriodError, RateQuantity, RateQuantityError, RedisChannelName, RedisChannelPattern,
+    RedisConfigEntry, RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RedisIngestor,
+    RedisIngestorAlteration, RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange,
+    RedisPubSubEmitterMode, RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
     RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
     S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
     SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_EMITTER_OUTCOMES, SQS_MESSAGE_SIZE_MAXIMUM,
@@ -314,7 +322,8 @@ pub use connector::{
     SyslogFraming, SyslogIngestMode, SyslogIngestor, SyslogIngestorEntity, SyslogListenerClient,
     SyslogListenerIngestor, SyslogListenerIngestorAlteration, SyslogListenerIngestorChange,
     SyslogListenerTls, SyslogListenerTransport, TransferUnit, UnmetDeliveryRequirement,
-    UnmetInstancingRequirement, UnmetPublishingRequirement, WEBSOCKETS_CONTROL_FRAME_BUDGET,
+    UnmetInstancingRequirement, UnmetPublishingRequirement, UnsupportedValueFeature,
+    ValueFieldPresence, ValueFieldRule, ValueShapeDeclaration, WEBSOCKETS_CONTROL_FRAME_BUDGET,
     WEBSOCKETS_TLS_FAILURE, WaitBound, WebsocketsClientConfig, WebsocketsClientConfigError,
     WebsocketsConfigEntry, WebsocketsConnectionIngestor, WebsocketsConnectionIngestorChange,
     WebsocketsEndpointIngestor, WebsocketsEndpointIngestorChange, WebsocketsFrameType,
@@ -324,10 +333,9 @@ pub use connector::{
     ZeroMqEmitterChange, ZeroMqEmitterEntity, ZeroMqIngestMode, ZeroMqIngestor,
     ZeroMqIngestorEntity, ZeroMqPullIngestor, ZeroMqPullIngestorAlteration,
     ZeroMqPullIngestorChange, ZeroMqPushEmitter, ZeroMqPushEmitterChange, ZeroMqPushEmitterMode,
-    ZeroMqPushPublishingMode, validate_clickhouse_client_config, validate_syslog_client_config,
+    ZeroMqPushPublishingMode, defined_names, validate_clickhouse_client_config,
+    validate_syslog_client_config, value_rule_admits_literal,
 };
-/// The required byte limit of a NATS STREAM pull.
-pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use decimal_type::{
     DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
@@ -380,7 +388,11 @@ pub use expression::{
     MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
     RouteParametrization, TotalFunction, UnaryOperator,
 };
-pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
+pub use gpu_memory::{
+    GpuIdentifierError, GpuMemory, GpuPartition, GpuPartitionUuid, GpuPartitions, GpuUuid,
+    MAX_GPU_PARTITIONS,
+};
+pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport};
 pub use http_request::{
     HttpApplicationHeaders, HttpBodyMode, HttpHeaderLimits, HttpHeaderName, HttpHeaderValue,
     HttpMethod, HttpOrigin, HttpRequestFieldError, HttpTarget,
@@ -390,6 +402,11 @@ pub use inferencer_state_summary::{InferencerReplicaProgress, InferencerStateSum
 pub use ingestor_input::{IngestorInput, TransportIngestorInput};
 pub use json_path::{JsonPath, JsonPathError, JsonPathStep};
 pub use listener_bounds::ListenerBounds;
+pub use memory_reading::{
+    ControlGroup, ControlGroupHierarchy, ControlGroupMemory, InspectedNodeMemory, Measured,
+    MemoryFigure, MemoryRoom, MemoryRoomBound, MissingMemoryFigure, NodeMemoryReading,
+    UnmeasuredReason,
+};
 pub use message_error::{
     ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorClass, MessageErrorClassGroup,
     MessageErrorOperation, RaisedMessageError, RejectedErrorClass, ReportedError,
@@ -407,9 +424,10 @@ pub use names::{
 };
 pub use nervix_licensing_vocabulary::ActivationKind;
 pub use node_capabilities::{
-    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities, DnsAddressFamilies,
-    DnsCapabilities, EngineCapabilities, InterconnectCapabilities, MembershipCapabilities,
-    NodeCapabilities, NodeCapabilityRecord, PeerReceiveBounds, ShutdownCapabilities,
+    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities,
+    DataMemoryCapabilities, DnsAddressFamilies, DnsCapabilities, EngineCapabilities,
+    InterconnectCapabilities, MembershipCapabilities, NodeCapabilities, NodeCapabilityRecord,
+    PeerReceiveBounds, ShutdownCapabilities,
 };
 pub use node_definition::NodeDefinitionFingerprint;
 pub use node_endpoint::{
@@ -433,11 +451,16 @@ pub use parametrizer_partitions::{
 };
 pub use partition_epoch::{
     HolderStart, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
+    StatePartitioning,
 };
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,
-    InheritedPartitionLayout, InheritedPartitionOrigin, PartitionSourceFingerprint,
-    PartitionTopology, PartitionTopologySnapshot, SourcePartitionObservation,
+    InheritedCopyStanding, InheritedPartitionLayout, InheritedPartitionOrigin,
+    PartitionSourceFingerprint, PartitionTopology, PartitionTopologySnapshot,
+    SourcePartitionObservation,
+};
+pub use physical_memory::{
+    GpuInstanceMemory, PhysicalMemory, PhysicalMemoryClass, PhysicalMemoryId,
 };
 pub use placement::{
     AlterPlacement, AlterPlacementError, AlterPlacementOperation, CreatePlacement, NodePolicy,
@@ -545,13 +568,19 @@ pub use state_change::{
 pub use state_inspection::{
     CORRELATION_KEY_SCOPE, ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection,
     ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
-    StateTableColumnScope, StateTableKeyScope, UnitPartitionCounts,
+    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionRefusal,
+    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
+    StateTableKeyScope, StateTableRef, UnitPartitionCounts,
 };
+pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,
+};
+pub use state_table_position::{
+    BranchKeyPosition, HeldRowPosition, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
+    StateTableBranchRows, StateTableLane, StateTablePosition, StateTableReach,
+    StateTableRowPosition, StateTableRowPositions,
 };
 pub use statement::{
     AckWindow, AlterGenerator, AlterGeneratorError, AlterGeneratorOperation, AlterIngestor,
@@ -569,8 +598,8 @@ pub use statement::{
     DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainTick,
     DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
     EndpointType, IngestTimestampSource, InspectionFormat, LookupQuery, MaterializedRelayState,
-    Model, ModelKind, NodeParametrization, PartitionSeed, RelayParametrization, Relocation,
-    RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
+    Model, ModelKind, NodeParametrization, PartitionSeed, ProtobufConfigKey, RelayParametrization,
+    Relocation, RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
     RelocationSelection, RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization,
     RetryPolicy, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
     ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,

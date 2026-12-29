@@ -159,13 +159,13 @@ impl IngestorSpec {
     /// The metadata fields this ingestor's messages expose to its programs, which the entity its
     /// ingestor reads declares.
     pub(in crate::runtime) fn metadata_declaration(&self) -> IngestorMetadataDeclaration {
-        self.declared_input.entity_kind().capabilities().metadata
+        nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind()).metadata
     }
 
     pub(in crate::runtime) fn payload_declaration(
         &self,
     ) -> nervix_models::IngestorPayloadDeclaration {
-        self.declared_input.entity_kind().capabilities().payload
+        nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind()).payload
     }
 
     /// The capabilities this ingestor's connector runs with, derived from the ingestor vocabulary.
@@ -180,9 +180,7 @@ impl IngestorSpec {
                 .supports_quiesce(self.declared_input.quiesce_mode()),
             instances,
             acknowledgement,
-            self.declared_input
-                .entity_kind()
-                .capabilities()
+            nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind())
                 .position_class,
         )
     }
@@ -1076,6 +1074,9 @@ impl RuntimeIngestorHost {
                 let roots = BatchRoots::new(&self.ack_root_trackers, 0);
                 return Ok(self.batch_acknowledgement(roots));
             }
+            if *self.shutdown.borrow() {
+                return Err(Report::new(IngestorIntakeError::Stopped));
+            }
             // The batch never joins the open group, where what the loop replayed may still wait.
             self.flush_replayed().await;
             let mut collector = IngestRouteCollector::new(
@@ -1263,6 +1264,11 @@ impl RuntimeIngestorHost {
         let row_bound = self.group_row_bound();
         loop {
             nervix_primitives::task::consume_budget().await;
+            if *self.shutdown.borrow() {
+                let payload = Self::owned_batch(messages).await;
+                let stopped = Report::new(IngestorIntakeError::Stopped);
+                return self.leave_to_next_copy(payload, stopped);
+            }
             let payloads = messages
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
@@ -1474,6 +1480,11 @@ impl RuntimeIngestorHost {
                 | IngestorQuiesceIntake::Dropped
                 | IngestorQuiesceIntake::Rejected => return Ok(false),
             };
+            if *self.shutdown.borrow() {
+                let stopped = Report::new(IngestorIntakeError::Stopped);
+                self.leave_to_next_copy(payload, stopped)?;
+                return Ok(false);
+            }
             let mut decoding = BatchDecoding::new(
                 &self.codec,
                 payload.kept_payloads(),
@@ -1907,23 +1918,20 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
         match &self.allowance {
-            Some(allowance) if allowance.handling() == nervix_models::RateLimitHandling::Hold => {
-                allowance.read_budget(window)
-            }
-            Some(_) => IngestorReadBudget::Take(window),
+            Some(allowance) => allowance.read_budget(window),
             None => IngestorReadBudget::Take(window),
         }
     }
 
     fn record_rate_limit_hold_started(&self) {
         if let Some(allowance) = &self.allowance {
-            allowance.record_hold_started();
+            allowance.record_pause_started();
         }
     }
 
     fn record_rate_limit_hold_ended(&self, held: Duration) {
         if let Some(allowance) = &self.allowance {
-            allowance.record_hold_ended(held);
+            allowance.record_pause_ended(held);
         }
     }
 

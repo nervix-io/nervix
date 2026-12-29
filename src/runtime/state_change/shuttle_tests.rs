@@ -48,12 +48,11 @@ use nonzero_ext::nonzero;
 use super::{
     branch::{BranchStateChange, ChangeEnd, ForgottenKeys, SelectedKeys, change_ticket},
     judge::tests::{binary, column, field},
-    lookup::PageLookup,
     *,
 };
 use crate::{
     runtime::{
-        DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorCheckpointPurpose,
+        BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorCheckpointPurpose,
         ProcessorRuntimeContext, RelayPartitioning, RelayRecordBatch, RuntimeEnvironment,
         RuntimeSettings, RuntimeState, RuntimeStatePlacement, TaskStopWait,
         entity_gate::shuttle_tests::held_drain,
@@ -166,7 +165,11 @@ fn rows_where(name: &str, value: i64) -> SelectedRows {
             partition: 0,
             now: Timestamp::from_unix_nanos(1),
         },
-        branch: None,
+        seek: Box::new(crate::runtime::state_table_read::StateTableSeek {
+            fixed: Vec::new(),
+            lower: std::ops::Bound::Unbounded,
+            upper: std::ops::Bound::Unbounded,
+        }),
     }
 }
 
@@ -174,14 +177,14 @@ fn rows_where(name: &str, value: i64) -> SelectedRows {
 async fn change_page(
     unit: &StateChangeUnit,
     rows: &SelectedRows,
-    after: Option<BranchKeyFingerprint>,
+    after: Option<nervix_models::BranchKeyPosition>,
     stop: &CancellationToken,
 ) -> ChangedPage {
     let range = KeyRange {
         after,
         through: None,
     };
-    unit.change_placed_page(rows, range, &Arc::new(RangeVisits::of(&[])), stop)
+    unit.change_placed_page(rows, &range, &Arc::new(RangeVisits::of(&[])), stop)
         .await
 }
 
@@ -544,50 +547,11 @@ impl DeduplicatorNode {
             .unit_quiesce_counters(&self.domain, Self::unit_ref())
     }
 
-    /// Starts the unit, which goes on with the branches of `handoffs` and begins every further one
-    /// its partition holds.
-    ///
-    /// A unit asks its partition's owner about every record it takes, over the node's connections,
-    /// and no model has any. This one follows what the partition decides, but knows no parametrizer
-    /// it could ask about.
+    /// Starts the unit, which follows this node's partition, goes on with the branches of
+    /// `handoffs`, and runs each branch the partition holds.
     fn start(&self, handoffs: Vec<ProcessorBranchHandoff>) -> RunningUnit {
-        self.run(None, handoffs)
-    }
-
-    /// Hands the branches of `unit` to a unit that knows its parametrizer, and so tells from the
-    /// partition's table whether a branch no task runs is over. The unit takes no record from then
-    /// on, for it would ask about each.
-    ///
-    /// This returns only after the unit answered, so it holds the branches it was handed by then.
-    async fn know_parametrizer(&self, unit: RunningUnit) -> RunningUnit {
-        let handoffs = unit
-            .task
-            .handoff()
-            .await
-            .assured("the unit hands its branches over");
-        let unit = self.run(Some(by_tenant()), handoffs);
-        let visited = VisitedKeys::Placed(Arc::new(RangeVisits::default()));
-        let (response, places) = oneshot::channel();
-        unit.task
-            .reads
-            .send(ProcessorUnitRead::LocateBranches(PageLookup::new(
-                visited,
-                [acme()],
-                response,
-            )))
-            .await
-            .discarded("a unit that ended drops the question, which the answer below shows");
-        places.await.assured("the unit answers while it runs");
-        unit
-    }
-
-    fn run(
-        &self,
-        parametrizer: Option<ParametrizerName>,
-        handoffs: Vec<ProcessorBranchHandoff>,
-    ) -> RunningUnit {
         let mut template = unique_users();
-        template.parametrizer = parametrizer;
+        template.parametrizer = Some(by_tenant());
         let parts =
             ProcessorParts::following_test_partition(&self.runtime, &self.domain, &template.owner);
         let input = self.orders.input(&template.owner);
@@ -617,8 +581,10 @@ impl DeduplicatorNode {
             unit: entity.clone(),
             parametrizer: Some(by_tenant()),
             transition: None,
+            order: Some(BranchKeyOrder::of(&[field("tenant", ParseAsType::String)])),
             owner: StateOwner::Deduplicator {
                 reads: running.task.reads.clone(),
+                restore: running.task.restore.clone(),
                 key: key.fields().to_vec(),
             },
             freeze: OwnershipHandoffFreezeWatch::for_unit(&self.runtime, entity),
@@ -843,7 +809,6 @@ fn a_statement_beside_the_removal_of_a_branch() {
         unit.take(acme(), CHOSEN).await;
         unit.take(beta(), CHOSEN).await;
         unit.take(beta(), KEPT).await;
-        let unit = node.know_parametrizer(unit).await;
 
         let statement = spawn_page(
             node.changed_unit(&unit),
@@ -1245,6 +1210,7 @@ impl RelayNode {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: partitions(nonzero!(4_u16)),
             previous: partitions(nonzero!(8_u16)),
+            holding: Default::default(),
             unit,
         };
         Self::keep(runtime, domain, state, unit, Some(transition), [beta()])
@@ -1312,6 +1278,7 @@ impl RelayNode {
             unit: entity.clone(),
             parametrizer: Some(by_tenant()),
             transition: self.transition.clone(),
+            order: Some(BranchKeyOrder::of(&[field("tenant", ParseAsType::String)])),
             owner: StateOwner::Relay {
                 commands: self.task.commands.clone(),
                 fields: 1,
@@ -1362,6 +1329,7 @@ impl RelayNode {
         let forgotten = ask_holder(&self.task.commands, &subject, |reply| {
             RelayStateCommand::PartitionKey(RowHolderRequest {
                 epoch: subject.epoch,
+                claimant: subject.claimant,
                 step: RowHolderStep::Forget {
                     keys: vec![PartitionCatalogKey::from(&key)],
                     reply,

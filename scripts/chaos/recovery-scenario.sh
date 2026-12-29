@@ -137,6 +137,38 @@ recovery_final_boundary() {
         || recovery_fail product 'accepted-input ledger did not cover the final source boundary'
 }
 
+# Uploads FILE of the suite's fixtures/KIND folder into DOMAIN as the next version of RESOURCE, which
+# must be VERSION. CASE_DIR keeps the file's digest and the CLI's answer.
+recovery_upload_resource() {
+    local case_dir="$1"
+    local domain="$2"
+    local resource="$3"
+    local kind="$4"
+    local file="$5"
+    local version="$6"
+    local directory="${artifact_dir}/fixtures/${kind}"
+    mkdir -p "$(dirname "${directory}/${file}")"
+    cp "${script_dir}/fixtures/${kind}/${file}" "${directory}/${file}"
+    chmod -R a+rX "${directory}"
+    sha256sum "${directory}/${file}" >"${case_dir}/${resource}-${version}.sha256"
+    compose run --rm --no-deps -v "${directory}:/chaos-resource:ro" admin \
+        nervix-cli --server "http://${cli_host}:47391" --domain "${domain}" \
+        --password "${CHAOS_PASSWORD}" --command "UPLOAD RESOURCE ${resource} VERSION '/chaos-resource';" \
+        >"${case_dir}/${resource}-${version}.txt" 2>&1 || true
+    grep -Fxq "uploaded resource version ${version}" "${case_dir}/${resource}-${version}.txt" \
+        || recovery_fail setup "${file} was not uploaded as version ${version} of ${resource}; see ${case_dir#"${artifact_dir}/"}/${resource}-${version}.txt"
+}
+
+# True once the description of a parametrizer that FILE holds shows COUNT partitions and no previous
+# ones, which it does from the end of a change of the count on.
+recovery_count_change_ended() {
+    awk -F ': ' -v count="$2" '
+        $1 == "partitions" { current = $2 }
+        $1 == "previous partitions" { changing = 1 }
+        END { exit !(current == count && !changing) }
+    ' "$1"
+}
+
 # Runs each LABEL STATEMENT pair through the packaged CLI against HOST in one administration
 # container, one CLI process and session per statement, and splits the transcript into
 # OUTPUT_DIR/LABEL.txt with the exit status in OUTPUT_DIR/LABEL.status. A statement that started

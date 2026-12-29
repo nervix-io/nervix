@@ -308,14 +308,16 @@ partition of the new count, and instance `i` of `INSTANCES n` serves the new par
 mod n = i`.
 
 Whether an entity can run several instances is declared by the entity, and the
-[capability reference](connector-capabilities.md) lists it. `CLIENT CONSUMER`, `ICEBERG TABLE` and
-`MQTT TOPIC` emitters run one instance and refuse the clause with their reason, such as
-`ICEBERG TABLE emitters commit through one table writer, so they refuse INSTANCES`:
+[capability reference](connector-capabilities.md) lists it. `CLIENT CONSUMER`, `ICEBERG TABLE`,
+`MQTT TOPIC` and `PROMETHEUS EXPOSITION` emitters run one instance and refuse the clause with
+their reason, such as `ICEBERG TABLE emitters commit through one table writer, so they refuse INSTANCES`:
 
 - a client consumer delivers its rows to application sessions through one consumer stream;
 - an Iceberg emitter stages its rows and commits each snapshot of the table through one writer;
 - an MQTT broker keeps one session per client identifier, so a second connection with the emitter's
-  identifier would take the first one's session over.
+  identifier would take the first one's session over;
+- a Prometheus exposition emitter exposes one metric family under its emitter label, so multiple
+  instances would duplicate its series identity.
 
 `SHOW CREATE EMITTER` writes `INSTANCES` after the input list and leaves the single default
 instance unwritten. `SHOW CLUSTER STATUS` lists each instance as `unit=instance:<i>` with its owner.
@@ -477,6 +479,7 @@ whether they are sent again, counted as delivered or failed.
 | Iceberg | `ACK` | Successful catalog commit |
 | HTTP | `ACK` | Complete successful response headers |
 | Client | `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | A current consumer attempt's explicit application ACK |
+| Prometheus Exposition | None (no `MODE` clause) | The emitter applies each valid row in memory to its exposition series and republishes the snapshot for scraping |
 
 ### Lost in flight
 
@@ -1118,11 +1121,11 @@ destination. The complete candidate is validated before the transaction commits 
 effective drain obligation as an `ALTER` replacement. A destination that remains unavailable can
 prevent that drain. The operator can repair it, or `STOP` the domain, change the emitter while
 stopped, and `START` again. A graceful `STOP` does not wait for a destination that stays
-unavailable: records the emitter holds for a retry and those that waited behind them are cut and
-listed in the stop's answer, while a publish attempt already on the wire runs to its outcome, so a
-destination that accepts a request and never answers needs `STOP ENFORCE AFTER <duration>`. An
-emitter with a `REQUIRED WAIT` dependency is the exception: the stop waits for the records behind
-its retry. Stopping discards prepared requests and retry state; attached work depends on its
+unavailable or for missing `REQUIRED WAIT` state: records the emitter holds for a retry or on
+`REQUIRED WAIT`, together with those that waited behind them, are cut and listed in the stop's
+answer, while a publish attempt already on the wire runs to its outcome, so a destination that
+accepts a request and never answers needs `STOP ENFORCE AFTER <duration>`. Stopping discards
+prepared requests, retry state and parked `REQUIRED WAIT` batches; attached work depends on its
 ingestor's redelivery contract, and an endpoint that applied a request before losing its response
 may see a duplicate.
 
@@ -1132,12 +1135,13 @@ flush; `MODE` controls when each record in that flush counts as published. `ATTA
 `DETACHED` are orthogonal: a detached emitter acknowledges upstream immediately but still performs
 its declared confirmations and retries for error visibility and backpressure.
 
-A stopping domain changes that. Once its domain [stops](domains-and-time.md#stopping-a-domain), such
-an emitter takes the rest of its input too, so nothing waits behind an unavailable destination. It
+A stopping domain changes that. Once its domain [stops](domains-and-time.md#stopping-a-domain), an
+emitter holding a retry or a `REQUIRED WAIT` batch takes the rest of its queued input too, in
+arrival order, so nothing waits behind an unavailable destination or missing required state. It
 does the same when its node shuts down and no other node goes on running the domain. While one does,
-it leaves that input to [its next owner](shutdown.md#saving-what-the-node-holds). An emitter with a
-`REQUIRED WAIT` dependency leaves its input in its relays in every case, because the wait for
-missing state would hold up the retry too.
+it leaves that input to [its next owner](shutdown.md#saving-what-the-node-holds). If a stop is
+called off (`STOP CANCEL AFTER` or `CANCEL`), backpressure returns and parked batches resume in
+arrival order once their state arrives.
 
 #### HTTP inspection and metrics
 
@@ -1552,7 +1556,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <emitter>
   | DROP ENCODE
   | SET <envelope clause>
   | DROP <envelope clause keywords>
-  | SET PROPERTIES { '<key>' = <expression>, ... }
+  | SET PROPERTIES { <key> = <expression>, ... }
   | DROP PROPERTIES
   | SET INHERIT <inheritance>
   | DROP INHERIT
@@ -1780,7 +1784,7 @@ Each emitter that writes transport headers declares a
 | `NATS STREAM` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `SQS QUEUE` | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
 
-`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` refuse `write_header`: their records write no headers of their own.
+`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` refuse `write_header`: their records write no headers of their own.
 <!-- connector-matrix:emit-headers:end -->
 
 Where an emitter keeps one value per name, a second `write_header` whose name is a string literal equal,
@@ -1803,7 +1807,7 @@ Emitter expressions use the same typed surface as other runtime nodes:
 Nothing [supplies the result type](filter-map-functions.md#where-the-type-comes-from) of a
 conversion or a JSON read in `VALUES` and envelope expressions, so write it after the name, as in
 `PARSE::<I64>(input.amount_text)`. A number on its own takes the type its envelope property
-declares, as in `'priority' = 5`. In `VALUES` it is an `I64` or an `F64`; write `CAST::<I32>(5)`
+declares, as in `priority = 5`. In `VALUES` it is an `I64` or an `F64`; write `CAST::<I32>(5)`
 for another type.
 
 See [Expression Functions](filter-map-functions.md) for the full function reference.
@@ -1835,15 +1839,16 @@ TO <client> [<locator>] [<entity options>]
   [TIMESTAMP <expression>]
   [DELIVER AFTER <duration>] [DELAY <duration>]
   [REPLY TO <expression>] [MESSAGE ID <expression>] [DEDUPLICATION ID <expression>]
-  [PROPERTIES { '<key>' = <expression>, … }]
+  [PROPERTIES { <key> = <expression>, … }]
 [INHERIT …] [SET …] [WHERE …] [INVOKE …]
 ```
 
 A statement writes each clause at most once, in this order, and only where the emitter's entity
 declares it; completion offers exactly the clauses the entity declares. `PROPERTIES` sets keys of
-the entity's closed property set, each at most once and in any order. A clause or key the entity
-does not declare is refused where it is written, with the entity and the clause or key named, and
-the registry refuses it again in a Model that reaches it another way. The
+the entity's closed property set, written without quotes in lower case (exact declared spelling),
+each at most once and in any order; a quoted name, another letter case, or a clause or key the
+entity does not declare is refused as a syntax error where it is written, and
+the registry refuses an undeclared clause or key again in a Model that reaches it another way. The
 [capability matrix](connector-capabilities.md) lists the clauses and properties each entity
 declares, and each entity's section below says what its transport does with them. `KAFKA TOPIC`
 declares `KEY`, `PARTITION FROM BRANCH` and `TIMESTAMP`, which [Kafka](#kafka) writes as each record's key, destination partition and create time, `PULSAR TOPIC`
@@ -2218,7 +2223,7 @@ lists the exact driver codes for each declared outcome.
 | What happened | What Nervix does |
 | --- | --- |
 | Kafka rejected one record, for example with `MSG_SIZE_TOO_LARGE` or `INVALID_TIMESTAMP` | When the emitter receives that rejection, only that record follows its error arms. The broker's code name appears in `error.external_code`. Other records keep their own delivery outcomes. |
-| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic, also one deleted while the emitter writes to it. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
+| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic, also one deleted while the emitter writes to it. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER KAFKA CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
 | Another driver failure occurred, for example the broker disconnected | The failure is transient. The host uses the emitter's `RETRY POLICY` for its next attempt at unresolved work. |
 
 In `MODE ACK`, the emitter waits for Kafka's delivery report and can act on a broker rejection of
@@ -2432,7 +2437,7 @@ CREATE RABBITMQ QUEUE EMITTER <name>
     [PERSISTENT]
     [MANDATORY]
     [TIMESTAMP occurred_at]
-    [PROPERTIES { '<key>' = <expression>, ... }]
+    [PROPERTIES { <key> = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE;
@@ -2478,7 +2483,7 @@ CREATE RABBITMQ EXCHANGE EMITTER <name>
     [PERSISTENT]
     [MANDATORY]
     [TIMESTAMP occurred_at]
-    [PROPERTIES { '<key>' = <expression>, ... }]
+    [PROPERTIES { <key> = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE;
@@ -2584,8 +2589,8 @@ CREATE RABBITMQ QUEUE EMITTER notifications FROM events
   PERSISTENT
   MANDATORY
   TIMESTAMP input.occurred_at
-  PROPERTIES { 'content_type' = 'application/json', 'message_id' = input.id,
-               'priority' = 5 }
+  PROPERTIES { content_type = 'application/json', message_id = input.id,
+               priority = 5 }
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```
@@ -2880,7 +2885,7 @@ CREATE MQTT TOPIC EMITTER <name>
     MODE <mode>
     ENCODE USING <codec>
     [RETAIN]
-    [PROPERTIES { '<key>' = <expression>, ... }]
+    [PROPERTIES { <key> = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE;
@@ -2947,8 +2952,9 @@ so `TOPIC 'devices/+'` is refused when the emitter is created. The client's `add
 by its scheme, host and port alone, as [MQTT ingestion](ingestors.md#mqtt) describes.
 
 Write `RETAIN` after `ENCODE USING <codec>` to ask the broker to retain each publication for later
-subscribers. Optional `PROPERTIES { '<key>' = <expression>, ... }` follows `RETAIN`, or the codec
-when the flag is omitted. Each key may occur once, and every value must have its exact, required,
+subscribers. Optional `PROPERTIES { <key> = <expression>, ... }` follows `RETAIN`, or the codec
+when the flag is omitted. Write each key without quotes in lower case (exact declared spelling);
+each key may occur once, and every value must have its exact, required,
 non-sensitive type (use explicit sensitive-value leakage where intended):
 
 | Property | Exact type | Meaning |
@@ -3813,7 +3819,7 @@ CREATE OTEL LOGS EMITTER <name>
   FROM <relay>
   TO <client>
     MODE <mode>
-    VALUES { '<field>' = <expression>, ... }
+    VALUES { <field> = <expression>, ... }
   [ATTRIBUTES {'tenant' = 'eu'}]
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
@@ -3833,7 +3839,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |
 | BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
@@ -3862,7 +3868,7 @@ CREATE OTEL TRACES EMITTER <name>
   FROM <relay>
   TO <client>
     MODE <mode>
-    VALUES { '<field>' = <expression>, ... }
+    VALUES { <field> = <expression>, ... }
   [ATTRIBUTES {'tenant' = 'eu'}]
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
@@ -3882,7 +3888,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |
 | BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
@@ -3912,7 +3918,7 @@ CREATE OTEL METRICS EMITTER <name>
   TO <client>
   (METRIC 'temperature' UNIT 'Cel' GAUGE | METRIC 'requests' UNIT '1' SUM MONOTONIC DELTA | METRIC 'latency' UNIT 'ms' HISTOGRAM CUMULATIVE)
     MODE <mode>
-    VALUES { '<field>' = <expression>, ... }
+    VALUES { <field> = <expression>, ... }
   [ATTRIBUTES {'tenant' = 'eu'}]
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
@@ -3932,7 +3938,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |
 | BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
@@ -3987,14 +3993,14 @@ Nervix splits each pair at its first `=`, trims the whitespace around the name a
 lowercases the name and percent-decodes the value once. A literal `+` remains `+`; `%2B` also
 decodes to `+`, and `%252C` decodes to the literal `%2C`. Encode a comma inside a value as `%2C`
 and a space as `%20`; encoded leading and trailing spaces belong to the value. Empty input supplies
-no headers, and a name given more than once sends only its last value. `CREATE CLIENT` and
-`ALTER CLIENT` refuse a pair without `=` or with an empty name. When the emitter opens, it refuses
+no headers, and a name given more than once sends only its last value. `CREATE OTEL CLIENT` and
+`ALTER OTEL CLIENT` refuse a pair without `=` or with an empty name. When the emitter opens, it refuses
 a name that is not a valid HTTP header name; for `grpc`, a name ending in `-bin`, which gRPC
 reserves for binary metadata; and a decoded value that holds a control character other than tab.
 Client inspection shows `headers` as `********`.
 
 The TLS file keys need an `https` endpoint on either protocol, and `tls_cert_file` and
-`tls_key_file` go together; `CREATE CLIENT` and `ALTER CLIENT` check both before reading a file or
+`tls_key_file` go together; `CREATE OTEL CLIENT` and `ALTER OTEL CLIENT` check both before reading a file or
 opening a transport. Mount the files as resources. The certificate and key are the emitter's client
 identity. `tls_ca_file` adds a trust root rather than replacing the built-in ones: `grpc` trusts the
 bundled WebPKI roots and the file, and `http/protobuf` trusts Nervix's bundled Mozilla roots, the
@@ -4017,12 +4023,12 @@ CREATE OTEL LOGS EMITTER audit_to_otel
   FROM audit_events
   TO otel_main
   MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
-    'time' = input.event_ts,
-    'severity_text' = input.level,
-    'severity_number' = input.level_num,
-    'body' = input.message,
-    'trace_id' = input.trace_id,
-    'span_id' = input.span_id
+    time = input.event_ts,
+    severity_text = input.level,
+    severity_number = input.level_num,
+    body = input.message,
+    trace_id = input.trace_id,
+    span_id = input.span_id
   }
   ATTRIBUTES {
     'user.id' = input.user_id,
@@ -4039,6 +4045,9 @@ CREATE OTEL LOGS EMITTER audit_to_otel
 
 The clause order is fixed: destination and metric options, `MODE`, required `VALUES`, optional
 `ATTRIBUTES`, optional `RESOURCE`, then optional `SCOPE '<name>' [VERSION '<version>']`.
+`VALUES` keys are unquoted lower-case Nervix-defined signal field names (unknown, wrong-case,
+repeated, or quoted keys are syntax errors at the key). `ATTRIBUTES` and `RESOURCE` keys are
+operator- or collector-defined and stay quoted.
 `RESOURCE` is literal-only and `SCOPE` is fixed, so every request an emitter sends carries the
 same resource and scope. Normal sensitivity rules apply to every expression, including
 `ATTRIBUTES`.
@@ -4060,9 +4069,9 @@ DESCRIPTION 'Completed HTTP requests'
 SUM MONOTONIC DELTA
 MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
 VALUES {
-  'time' = input.window_end,
-  'start_time' = input.window_start,
-  'value' = input.request_count
+  time = input.window_end,
+  start_time = input.window_start,
+  value = input.request_count
 }
 ATTRIBUTES { 'http.route' = input.route }
 RESOURCE { 'service.name' = 'checkout-pipeline' }
@@ -5567,13 +5576,143 @@ table that cannot be used as configured, a failure to open the emitter, or an an
 not name. Rows the emitter staged give up together, as a batch failure whose report names no row,
 as [Giving up](#giving-up) describes.
 
+### Prometheus
+
+<!-- connector-matrix:emit-prometheus-exposition:start -->
+```plexus,ignore
+CREATE PROMETHEUS EXPOSITION EMITTER <name>
+  FROM <relay>
+  TO <endpoint>
+  (METRIC 'orders_total' HELP 'Completed orders' COUNTER | METRIC 'queue_depth' HELP 'Queue depth' GAUGE | METRIC 'latency_seconds' HELP 'Request latency' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10))
+  (MAX SERIES 10000)
+    VALUES { <field> = <expression>, ... }
+  [LABELS {'region' = region}]
+  <construction>
+  FLUSH IMMEDIATE;
+```
+
+Angle brackets and alternatives form a synopsis; option values shown are declared examples. This entity takes no MODE clause.
+
+| Capability | Declaration |
+| --- | --- |
+| Reference | PROMETHEUS endpoint |
+| Locator and validation rule | Not offered: The referenced PROMETHEUS ENDPOINT owns the host and path scraped by Prometheus, and METRIC names the exposed metric family; this body has no separate external-name locator. |
+| Modes (complete bodies after MODE) | None (no MODE clause) |
+| Options in statement order | `METRIC 'orders_total' HELP 'Completed orders' COUNTER` (composed clause); `METRIC 'queue_depth' HELP 'Queue depth' GAUGE` (composed clause); `METRIC 'latency_seconds' HELP 'Request latency' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)` (composed clause); required<br>`MAX SERIES 10000` (positive count); required<br>`LABELS {'region' = region}` (named expressions); optional; omitted when unset |
+| Headers | Not offered: Exposition metrics carry labeled numeric samples in Prometheus text format on a domain PROMETHEUS ENDPOINT; transport headers are not a per-record mapping. |
+| Connector events | None declared. |
+| Instancing | single: expose one metric family per emitter |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |
+| BATCH | unavailable: update in-memory exposition series directly |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
+| Batch transformation required | no |
+| Envelope | Not offered: This implementation updates in-memory Prometheus series directly from VALUES and LABELS; it declares no per-record envelope clauses. |
+| PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; metric values and labels are declared in VALUES and LABELS. |
+| External code (`error.external_code`) | Not offered: Rows are validated and applied in memory to the endpoint's Prometheus registry; no external service answers with a code. |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
+| Buffers | the series held for exposition (for histograms, MAX SERIES × (buckets + 3) samples): set by MAX SERIES; when full, rejects a row that would create a new series under the emitter's message-error policy; existing series keep updating |
+| Network waits | The connector waits on no network peer of its own. |
+| Driver limits | None declared. |
+| Stalled-peer checks | None: no client deadline key bounds a wait. |
+
+See the [PROMETHEUS EXPOSITION capability and mirror reference](connector-capabilities.md#prometheus-exposition-emit).
+<!-- connector-matrix:emit-prometheus-exposition:end -->
+
+```plexus
+CREATE VHOST telemetry telemetry.example.com;
+CREATE PROMETHEUS ENDPOINT orders_metrics ON telemetry PATH '/metrics';
+
+CREATE PROMETHEUS EXPOSITION EMITTER orders_total
+  FROM orders
+  TO orders_metrics
+  METRIC 'orders_total' HELP 'Completed orders' COUNTER
+  MAX SERIES 10000
+  VALUES { value = 1 }
+  LABELS { 'region' = input.region, 'status' = input.status }
+  FLUSH IMMEDIATE
+  ON REJECTED ERROR LOG;
+
+CREATE PROMETHEUS EXPOSITION EMITTER latency_seconds
+  FROM orders
+  TO orders_metrics
+  METRIC 'latency_seconds' HELP 'Request latency in seconds' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+  MAX SERIES 10000
+  VALUES { value = input.elapsed_seconds }
+  LABELS { 'region' = input.region }
+  FLUSH IMMEDIATE
+  ON REJECTED ERROR LOG;
+```
+
+A `PROMETHEUS EXPOSITION EMITTER` exposes `COUNTER`, `GAUGE`, or `HISTOGRAM` series on a domain
+`PROMETHEUS ENDPOINT` so Prometheus can scrape them in text exposition format. It names an
+endpoint (`TO <endpoint>`), takes no client, no codec, no `MODE`, no `BATCH`, and no `INSTANCES`.
+
+- `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE | HISTOGRAM BUCKETS (<bound>, ...))` declares
+  the metric family name (validated against `[a-zA-Z_:][a-zA-Z0-9_:]*`), optional non-empty `HELP`
+  text, and metric kind. When `HELP` is omitted, no `# HELP` line is emitted.
+  - `BUCKETS (...)` is required for `HISTOGRAM` and refused for `COUNTER` and `GAUGE`. The list
+    must contain at least one finite bound in strictly increasing order and must not include
+    explicit `+Inf` (Prometheus appends the `+Inf` bucket automatically).
+  - Multiple exposition emitters in the same domain may share a metric family name only when their
+    kind, `HELP`, label names, and (for histograms) bucket upper bounds agree.
+- `MAX SERIES <n>` bounds the number of distinct label sets the emitter holds in memory. A
+  histogram series holds `buckets + 3` samples (one cumulative `_bucket` per finite bound,
+  `le="+Inf"`, `_sum`, and `_count`), so its documented memory bound is
+  `MAX SERIES × (buckets + 3)` samples. A row that would introduce a new label set beyond
+  `MAX SERIES` is rejected as a `LIMIT` message error under the emitter's error arms rather than
+  failing the emitter.
+- `VALUES { value = <expression> }` takes the unquoted lower-case key `value` (unknown,
+  wrong-case, repeated, or quoted keys are syntax errors at the key) and accepts an integer-family
+  or `F64` expression. Counters add
+  each non-negative value (`inc_by`); gauges replace the series value (`set`, last row wins within
+  a write); histograms observe each finite value (`observe`), exposing cumulative `_bucket` lines
+  (including `le="+Inf"`), `_sum`, and `_count`. Null values, non-finite floats (`NaN`, infinities),
+  and negative counter increments are rejected as `VALIDATION` message errors.
+- `LABELS { '<name>' = <expression>, ... }` is optional and accepts `STRING` expressions only,
+  with no implicit stringification. Every label name must match `[a-zA-Z_][a-zA-Z0-9_]*`;
+  `__`-prefixed names as well as `domain` and `emitter` are refused at `CREATE` and `ALTER`, and
+  `le` is additionally refused on `HISTOGRAM` emitters because Prometheus reserves it for bucket
+  upper bounds. Nervix attaches `domain` and `emitter` automatically to every exposed series. A
+  row with a null label value is rejected as a `VALIDATION` message error. Because the endpoint is
+  unauthenticated external emission, sensitive expressions in `VALUES` or `LABELS` require explicit
+  leakage.
+- Series are held only on the node that owns the emitter unit; scraping the endpoint on another
+  live node in the domain returns an empty exposition for that emitter. Closing or dropping the
+  emitter unregisters its collector from the endpoint's exposition registry so no stale family
+  remains.
+- **Lifecycle guarantees and non-guarantees:**
+  - **Owner failover:** when the owning node stops or is killed, the family disappears from its
+    exposition and appears on the new owner starting from empty (counters reset to zero). No node
+    ever exposes two copies of a family; rows acknowledged before the move are counted once on the
+    old owner, and rows replayed after the move are counted on the new owner only.
+  - **Drain and stop:** a node drain finishes the emitter with `NothingHeld` and unregisters its
+    collector from the endpoint's exposition registry before the route answers subsequent scrapes,
+    so a scrape never observes a family of an emitter that ended.
+  - **`ALTER` and `DROP`:** an `ALTER` changing the metric name, kind, `HELP`, labels, histogram
+    buckets, or `MAX SERIES` stops and unregisters the old collector and replaces the series set
+    from empty, while sibling emitters sharing the endpoint keep serving uninterrupted.
+    `DROP EMITTER` removes the dropped emitter's family immediately without interrupting sibling
+    emitters.
+  - **Domain `STOP` and `START`:** `STOP` withdraws the endpoint (`404`); `START` republishes the
+    route and all families start from empty.
+  - **Node restart:** a restarted non-owner answers `503` before its routes install and an empty
+    `200` exposition once routes install, never exposing stale series.
+  - **Host metrics and `DESCRIBE EMITTER`:** the host counts delivered
+    (`nervix_messages_total` with `target_kind="EMITTER"`, `direction="sent"`) and rejected
+    (`nervix_emitter_records_rejected_total`, such as `code="limit"` for `MAX SERIES` and
+    `code="validation"` for invalid values or null labels) rows as for every emitter.
+    `DESCRIBE EMITTER` reports the live series count against `MAX SERIES` as
+    `exposition_series: <active>/<max_series>`.
+
 ## Codec Behavior On Emission
 
 `ENCODE USING <codec>` follows the emitter it encodes for, because whether a codec applies is a
 property of the emitter. Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS and Sentry publish an
 encoded payload and require it. ClickHouse, Postgres, MySQL, and MongoDB map columns with `VALUES`
 and do not take a codec. OTEL maps signal fields and attributes with `VALUES` and takes no codec.
-Iceberg writes typed records and takes none.
+Iceberg writes typed records and takes none. Prometheus exposition maps `VALUES` and `LABELS`
+directly and takes no codec.
 
 JAQ-native codecs can reshape outbound payloads with `ON EMITTING` before writing the selected
 format:
@@ -5664,6 +5803,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MongoDB | Retry after a write the server never answered, lost ACK, or attached sibling failure; a failed write concern adds none, since its retry carries only the documents the write left unresolved | Any failure after detached relay acceptance; a committed write can survive a crash before Nervix observes success; a document the server applied under a write concern it could not satisfy is delivered, and lost if the deployment later rolls the write back | `ON CONFLICT` |
 | Iceberg | Redelivery after a lost ACK, an attached sibling failure, or an emitter that ended before a retry learned whether the catalog applied its commit; appends repeat rows | Crash before catalog commit loses staged work unless the attached ingestor redelivers; detached mode accepts that loss | None; appends are not idempotent |
+| Prometheus Exposition | Redelivery after a lost upstream ACK or attached sibling failure increments a counter again (gauges overwrite with the latest value); rows replayed after owner failover are counted on the new owner only | In-memory series are cleared on owner failover, node drain, `ALTER`, `DROP`, and domain `STOP`/`START` (counters reset to zero); detached mode does not hold upstream ACKs | Gauges overwrite the series value; counters are additive |
 
 The [publishing-mode table](#publishing-modes) names each transport's exact completion point.
 `ATTACHED` waits only for that declared point and cannot make an earlier `NO ACK` boundary durable.

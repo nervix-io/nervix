@@ -1708,7 +1708,8 @@ fn captured_checkpoints(
                 });
             }
             // A guest's checkpoint is listed and captured apart from these, and a backup leaves out
-            // the rows a reorderer holds, as the declaration of its state says.
+            // the rows a reorderer holds and the records a correlator keeps waiting, as the
+            // declarations of their states say.
             RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::BranchAggregated
             | RuntimeStateKind::Correlator
@@ -1836,6 +1837,7 @@ mod tests {
     use crate::runtime::{backup_capture_fence, encode_branch_lru_snapshot};
 
     mod guest_saves;
+    mod stored_inferencers;
 
     impl Runtime {
         /// Takes the instant of a quiesced cut of `domain` and keeps it, so that a test sees what
@@ -1957,7 +1959,12 @@ mod tests {
             super::super::ScheduledStateAssignment {
                 checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: super::super::ScheduledStateIdentity {
-                    inferencer_model: None,
+                    inferencer_model: match kind {
+                        ModelKind::Inferencer => Some(
+                            nervix_models::InferencerModelFingerprint::from_digest([5; 32]),
+                        ),
+                        _ => None,
+                    },
                     schema_fingerprint: SchemaFingerprint::from_digest([4; 32]),
                     wasm_state_generations: Some(nervix_models::WasmStateGenerations::first()),
                 },
@@ -2013,6 +2020,7 @@ mod tests {
             ),
             incarnation,
             wasm: nervix_models::BranchWasmStates::none(),
+            claimed_in: None,
         }
     }
 
@@ -2051,7 +2059,8 @@ mod tests {
                 .publish_sealed_snapshot(
                     &lifecycle,
                     9,
-                    &encode_branch_lru_snapshot(&[branch("alpha", 3)]).assured("lifecycle encodes"),
+                    &encode_branch_lru_snapshot(&[branch("alpha", 3)], None)
+                        .assured("lifecycle encodes"),
                 )
                 .assured("lifecycle persists");
             let placement = RuntimeStatePlacement {
@@ -2173,7 +2182,7 @@ mod tests {
                 .publish_sealed_snapshot(
                     &lifecycle,
                     9,
-                    &encode_branch_lru_snapshot(&branches).assured("lifecycle encodes"),
+                    &encode_branch_lru_snapshot(&branches, None).assured("lifecycle encodes"),
                 )
                 .assured("lifecycle persists");
             let placement = RuntimeStatePlacement {
@@ -2280,7 +2289,7 @@ mod tests {
                 .publish_sealed_snapshot(
                     &lifecycle,
                     9,
-                    &encode_branch_lru_snapshot(&[branch("alpha", 3)])
+                    &encode_branch_lru_snapshot(&[branch("alpha", 3)], None)
                         .assured("current lifecycle encodes"),
                 )
                 .assured("lifecycle persists");
@@ -2381,7 +2390,7 @@ mod tests {
             .publish_sealed_snapshot(
                 &lifecycle,
                 9,
-                &encode_branch_lru_snapshot(&[]).assured("empty current lifecycle encodes"),
+                &encode_branch_lru_snapshot(&[], None).assured("empty current lifecycle encodes"),
             )
             .assured("eviction persists");
         let captured = capture(&runtime, &domain, scheduled.clone())
@@ -2432,7 +2441,7 @@ mod tests {
             .publish_sealed_snapshot(
                 &lifecycle,
                 9,
-                &encode_branch_lru_snapshot(&branches).assured("the lifecycle encodes"),
+                &encode_branch_lru_snapshot(&branches, None).assured("the lifecycle encodes"),
             )
             .assured("the lifecycle persists");
         store
@@ -2542,7 +2551,8 @@ mod tests {
             .publish_sealed_snapshot(
                 &lifecycle,
                 9,
-                &encode_branch_lru_snapshot(&[branch("alpha", 3)]).assured("lifecycle encodes"),
+                &encode_branch_lru_snapshot(&[branch("alpha", 3)], None)
+                    .assured("lifecycle encodes"),
             )
             .assured("lifecycle persists");
         let payload = vec![17_u8; 2 * RESTORE_STATE_CHUNK_BYTES + 19];
@@ -2605,7 +2615,8 @@ mod tests {
             .publish_sealed_snapshot(
                 &lifecycle,
                 9,
-                &encode_branch_lru_snapshot(&[branch("alpha", 3)]).assured("the lifecycle encodes"),
+                &encode_branch_lru_snapshot(&[branch("alpha", 3)], None)
+                    .assured("the lifecycle encodes"),
             )
             .assured("the lifecycle persists");
         store

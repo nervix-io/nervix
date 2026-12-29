@@ -41,7 +41,7 @@ use nervix_models::{
     CreateSchema, DataPlaneSettings, DomainState, EntityGateTargets, Model, NodeSchedule,
     NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
     ParametrizerPartitions, ParseAsType, PartitionTransition, RelayName, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, StateInspectionBranchSelection,
+    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
 };
 use nervix_primitives::{
     sync::{mpsc, oneshot},
@@ -55,7 +55,7 @@ use super::super::{
 };
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
-    registry::{EntitySwapExecution, OwnershipFingerprints, SwapStopOrder},
+    registry::{EntitySwapExecution, OwnershipFingerprints, StateLeftBehind, SwapStopOrder},
     runtime::{
         BranchTemplate, DomainExecution, EntityGateLease, ProcessorRuntimeContext,
         ProcessorUnitRead, RelayDispatchGate, RelayRecordBatch, RuntimeEnvironment,
@@ -214,6 +214,7 @@ impl Registry {
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
                 wasm: entry.wasm,
+                claimed_in: entry.claimed_in,
             }));
         }
         Self {
@@ -493,6 +494,7 @@ impl PlannedMove {
             gate_relays: Vec::new(),
             forced_recovery_relays: Vec::new(),
             stop_order: SwapStopOrder::default(),
+            state_left_behind: StateLeftBehind::default(),
         };
         let failed = self
             .runtime
@@ -1062,7 +1064,8 @@ impl NextOwner {
                             PartitionTransitionAnswer::Forgotten
                         }
                         PartitionTransitionRequest::Locate { .. }
-                        | PartitionTransitionRequest::CatalogShard { .. } => {
+                        | PartitionTransitionRequest::CatalogShard { .. }
+                        | PartitionTransitionRequest::Takeover { .. } => {
                             panic!("a declared count says which partition holds a key")
                         }
                     };
@@ -1260,6 +1263,7 @@ impl ReportingUnit {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(Partitions::FourGrownFromTwo.resolved()),
             previous: RelayPartitioning::of_partitions(Partitions::Two.resolved()),
+            holding: BTreeSet::new(),
             unit: moved.claimant,
         };
         Self::start_as(runtime, moved.claimant, Some(transition))
@@ -1400,19 +1404,16 @@ impl ReportingUnit {
     async fn branches(&self) -> Vec<Option<BranchKey>> {
         let (response, answer) = oneshot::channel();
         self.reads
-            .send(ProcessorUnitRead::SelectStateBranches {
-                selection: StateInspectionBranchSelection::All,
-                response,
-            })
+            .send(ProcessorUnitRead::ListStateBranches { response })
             .await
             .expect("the unit takes reads");
-        let selected = timeout(WAIT, answer)
+        let running = timeout(WAIT, answer)
             .await
             .expect("the unit answers a read")
             .expect("the unit keeps the read until it answers it")
             .expect("a unit without stored state has nothing to restore first");
-        let mut keys = Vec::with_capacity(selected.branches.len());
-        for branch in selected.branches {
+        let mut keys = Vec::with_capacity(running.len());
+        for branch in running {
             keys.push(branch.key);
         }
         keys
@@ -2732,14 +2733,19 @@ async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited()
         poll!(claiming.as_mut()).is_pending(),
         "the claim waits for the owner"
     );
+    let next_subject = planned.subject(moved.holder);
     let next = ParametrizerPartitionService::new(
-        planned.subject(moved.holder),
+        next_subject.clone(),
         None,
         named("node-2"),
         replaced.service.partitioning,
+        tenant_order(),
         planned.runtime.next_branch_place_request(),
         replaced.service.freeze.clone(),
         None,
+        planned
+            .runtime
+            .parametrizer_branch_changes(&next_subject.domain, &next_subject.parametrizer),
     );
     planned.runtime.install_partition_service(&next, None);
     drop(deciding);
@@ -2779,21 +2785,26 @@ async fn a_move_copies_no_owner_that_was_replaced_while_the_copy_waited() {
         poll!(copying.as_mut()).is_pending(),
         "the copy waits for the owner"
     );
+    let next_subject = planned.subject(planned.moving);
     let next = ParametrizerPartitionService::new(
-        planned.subject(planned.moving),
+        next_subject.clone(),
         Some(ParametrizerPartition::new(
-            planned.subject(planned.moving),
-            nonzero_capacity(1),
+            next_subject.clone(),
+            Some(nonzero_capacity(1)),
             WAIT,
             Vec::new(),
-            BranchRegistry::new(),
+            tenant_order(),
             nervix_models::CheckpointLineage::new(1).into(),
         )),
         named("node-1"),
         replaced.service.partitioning,
+        tenant_order(),
         planned.runtime.next_branch_place_request(),
         replaced.service.freeze.clone(),
         None,
+        planned
+            .runtime
+            .parametrizer_branch_changes(&next_subject.domain, &next_subject.parametrizer),
     );
     planned.runtime.install_partition_service(&next, None);
     drop(deciding);
@@ -2947,3 +2958,6 @@ async fn a_partition_evicts_no_branch_once_its_registry_was_copied_for_a_move() 
         "the owner that stays enforces its lowered share: {decided:?}"
     );
 }
+
+#[path = "late_switch_tests.rs"]
+mod late_switch_tests;

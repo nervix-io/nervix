@@ -20,30 +20,6 @@ use super::{
     *,
 };
 
-impl BranchTableView {
-    /// This complete table, which the node read by itself while it held `held`, with what the node
-    /// knows of how each branch came in.
-    ///
-    /// A branch that `held` lacks came in while the node followed the table, or the node missed the
-    /// change that brought it. The owner knows which, and answers a node that missed one with its
-    /// own complete table, in which no branch counts as witnessed.
-    pub(super) fn read_beside(mut self, held: &Self) -> Self {
-        if held.owner != self.owner {
-            return self;
-        }
-        for (key, view_entry) in self.branches.iter_mut() {
-            let Some(entry) = view_entry.decision.as_mut() else {
-                continue;
-            };
-            entry.witnessed = match held.entry(key.key()) {
-                Some(held) if held.incarnation == entry.incarnation => held.witnessed,
-                Some(_) | None => true,
-            };
-        }
-        self
-    }
-}
-
 impl ParametrizerPartitionService {
     /// Whether this node's view shows the table of `owner`.
     fn shows_table_of(&self, owner: &ParametrizerPartition) -> bool {
@@ -106,7 +82,42 @@ impl ParametrizerPartitionService {
         owner: &ParametrizerPartition,
         news: &impl FollowerNews,
     ) -> bool {
-        owner.last_save == RegistrySave::Stored && self.table_is_current(owner, news)
+        owner.last_save != Some(RegistrySave::Superseded) && self.table_is_current(owner, news)
+    }
+
+    /// Whether the partition `holder` may forget the keys `owner` took over from it.
+    ///
+    /// A node hears from the two partitions in any order. If it heard first that `holder` lost a
+    /// key, it would find the key in no table and delete the key's state, which can be the only
+    /// one. So every node that may keep such state has to know first where the key is now, also a
+    /// node that is out of reach or runs no graph. Neither a record nor a claim waits for that.
+    ///
+    /// A record would wait where Kafka or Pulsar places the keys. The former partition can still get
+    /// older records of the key, and takes none of them before it has forgotten the key. So it waits
+    /// only for the nodes within reach there.
+    pub(super) fn former_partition_may_forget(
+        &self,
+        owner: &ParametrizerPartition,
+        holder: Unit,
+        news: &impl FollowerNews,
+    ) -> bool {
+        if !self.claim_steps_are_settled(owner, news) {
+            return false;
+        }
+        if owner.former_partition_takes_records() {
+            return true;
+        }
+        let Some(keeper) = owner.keeper_without_table(holder) else {
+            return true;
+        };
+        tracing::debug!(
+            subject = ?owner.subject,
+            ?holder,
+            ?keeper,
+            "a former partition keeps the keys taken over from it until a node with state of them \
+             knows their new partition"
+        );
+        false
     }
 
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
@@ -130,7 +141,7 @@ impl ParametrizerPartitionService {
         news: &impl FollowerNews,
     ) -> Result<(), RemoteOperationFailure> {
         if let Some(change) = change {
-            self.publish(change);
+            self.publish_own(owner, change);
         }
         self.show_table_of(owner, news)?;
         owner.tell_followers(change, news).await
@@ -185,7 +196,7 @@ impl ParametrizerPartitionService {
     pub(super) async fn take_news<Fetched>(
         &self,
         peer: &ClusterNodeName,
-        news: BranchPublicationRequest,
+        news: &BranchPublicationRequest,
         fetch: impl Fn(u64) -> Fetched,
     ) -> Result<HeldBranchTable, RemoteOperationFailure>
     where
@@ -198,11 +209,11 @@ impl ParametrizerPartitionService {
         }
         match news {
             BranchPublicationRequest::Publish(change) => {
-                self.publish(&change);
+                self.publish(change);
                 Ok(self.held_table())
             }
             BranchPublicationRequest::ReplaceTable { version, .. } => {
-                let installed = self.install_table(|| fetch(version)).await;
+                let installed = self.install_table(|| fetch(*version)).await;
                 installed.map_err(|error| {
                     RemoteOperationFailure::failed(
                         subject_failure(&self.subject),
@@ -216,18 +227,17 @@ impl ParametrizerPartitionService {
     /// Take `table`, a complete table of the owner that this node began to read by itself after
     /// `question` was asked, unless the view is a later one of the same owner.
     pub(super) fn take_read_table(&self, table: &BranchTableView, question: u64) {
-        if self.replace_view(table) {
+        if self.replace_view(table.clone()) {
             // Whoever the announcement wakes may go by the table at once.
             self.confirmation.table_read(question);
         }
-        self.announce_endings();
+        self.announce_view();
     }
 
     /// The revision of the scheduled owner's table this node holds, if it holds one.
     pub(super) fn held_table(&self) -> HeldBranchTable {
-        let view = self.view.load();
         HeldBranchTable {
-            version: (view.owner.as_ref() == Some(&self.scheduled_owner)).then_some(view.version),
+            version: self.followed_view().map(|view| view.version),
         }
     }
 
@@ -261,7 +271,7 @@ impl ParametrizerPartitionService {
             let table = fetch().await?;
             if self.take_fetched_table(&table, decisions) {
                 self.confirmation.owner_answered(question);
-                self.announce_endings();
+                self.announce_view();
                 return Ok(HeldBranchTable {
                     version: Some(table.version),
                 });
@@ -325,6 +335,42 @@ impl FollowerNews for Runtime {
 }
 
 impl Runtime {
+    /// Asks the owner of the partition `unit` for its branch table until this node has got it.
+    ///
+    /// An owner tells a node that begins to follow it nothing before its next decision, or its own
+    /// next look at its followers. The branches of a quiet partition can take that long to become
+    /// known here, so whoever waits for them asks.
+    pub(in crate::runtime) async fn ask_for_partition_table(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let asked = self.refresh_unit_partition_view(domain, parametrizer, unit);
+            let Err(error) = asked.await else {
+                return;
+            };
+            tracing::debug!(
+                domain = domain.as_str(),
+                parametrizer = parametrizer.as_str(),
+                ?unit,
+                error = %format_args!("{error:#}"),
+                "the partition's branch table is asked for again"
+            );
+            nervix_primitives::declare_timer!(
+                retry,
+                "Retry asking for the branch table a page or a state change needs after an owner \
+                 or transport failure",
+                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                    self.branch_follow_retry_interval()
+                )
+            )
+            .await;
+        }
+    }
+
     /// Take the news of a partition's owner, which `peer` sent, into this node's view of its table,
     /// as [`ParametrizerPartitionService::take_news`] does.
     pub(crate) async fn answer_branch_publication(
@@ -333,15 +379,23 @@ impl Runtime {
         request: BranchPublicationRequest,
     ) -> Result<HeldBranchTable, RemoteOperationFailure> {
         let subject = request.subject().clone();
+        if self.inner.fault_injection.branch_news_is_refused() {
+            let refused = subject_failure(&subject);
+            return Err(RemoteOperationFailure::unavailable(refused));
+        }
         let service = self
             .branch_partition_service(&subject)
             .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
         // The owner waits for this answer while it holds its placement lock. The pages of its table
         // come from the view it published, without that lock.
-        service
-            .take_news(peer, request, |version| {
+        let held = service
+            .take_news(peer, &request, |version| {
                 Box::pin(self.fetch_branch_partition_view(&subject, peer.clone(), Some(version)))
             })
-            .await
+            .await;
+        if let BranchPublicationRequest::Publish(change) = &request {
+            self.end_witnessed_departures(&service, change);
+        }
+        held
     }
 }

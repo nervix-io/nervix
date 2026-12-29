@@ -117,14 +117,24 @@ impl BranchActivity {
     }
 
     /// Records that the branch took input at `at`, which carried `key`. The branch goes on under
-    /// that key when the input names another external origin than the one before.
+    /// that key when the input names a newer external origin than the one before.
     pub(super) fn record(&self, key: &Option<BranchKey>, at: Timestamp) {
         let mut latest = self.latest.lock();
-        if !BranchKey::same_origin(&latest.key, key) {
+        if BranchKey::replaces_origin(&latest.key, key) {
             latest.key = key.clone();
         }
         latest.at = at;
         self.revision.advance();
+    }
+
+    /// Keeps the inherited origin `key` carries, unless the branch already carries a newer
+    /// partition epoch's origin.
+    pub(super) fn follow_origin(&self, key: &Option<BranchKey>) {
+        let mut latest = self.latest.lock();
+        if BranchKey::replaces_origin(&latest.key, key) {
+            latest.key = key.clone();
+            self.revision.advance();
+        }
     }
 
     /// Counts the branch as active at `at` without any input, as the release of its state does.

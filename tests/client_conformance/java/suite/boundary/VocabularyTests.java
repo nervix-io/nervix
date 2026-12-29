@@ -279,11 +279,11 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.ReopenReason.REFUSED.code());
 
         assertArrayEquals(new Nervix.SubmissionResult[] {
-            Nervix.SubmissionResult.NOT_ADMITTED, Nervix.SubmissionResult.COMPLETED, Nervix.SubmissionResult.PROCESSING_FAILED, Nervix.SubmissionResult.OUTCOME_UNKNOWN
+            Nervix.SubmissionResult.NOT_ADMITTED, Nervix.SubmissionResult.COMPLETED, Nervix.SubmissionResult.ROW_OUTCOMES, Nervix.SubmissionResult.OUTCOME_UNKNOWN
         }, Nervix.SubmissionResult.values());
         assertEquals(1, Nervix.SubmissionResult.NOT_ADMITTED.code());
         assertEquals(2, Nervix.SubmissionResult.COMPLETED.code());
-        assertEquals(3, Nervix.SubmissionResult.PROCESSING_FAILED.code());
+        assertEquals(3, Nervix.SubmissionResult.ROW_OUTCOMES.code());
         assertEquals(4, Nervix.SubmissionResult.OUTCOME_UNKNOWN.code());
 
         assertArrayEquals(new Nervix.SubmissionRefusal[] {
@@ -308,16 +308,20 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.BatchDefect.TOO_LARGE.code());
         assertEquals(8, Nervix.BatchDefect.INVALID_DATA.code());
 
-        assertArrayEquals(new Nervix.ProcessingFailure[] {
-            Nervix.ProcessingFailure.ACK_TIMED_OUT, Nervix.ProcessingFailure.REJECTED
-        }, Nervix.ProcessingFailure.values());
-        assertEquals(1, Nervix.ProcessingFailure.ACK_TIMED_OUT.code());
-        assertEquals(2, Nervix.ProcessingFailure.REJECTED.code());
+        assertArrayEquals(new Nervix.SubmissionRowResult[] {
+            Nervix.SubmissionRowResult.ACK_TIMED_OUT, Nervix.SubmissionRowResult.REJECTED, Nervix.SubmissionRowResult.INTERRUPTED
+        }, Nervix.SubmissionRowResult.values());
+        assertEquals(1, Nervix.SubmissionRowResult.ACK_TIMED_OUT.code());
+        assertEquals(2, Nervix.SubmissionRowResult.REJECTED.code());
+        assertEquals(3, Nervix.SubmissionRowResult.INTERRUPTED.code());
+        var row = new Nervix.SubmissionRow(7, Nervix.SubmissionRowResult.REJECTED, "row rejected");
+        assertEquals(7, row.row());
+        assertEquals(Nervix.SubmissionRowResult.REJECTED, row.result());
+        assertEquals("row rejected", row.message());
 
         assertArrayEquals(new Nervix.Uncertainty[] {
-            Nervix.Uncertainty.INTERRUPTED, Nervix.Uncertainty.OWNER_LOST, Nervix.Uncertainty.SESSION_LOST
+            Nervix.Uncertainty.OWNER_LOST, Nervix.Uncertainty.SESSION_LOST
         }, Nervix.Uncertainty.values());
-        assertEquals(1, Nervix.Uncertainty.INTERRUPTED.code());
         assertEquals(2, Nervix.Uncertainty.OWNER_LOST.code());
         assertEquals(3, Nervix.Uncertainty.SESSION_LOST.code());
 
@@ -457,10 +461,19 @@ public final class VocabularyTests {
         assertEquals(43, refused.revision());
         assertEquals("orders", refused.domain());
         assertEquals("relay 'paid' names no schema", refused.reason());
-        var status = new Nervix.ClusterStatus("node-3", null, refused, "{}");
+        var underReplicated = new Nervix.UnderReplicatedUnit("orders", "DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.SINGLE, null, 0L, 1L);
+        assertEquals("orders", underReplicated.domain());
+        assertEquals("DEDUPLICATOR", underReplicated.entityKind());
+        assertEquals("ledger", underReplicated.entity());
+        assertEquals(Nervix.InspectionUnitKind.SINGLE, underReplicated.unitKind());
+        assertNull(underReplicated.unitIndex());
+        assertEquals(0L, underReplicated.replicas());
+        assertEquals(1L, underReplicated.requestedReplicas());
+        var status = new Nervix.ClusterStatus("node-3", null, refused, List.of(underReplicated), "{}");
         assertEquals("node-3", status.node());
         assertNull(status.loadedRevision());
         assertEquals(refused, status.refused());
+        assertEquals(List.of(underReplicated), status.underReplicatedUnits());
         assertEquals("{}", status.json());
         var mapping = new Nervix.PacedClock(1, 100, 10, 1000, 2000, 2.0);
         assertEquals(1, mapping.generation());

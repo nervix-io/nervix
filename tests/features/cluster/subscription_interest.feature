@@ -143,7 +143,7 @@ Feature: Gossip subscription interest
       """
     # Node-3 now takes no relay grant, so the owner holds its fan-out of the next payload back, as
     # a subscriber node that applies backpressure holds it.
-    When node "node-3" fills its relay memory, leaving room for no relay grant
+    When node "node-3" fills its Data, leaving room for no relay grant
     And http payload is posted to node "node-1" with host "subscription-interest-{{test_id}}.example.com" path "/events"
       """
       {"id":2}
@@ -163,11 +163,10 @@ Feature: Gossip subscription interest
       DELETE SUBSCRIPTION remote_events;
       """
     Then node "node-1" eventually reports held memory "relays" between 0 and 0 bytes
-    And within "30s" node "node-1" observability metric "nervix_execution_memory_reserved_bytes" with labels eventually equals 0
+    And within "30s" node "node-1" observability metric "nervix_held_memory_bytes" with labels eventually equals 0
       """
-      class="relay"
       """
-    When node "node-3" releases its filled relay memory
+    When node "node-3" releases the room it filled
 
   Scenario: A subscriber's node that gossip loses while it answers its probes misses no row
     Given the production sticky scheduler is configured

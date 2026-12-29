@@ -24,8 +24,7 @@ use std::{
     time::Duration,
 };
 
-use nervix_connector::DeadlineElapsed;
-use nervix_models::DeadlineKey;
+use nervix_connector::{ClientConfigKey, DeadlineElapsed};
 use nervix_primitives::time::Instant;
 use nonzero_ext::nonzero;
 use tokio::io::{AsyncWriteExt as _, DuplexStream, ReadBuf};
@@ -946,7 +945,7 @@ fn listener_connection_and_frame_failures_name_their_cause_once() {
             "{:#}",
             Report::new(DeadlineElapsed {
                 operation: "the TLS handshake",
-                key: DeadlineKey::ConnectTimeout,
+                key: &ClientConfigKey::CONNECT_TIMEOUT,
                 bound: Duration::from_secs(1),
             })
             .change_context(SyslogConnectionError::Deadline)
@@ -1054,10 +1053,13 @@ fn shuttle_a_decoded_frame_racing_suspension_is_handed_off_once() {
 const IDLE: Duration = Duration::from_secs(5);
 
 fn idle_deadline() -> ConfiguredDeadline {
-    ConfiguredDeadline::idle(&[ClientConfigEntry {
+    let entries = [ClientConfigEntry {
         key: "idle_timeout_ms".to_string(),
         value: IDLE.as_millis().to_string(),
-    }])
+    }];
+    ConfiguredDeadline::idle(ClientConfigReader::for_connector::<
+        syslog_decl::SyslogDeclarations,
+    >(&entries))
     .assured("five seconds is a valid deadline")
     .assured("the entry sets idle_timeout_ms")
 }
@@ -1129,7 +1131,7 @@ async fn a_connection_that_sends_nothing_is_closed_at_its_idle_deadline() {
 
     assert_eq!(started.elapsed(), IDLE);
     let elapsed = elapsed_deadline(&outcome);
-    assert_eq!(elapsed.key, DeadlineKey::IdleTimeout);
+    assert_eq!(elapsed.key, &ClientConfigKey::IDLE_TIMEOUT);
     assert_eq!(elapsed.bound, IDLE);
     assert_eq!(
         elapsed.to_string(),
@@ -1160,7 +1162,10 @@ async fn each_read_restarts_the_idle_deadline() {
     let outcome = connection.ended().await;
 
     assert_eq!(last_frame.elapsed(), IDLE);
-    assert_eq!(elapsed_deadline(&outcome).key, DeadlineKey::IdleTimeout);
+    assert_eq!(
+        elapsed_deadline(&outcome).key,
+        &ClientConfigKey::IDLE_TIMEOUT
+    );
 }
 
 #[nervix_primitives::test(start_paused = true)]
@@ -1178,7 +1183,10 @@ async fn a_suspended_connection_is_not_closed_for_idleness() {
     let outcome = connection.ended().await;
 
     assert_eq!(resumed.elapsed(), IDLE);
-    assert_eq!(elapsed_deadline(&outcome).key, DeadlineKey::IdleTimeout);
+    assert_eq!(
+        elapsed_deadline(&outcome).key,
+        &ClientConfigKey::IDLE_TIMEOUT
+    );
 }
 
 #[nervix_primitives::test(start_paused = true)]
@@ -1239,10 +1247,13 @@ async fn a_tls_handshake_that_never_completes_is_closed_at_connect_timeout() {
         .await
         .assured("the listener accepts connections");
     let (accepted, _) = listener.accept().await.assured("the connection arrives");
-    let handshake = ConfiguredDeadline::connect(&[ClientConfigEntry {
+    let entries = [ClientConfigEntry {
         key: "connect_timeout_ms".to_string(),
         value: "2000".to_string(),
-    }])
+    }];
+    let handshake = ConfiguredDeadline::connect(ClientConfigReader::for_connector::<
+        syslog_decl::SyslogDeclarations,
+    >(&entries))
     .assured("two seconds is a valid deadline");
     let started = Instant::now();
 
@@ -1260,7 +1271,7 @@ async fn a_tls_handshake_that_never_completes_is_closed_at_connect_timeout() {
         .frames()
         .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
         .assured("the elapsed deadline stays beneath the connection's failure");
-    assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+    assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
     assert_eq!(elapsed.bound, Duration::from_secs(2));
     drop(client);
 }
@@ -1280,8 +1291,10 @@ async fn a_client_that_does_not_speak_tls_fails_its_handshake() {
         .write_all(b"<13>1 - - - - - - sent without TLS\n")
         .await
         .assured("the loopback connection takes the frame");
-    let handshake =
-        ConfiguredDeadline::connect(&[]).assured("an omitted key takes the default deadline");
+    let handshake = ConfiguredDeadline::connect(ClientConfigReader::for_connector::<
+        syslog_decl::SyslogDeclarations,
+    >(&[]))
+    .assured("an omitted key takes the default deadline");
 
     let outcome = accept_tls(&tls_acceptor(), accepted, handshake).await;
 
@@ -1346,7 +1359,7 @@ fn a_message_hands_over_every_declared_field_and_names_its_peer_position() {
         IngestMessageMetadata as _, IngestTransportPosition, RetainedIngestMetadata,
         RetainedIngestMetadataValue as Value,
     };
-    use nervix_models::{IngestorEntityKind, SyslogIngestorEntity};
+    use nervix_models::{IngestorEntityCapabilities, IngestorEntityKind, SyslogIngestorEntity};
 
     let peer = std::net::SocketAddr::from(([192, 0, 2, 7], 5514));
     let message = SyslogListenerIngestorMessage::new(b"<13>event".to_vec(), SyslogPeer::Udp(peer));
@@ -1363,9 +1376,9 @@ fn a_message_hands_over_every_declared_field_and_names_its_peer_position() {
             Value::String("192.0.2.7".to_string()),
         ]
     );
-    let declared = IngestorEntityKind::Syslog(SyslogIngestorEntity::Listener)
-        .capabilities()
-        .metadata;
+    let declared =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Syslog(SyslogIngestorEntity::Listener))
+            .metadata;
     let declared_types = declared
         .fields()
         .iter()

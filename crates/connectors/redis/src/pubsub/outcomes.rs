@@ -67,6 +67,7 @@ pub(super) fn misconfiguration<'a, C: error_stack::Context>(
 )]
 mod tests {
     use nervix_connector::IngestorConnector;
+    use nervix_models::IngestorEntityCapabilities;
     use redis::Value;
 
     use super::{
@@ -85,7 +86,7 @@ mod tests {
 
     #[test]
     fn a_login_to_a_server_without_a_password_is_a_misconfiguration() {
-        let ingestor = RedisPubSubIngestor::KIND.external_outcomes();
+        let ingestor = IngestorEntityCapabilities::external_outcomes_of(RedisPubSubIngestor::KIND);
         // As Redis 7.4 and 8 answer, and as Redis 5 does.
         for detail in [
             "AUTH <password> called without any password configured for the default user. Are you \
@@ -106,7 +107,7 @@ mod tests {
 
     #[test]
     fn bolero_redis_replies_follow_their_declared_outcomes() {
-        let ingestor = RedisPubSubIngestor::KIND.external_outcomes();
+        let ingestor = IngestorEntityCapabilities::external_outcomes_of(RedisPubSubIngestor::KIND);
         bolero::check!().for_each(|bytes: &[u8]| {
             let context: String = bytes
                 .iter()

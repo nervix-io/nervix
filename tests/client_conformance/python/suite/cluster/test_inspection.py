@@ -21,7 +21,10 @@ def test_node_preview_retains_committed_facts(session: nx.Session) -> None:
     row, = json.loads(nodes.json)["nodes"]
     assert row["name"] == "node-1" and row["record"]["properties"]["architecture"]
     assert row["lost"] is None
-    assert row["held_memory"]["Reported"]["total_bytes"] >= 0
+    assert row["record"]["physical_memory"][0]["id"] == "host"
+    memory = row["memory"]["Reported"]
+    assert memory["incarnation"] == row["record"]["incarnation"]
+    assert memory["room"]["bytes"] <= memory["data"]["room_bytes"]
     # ANCHOR_END: node_inspection
     assert execute(session, "DESCRIBE LICENSE;").node_inspection is None
 
@@ -34,9 +37,16 @@ def test_cluster_status_names_the_node_and_the_graphs_it_loaded(session: nx.Sess
     refused = status.refused
     assert refused is None, f"revision {refused.revision}, domain {refused.domain}: {refused.reason}"
     assert status.loaded_revision is not None
+    for unit in status.under_replicated_units:
+        assert isinstance(unit, nx.UnderReplicatedUnit)
+        raise AssertionError(
+            f"{unit.domain} {unit.entity_kind} {unit.entity} {unit.unit_kind} {unit.unit_index} {unit.replicas}/{unit.requested_replicas}"
+        )
+    assert status.under_replicated_units == []
     assert json.loads(status.json) == {
         "node": status.node,
         "graphs": {"loaded_revision": status.loaded_revision, "refused": None},
+        "under_replicated_units": [],
     }
     # ANCHOR_END: cluster_status
     assert f"- node={status.node} loaded_revision={status.loaded_revision}" in outcome.message
@@ -50,12 +60,12 @@ def state_memory(session: nx.Session) -> list[int]:
     outcome = execute(session, "SHOW NODES;")
     nodes = outcome.node_inspection
     assert nodes is not None
-    reports = [row["held_memory"] for row in json.loads(nodes.json)["nodes"]]
+    readings = [row["memory"] for row in json.loads(nodes.json)["nodes"]]
     typed = [
         line["bytes"]
-        for report in reports
-        if report is not None and "Reported" in report
-        for line in report["Reported"]["lines"]
+        for reading in readings
+        if reading is not None and "Reported" in reading
+        for line in reading["Reported"]["held"]["lines"]
         if line["holder"] == "State"
     ]
     assert typed == [int(shown) for shown in re.findall(r" state=([0-9]+)", outcome.message)]

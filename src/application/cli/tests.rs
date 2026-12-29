@@ -175,13 +175,17 @@ const SETTING_NAMES: &[&str] = &[
     "execution-connector-blocking-permits",
     "execution-management-memory-bytes",
     "execution-commands-memory-bytes",
-    "execution-relay-memory-bytes",
+    "execution-graph-memory-bytes",
+    "execution-data-memory-bytes",
+    "execution-completion-extra-bytes",
+    "execution-transfer-extra-bytes",
+    "execution-emitting-extra-bytes",
+    "execution-quiesce-extra-bytes",
     "execution-state-read-memory-bytes",
     "execution-state-read-cache-memory-bytes",
     "execution-bulk-memory-bytes",
     "execution-bulk-window-memory-bytes",
     "execution-restore-metadata-memory-bytes",
-    "execution-intake-memory-bytes",
     "execution-credentials-memory-bytes",
     "execution-relay-encoded-bytes",
     "execution-relay-decoded-bytes",
@@ -257,8 +261,6 @@ const SETTING_NAMES: &[&str] = &[
     "control-plane-restore-staging-memory-retry-interval",
     "control-plane-transaction-recovery-concurrency",
     "control-plane-resource-replication-concurrency",
-    "control-plane-entity-gate-release-retry-interval",
-    "control-plane-entity-gate-engagement-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
@@ -817,10 +819,18 @@ fn node_provisioning_options_name_the_node_its_initial_user_and_its_trace_export
 fn every_node_setting_a_connector_declaration_names_is_a_settings_option() {
     let mut named = BTreeSet::new();
     for kind in nervix_models::IngestorEntityKind::all() {
-        named.extend(kind.capabilities().bounds.node_settings());
+        named.extend(
+            nervix_models::IngestorEntityCapabilities::of(kind)
+                .bounds
+                .node_settings(),
+        );
     }
     for kind in nervix_models::EmitterEntityKind::all() {
-        named.extend(kind.capabilities().bounds.node_settings());
+        named.extend(
+            nervix_models::EmitterEntityCapabilities::of(kind)
+                .bounds
+                .node_settings(),
+        );
     }
     assert!(
         !named.is_empty(),

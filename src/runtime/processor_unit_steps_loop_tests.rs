@@ -17,7 +17,7 @@
 )]
 
 use nervix_interconnect::{PartitionClaimOutcome, PartitionReleaseTime};
-use nervix_models::{DiscardedWorkKind, StateInspectionBranchSelection as Selection};
+use nervix_models::DiscardedWorkKind;
 
 use super::*;
 use crate::runtime::{
@@ -49,7 +49,7 @@ async fn until_inspected(processor: &RunningProcessor, branches: &[Option<Branch
     timeout(WAIT, async {
         loop {
             let inspected = processor
-                .inspected_branches(Selection::All)
+                .inspected_branches()
                 .await
                 .expect("the processor names its branches");
             if inspected == branches {
@@ -127,7 +127,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     .expect("the processor takes its command");
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("a unit whose checkpoint waits for a branch still names its branches"),
         vec![alpha.clone()],
@@ -181,6 +181,7 @@ impl GrowingUnit {
             epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),
+            holding: Default::default(),
             unit,
         };
         fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -249,6 +250,7 @@ impl GrowingUnit {
                 .commands
                 .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
                     epoch: self.transition.epoch,
+                    claimant: Unit::partition(0),
                     key: key.clone(),
                     step: HolderStep::Release { time, reply },
                 })),
@@ -366,7 +368,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     );
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("the processor names its branches"),
         vec![gamma.clone()],
@@ -389,7 +391,7 @@ async fn a_release_that_comes_while_its_keys_branch_is_built_waits_for_that_bran
         latency: 10,
     };
     unit.fixture
-        .store_window(&unit.runtime, &unit.domain, &stored)
+        .store_window(&unit.runtime, &unit.domain, 1, &stored)
         .await;
     let input = unit.feed();
     let processor = unit.start(&input);
@@ -454,7 +456,7 @@ impl BuildingUnit {
             incarnation: 1,
             latency: 10,
         };
-        fixture.store_window(&runtime, &domain, &stored).await;
+        fixture.store_window(&runtime, &domain, 1, &stored).await;
         let input = fixture.feed(&runtime, &domain);
         let processor = fixture.start(&runtime, &domain, &input, Vec::new());
         processor.restored_lifecycle().await;
@@ -589,11 +591,11 @@ async fn settle_batch(
 }
 
 /// A WASM reset's preparation stays held for longer than the unit's lifecycle snapshot interval,
-/// and batches of other branches arrive meanwhile. The unit takes no lifecycle snapshot of its own
-/// while a reset holds it, so that snapshot sets no wake: a due wake comes before the unit's look
-/// at waiting input, and one the unit could not act on kept it from every branch it had to begin
-/// until the reset ended. While the preparation is still held, a sibling that runs already takes
-/// its batch, and the unit begins the branch of a key it met no input of before.
+/// and batches of other branches arrive meanwhile. The unit goes on storing its lifecycle, which
+/// still names the branch the reset is changing. A due snapshot comes before the unit's look at
+/// waiting input, so one that the unit could not take would keep it from every branch it had to
+/// begin until the reset ended. While the preparation is still held, a sibling that runs already
+/// takes its batch, and the unit begins the branch of a key it met no input of before.
 #[cfg(feature = "testing")]
 #[nervix_primitives::test]
 async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input() {

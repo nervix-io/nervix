@@ -6,9 +6,10 @@
 //!   number and count and, while keys placed under the previous count may still lie outside their
 //!   partition under the current one, the transition from that previous count together with the
 //!   units it keeps scheduled for those keys, and the order in which a unit starts its part in
-//!   that transition anew.
-//! - **Depends on.** Parametrizer partitions, execution-unit identity and the committed history a
-//!   unit's owner runs it in.
+//!   that transition anew. How a graph node's state is divided at one committed revision, by the
+//!   epoch and the count together.
+//! - **Depends on.** Resolved parametrizations, parametrizer partitions, execution-unit identity
+//!   and the committed history a unit's owner runs it in.
 //! - **Must not know.** How a key moves between units, how a unit's keys are counted, or when a
 //!   transition retires.
 //!
@@ -20,13 +21,16 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::{fmt, num::NonZeroU64};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64};
 
 use meticulous::OptionExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{CheckpointLineage, ResolvedParametrizerPartitions, Unit};
+use crate::{
+    CheckpointLineage, ParametrizerName, ResolvedParametrization, ResolvedParametrizerPartitions,
+    Unit,
+};
 
 /// The number of a parametrizer's partition epoch: one for the count the parametrizer was created
 /// with, and one more for each committed change of that count.
@@ -92,6 +96,65 @@ pub struct ParametrizerPartitionEpoch {
     /// Present while keys placed under the previous count may still lie outside their partition
     /// under this one.
     pub transition: Option<PartitionTransition>,
+}
+
+/// How the branches of a graph node's state are divided among its units at one committed revision.
+///
+/// A place among the branches of one partition means something only where the state is divided the
+/// same way. The number of an epoch does not say that alone: every parametrizer counts its epochs
+/// from one, also one that takes the place of another or comes back under its name.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum StatePartitioning {
+    /// No count divides the state. The graph node has no parametrizer, or one whose external
+    /// partitions nobody has observed yet.
+    Undivided,
+    /// The state is divided by `count`, in the parametrizer's epoch `epoch`.
+    Partitions {
+        epoch: PartitionEpochNumber,
+        count: ResolvedParametrizerPartitions,
+    },
+}
+
+impl StatePartitioning {
+    /// How the state of a graph node with `parametrization` is divided while the parametrizers of
+    /// its domain are in `epochs`.
+    ///
+    /// The count of the epoch is the one that places keys. The node's own can lag it while the
+    /// domain stops or starts again.
+    pub fn of(
+        parametrization: Option<&ResolvedParametrization>,
+        epochs: &BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
+    ) -> Self {
+        let Some(parametrization) = parametrization else {
+            return Self::Undivided;
+        };
+        if let Some(parametrizer) = parametrization.parametrizer()
+            && let Some(epoch) = epochs.get(parametrizer)
+        {
+            return Self::Partitions {
+                epoch: epoch.number,
+                count: epoch.partitions,
+            };
+        }
+        match parametrization.partitions() {
+            Some(count) => Self::Partitions {
+                epoch: PartitionEpochNumber::FIRST,
+                count,
+            },
+            None => Self::Undivided,
+        }
+    }
 }
 
 /// Names one start of a unit's part in a partition transition. A unit that starts anew, on its
@@ -183,6 +246,87 @@ impl ParametrizerPartitionEpoch {
             number: self.number,
             partitions: self.partitions,
             transition: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use meticulous::ResultExt as _;
+
+    use super::*;
+    use crate::SchemaDefinition;
+
+    fn direct(count: u16) -> ResolvedParametrizerPartitions {
+        ResolvedParametrizerPartitions::Direct(
+            NonZeroU16::new(count).assured("test counts are positive"),
+        )
+    }
+
+    fn named(name: &str) -> ParametrizerName {
+        ParametrizerName::parse(name).assured("the test's names are valid")
+    }
+
+    fn key() -> SchemaDefinition {
+        SchemaDefinition {
+            name: crate::SchemaName::parse("tenant_key").assured("the test's names are valid"),
+            fields: Vec::new(),
+        }
+    }
+
+    /// A parametrizer in its first epoch has no record of it, and its count is the node's own.
+    #[test]
+    fn the_first_epoch_of_two_parametrizers_divides_a_state_by_their_counts() {
+        let of = |name, count| {
+            let parametrization =
+                ResolvedParametrization::parametrized(named(name), key(), direct(count));
+            StatePartitioning::of(Some(&parametrization), &BTreeMap::new())
+        };
+        assert_eq!(
+            of("by_tenant", 8),
+            StatePartitioning::Partitions {
+                epoch: PartitionEpochNumber::FIRST,
+                count: direct(8),
+            }
+        );
+        assert_ne!(of("by_tenant", 8), of("by_tenant", 4));
+        // Both place a key in the same partition, so a place in one is a place in the other.
+        assert_eq!(of("by_tenant", 8), of("by_customer", 8));
+    }
+
+    #[test]
+    fn the_count_of_an_epoch_goes_before_what_the_node_still_says() {
+        let changed = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
+        let epochs = BTreeMap::from([(named("by_tenant"), changed)]);
+        let lagging = ResolvedParametrization::parametrized(named("by_tenant"), key(), direct(2));
+        assert_eq!(
+            StatePartitioning::of(Some(&lagging), &epochs),
+            StatePartitioning::Partitions {
+                epoch: PartitionEpochNumber::FIRST.next(),
+                count: direct(4),
+            }
+        );
+        let other = ResolvedParametrization::parametrized(named("by_user"), key(), direct(2));
+        assert_eq!(
+            StatePartitioning::of(Some(&other), &epochs),
+            StatePartitioning::Partitions {
+                epoch: PartitionEpochNumber::FIRST,
+                count: direct(2),
+            }
+        );
+    }
+
+    #[test]
+    fn a_state_without_a_known_count_is_undivided() {
+        let unparametrized = ResolvedParametrization::unparametrized();
+        let awaiting = ResolvedParametrization::awaiting_topology(named("by_tenant"), key());
+        for parametrization in [None, Some(&unparametrized), Some(&awaiting)] {
+            assert_eq!(
+                StatePartitioning::of(parametrization, &BTreeMap::new()),
+                StatePartitioning::Undivided
+            );
         }
     }
 }

@@ -316,7 +316,6 @@ struct ResourceStreamRequest;
 
 impl InterconnectStreamRequest for ResourceStreamRequest {
     const NAME: &'static str = "test_resource_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
 }
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
@@ -324,7 +323,6 @@ struct SnapshotStreamRequest;
 
 impl InterconnectStreamRequest for SnapshotStreamRequest {
     const NAME: &'static str = "test_snapshot_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
@@ -334,7 +332,6 @@ struct DeadlineStreamRequest {
 
 impl InterconnectStreamRequest for DeadlineStreamRequest {
     const NAME: &'static str = "test_deadline_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
 pub(crate) struct ConnectedTransports {
@@ -619,35 +616,6 @@ fn invalid_transport_options_report_the_failed_contract() {
     }
 }
 
-#[nervix_primitives::test]
-async fn one_way_control_send_refuses_a_typed_request() {
-    let ConnectedTransports {
-        transport_a,
-        transport_b,
-        node_b,
-        ..
-    } = connected_transports().await;
-    let error = transport_a
-        .send(
-            &node_b,
-            Envelope::Control(ControlEnvelope::Request(RequestEnvelope {
-                class: PoolClass::Management,
-                request: "test_echo".to_string(),
-                payload: Vec::new(),
-            })),
-        )
-        .await
-        .expect_err("typed requests require the request protocol");
-    assert!(matches!(
-        error.current_context(),
-        TransportError::Decode(reason)
-            if reason.contains("typed request envelopes cannot be sent as one-way controls")
-    ));
-
-    transport_a.shutdown(crate::test_teardown_ceiling()).await;
-    transport_b.shutdown(crate::test_teardown_ceiling()).await;
-}
-
 #[test]
 fn relay_acknowledgements_use_the_management_pool() {
     let registrar = ClusterNodeName::parse("node-a").assured("the fixture node name is valid");
@@ -723,6 +691,7 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
+mod acknowledgement_stream;
 mod bootstrap;
 mod broken_stream;
 mod cable;
@@ -733,10 +702,10 @@ mod peer_retry;
 mod peer_rotation;
 mod relay_body_queue;
 mod relay_grant_capacity;
+mod relay_membership;
 mod relay_owners;
 mod relay_row_descriptions;
 mod relay_send_progress;
-mod relay_turns;
 pub(crate) mod resolver;
 mod stream_opening;
 
@@ -1243,8 +1212,9 @@ async fn slow_management_work_cannot_consume_cancellation_streams() {
         })
         .expect("cancellation handler should register");
 
+    const HELD_MANAGEMENT_REQUESTS: usize = 32;
     let mut blocked = Vec::new();
-    for _ in 0..connection::stream_slots::MANAGEMENT_SHARED_STREAMS {
+    for _ in 0..HELD_MANAGEMENT_REQUESTS {
         let requester = transport_a.clone();
         let target = node_b.clone();
         blocked.push(nervix_primitives::task::spawn(async move {
@@ -1254,16 +1224,14 @@ async fn slow_management_work_cannot_consume_cancellation_streams() {
     timeout(Duration::from_secs(2), async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if started.load(Ordering::Acquire)
-                == connection::stream_slots::MANAGEMENT_SHARED_STREAMS
-            {
+            if started.load(Ordering::Acquire) == HELD_MANAGEMENT_REQUESTS {
                 break;
             }
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
-    .expect("all shared management streams should become occupied");
+    .expect("every held shared management request should reach its handler");
 
     assert_eq!(
         timeout(
@@ -1318,9 +1286,9 @@ async fn cancellations_beyond_a_connections_streams_wait_for_one_instead_of_bein
         })
         .expect("cancellation handler should register");
 
-    let streams = connection::stream_slots::MANAGEMENT_CANCELLATION_STREAMS;
+    const HELD_CANCELLATIONS: usize = 32;
     let mut cancellations = Vec::new();
-    for _ in 0..streams.checked_mul(2).expect("the stream count doubles") {
+    for _ in 0..HELD_CANCELLATIONS {
         let requester = transport_a.clone();
         let target = node_b.clone();
         cancellations.push(nervix_primitives::task::spawn(async move {
@@ -1330,14 +1298,14 @@ async fn cancellations_beyond_a_connections_streams_wait_for_one_instead_of_bein
     timeout(Duration::from_secs(2), async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if started.load(Ordering::Acquire) == streams {
+            if started.load(Ordering::Acquire) == HELD_CANCELLATIONS {
                 break;
             }
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
-    .expect("every cancellation stream of the connection should become occupied");
+    .expect("every cancellation request should reach its handler on the cancellation lane");
 
     release.send_replace(true);
     for cancellation in cancellations {
@@ -1479,8 +1447,9 @@ async fn discovery_beyond_its_streams_waits_and_never_crowds_out_management_requ
         })
         .expect("management handler should register");
 
+    const HELD_DISCOVERIES: usize = 32;
     let mut discoveries = Vec::new();
-    for _ in 0..=connection::stream_slots::MANAGEMENT_DISCOVERY_STREAMS {
+    for _ in 0..HELD_DISCOVERIES {
         let requester = transport_a.clone();
         let target = node_b.clone();
         discoveries.push(nervix_primitives::task::spawn(async move {
@@ -1490,16 +1459,14 @@ async fn discovery_beyond_its_streams_waits_and_never_crowds_out_management_requ
     timeout(Duration::from_secs(2), async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if started.load(Ordering::Acquire)
-                == connection::stream_slots::MANAGEMENT_DISCOVERY_STREAMS
-            {
+            if started.load(Ordering::Acquire) == HELD_DISCOVERIES {
                 break;
             }
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
-    .expect("every discovery stream of the connection should become occupied");
+    .expect("every discovery request should reach its handler on the discovery lane");
 
     let management = timeout(
         Duration::from_secs(2),
@@ -1556,7 +1523,7 @@ async fn relay_terminal_capacity_is_held_until_the_application_finishes() {
         unit: nervix_models::Unit::SINGLE,
         branch: None,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -1692,7 +1659,7 @@ async fn the_next_relay_on_a_channel_is_granted_before_the_outcome_of_the_one_be
         unit: nervix_models::Unit::SINGLE,
         branch: None,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -1803,7 +1770,7 @@ async fn a_relay_grant_that_skips_its_channels_next_position_is_refused_out_of_o
         unit: nervix_models::Unit::SINGLE,
         branch: None,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -1846,7 +1813,7 @@ async fn a_relay_grant_that_skips_its_channels_next_position_is_refused_out_of_o
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// A grant the receiver's relay budget has no room for waits for that room instead of being refused
+/// A grant the receiver's total has no room for waits for that room instead of being refused
 /// for capacity, and the delivery is granted and received once the room returns. Neither end
 /// counts a capacity refusal.
 #[nervix_primitives::test]
@@ -1873,24 +1840,24 @@ async fn a_grant_the_relay_budget_has_no_room_for_waits_and_is_granted_once_room
         unit: nervix_models::Unit::SINGLE,
         branch: None,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
         admission: Some(registration(1, &node_a)),
     };
-    let relay_memory = executor_b.memory(MemoryClass::Relay);
+    let data = executor_b.data_memory();
     let room_for_no_grant = executor_b.limits().relay_scratch_bytes.as_u64();
-    let room = relay_memory
-        .capacity_bytes
-        .checked_sub(relay_memory.reserved_bytes)
-        .expect("a budget never reserves more than its capacity");
+    let data_limit = data.limits.data.as_u64();
+    let room = data_limit
+        .checked_sub(data.total_bytes)
+        .expect("an idle receiver's total is within Data");
     let filled = room
         .checked_sub(room_for_no_grant)
         .expect("an idle receiver has more room than one operation's scratch");
     let occupied = executor_b
-        .try_reserve(MemoryClass::Relay, filled)
-        .expect("an idle receiver's relay budget takes the fill");
+        .try_reserve(nervix_execution::DataKind::Source, filled)
+        .expect("an idle receiver's Data takes the fill");
     let refused = |snapshot: TransportSnapshot, direction: ConnectionDirection| {
         snapshot.counters.relay_grant_refusals[direction.index()][RelayGrantRefusal::Memory.index()]
     };
@@ -2013,7 +1980,7 @@ async fn terminal_relay_outcome_waits_for_application_queue_capacity() {
                 unit: nervix_models::Unit::SINGLE,
                 branch: None,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -2110,7 +2077,7 @@ async fn confirmed_cancellation_fences_attempt_before_grant_arrives() {
                 unit: nervix_models::Unit::SINGLE,
                 branch: None,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -2159,7 +2126,7 @@ async fn cancelled_relay_admission_can_never_reach_runtime() {
         unit: nervix_models::Unit::SINGLE,
         branch: None,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -2237,7 +2204,7 @@ async fn cancelled_relay_admission_can_never_reach_runtime() {
         unit: nervix_models::Unit::SINGLE,
         branch: None,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -2283,7 +2250,7 @@ async fn cancelled_relay_admission_can_never_reach_runtime() {
         unit: nervix_models::Unit::SINGLE,
         branch: None,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -2333,7 +2300,7 @@ async fn same_epoch_retry_of_admitted_relay_does_not_enqueue_twice() {
         unit: nervix_models::Unit::SINGLE,
         branch: None,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -2430,7 +2397,7 @@ async fn an_outcome_addressed_to_an_earlier_registrar_run_leaves_the_current_adm
                 unit: nervix_models::Unit::SINGLE,
                 branch: None,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -2527,7 +2494,7 @@ async fn receiver_process_restart_makes_unresolved_relay_indeterminate() {
                 unit: nervix_models::Unit::SINGLE,
                 branch: None,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -2609,7 +2576,7 @@ async fn reserved_relay_work_reports_progress_before_runtime_admission() {
                 unit: nervix_models::Unit::SINGLE,
                 branch: None,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),

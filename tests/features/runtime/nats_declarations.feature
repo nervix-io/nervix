@@ -222,7 +222,7 @@ Feature: NATS declarations
       """
     When these Plexus commands fail
       """
-      ALTER CLIENT without_limit SET CONFIG { 'timeout_ms' = 2000 };
+      ALTER NATS CLIENT without_limit SET CONFIG { 'timeout_ms' = 2000 };
       """
     Then the last command error contains
       """
@@ -312,7 +312,7 @@ Feature: NATS declarations
       """
     When these Plexus commands fail
       """
-      ALTER CLIENT without_limit SET CONFIG { 'timeout_ms' = 2000 };
+      ALTER NATS CLIENT without_limit SET CONFIG { 'timeout_ms' = 2000 };
       """
     Then the last command error contains
       """
@@ -382,7 +382,7 @@ Feature: NATS declarations
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT without_limit SET CONFIG { 'timeout_ms' = 3000 };
+      ALTER NATS CLIENT without_limit SET CONFIG { 'timeout_ms' = 3000 };
       SHOW CREATE CLIENT without_limit;
       """
     Then the last command output contains

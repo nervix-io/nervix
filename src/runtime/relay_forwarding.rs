@@ -26,19 +26,61 @@
     )
 )]
 
-use nervix_interconnect::{RelayPayloadRoute, RoutedReader, RoutedRelayBatch, SessionHandOver};
+use std::ops::Range;
+
+use nervix_interconnect::{
+    RelayDelivery, RelayPayloadBranch, RelayPayloadRoute, RoutedReader, RoutedRelayBatch,
+    SessionHandOver,
+};
+use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    relay_ask::{OutboundBatch, OutboundShares},
+    reconnect_backoff::AcknowledgementKeepalive,
+    relay_batch_delivery::{BatchDelivery, DeliveryEnd},
+    relay_batch_parts::{PartsOut, SentPart},
     relay_boundary::{RelayDeliveryChannel, StandstillEnd},
+    relay_delivery_charge::{DeliveryCourse, PayloadOf},
     relay_part::{
         Forward, ForwardTarget, ForwardedBatch, NextForward, PartUse, Recipients, RelayEnd,
         RelayPart, RunsToStart,
     },
-    relay_slicing::{AdmittedRows, DeliveryEnd, OutboundDelivery, UnadmittedRows},
+    relay_slicing::{EncodedRelayBody, OutboundRelayBody},
     remote_dispatch::RemoteDispatchError,
     *,
 };
+
+/// How many of a batch's leading rows its receiver has admitted so far.
+#[derive(Debug, Default)]
+struct AdmittedRows(AtomicUsize);
+
+impl AdmittedRows {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn are_now(&self, rows: usize) {
+        self.0.store(rows, Ordering::Relaxed);
+    }
+}
+
+/// The rows of a batch that its receiver has not admitted yet, reported alive while the delivery
+/// waits.
+struct UnadmittedRows<'a> {
+    batch: &'a RelayRecordBatch,
+    admitted: &'a AdmittedRows,
+}
+
+impl AcknowledgementKeepalive for UnadmittedRows<'_> {
+    fn needs_keepalive(&self) -> bool {
+        self.batch.needs_keepalive()
+    }
+
+    fn keep_alive(&self) {
+        for acks in &self.batch.acks[self.admitted.count()..] {
+            acks.ack_alive();
+        }
+    }
+}
 
 /// Delivers one branch's batches to one other node in the order the branch's part stored them. It
 /// ends when the queue is empty or its route was withdrawn.
@@ -178,7 +220,7 @@ impl ForwardRun {
 
     async fn send(
         &self,
-        mut batch: ForwardedBatch,
+        batch: ForwardedBatch,
         slot: &RelayOutboundSlot,
         admitted_so_far: Option<&AdmittedRows>,
     ) -> Option<ForwardedBatch> {
@@ -190,7 +232,8 @@ impl ForwardRun {
             batch.settle(RelayEnd::Dropped);
             return None;
         };
-        let route = match &batch.recipients {
+        let first_message = hold.first();
+        let base_route = match &batch.recipients {
             Recipients::Readers {
                 readers, sessions, ..
             } => {
@@ -202,61 +245,315 @@ impl ForwardRun {
                     });
                 }
                 RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
-                    first: hold.first(),
+                    first: first_message,
                     readers: named,
                     sessions: *sessions,
                 }))
             }
             Recipients::Sessions(hand_over) => RelayPayloadRoute::SubscriptionFanout(*hand_over),
         };
-        let channel = RelayDeliveryChannel::new(slot, None);
+        let channel = RelayDeliveryChannel::new(slot, None, self.dispatcher.executor());
         let Some(_turn) = slot.lock_for_delivery().await else {
             return Some(batch);
         };
         let timing = self.dispatcher.registry.timing();
-        let shares = match batch.recipients.mode() {
-            AckMode::Attached => OutboundShares::Own(&records.acks),
-            AckMode::Detached => OutboundShares::Unanswered,
+        let part = self.part.part();
+        let unit = part.unit().unit();
+        let branch =
+            RelayPayloadBranch::new(BranchKey::to_remote_key(&records.key), part.incarnation());
+        let attached = batch.recipients.mode() == AckMode::Attached;
+        let payload_of = |rows: Range<usize>,
+                          encoded: EncodedRelayBody,
+                          acks: Vec<Option<RemoteAckRegistration>>,
+                          delivery: RelayDelivery| {
+            let route = match &base_route {
+                RelayPayloadRoute::Routed(routed) => {
+                    let first = routed
+                        .first
+                        .offset(rows.start.arch_into())
+                        .assured("a relay numbers every message of a batch before forwarding it");
+                    RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
+                        first,
+                        readers: routed.readers.clone(),
+                        sessions: routed.sessions,
+                    }))
+                }
+                other => other.clone(),
+            };
+            RelayPayload {
+                ack_timing: timing,
+                decoded_bytes: encoded.decoded_bytes,
+                delivery,
+                route,
+                domain: self.domain.clone(),
+                relay: self.relay.clone(),
+                unit,
+                branch: branch.clone(),
+                batch_ipc: encoded.batch_ipc,
+                metadata: records.metadata.slice(rows.start, rows.len()).to_remote(),
+                acks,
+                admission: None,
+            }
         };
-        let end = self
+
+        let total_rows = records.acks.len();
+        let mut whole_outbound = OutboundRelayBody::new(&records.batch);
+        let shares_slice: &[AckSet] = if attached { &records.acks } else { &[] };
+        let delivers_whole = self
             .dispatcher
-            .deliver(OutboundDelivery {
-                node: &self.target.node,
-                batch: OutboundBatch {
-                    domain: &self.domain,
-                    relay: &self.relay,
-                    part: self.part.part(),
-                    records,
-                    route: &route,
-                    shares,
-                    body: &batch.body,
-                    timing,
-                },
-                channel,
-                admitted: admitted_so_far,
-                deadline: self.dispatcher.delivery_deadline(timing),
-            })
+            .delivers_whole(
+                &self.target.node,
+                &whole_outbound,
+                shares_slice,
+                &payload_of,
+            )
             .await;
-        let DeliveryEnd::Undelivered {
-            admitted_rows: admitted,
-            deadline,
-            error,
-        } = end
-        else {
+
+        if delivers_whole {
+            let deadline = self.dispatcher.delivery_deadline(timing);
+            let course = DeliveryCourse {
+                node: &self.target.node,
+                channel,
+                deadline,
+                timing,
+                parts_memory: None,
+            };
+            let refused_state =
+                (attached && part.unit().loses_state()).then(|| records.attached_acks());
+            let shares = attached.then(|| records.acks.clone());
+            let end = self
+                .dispatcher
+                .deliver_batch(course, &mut whole_outbound, shares, &payload_of)
+                .await;
+            let admitted_in_part = match &end {
+                BatchDelivery::Admitted(_) => total_rows,
+                BatchDelivery::Ended(undelivered) => undelivered.records.admitted_rows(),
+            };
+            refuse_state_left_behind(refused_state, admitted_in_part);
+            return self
+                .finish_delivery(batch, 0, end, channel, deadline, admitted_so_far)
+                .await;
+        }
+
+        // Large batch whose row records exceed this node's transfer memory: deliver in parts of
+        // `rows_in_a_part` rows, keeping at most `PARTS_OUT` parts in flight simultaneously.
+        self.send_in_parts(
+            batch,
+            attached,
+            channel,
+            timing,
+            admitted_so_far,
+            &payload_of,
+        )
+        .await
+    }
+
+    async fn send_in_parts(
+        &self,
+        batch: ForwardedBatch,
+        attached: bool,
+        channel: RelayDeliveryChannel<'_>,
+        timing: nervix_models::RemoteAckTiming,
+        admitted_so_far: Option<&AdmittedRows>,
+        payload_of: &PayloadOf<'_>,
+    ) -> Option<ForwardedBatch> {
+        let part = self.part.part();
+        let stored = batch.stored.clone();
+        let records = stored.batch();
+        let total_rows = records.acks.len();
+        let part_size = self.dispatcher.rows_in_a_part([&self.target.node]);
+        let mut offset = 0_usize;
+        let mut out = PartsOut::default();
+        while offset < total_rows {
+            nervix_primitives::task::consume_budget().await;
+            let count = part_size.min(total_rows - offset);
+            let part_end = offset
+                .checked_add(count)
+                .assured("part offsets stay within the batch");
+            let sliced = match records.batch.slice(offset, count) {
+                Ok(sliced) => sliced,
+                Err(error) => {
+                    let failure = error.change_context(RemoteDispatchError::Send {
+                        target: self.target.node.clone(),
+                    });
+                    self.fail(&batch, offset, &failure);
+                    return None;
+                }
+            };
+            let mut outbound = OutboundRelayBody::of_part(&sliced, offset);
+            let refused_state = (attached && part.unit().loses_state()).then(|| {
+                records.acks[offset..part_end]
+                    .iter()
+                    .map(AckSet::attached)
+                    .collect::<Vec<_>>()
+            });
+            let shares = attached.then(|| records.acks[offset..part_end].to_vec());
+            let deadline = self.dispatcher.delivery_deadline(timing);
+            let course = DeliveryCourse {
+                node: &self.target.node,
+                channel,
+                deadline,
+                timing,
+                parts_memory: Some(self.dispatcher.interconnect.relay_parts_memory()),
+            };
+            let end = self
+                .dispatcher
+                .deliver_batch(course, &mut outbound, shares, payload_of)
+                .await;
+            match end {
+                BatchDelivery::Admitted(part_records) => {
+                    refuse_state_left_behind(refused_state, count);
+                    part.unit().transit().hand_on_part();
+                    offset = part_end;
+                    if let Some(admitted) = admitted_so_far {
+                        admitted.are_now(offset);
+                    }
+                    let mut sent = SentPart::default();
+                    for returned in part_records.returns() {
+                        sent.add(&self.dispatcher.registry, &self.target.node, returned);
+                    }
+                    out.add(sent);
+                    if offset < total_rows {
+                        let bound = timing.remote_relay_total_timeout;
+                        if let Err(unanswered) = out.until_next_may_go(bound).await {
+                            self.fail(&batch, offset, &unanswered);
+                            return None;
+                        }
+                    }
+                }
+                BatchDelivery::Ended(undelivered) => {
+                    let admitted_in_part = undelivered.records.admitted_rows();
+                    refuse_state_left_behind(refused_state, admitted_in_part);
+                    let admitted = offset
+                        .checked_add(admitted_in_part)
+                        .assured("admitted rows stay within the batch");
+                    let part_failure = match undelivered.end {
+                        DeliveryEnd::Unprepared { failure, .. } => Some(failure),
+                        DeliveryEnd::Refused(error) => {
+                            match self
+                                .left_over(&batch.recipients, error, channel, deadline)
+                                .await
+                            {
+                                LeftOver::GoesBack => {
+                                    undelivered.records.release_unadmitted();
+                                    if let Some(counter) = admitted_so_far {
+                                        counter.are_now(admitted);
+                                    }
+                                    return batch.rest_after(admitted);
+                                }
+                                LeftOver::GoesBackOffered => {
+                                    undelivered.records.release_unadmitted();
+                                    if let Some(counter) = admitted_so_far {
+                                        counter.are_now(admitted);
+                                    }
+                                    let mut offered = batch;
+                                    offered.recipients =
+                                        Recipients::Sessions(SessionHandOver::Offered);
+                                    return offered.rest_after(admitted);
+                                }
+                                LeftOver::Fails(error) => Some(error),
+                            }
+                        }
+                        DeliveryEnd::Cancelled => {
+                            undelivered.records.release_unadmitted();
+                            if let Some(counter) = admitted_so_far {
+                                counter.are_now(admitted);
+                            }
+                            return batch.rest_after(admitted);
+                        }
+                    };
+                    if let Some(error) = part_failure {
+                        let keep_going = !matches!(
+                            error.current_context(),
+                            RemoteDispatchError::AdmissionTotalTimeout { .. }
+                                | RemoteDispatchError::ReceiverLeftWhileStopping { .. }
+                        );
+                        let part_records = undelivered.records;
+                        if !keep_going {
+                            part_records.clear_unadmitted(&self.dispatcher);
+                            if let Some(counter) = admitted_so_far {
+                                counter.are_now(admitted);
+                            }
+                            self.fail(&batch, admitted, &error);
+                            return None;
+                        }
+                        let mut sent = SentPart::default();
+                        if admitted_in_part > 0 {
+                            part.unit().transit().hand_on_part();
+                            for returned in part_records.returns() {
+                                sent.add(&self.dispatcher.registry, &self.target.node, returned);
+                            }
+                            out.add(sent);
+                        }
+                        part_records.clear_unadmitted(&self.dispatcher);
+                        self.fail_range(&batch, admitted..part_end, &error);
+                        offset = part_end;
+                        if let Some(counter) = admitted_so_far {
+                            counter.are_now(offset);
+                        }
+                        if offset < total_rows {
+                            let bound = timing.remote_relay_total_timeout;
+                            if let Err(unanswered) = out.until_next_may_go(bound).await {
+                                self.fail(&batch, offset, &unanswered);
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn finish_delivery(
+        &self,
+        mut batch: ForwardedBatch,
+        prior_admitted: usize,
+        delivery: BatchDelivery,
+        channel: RelayDeliveryChannel<'_>,
+        deadline: nervix_primitives::time::Instant,
+        admitted_so_far: Option<&AdmittedRows>,
+    ) -> Option<ForwardedBatch> {
+        let BatchDelivery::Ended(undelivered) = delivery else {
             return None;
         };
-        match self
-            .left_over(&batch.recipients, error, channel, deadline)
-            .await
-        {
-            LeftOver::GoesBack => batch.rest_after(admitted),
-            LeftOver::GoesBackOffered => {
-                batch.recipients = Recipients::Sessions(SessionHandOver::Offered);
+        let admitted = prior_admitted
+            .checked_add(undelivered.records.admitted_rows())
+            .assured("admitted rows stay within the batch");
+        if let Some(counter) = admitted_so_far {
+            counter.are_now(admitted);
+        }
+        let records = undelivered.records;
+        match undelivered.end {
+            DeliveryEnd::Cancelled => {
+                records.release_unadmitted();
                 batch.rest_after(admitted)
             }
-            LeftOver::Fails(error) => {
-                self.fail(&batch, admitted, &error);
+            DeliveryEnd::Unprepared { failure, .. } => {
+                records.clear_unadmitted(&self.dispatcher);
+                self.fail(&batch, admitted, &failure);
                 None
+            }
+            DeliveryEnd::Refused(error) => {
+                match self
+                    .left_over(&batch.recipients, error, channel, deadline)
+                    .await
+                {
+                    LeftOver::GoesBack => {
+                        records.release_unadmitted();
+                        batch.rest_after(admitted)
+                    }
+                    LeftOver::GoesBackOffered => {
+                        records.release_unadmitted();
+                        batch.recipients = Recipients::Sessions(SessionHandOver::Offered);
+                        batch.rest_after(admitted)
+                    }
+                    LeftOver::Fails(error) => {
+                        records.clear_unadmitted(&self.dispatcher);
+                        self.fail(&batch, admitted, &error);
+                        None
+                    }
+                }
             }
         }
     }
@@ -276,10 +573,10 @@ impl ForwardRun {
             // for them any longer. A session without room learns how many rows it did not get.
             return LeftOver::GoesBackOffered;
         }
-        if !error.current_context().nothing_admitted() {
+        if !error.current_context().leaves_rows_unadmitted() {
             return LeftOver::Fails(error);
         }
-        if channel.is_cancelled() {
+        if channel.slot.cancellation().is_cancelled() {
             return LeftOver::GoesBack;
         }
         if !RemoteDispatchError::receiver_left(&error) {
@@ -294,7 +591,7 @@ impl ForwardRun {
         {
             StandstillEnd::ChannelEnded | StandstillEnd::ReceiverCanTakeThem => LeftOver::GoesBack,
             StandstillEnd::NodeStopping => LeftOver::Fails(error.change_context(
-                RemoteDispatchError::NoRouteWhileStopping {
+                RemoteDispatchError::ReceiverLeftWhileStopping {
                     target: self.target.node.clone(),
                 },
             )),
@@ -313,6 +610,17 @@ impl ForwardRun {
     /// Answers the rows after the first `admitted` as not processed, because their delivery failed
     /// with `error`.
     fn fail(&self, batch: &ForwardedBatch, admitted: usize, error: &Report<RemoteDispatchError>) {
+        let len = batch.stored.batch().acks.len();
+        self.fail_range(batch, admitted..len, error);
+    }
+
+    /// Answers the rows in `rows` as not processed, because their delivery failed with `error`.
+    fn fail_range(
+        &self,
+        batch: &ForwardedBatch,
+        rows: Range<usize>,
+        error: &Report<RemoteDispatchError>,
+    ) {
         let records = batch.stored.batch();
         warn!(
             domain = self.domain.as_str(),
@@ -326,8 +634,24 @@ impl ForwardRun {
             return;
         }
         let reason = format!("{error:#}");
-        for acks in &records.acks[admitted..] {
+        for acks in &records.acks[rows] {
             acks.no_ack(reason.clone());
         }
+    }
+}
+
+/// Refuses the extra shares held when this unit's state was already left behind before a batch or
+/// part went out, so every reader still receives the rows while their source is told to resend.
+fn refuse_state_left_behind(refused: Option<Vec<AckSet>>, admitted_in_part: usize) {
+    let Some(refused) = refused else {
+        return;
+    };
+    let (admitted, rest) = refused.split_at(admitted_in_part.min(refused.len()));
+    let reason = RelayRefusal::StateLeftBehind.to_string();
+    for ack in admitted {
+        ack.no_ack(reason.clone());
+    }
+    for ack in rest {
+        ack.ack_success();
     }
 }

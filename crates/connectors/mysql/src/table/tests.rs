@@ -855,13 +855,14 @@ fn binds_bytes_as_they_are_and_arrays_as_json_text() {
 fn refused_pool() -> MySqlPool {
     let opts = Opts::from_url("mysql://nervix@127.0.0.1:1/nervix")
         .expect("the address is a valid MySQL URL");
-    let policy = MySqlPoolPolicy::read(&[]).expect("the declared defaults are valid");
+    let reader = ClientConfigReader::for_connector::<MySqlDeclarations>(&[]);
+    let policy = MySqlPoolPolicy::read(reader).expect("the declared defaults are valid");
     let pool = ConfiguredPool {
         driver: DriverPool::new(opts),
         places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
         timeout: None,
         checkout: policy.checkout(None),
-        tls_files: MySqlTlsFiles::new(client_tls_paths(&[]), Executor::default()),
+        tls_files: MySqlTlsFiles::new(client_tls_paths(reader), Executor::default()),
     };
     MySqlPool {
         pool,
@@ -964,14 +965,15 @@ async fn an_emitter_checks_out_of_the_pool_its_host_leased_and_publishes_the_wai
 async fn a_refused_driver_checkout_is_reported_as_the_keepers_checkout() {
     let opts = Opts::from_url("mysql://nervix@127.0.0.1:1/nervix")
         .expect("the address is a valid MySQL URL");
+    let reader = ClientConfigReader::for_connector::<MySqlDeclarations>(&[]);
     let pool = ConfiguredPool {
         driver: DriverPool::new(opts),
         places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
         timeout: None,
-        checkout: MySqlPoolPolicy::read(&[])
+        checkout: MySqlPoolPolicy::read(reader)
             .expect("the declared defaults are valid")
             .checkout(None),
-        tls_files: MySqlTlsFiles::new(client_tls_paths(&[]), Executor::default()),
+        tls_files: MySqlTlsFiles::new(client_tls_paths(reader), Executor::default()),
     };
     assert_eq!(
         pool.established(),

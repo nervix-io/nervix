@@ -29,7 +29,7 @@ use nervix_primitives::time::{sleep, timeout};
 use nonzero_ext::nonzero;
 
 use super::{
-    tests::{at, tenant},
+    tests::{at, ordered, tenant},
     transition_tests::{
         HANG_GUARD, KeyToMove, TestNode, changed_epoch, direct, first_epoch, let_others_wait,
         moved_tenants, parametrizer_node, scheduled,
@@ -42,7 +42,7 @@ use crate::runtime::{
 };
 
 /// How often a partition of a node with default settings scans its branches and takes keys over.
-const SCAN_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const SCAN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The runtime revision whose application paused the domain. The schedules of these tests are
 /// applied without one, so nothing let the units run on since.
@@ -121,7 +121,7 @@ impl TestNode {
 impl KeyToMove {
     /// Starts a node where the key's former partition holds its branch and every partition keeps its
     /// own scans and claims.
-    async fn start_with_maintenance() -> (TestNode, Self) {
+    pub(super) async fn start_with_maintenance() -> (TestNode, Self) {
         let (from, to) = (direct(4), direct(8));
         let (holder, claimant) = (Unit::partition(1), Unit::partition(5));
         let key = moved_tenants(from, holder, to, claimant)
@@ -149,18 +149,18 @@ impl KeyToMove {
     }
 
     /// Has the key's new partition take the key over, but not yet ask the former one to forget it.
-    async fn is_taken_over_but_not_forgotten(&self, node: &TestNode) {
+    pub(super) async fn is_taken_over_but_not_forgotten(&self, node: &TestNode) {
         let current = node.service(self.claimant);
         let turn = current.claims.lock().await;
         node.runtime
-            .claim_partition_key(&current, &turn, &self.key, None)
+            .claim_partition_key(&current, &turn, &ordered(&self.key), None)
             .await
             .assured("the former partition answers")
             .assured("the former partition holds the key");
     }
 
     /// Asserts that the key's new partition alone holds its branch and nothing is left to move.
-    async fn has_moved(&self, node: &TestNode) {
+    pub(super) async fn has_moved(&self, node: &TestNode) {
         assert!(
             !node.holds(self.holder, &self.key).await,
             "the former partition forgot the branch"
@@ -236,6 +236,39 @@ async fn a_key_that_a_record_demands_during_a_pause_stays_for_the_copy_of_its_fo
         );
         moving.moves_once_the_domain_runs_again(&node).await;
     }
+}
+
+/// An older record can still ask the former partition for a key that the new one took over during
+/// the pause. At any other time the former partition gives its branch up for the record. Here the
+/// copy of the new partition may have been made before it had the key, so the record waits for the
+/// end of the pause.
+#[nervix_primitives::test]
+async fn an_older_record_takes_no_key_from_the_copy_of_its_former_partition() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let older = moving.named_by_an_older_record();
+    node.pause_and_begin_copy();
+
+    let first = node.copied_branches(moving.claimant).await;
+    node.place(&moving.key, at(2))
+        .await
+        .assured("a pause refuses no record that is already in the domain");
+    let waits = node.place(&older, at(3)).await;
+    let second = node.copied_branches(moving.holder).await;
+
+    assert!(
+        waits.is_err(),
+        "the former partition gave its branch up: {waits:?}"
+    );
+    assert_eq!(first, HashSet::default());
+    assert_eq!(
+        second,
+        HashSet::from_iter([moving.key.clone()]),
+        "neither copy of the paused domain holds the key"
+    );
+    node.install_status(DomainStatus::Running);
+    node.place(&older, at(4))
+        .await
+        .assured("the record goes on once the domain runs again");
 }
 
 /// The records a domain admitted before a pause go on to their end in it, and one of them may need
@@ -369,7 +402,7 @@ async fn a_takeover_under_way_ends_with_the_forget_in_hand_when_its_node_begins_
             let transition = owner.transition.as_ref();
             transition
                 .assured("the count change has not ended")
-                .catalog_done
+                .has_finished_catalogs()
         })
         .await;
     assert!(
@@ -392,10 +425,11 @@ async fn a_forget_that_only_a_catalog_names_is_asked_for_again_after_a_pause() {
         let (node, moving) = KeyToMove::start().await;
         moving.is_taken_over_but_not_forgotten(&node).await;
         node.owner(moving.claimant, |owner| {
-            let taken_over = owner.table.branches.get_mut(&moving.key);
-            taken_over
-                .assured("the new partition took the key over")
-                .pending_forget = None;
+            assert!(
+                owner.table.owed_forget(&moving.key).is_some(),
+                "the new partition took the key over"
+            );
+            owner.table.owe_forget(&moving.key, None);
         })
         .await;
 
@@ -509,11 +543,8 @@ async fn a_partition_removes_no_branch_while_the_units_of_its_domain_rest() {
             nervix_primitives::task::consume_budget().await;
             node.begin_branch(Unit::SINGLE, key, accepted_at).await;
         }
-        node.owner(Unit::SINGLE, |owner| {
-            owner.limit = nonzero!(1usize);
-            owner.limit_needs_trim = true;
-        })
-        .await;
+        node.owner(Unit::SINGLE, |owner| owner.limit = Some(nonzero!(1usize)))
+            .await;
         node.install_status(DomainStatus::Paused);
         node.begin_drain_step(PausedDrainStep::Rest);
 

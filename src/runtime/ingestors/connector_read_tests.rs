@@ -326,6 +326,11 @@ impl GatheringIngestor {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for GatheringIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
+
 #[async_trait]
 impl IngestorConnector for GatheringIngestor {
     const KIND: nervix_models::IngestorEntityKind =
@@ -942,6 +947,11 @@ async fn a_stop_during_a_read_takes_in_what_the_ingestor_gathered_before_closing
 /// The gathering ingestor of a transport that settles each message on its own, as a RabbitMQ queue
 /// does.
 pub(super) struct SeparatelySettled(pub(super) GatheringIngestor);
+
+impl nervix_connector::ConnectorDeclarations for SeparatelySettled {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
 
 #[async_trait]
 impl IngestorConnector for SeparatelySettled {

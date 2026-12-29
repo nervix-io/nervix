@@ -1160,10 +1160,8 @@ impl JoinedRelayOwner {
         assert_given_back(&refusal);
     }
 
-    fn relay_memory(&self) -> nervix_execution::MemoryBudgetSnapshot {
-        self.runtime
-            .executor()
-            .memory(nervix_execution::MemoryClass::Relay)
+    fn total(&self) -> nervix_execution::DataSnapshot {
+        self.runtime.executor().data_memory()
     }
 }
 
@@ -1474,13 +1472,11 @@ async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
     let delivery = owner.runtime.granted_delivery(owner.delivery(&key).await);
     // The relay's subscribers see every batch that enters it here, and hold no acknowledgement.
     let mut fanned_out = owner.services.subscription_receiver();
-    let room = owner.relay_memory().available_bytes();
-    let others = owner
-        .runtime
-        .executor()
-        .try_reserve(nervix_execution::MemoryClass::Relay, room)
-        .expect("the fixture takes the rest of the relay budget");
-    let granted = owner.relay_memory().granted;
+    let others = crate::runtime::fill_room_for(
+        owner.runtime.executor(),
+        nervix_execution::DataKind::Transfer,
+    );
+    let granted = owner.total().granted;
 
     timeout(
         Duration::from_secs(30),
@@ -1497,7 +1493,7 @@ async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
         delivered.key, key,
         "the batch reaches the subscribers on its own branch"
     );
-    let memory = owner.relay_memory();
+    let memory = owner.total();
     assert_eq!(memory.refused, 0);
     assert_eq!(
         memory.granted, granted,

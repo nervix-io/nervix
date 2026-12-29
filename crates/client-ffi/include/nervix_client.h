@@ -497,11 +497,10 @@ typedef enum nx_admission {
 typedef enum nx_submission_result {
     /* No row of the batch entered the graph. */
     NX_SUBMISSION_NOT_ADMITTED = 1,
-    /* The batch's source acknowledgement resolved successfully under the graph's policies. */
+    /* Every row completed under the graph's acknowledgement rules. */
     NX_SUBMISSION_COMPLETED = 2,
-    /* The batch was admitted and its acknowledgement failed; some of its effects may have
-       happened. */
-    NX_SUBMISSION_PROCESSING_FAILED = 3,
+    /* The batch was admitted and at least one row failed or was interrupted. */
+    NX_SUBMISSION_ROW_OUTCOMES = 3,
     /* The batch may have been admitted and processed; replaying it may duplicate its effects. */
     NX_SUBMISSION_OUTCOME_UNKNOWN = 4
 } nx_submission_result;
@@ -536,19 +535,18 @@ typedef enum nx_batch_defect {
     NX_DEFECT_INVALID_DATA = 8
 } nx_batch_defect;
 
-/* Why an admitted batch's acknowledgement failed. */
-typedef enum nx_processing_failure {
+/* What happened to an admitted row that did not complete. */
+typedef enum nx_submission_row_result {
     /* No progress within the ingestor's ACK TIMEOUT; the admitted work may still complete. */
-    NX_FAILURE_ACK_TIMED_OUT = 1,
-    /* A route, a policy, a downstream node or a consumer's rejection failed the batch. */
-    NX_FAILURE_REJECTED = 2
-} nx_processing_failure;
+    NX_SUBMISSION_ROW_ACK_TIMED_OUT = 1,
+    /* A route, a policy, a downstream node or a consumer's rejection failed the row. */
+    NX_SUBMISSION_ROW_REJECTED = 2,
+    /* The execution or producer ended before this row's acknowledgement was established. */
+    NX_SUBMISSION_ROW_INTERRUPTED = 3
+} nx_submission_row_result;
 
 /* Why no outcome could be established for a batch. */
 typedef enum nx_submission_uncertainty {
-    /* The ingestor's execution stopped, or the producer's attachment ended, while the batch was
-       unresolved. */
-    NX_UNCERTAINTY_INTERRUPTED = 1,
     /* The node executing the ingestor, or the connection to it, was lost. */
     NX_UNCERTAINTY_OWNER_LOST = 2,
     /* The session that carried the batch ended before its outcome arrived. */
@@ -958,8 +956,16 @@ void nx_state_change_report_free(nx_state_change_report *report);
 
 /* ---- Cluster status ----------------------------------------------------------------------- */
 
-/* Retain what SHOW CLUSTER STATUS says of the node that answered it, independently of outcome.
-   Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with nx_cluster_status_free. */
+/* Which execution-unit shape an under-replicated unit has. */
+typedef enum nx_unit_kind {
+    NX_UNIT_SINGLE = 1,
+    NX_UNIT_PARTITION = 2,
+    NX_UNIT_INSTANCE = 3
+} nx_unit_kind;
+
+/* Retain what SHOW CLUSTER STATUS says of the node that answered it and the cluster schedule,
+   independently of outcome. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
+   nx_cluster_status_free. */
 nx_error *nx_outcome_cluster_status(const nx_outcome *outcome, nx_cluster_status **out);
 /* The node that answered. All returned byte spans borrow status. */
 void nx_cluster_status_node(const nx_cluster_status *status, const uint8_t **data, size_t *len);
@@ -971,6 +977,20 @@ bool nx_cluster_status_loaded_revision(const nx_cluster_status *status, uint64_t
 bool nx_cluster_status_refused_graphs(const nx_cluster_status *status, uint64_t *revision,
                                       const uint8_t **domain, size_t *domain_len,
                                       const uint8_t **reason, size_t *reason_len);
+/* How many scheduled units that keep replicated state currently have fewer assigned replicas than
+   the cluster asks for. */
+size_t nx_cluster_status_under_replicated_unit_count(const nx_cluster_status *status);
+/* One under-replicated stateful unit, in domain, entity and unit order. Returns false when index
+   is outside the list. When unit_kind is NX_UNIT_SINGLE, has_unit_index is false and unit_index is
+   zero; otherwise has_unit_index is true and unit_index is the partition or instance number. All
+   returned byte spans borrow status. */
+bool nx_cluster_status_under_replicated_unit(const nx_cluster_status *status, size_t index,
+                                             const uint8_t **domain, size_t *domain_len,
+                                             const uint8_t **entity_kind, size_t *entity_kind_len,
+                                             const uint8_t **entity, size_t *entity_len,
+                                             nx_unit_kind *unit_kind, bool *has_unit_index,
+                                             uint64_t *unit_index, uint32_t *replicas,
+                                             uint32_t *requested_replicas);
 /* One lossless JSON document of the same facts. */
 void nx_cluster_status_json(const nx_cluster_status *status, const uint8_t **data, size_t *len);
 void nx_cluster_status_free(nx_cluster_status *status);
@@ -1410,14 +1430,21 @@ nx_submission_result nx_submission_outcome_result(const nx_submission_outcome *o
 void nx_submission_outcome_message(const nx_submission_outcome *outcome, const uint8_t **message,
                                    size_t *message_len);
 /* The typed cause of an outcome. Each fails with NX_ERROR_TYPE for an outcome that does not carry
-   it: a refusal for NOT_ADMITTED, a defect for NX_REFUSAL_INVALID_BATCH, a failure for
-   PROCESSING_FAILED and an uncertainty for OUTCOME_UNKNOWN. */
+   it: a refusal for NOT_ADMITTED, a defect for NX_REFUSAL_INVALID_BATCH and an uncertainty for
+   OUTCOME_UNKNOWN. */
 nx_error *nx_submission_outcome_refusal(const nx_submission_outcome *outcome,
                                         nx_submission_refusal *refusal);
 nx_error *nx_submission_outcome_defect(const nx_submission_outcome *outcome,
                                        nx_batch_defect *defect);
-nx_error *nx_submission_outcome_failure(const nx_submission_outcome *outcome,
-                                        nx_processing_failure *failure);
+/* Row counts are present for ROW_OUTCOMES. Other outcomes return zero. Entries are ordered by
+   original row index, starting at zero. Every unlisted row of a ROW_OUTCOMES batch completed. */
+uint32_t nx_submission_outcome_row_count(const nx_submission_outcome *outcome);
+size_t nx_submission_outcome_incomplete_count(const nx_submission_outcome *outcome);
+/* Reads one entry by its position in the incomplete list. The diagnostic bytes are borrowed from
+   the outcome. A position outside the list fails with NX_ERROR_TYPE. */
+nx_error *nx_submission_outcome_row(const nx_submission_outcome *outcome, size_t position,
+                                    uint32_t *row, nx_submission_row_result *result,
+                                    const uint8_t **message, size_t *message_len);
 nx_error *nx_submission_outcome_uncertainty(const nx_submission_outcome *outcome,
                                             nx_submission_uncertainty *uncertainty);
 void nx_submission_outcome_free(nx_submission_outcome *outcome);

@@ -14,8 +14,8 @@
 use leptos::prelude::*;
 use nervix_models::{
     HTTP_RESPONSE_ARM_CLAUSE, HttpIngestorEntity, IngestDeliveryKind, IngestQuiesceKind,
-    IngestQuiesceOverflow, IngestorEntityKind, OptionDeclaration, OptionForm, OptionPresence,
-    WebsocketsIngestorEntity, WebsocketsUpgradeHeader,
+    IngestQuiesceOverflow, IngestorEntityCapabilities, IngestorEntityKind, OptionDeclaration,
+    OptionForm, OptionPresence, WebsocketsIngestorEntity, WebsocketsUpgradeHeader,
 };
 
 use super::{
@@ -494,7 +494,7 @@ fn IngestorSourceEditor(
                 session_generation=session_generation show_detail=true />
         </Show>
         <For each={move || match entity_kind() {
-                Some(kind) => kind.locators(),
+                Some(kind) => IngestorEntityCapabilities::locators_of(kind),
                 None => Vec::new(),
             }}
             key={move |locator| (entity_kind(), locator.keywords)}
@@ -502,7 +502,7 @@ fn IngestorSourceEditor(
                 <EntityValueEditor signals=signals keywords=locator.keywords default=None />
             } />
         <For each={move || match entity_kind() {
-                Some(kind) => kind.capabilities().options.to_vec(),
+                Some(kind) => IngestorEntityCapabilities::of(kind).options.to_vec(),
                 None => Vec::new(),
             }}
             key={move |option| (entity_kind(), option.keywords)}
@@ -544,15 +544,14 @@ fn RateLimitPartEditor(
     }
 }
 
-/// The ordered `RATE LIMIT` rows of an entity that holds its source back. A row can be added only
-/// while the chosen delivery mode holds the source back; rows a mode cannot honor are refused with
-/// the declaration's reason when the form is checked.
+/// The ordered `RATE LIMIT` rows of an entity that accepts them. Each row declares a required
+/// `PAUSE` or `SKIP` behavior chosen from what the entity and delivery mode allow.
 #[component]
 fn RateLimitsEditor(signals: CreateSignals) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
     view! {
         <fieldset class="create-field create-ingestor-rate-limits" data-option="RATE LIMIT">
-            <legend>"RATE LIMIT · optional allowances, each a count OF an optional measure PER a period with a BURST"</legend>
+            <legend>"RATE LIMIT · optional allowances, each a count OF an optional measure PER a period with a BURST and PAUSE or SKIP"</legend>
             <For each=move || { (0..signals.ingestor.get().source.rate_limits.len()).collect::<Vec<_>>() }
                 key=|index| *index
                 children=move |index| view! {
@@ -565,6 +564,32 @@ fn RateLimitsEditor(signals: CreateSignals) -> impl IntoView {
                             class_name="create-ingestor-rate-limit-period" part=|row| &mut row.period />
                         <RateLimitPartEditor signals=signals index=index label="BURST"
                             class_name="create-ingestor-rate-limit-burst" part=|row| &mut row.burst />
+                        <fieldset class="create-field create-ingestor-rate-limit-behavior">
+                            <legend>"Behavior"</legend>
+                            <For each=move || signals.ingestor.get().source.available_rate_limit_behaviors().to_vec()
+                                key=|behavior| behavior.form_key()
+                                children=move |behavior| view! {
+                                    <button type="button" data-behavior=behavior.form_key()
+                                        class:active=move || signals.ingestor.get().source.rate_limits
+                                            .get(index)
+                                            .is_some_and(|row| row.behavior == Some(behavior))
+                                        disabled=move || {
+                                            let source = signals.ingestor.get().source;
+                                            let measured = source.rate_limits
+                                                .get(index)
+                                                .is_some_and(|row| !row.measure.trim().is_empty());
+                                            pending() || !source.rate_limit_behavior_enabled(behavior, measured)
+                                        }
+                                        on:click=move |_| {
+                                            signals.ingestor.update(|draft| {
+                                                if let Some(row) = draft.source.rate_limits.get_mut(index) {
+                                                    row.behavior = Some(behavior);
+                                                }
+                                            });
+                                            signals.edit();
+                                        }>{behavior.keyword()}</button>
+                                } />
+                        </fieldset>
                         <button type="button" class="create-ingestor-rate-limit-remove" disabled=pending
                             on:click=move |_| {
                                 signals.ingestor.update(|draft| {
@@ -774,15 +799,15 @@ mod tests {
     //! - **Depends on.** Current entity declarations and the editor's field adapters.
     //! - **Must not know.** Browser sessions, connector drivers or registry state.
 
-    use nervix_models::{IngestorEntityKind, OptionForm};
+    use nervix_models::{IngestorEntityCapabilities, IngestorEntityKind, OptionForm};
 
     use super::EntityOptionField;
 
     #[test]
     fn every_declared_transport_value_has_an_editor_binding() {
         for kind in IngestorEntityKind::modeled() {
-            let declaration = kind.capabilities();
-            for locator in kind.locators() {
+            let declaration = IngestorEntityCapabilities::of(kind);
+            for locator in IngestorEntityCapabilities::locators_of(kind) {
                 assert!(
                     EntityOptionField::from_keywords(Some(kind), locator.keywords).is_some(),
                     "{} {}",

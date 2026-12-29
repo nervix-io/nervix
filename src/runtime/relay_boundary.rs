@@ -51,9 +51,19 @@ pub(super) use owner_routes::RelayOwnerRoutes;
 mod remote_consumers;
 pub(super) use remote_consumers::{ReadUnits, RemoteRuntimeConsumers};
 
+#[path = "relay_boundary_delivery_channel.rs"]
+mod delivery_channel;
+pub(in crate::runtime) use delivery_channel::RelayDeliveryChannel;
+
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
 pub(super) use owner_delivery::{OwnerDelivery, StandstillEnd};
+
+#[path = "relay_boundary_swap_handoff.rs"]
+mod swap_handoff;
+pub(in crate::runtime) use swap_handoff::{
+    DeferredLocalAdmission, DeferredOwnerDeliveries, PlannedHoldRelease, SwapHandoffGuard,
+};
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_boundary_shuttle_tests.rs"]
@@ -86,7 +96,7 @@ pub(super) fn addressable_count(configured: NonZeroU64) -> NonZeroUsize {
     )
 )]
 pub(super) struct RelayOutboundSlot {
-    pub(super) gate: Mutex<()>,
+    pub(super) gate: StdArc<Mutex<()>>,
     sequence: nervix_primitives::sync::blocking::Mutex<RelayOutboundSequence>,
     cancellation: CancellationToken,
     /// Cancelled when a forced swap withdraws this ingress or routed consumer slot's route from
@@ -137,8 +147,15 @@ impl RelayOutboundSlot {
         Self::with_cancellation(CancellationToken::new())
     }
 
+    #[cfg(test)]
     pub(super) fn with_cancellation(cancellation: CancellationToken) -> Self {
         Self::with_route_withdrawal(cancellation, CancellationToken::new())
+    }
+
+    /// A slot that learns through `withdrawn` that failover replaced the receiver it delivers to.
+    #[cfg(test)]
+    pub(super) fn withdrawn_by(withdrawn: CancellationToken) -> Self {
+        Self::with_route_withdrawal(CancellationToken::new(), withdrawn)
     }
 
     /// A slot that delivers to an owner and learns through `withdrawn` that failover replaced it.
@@ -154,7 +171,7 @@ impl RelayOutboundSlot {
         withdrawn: CancellationToken,
     ) -> Self {
         Self {
-            gate: Mutex::new(()),
+            gate: StdArc::new(Mutex::new(())),
             sequence: nervix_primitives::sync::blocking::Mutex::new(
                 RelayOutboundSequence::opened_at(Instant::now()),
             ),
@@ -192,6 +209,11 @@ impl RelayOutboundSlot {
     /// Resolves when a forced swap withdraws this route from its receiver.
     pub(super) async fn route_withdrawn(&self) {
         self.withdrawn.cancelled().await;
+    }
+
+    /// Whether a forced swap has withdrawn this route from its receiver.
+    pub(super) fn is_withdrawn(&self) -> bool {
+        self.withdrawn.is_cancelled()
     }
 
     #[cfg_attr(
@@ -335,6 +357,8 @@ pub(in crate::runtime) struct RelayShared {
     transit: Arc<RelayTransit>,
     /// What the relay's runtime readers on this node have not taken, over all their inboxes.
     unread: Arc<DrainCount>,
+    /// Batches parked in parts because an active consumer of their unit has no assigned node.
+    held_unplaced: AtomicUsize,
     held_messages: Arc<RelayHeldMessages>,
     subscriptions: RelaySubscriptions,
     /// The runtime readers that read the relay whole. The one unit of a relay that is not divided
@@ -357,6 +381,7 @@ impl RelayShared {
             capacity: AtomicUsize::new(capacity.get()),
             transit: Arc::new(RelayTransit::default()),
             unread: Arc::new(DrainCount::default()),
+            held_unplaced: AtomicUsize::new(0),
             held_messages: Arc::new(RelayHeldMessages::new(held)),
             subscriptions: RelaySubscriptions::new(),
             readers: LocalReaders::default(),
@@ -414,6 +439,30 @@ impl RelayShared {
             .held()
             .checked_add(self.unread.read())
             .assured("both counts total batches this node already holds in memory")
+    }
+
+    pub(super) fn add_held_unplaced(&self, count: usize) {
+        if count > 0 {
+            self.held_unplaced.fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn remove_held_unplaced(&self, count: usize) {
+        if count > 0 {
+            self.held_unplaced.fetch_sub(count, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn held_unplaced_len(&self) -> usize {
+        self.held_unplaced.load(Ordering::Acquire)
+    }
+
+    /// Splits this relay's outstanding batches for a domain stop or local save into `(in_motion,
+    /// held)`: batches parked behind an unplaced consumer cannot move on during a stop and count as
+    /// held so the stop finishes cleanly rather than hanging, while batches of placed units stay in
+    /// motion and drain normally.
+    pub(super) fn outstanding_work_for_stop(&self) -> (usize, usize) {
+        (self.outstanding_len(), self.held_unplaced_len())
     }
 
     /// Records that a drop removed the relay. The drop says so before it goes over the parts of the
@@ -482,6 +531,7 @@ impl RelayShared {
         self.branch_dispatch_gates.remove(id);
     }
 
+    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn dispatch_is_fenced(&self) -> bool {
         self.gates.entries().is_engaged()
     }
@@ -673,6 +723,25 @@ impl RelayBoundaryFanout {
         transits
     }
 
+    /// The transit of the whole relay on this node and that of each of its partitions here.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "a swap that waits for a part to empty observes the retained transit of the \
+                      relays further down"
+        )
+    )]
+    pub(super) fn every_transit(&self) -> Vec<Arc<RelayTransit>> {
+        let mut transits = vec![self.transit().clone()];
+        for unit in self.units() {
+            if unit.unit() != Unit::SINGLE {
+                transits.push(unit.transit().clone());
+            }
+        }
+        transits
+    }
+
     /// The batches the partitions `units` names hold on this node: those on their way through them,
     /// and those the readers registered for them have not taken.
     #[cfg_attr(
@@ -695,6 +764,14 @@ impl RelayBoundaryFanout {
 
     pub(super) fn outstanding_work_len(&self) -> usize {
         self.0.shared.outstanding_len()
+    }
+
+    pub(super) fn held_unplaced_len(&self) -> usize {
+        self.0.shared.held_unplaced_len()
+    }
+
+    pub(super) fn outstanding_work_for_stop(&self) -> (usize, usize) {
+        self.0.shared.outstanding_work_for_stop()
     }
 
     /// Resolves once the relay handed on every batch it had taken in as this wait began, and its
@@ -787,6 +864,7 @@ impl RelayBoundaryFanout {
             .await
     }
 
+    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn dispatch_is_fenced(&self) -> bool {
         self.0.shared.dispatch_is_fenced()
     }
@@ -1027,6 +1105,10 @@ pub(super) struct RelayBoundaryServices {
     pub(super) partitioning: RelayPartitioning,
     /// Roots the acknowledgements of batches this relay admits from other nodes.
     pub(super) domain_ack_tracker: Arc<AckRootTracker>,
+    /// Coordinates batches deferred during forced-recovery or planned-move swaps.
+    pub(super) deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
+    /// Epoch of this `RelayBoundaryServices` instance within `deferred_owner_deliveries`.
+    pub(super) deferred_services_epoch: u64,
 }
 
 impl RelayBoundaryServices {
@@ -1039,7 +1121,14 @@ impl RelayBoundaryServices {
         partitioning: RelayPartitioning,
         domain_ack_tracker: Arc<AckRootTracker>,
     ) -> Self {
-        let services = Self::on(fanout, remote_dispatcher, partitioning, domain_ack_tracker);
+        let services = Self::on(
+            fanout,
+            remote_dispatcher,
+            partitioning,
+            domain_ack_tracker,
+            Arc::new(DeferredOwnerDeliveries::default()),
+            0,
+        );
         for (unit, installed) in &services.units {
             installed.begin_execution(remote_runtime_consumers.of_unit(*unit));
         }
@@ -1051,6 +1140,8 @@ impl RelayBoundaryServices {
         remote_dispatcher: Option<StdArc<RemoteDispatcher>>,
         partitioning: RelayPartitioning,
         domain_ack_tracker: Arc<AckRootTracker>,
+        deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
+        deferred_services_epoch: u64,
     ) -> Self {
         let mut units = BTreeMap::new();
         for unit in partitioning.units() {
@@ -1070,23 +1161,35 @@ impl RelayBoundaryServices {
             remote_ack_timing,
             partitioning,
             domain_ack_tracker,
+            deferred_owner_deliveries,
+            deferred_services_epoch,
         }
     }
 
     /// Services of the same relay for the partition count `partitioning` places keys by. The units
     /// both counts share keep their routes, their readers and what they hold.
     pub(super) fn repartitioned(&self, partitioning: RelayPartitioning) -> Self {
+        let epoch = self.deferred_owner_deliveries.allocate_repartition_epoch();
         Self::on(
             self.fanout.clone(),
             self.remote_dispatcher.clone(),
             partitioning,
             self.domain_ack_tracker.clone(),
+            self.deferred_owner_deliveries.clone(),
+            epoch,
         )
     }
 
     /// Records that a drop removed the relay, before the drop ends the parts of its branches.
     pub(super) fn mark_dropped(&self) {
         self.fanout.shared().mark_dropped();
+        self.deferred_owner_deliveries.mark_dropped();
+    }
+
+    /// Retires any deferred swap-handoff queues still owned by this services epoch.
+    pub(super) fn retire_channels(&self) {
+        self.deferred_owner_deliveries
+            .retire_if_current(self.deferred_services_epoch);
     }
 
     /// Whether a drop removed the relay, so a batch that still reaches it counts as done.
@@ -1155,8 +1258,25 @@ impl RelayBoundaryServices {
             };
             unit.replace_owner(owner, routes.installed_by(), change);
         }
+        self.deferred_owner_deliveries.notify_routes_changed();
     }
 
+    /// Withdraws every receiver of the units in `leaving` without ending their routes, so in-flight
+    /// deliveries give up on unreachable peers while a forced swap finishes what it holds.
+    pub(super) fn withdraw_receivers_of(&self, leaving: &BTreeSet<Unit>) {
+        for unit in leaving {
+            self.fanout.unit(*unit).withdraw_receivers();
+        }
+    }
+
+    pub(super) fn transit_for_unit(&self, unit: Unit) -> &Arc<RelayTransit> {
+        match self.units.get(&unit) {
+            Some(unit) => unit.transit(),
+            None => self.fanout.transit(),
+        }
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn dispatch_is_fenced(&self, unit: Unit) -> bool {
         if self.fanout.dispatch_is_fenced() {
             return true;
@@ -1167,21 +1287,34 @@ impl RelayBoundaryServices {
         }
     }
 
+    /// Whether reads of `unit`'s materialized state are currently held back by an engaged gate.
+    pub(super) fn holds_state_reads(&self, unit: Unit) -> bool {
+        match self.units.get(&unit) {
+            Some(unit) => unit.holds_state_reads(),
+            None => self.fanout.shared().gates().entries().holds_state_reads(),
+        }
+    }
+
+    /// The gates of [`Self::holds_state_reads`] that hold reads of `unit` back now: a dependency
+    /// read of the unit's materialized state stays parked until each of them opens.
+    pub(super) fn gates_holding_state_reads(&self, unit: Unit) -> Vec<Arc<RelayDispatchGate>> {
+        match self.units.get(&unit) {
+            Some(unit) => unit.gates_holding_state_reads(),
+            None => {
+                let gate = self.fanout.shared().gates().entries();
+                if gate.holds_state_reads() {
+                    vec![gate.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
     /// Lets nothing more into the relay on this node, because its execution stops here. See
     /// [`RelayBoundaryFanout::stop_taking`].
     pub(super) fn stop_taking(&self) {
         self.fanout.stop_taking(self.local_node());
-    }
-
-    /// The gates of [`Self::dispatch_is_fenced`] that fence `unit` now: a dependency read of the
-    /// unit's materialized state stays parked until each of them opens.
-    pub(super) fn engaged_dispatch_gates(&self, unit: Unit) -> Vec<Arc<RelayDispatchGate>> {
-        let mut gates = vec![self.fanout.dispatch_gate()];
-        if let Some(of_unit) = self.units.get(&unit).and_then(|unit| unit.gates()) {
-            gates.push(of_unit.entries().clone());
-        }
-        gates.retain(|gate| gate.is_engaged());
-        gates
     }
 
     /// Whether `node_id` owns `unit`. Only a standalone runtime owns an unplaced unit.
@@ -1190,6 +1323,50 @@ impl RelayBoundaryServices {
             Some(unit) => unit.is_owned_by(node_id),
             None => false,
         }
+    }
+
+    /// Whether this node owns `unit` under the installed owner routes.
+    pub(super) fn is_owned_locally(&self, unit: Unit) -> bool {
+        self.is_owned_by(self.local_node(), unit)
+    }
+
+    /// The cluster node that currently owns `unit`, if any schedule places it.
+    pub(super) fn owner_of(&self, unit: Unit) -> Option<ClusterNodeName> {
+        self.units
+            .get(&unit)
+            .and_then(|unit| unit.owner_route().owner().cloned())
+    }
+}
+
+impl Drop for RelayBoundaryServices {
+    fn drop(&mut self) {
+        self.deferred_owner_deliveries
+            .retire_if_current(self.deferred_services_epoch);
+    }
+}
+
+/// Resolves once the branch table of `parametrizer`'s `unit` changes, or once the service backing
+/// `changes` is replaced during a swap. When a swap replaces the partition service while a
+/// materialized relay unit's task keeps running, the task follows the service that replaced it and
+/// acts on the replacement as on a change. An unparametrized relay follows nothing.
+pub(in crate::runtime) async fn until_branch_partition_change(
+    runtime: &Runtime,
+    domain: &DomainName,
+    parametrizer: Option<&ParametrizerName>,
+    unit: Unit,
+    changes: &mut Option<watch::Receiver<u64>>,
+) {
+    let Some(receiver) = changes.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if receiver.changed().await.is_ok() {
+        return;
+    }
+    *changes = parametrizer
+        .and_then(|parametrizer| runtime.branch_partition_changes(domain, parametrizer, unit));
+    if changes.is_none() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -1452,6 +1629,7 @@ impl Runtime {
             .cloned();
         let metrics = self.inner.metrics.clone();
         let owned = StdArc::new(OwnedUnitMetrics {
+            metrics: metrics.clone(),
             domain: domain.clone(),
             relay: relay.clone(),
             unit: metrics.resolve_relay_metrics(
@@ -1532,56 +1710,6 @@ impl Runtime {
                     relay: relay.clone(),
                 }))
             }
-        }
-    }
-}
-
-/// The ordered channel shared by senders and the optional lifetime of this particular sender.
-#[derive(Clone, Copy)]
-pub(super) struct RelayDeliveryChannel<'a> {
-    pub(super) slot: &'a RelayOutboundSlot,
-    producer_lifetime: Option<&'a CancellationToken>,
-}
-
-impl<'a> RelayDeliveryChannel<'a> {
-    pub(super) fn new(
-        slot: &'a RelayOutboundSlot,
-        producer_lifetime: Option<&'a CancellationToken>,
-    ) -> Self {
-        Self {
-            slot,
-            producer_lifetime,
-        }
-    }
-
-    pub(super) fn producer_ended(self) -> bool {
-        self.producer_lifetime
-            .is_some_and(|token| token.is_cancelled())
-    }
-
-    /// Whether the channel or its sender ended, so that nothing more is sent on it.
-    pub(super) fn is_cancelled(self) -> bool {
-        self.producer_ended() || self.slot.cancellation().is_cancelled()
-    }
-
-    pub(super) async fn while_producer_lives<T>(
-        self,
-        work: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        match self.producer_lifetime {
-            Some(lifetime) => lifetime.run_until_cancelled(work).await,
-            None => Some(work.await),
-        }
-    }
-
-    pub(super) async fn cancelled(self) {
-        if let Some(lifetime) = self.producer_lifetime {
-            nervix_primitives::select! {
-                () = lifetime.cancelled() => {},
-                () = self.slot.cancellation().cancelled() => {},
-            }
-        } else {
-            self.slot.cancellation().cancelled().await;
         }
     }
 }

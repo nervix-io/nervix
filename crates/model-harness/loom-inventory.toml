@@ -171,6 +171,34 @@ id = "execution.cancellation.disarm"
 package = "nervix-execution"
 test = "cancellation::loom_models::loom_a_disarmed_obligation_never_cancels_its_job"
 
+[[invariant]]
+claim = "A release of the node's total and a request that starts to wait for room meet through the total and the count of waiting requests: the release takes its bytes off the total and then reads the count, the request counts itself and then reads the total by read-modify-write, so the release serves the request or the request sees the released bytes."
+id = "execution.data.release-meets-waiter"
+package = "nervix-execution"
+test = "data::loom_models::loom_a_release_sees_a_waiting_request_or_the_request_sees_the_release"
+
+[[qualification]]
+failure = "the release and the waiting request missed each other"
+id = "execution.data.plain-total-read"
+invariant = "execution.data.release-meets-waiter"
+original = "self.total.fetch_add(0, Ordering::AcqRel)"
+path = "crates/execution/src/data.rs"
+weakened = "self.total.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A quiesce engagement and a request that starts to wait for room meet through the scope's engagement count and the count of waiting requests: the engagement marks its scope and then reads the waiting count by read-modify-write, the request counts itself and then reads the scope, so the engagement serves the request or the request sees the engagement."
+id = "execution.data.engagement-meets-waiter"
+package = "nervix-execution"
+test = "data::loom_models::loom_an_engagement_sees_a_waiting_request_or_the_request_sees_the_engagement"
+
+[[qualification]]
+failure = "the engagement and the waiting request missed each other"
+id = "execution.data.plain-waiting-read"
+invariant = "execution.data.engagement-meets-waiter"
+original = "self.waiting.fetch_add(0, Ordering::AcqRel) > 0"
+path = "crates/execution/src/data.rs"
+weakened = "self.waiting.load(Ordering::Acquire) > 0"
+
 [[qualification]]
 failure = "the job observed its cancellation without the write made before it"
 id = "execution.cancellation.relaxed-cancel"
@@ -243,9 +271,23 @@ weakened = "let in_flight_dispatches = self.in_flight_dispatches.load(Ordering::
 failure = "a dispatch entered the reopened gate without the change made while it was closed"
 id = "runtime.relay-dispatch-gate.relaxed-reopen"
 invariant = "runtime.relay-dispatch-gate.reopen-publication"
-original = ".store(!state.engagements.is_empty(), Ordering::Release);"
+original = "self.closed.store(holds_dispatch, Ordering::Release);"
 path = "src/runtime/relay_channel.rs"
-weakened = ".store(!state.engagements.is_empty(), Ordering::Relaxed);"
+weakened = "self.closed.store(holds_dispatch, Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A read of a relay's state that finds the gate reopened for such reads observes what the protected mutation changed while they were held: reopening releases their flag and the read's look at it acquires."
+id = "runtime.relay-dispatch-gate.state-read-reopen-publication"
+package = "nervix-server"
+test = "runtime::relay_channel::loom_models::loom_a_state_read_that_finds_the_gate_reopened_observes_the_protected_change"
+
+[[qualification]]
+failure = "a read passed the reopened gate without the change made while reads were held"
+id = "runtime.relay-dispatch-gate.relaxed-state-read-reopen"
+invariant = "runtime.relay-dispatch-gate.state-read-reopen-publication"
+original = ".store(holds_state_reads, Ordering::Release);"
+path = "src/runtime/relay_channel.rs"
+weakened = ".store(holds_state_reads, Ordering::Relaxed);"
 
 [[invariant]]
 claim = "An operation admitted under a runtime-state binding that a rebind supersedes either observes the new binding and is refused, or finishes before the rebind returns with everything it did visible to the rebinding side: the operation counts itself in before it reads the binding, the rebind publishes the binding before it reads the count, both reach the count by read-modify-write, and finishing releases what the read acquires."
@@ -296,6 +338,20 @@ invariant = "runtime.acknowledgement.answered-before-let-go"
 original = "self.word.fetch_sub(items, Ordering::AcqRel)"
 path = "src/runtime_drain_count.rs"
 weakened = "self.word.fetch_sub(items, Ordering::Relaxed)"
+
+[[invariant]]
+claim = "Observing that the batch root has settled implies that all row results are already published, even when the last two rows complete on different threads and one is rejected."
+id = "runtime.acknowledgement.client-rows-before-completion"
+package = "nervix-server"
+test = "runtime_ack::loom_models::loom_a_completed_batch_has_already_published_its_rejected_row"
+
+[[qualification]]
+failure = "a completed batch lost its published row rejection"
+id = "runtime.acknowledgement.relaxed-client-row-release"
+invariant = "runtime.acknowledgement.client-rows-before-completion"
+original = "                next,\n                Ordering::AcqRel,\n                Ordering::Acquire,\n            ) {\n                Ok(_) if next == 0 => return AckShareResolution::Complete,"
+path = "src/runtime_ack.rs"
+weakened = "                next,\n                Ordering::Relaxed,\n                Ordering::Acquire,\n            ) {\n                Ok(_) if next == 0 => return AckShareResolution::Complete,"
 
 [[invariant]]
 claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other."

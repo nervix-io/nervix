@@ -8,8 +8,8 @@ use std::time::Duration;
 use ahash::HashMap;
 use nervix_interconnect::BranchTableEntryWire;
 use nervix_models::{
-    CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
-    SchemaField,
+    CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType,
+    PartitionEpochNumber, RelayName, SchemaField,
 };
 use nervix_primitives::{
     sync::{
@@ -19,13 +19,18 @@ use nervix_primitives::{
     },
     time::timeout,
 };
+use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
     runtime::{
-        parametrizer_partition::BranchTableView, processor_branch_task::stepped_unit::SteppedUnit,
-        processor_wasm_state_reset::processor_reset_target_keys,
-        scheduled_node::ScheduledNodeHandoffError, test_fixtures::processor_feed::ProcessorFeed,
+        correlator_state::cases::{Correlator, SETTLE_ORDERS},
+        parametrizer_partition::{BranchTableView, tenant_order},
+        partition_claims::UnitPartitionTransition,
+        processor_branch_task::stepped_unit::SteppedUnit,
+        processor_wasm_state_reset::processor_reset_targets,
+        scheduled_node::ScheduledNodeHandoffError,
+        test_fixtures::processor_feed::ProcessorFeed,
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, compile_schema, test_runtime_row},
@@ -49,6 +54,26 @@ fn reset_target_template(entity_kind: ModelKind, parametrized: bool) -> BranchTe
     }
 }
 
+/// The keys of the branches a reset of `scope` reaches in the unit that holds `instances`.
+fn reset_target_keys(
+    processor: &ModelName,
+    template: &BranchTemplate,
+    instances: &ProcessorParts,
+    scope: WasmStateResetScope,
+    branch_key: Option<BranchKey>,
+    published_view: Option<&BranchTableView>,
+) -> error_stack::Result<Vec<Option<BranchKey>>, WasmStateResetRuntimeError> {
+    let targets = processor_reset_targets(
+        processor,
+        template,
+        instances,
+        scope,
+        branch_key,
+        published_view,
+    )?;
+    Ok(targets.into_iter().map(|target| target.key).collect())
+}
+
 #[test]
 fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     let processor = named::<ModelName>("counting_guest");
@@ -62,7 +87,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     let alpha_scope = WasmStateResetScope::Branch(alpha.fingerprint());
 
     let not_wasm = reset_target_template(ModelKind::Deduplicator, false);
-    let error = processor_reset_target_keys(
+    let error = reset_target_keys(
         &processor,
         &not_wasm,
         &instances,
@@ -77,7 +102,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     ));
 
     let unparametrized = reset_target_template(ModelKind::WasmProcessor, false);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &unparametrized,
         &instances,
@@ -89,7 +114,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     assert_eq!(targets, vec![None]);
 
     let parametrized = reset_target_template(ModelKind::WasmProcessor, true);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -102,6 +127,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
 
     let beta = string_branch_key("tenant", "beta").expect("the fixture branch key must be present");
     let owner_view = BranchTableView::replace_from_wire(
+        tenant_order(),
         named("node-1"),
         1,
         vec![
@@ -120,7 +146,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
         ],
     )
     .expect("the owner view must decode its two branch keys");
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -130,7 +156,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     )
     .expect("a published reset recovers its key from the owner when the local branch is absent");
     assert_eq!(targets, vec![Some(alpha.clone())]);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -141,7 +167,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     .expect("a published all-branches reset follows the owner's live branches");
     assert_eq!(targets, vec![Some(alpha.clone())]);
 
-    let error = processor_reset_target_keys(
+    let error = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -154,6 +180,119 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
         error.current_context(),
         WasmStateResetRuntimeError::InvalidScope { .. }
     ));
+}
+
+/// The names of the branches a reset selected.
+fn selected(targets: Vec<Option<BranchKey>>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for key in targets {
+        let key = key.expect("the fixture's branches have keys");
+        names.insert(key.as_str().to_string());
+    }
+    names
+}
+
+/// While `by_tenant` goes from four partitions to eight, `beta` and `zeta` move from partition 1 to
+/// partition 5, and `gamma` stays in partition 1. A reset reaches each key where it is held: in the
+/// unit that still holds a moving key, and in the unit it moves to only once that unit claimed it.
+/// The reset that claims it later would otherwise begin a lifetime beside the one that moves.
+#[test]
+fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
+    let processor = named::<ModelName>("counting_guest");
+    let [beta, gamma, zeta] = ["beta", "gamma", "zeta"].map(|name| {
+        string_branch_key("tenant", name).expect("the fixture branch key must be present")
+    });
+    let names = |keys: &[&BranchKey]| {
+        keys.iter()
+            .map(|key| key.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+    };
+    let unit_template = |unit| {
+        let mut template = reset_target_template(ModelKind::WasmProcessor, true);
+        template.owner = NodeUnitRef::new(template.owner.node.clone(), unit);
+        let partitions =
+            |count| RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(count));
+        template.partition_transition = Some(UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            current: partitions(nonzero!(8u16)),
+            previous: partitions(nonzero!(4u16)),
+            holding: Default::default(),
+            unit,
+        });
+        template
+    };
+    let holding = |template: &BranchTemplate, keys: &[&BranchKey]| {
+        let mut instances = ProcessorParts::over_test_partition(
+            &Runtime::default(),
+            &domain("default"),
+            &template.owner,
+        );
+        for key in keys {
+            instances.install(
+                &Some((*key).clone()),
+                1,
+                Timestamp::from_unix_nanos(1_000),
+                ProcessorBranchSlot::Changing { claimed_copy: None },
+            );
+        }
+        instances
+    };
+    let naming = |keys: &[&BranchKey]| {
+        let mut entries = Vec::new();
+        for key in keys {
+            entries.push(BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some((*key).clone())),
+                incarnation: 1,
+                draining: false,
+                wasm: nervix_models::BranchWasmStates::none(),
+            });
+        }
+        BranchTableView::replace_from_wire(tenant_order(), named("node-1"), 1, entries)
+            .expect("the owner view must decode its branch keys")
+    };
+    let select =
+        |template: &BranchTemplate, held: &[&BranchKey], view: Option<&BranchTableView>| {
+            let targets = reset_target_keys(
+                &processor,
+                template,
+                &holding(template, held),
+                WasmStateResetScope::AllBranches,
+                None,
+                view,
+            )
+            .expect("a reset of every branch selects the unit's branches");
+            selected(targets)
+        };
+
+    let holder = unit_template(Unit::partition(1));
+    let holders_table = naming(&[&gamma]);
+    for view in [None, Some(&holders_table)] {
+        assert_eq!(
+            select(&holder, &[&beta, &gamma], view),
+            names(&[&beta, &gamma]),
+            "the holder resets the key it still holds for partition 5"
+        );
+    }
+    assert_eq!(
+        select(&holder, &[], Some(&holders_table)),
+        names(&[&gamma]),
+        "a key both counts place in the unit begins there"
+    );
+
+    let mut claimant = unit_template(Unit::partition(5));
+    let claimants_table = naming(&[&beta, &zeta]);
+    assert_eq!(
+        select(&claimant, &[&zeta], Some(&claimants_table)),
+        names(&[&zeta]),
+        "the claimant leaves out the key that may still lie in partition 1"
+    );
+    claimant.partition_transition = None;
+    assert_eq!(
+        select(&claimant, &[], Some(&claimants_table)),
+        names(&[&beta, &zeta]),
+        "after the transition every key of the table begins here"
+    );
 }
 
 #[test]
@@ -178,8 +317,19 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         ),
     );
     let mut prepared = None;
-    let error = complete_processor_wasm_state_reset(&processor, &ready, &mut fence, &mut prepared)
-        .expect_err("a ready revision cannot clear another request's fence");
+    let mut instances = ProcessorParts::new(
+        &Runtime::default(),
+        &domain("default"),
+        &reset_target_template(ModelKind::WasmProcessor, false),
+    );
+    let error = complete_processor_wasm_state_reset(
+        &processor,
+        &mut instances,
+        &ready,
+        &mut fence,
+        &mut prepared,
+    )
+    .expect_err("a ready revision cannot clear another request's fence");
     assert!(matches!(
         error.current_context(),
         WasmStateResetRuntimeError::RequestConflict { .. }
@@ -196,9 +346,16 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         scope: WasmStateResetScope::Unparametrized,
         published: true,
         unstarted: VecDeque::new(),
+        committed: true,
     });
-    let error = complete_processor_wasm_state_reset(&processor, &ready, &mut fence, &mut prepared)
-        .expect_err("a ready revision cannot clear another request's preparation");
+    let error = complete_processor_wasm_state_reset(
+        &processor,
+        &mut instances,
+        &ready,
+        &mut fence,
+        &mut prepared,
+    )
+    .expect_err("a ready revision cannot clear another request's preparation");
     assert!(matches!(
         error.current_context(),
         WasmStateResetRuntimeError::RequestConflict { .. }
@@ -241,7 +398,7 @@ async fn waiting_branch_task_for_test(
         let _command_rx = command_rx;
         let _ended = ended;
         let charge = executor
-            .try_reserve(nervix_execution::MemoryClass::Relay, 1)
+            .try_reserve(nervix_execution::DataKind::Completion, 1)
             .assured("the test's accepted job has one byte of working memory");
         let mut run = Box::pin(executor.run_behind(
             nervix_execution::CpuSemaphore::DataPath,
@@ -339,7 +496,7 @@ async fn an_enforced_stop_ends_a_waiting_branch_with_a_full_command_queue_at_onc
     ended
         .await
         .expect_err("ending the task drops its unsent completion guard");
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
     filled.release().await;
     assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
@@ -372,7 +529,7 @@ mod accepted_work_shuttle {
                     )
                     .await;
                     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
-                    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 1);
+                    assert_eq!(executor.snapshot().data.total_bytes, 1);
                     let runtime = Runtime::default();
                     let domain = domain("default");
                     let owner = junction_branch_template("route_orders", "orders").owner;
@@ -399,14 +556,14 @@ mod accepted_work_shuttle {
                     // A later requester must obtain the returned place; a counter alone
                     // would miss a semaphore permit stranded by a cancelled queue waiter.
                     let probe = executor
-                        .try_reserve(nervix_execution::MemoryClass::Relay, 1)
+                        .try_reserve(nervix_execution::DataKind::Completion, 1)
                         .assured("the probe's one-byte charge fits");
                     executor
                         .run_behind(nervix_execution::CpuSemaphore::DataPath, probe, |_, _| ())
                         .await
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
-                    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.data.total_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.data_path.running, 0);
                     assert_eq!(snapshot.data_path.waiting, 0);
@@ -476,35 +633,32 @@ mod set_aside_input_shuttle {
             }
         };
 
-        let told_to_end = CancellationToken::new();
+        let (unit, tenure) = watch::channel(UnitTenure::Stays);
         let (domain_ends, stop) = watch::channel(false);
         let question = BranchQuestion {
             runtime,
             domain: domain("default"),
             parametrizer: named("by_tenant"),
             stop: stop.clone(),
-            told_to_end: told_to_end.clone(),
+            tenure: tenure.clone(),
         };
-        let ending = nervix_primitives::task::spawn({
-            let told_to_end = told_to_end.clone();
-            async move {
-                match end {
-                    End::StopWithTheDomain => {
-                        domain_ends.send_replace(true);
-                    }
-                    End::HandoverOrDrop => told_to_end.cancel(),
+        let ending = nervix_primitives::task::spawn(async move {
+            match end {
+                End::StopWithTheDomain => {
+                    domain_ends.send_replace(true);
                 }
-                // A domain keeps its signal until its units have ended.
-                domain_ends
+                End::HandoverOrDrop => UnitTenure::leave(&unit),
             }
+            // A domain keeps its signal, and a handle its unit, until the units have ended.
+            (domain_ends, unit)
         });
         question.wait_out(partition_move).await;
 
         assert!(
-            *stop.borrow() || told_to_end.is_cancelled(),
+            *stop.borrow() || UnitTenure::ends(&tenure),
             "a batch waits for its move until the unit is told to end"
         );
-        let _domain_ends = ending
+        let _signals = ending
             .await
             .assured("a panicking check task fails its Shuttle execution");
     }
@@ -1045,18 +1199,6 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         intake,
         command_rx,
     ));
-    // An inspection is answered from the branch's loop, which has taken part in force flushes and
-    // seen its freeze by then.
-    let inspect = async |commands: &mpsc::Sender<ProcessorBranchCommand>| {
-        let (response, answer) = oneshot::channel();
-        commands
-            .send(ProcessorBranchCommand::Inspect { response })
-            .await
-            .assured("the running branch takes commands");
-        answer
-            .await
-            .assured("the running branch answers an inspection");
-    };
     inspect(&commands).await;
 
     runtime.force_flush_domain(&domain);
@@ -1113,6 +1255,182 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         .expect("the branch task does not panic");
 }
 
+/// A planned move captures what each branch published last. So a correlator branch that handed over
+/// for one publishes nothing, although an order waits in it. Once it thaws, it publishes the order.
+#[nervix_primitives::test]
+async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let processor = named::<ModelName>(SETTLE_ORDERS);
+    publish_state_identity(&runtime, &domain, ModelKind::Correlator, processor.clone());
+    let correlator = Correlator::orders_and_payments();
+    let template = correlator.template(Duration::from_secs(3600), test_relay_boundary_services());
+    let node = template.owner.node.clone();
+    let branch = template
+        .instantiate(
+            &runtime,
+            &domain,
+            correlator.branch.clone(),
+            1,
+            BranchWasmGeneration::Recorded,
+            &RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .expect("the correlator fixture instantiates")
+        .into_inner();
+    let correlating = branch
+        .processors
+        .get(&processor)
+        .expect("the fixture instantiates its correlator");
+    let RelayProcessorOperationNode::Correlator { publisher, .. } = &correlating.operation else {
+        panic!("the fixture must instantiate a correlator");
+    };
+    let publication = publisher.publication().clone();
+    let without_orders = publication.published_revision();
+    let now = branch
+        .domain_clock
+        .snapshot()
+        .expect("the clock of an unpaced domain reads")
+        .now()
+        .unix_nanos();
+
+    let counters = runtime.node_quiesce_counters(&domain, node.clone());
+    let freeze = runtime
+        .inner
+        .frozen_ownership_handoff_entities
+        .entry(DomainNodeUnitRef::single(node.in_domain(&domain)))
+        .or_default()
+        .clone();
+    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    let intake = BranchIntake::new(branch.domain_clock.clone(), 1, counters.clone());
+    let reading = intake.offer();
+    let (commands, command_rx) = mpsc::channel(1);
+    let (requests, request_rx) = mpsc::channel(1);
+    let (snapshot_shutdown, _) = watch::channel(false);
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let identity = ProcessorBranchRunIdentity {
+        processor,
+        incarnation: 1,
+        claimed_copy: None,
+    };
+    let delivery_lifetime = CancellationToken::new();
+    let branch_commands = BranchCommands::new(
+        &context,
+        &identity,
+        &branch,
+        command_rx,
+        delivery_lifetime.clone(),
+    );
+    let task = nervix_primitives::task::spawn(run_processor_branch_task(
+        context,
+        identity,
+        branch,
+        intake,
+        branch_commands,
+        counters.clone(),
+        ProcessorSnapshotTask {
+            shutdown_tx: snapshot_shutdown,
+            task: None,
+            requests: Some(request_rx),
+        },
+    ));
+    let branch_task = ProcessorBranchTask {
+        reading,
+        commands: commands.clone(),
+        delivery_lifetime,
+        task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+        continued_copy: None,
+        wasm_generation: None,
+        claimed: None,
+        claimed_copy: None,
+    };
+
+    let orders = ProcessorFeed::unparametrized(&runtime, &domain, &named("orders"), 1);
+    let _reads =
+        UnitRelays::read_by_one_branch(vec![orders.input(&template.owner)], counters, &branch_task);
+    orders
+        .publish(correlator.delivered(nervix_models::CorrelatorSide::Left, now, &["A-1"]))
+        .await;
+    timeout(Duration::from_secs(2), async {
+        while !publication.generations.is_live_dirty() {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the order waits in the branch");
+
+    freeze.insert(gate.clone());
+    let (response, handed_over) = oneshot::channel();
+    commands
+        .send(ProcessorBranchCommand::Checkpoint {
+            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            response,
+        })
+        .await
+        .assured("the running branch takes commands");
+    handed_over
+        .await
+        .assured("the running branch answers a checkpoint")
+        .expect("a correlator hands its records over");
+    publication
+        .request_publication(Some(&requests))
+        .await
+        .expect("a frozen branch answers its snapshot task");
+    assert_eq!(
+        publication.published_revision(),
+        without_orders,
+        "a branch publishes nothing once it handed over"
+    );
+    assert!(
+        publication.generations.is_live_dirty(),
+        "the order is still to be published"
+    );
+
+    freeze.remove(&gate);
+    inspect(&commands).await;
+    publication
+        .request_publication(Some(&requests))
+        .await
+        .expect("a thawed branch answers its snapshot task");
+    assert!(publication.published_revision() > without_orders);
+    assert!(publication.generations.load().value.is_some());
+    assert!(!publication.generations.is_live_dirty());
+
+    commands
+        .send(ProcessorBranchCommand::Stop(
+            ProcessorBranchStopMode::Detach,
+        ))
+        .await
+        .assured("the running branch takes commands");
+    let task = branch_task
+        .task
+        .lock()
+        .take()
+        .assured("the test still holds the branch task");
+    timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a detached branch task stops")
+        .expect("the branch task does not panic");
+    assert!(
+        publication.generations.load().value.is_none(),
+        "a branch that ends in order takes its copy back"
+    );
+}
+
+/// Inspects a running branch. The answer comes from the branch's loop, which has taken part in force
+/// flushes and seen its freeze by then.
+async fn inspect(commands: &mpsc::Sender<ProcessorBranchCommand>) {
+    let (response, answer) = oneshot::channel();
+    commands
+        .send(ProcessorBranchCommand::Inspect { response })
+        .await
+        .assured("the running branch takes commands");
+    answer
+        .await
+        .assured("the running branch answers an inspection");
+}
+
 /// Runs the loop of `branch`, a branch of the junction `route_orders`, as the branch's own task
 /// does, but saves no state beside it.
 async fn run_junction_branch(
@@ -1129,6 +1447,7 @@ async fn run_junction_branch(
     let identity = ProcessorBranchRunIdentity {
         processor,
         incarnation: 1,
+        claimed_copy: None,
     };
     let commands = BranchCommands::new(
         &context,
@@ -1258,6 +1577,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (commands, command_rx) = mpsc::channel(1);
     let (_reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
+    let (restore, _restored) = watch::channel(UnitRestore::Pending);
     let (response, handoffs) = nervix_primitives::sync::oneshot::channel();
     commands
         .send(ProcessorNodeCommand::Handoff { response })
@@ -1272,7 +1592,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
             commands: command_rx,
             reads: read_rx,
             claim_reports: None,
-            told_to_end: CancellationToken::new(),
+            restore,
         },
         Vec::new(),
         Duration::from_secs(60),
@@ -1388,11 +1708,8 @@ mod beside_a_waiting_batch {
 
     use super::*;
     use crate::{
-        runtime::{
-            processor_branch_benchmark::{
-                FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
-            },
-            processor_state_inspection::{BranchStateRead, read_branch_state},
+        runtime::processor_branch_benchmark::{
+            FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
         },
         runtime_ack::{AckCompletion, AckOutcome},
     };
@@ -1401,14 +1718,6 @@ mod beside_a_waiting_batch {
     const PROMPTLY: Duration = Duration::from_secs(10);
     /// How long a test watches something that must not happen.
     const MEANWHILE: Duration = Duration::from_millis(300);
-
-    fn every_row() -> BranchStateRead {
-        BranchStateRead {
-            skip: 0,
-            max_rows: usize::MAX,
-            max_bytes: u64::MAX,
-        }
-    }
 
     /// A branch of `processor` whose every program runs behind the one data-path permit of its
     /// executor.
@@ -1503,17 +1812,14 @@ mod beside_a_waiting_batch {
         )
         .await;
 
-        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+        let held = timeout(PROMPTLY, fixture.task.inspected())
             .await
             .expect("an inspection does not wait for the batch's permit")
             .expect("a reorderer branch answers an inspection");
         assert_eq!(
-            copy.events, 1,
-            "the copy names the state before the waiting batch"
-        );
-        assert_eq!(
-            copy.held.rows, 2,
-            "the copy holds the first batch whole, nothing of the second"
+            held.rows(),
+            2,
+            "the branch shows the first batch whole, and nothing of the waiting one"
         );
         let answer = checkpoint(&fixture, ProcessorCheckpointPurpose::BackupCut).await;
         timeout(PROMPTLY, answer)
@@ -1532,11 +1838,11 @@ mod beside_a_waiting_batch {
         .await
         .expect("the branch takes a stop while its batch waits")
         .expect("the branch takes commands until it stops");
-        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+        let held = timeout(PROMPTLY, fixture.task.inspected())
             .await
             .expect("a branch keeping a stop for its batch's end still answers inspections")
             .expect("a reorderer branch answers an inspection");
-        assert_eq!(copy.events, 1);
+        assert_eq!(held.rows(), 2, "the waiting batch still shows no row");
         timeout(MEANWHILE, fixture.settled())
             .await
             .expect_err("a planned stop waits for the batch in hand");
@@ -1585,11 +1891,11 @@ mod beside_a_waiting_batch {
             .expect("the branch answers its checkpoint")
             .expect("a reorderer hands over without an effect that can fail");
 
-        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+        let held = timeout(PROMPTLY, fixture.task.inspected())
             .await
             .expect("an idle branch answers an inspection")
             .expect("a reorderer branch answers an inspection");
-        assert_eq!(copy.held.rows, 2, "the branch still holds the batch");
+        assert_eq!(held.rows(), 2, "the branch still holds the batch");
         let placement = fixture
             .runtime
             .state_placement(
@@ -1621,8 +1927,8 @@ mod beside_a_waiting_batch {
     }
 
     /// A deduplicator's checkpoint publishes its keyspace, which holds part of a batch while one
-    /// runs: it is answered once the waiting batch has finished, while an inspection, which a
-    /// deduplicator does not support, is refused at once.
+    /// runs: it is answered once the waiting batch has finished, while an inspection is answered at
+    /// once, with nothing to show, since a deduplicator publishes what it keeps.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deduplicator_checkpoint_waits_for_its_batch_while_inspections_are_answered() {
         let (fixture, executor) =
@@ -1634,14 +1940,14 @@ mod beside_a_waiting_batch {
         )
         .await;
         let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::BackupCut).await;
-        let refused = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+        let held = timeout(PROMPTLY, fixture.task.inspected())
             .await
             .expect("an inspection does not wait for the batch's permit")
-            .expect_err("a deduplicator holds no rows an inspection reads");
-        assert!(matches!(
-            refused.current_context(),
-            BranchStateReadError::Unsupported
-        ));
+            .expect("a deduplicator branch answers an inspection");
+        assert!(
+            matches!(held, HeldRowsView::Unsupported),
+            "a deduplicator holds no rows an inspection reads, found {held:?}"
+        );
         timeout(MEANWHILE, &mut answer)
             .await
             .expect_err("the checkpoint waits for the batch whose keys it publishes");

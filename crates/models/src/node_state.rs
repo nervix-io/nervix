@@ -183,19 +183,20 @@ impl StateTable {
     /// so. The match names every table, so a new table does not compile until it says.
     pub const fn accepted_changes(self) -> &'static [StateChangeOperation] {
         match self {
-            Self::Record => &[StateChangeOperation::Delete, StateChangeOperation::Update],
+            Self::Record | Self::Section(ProcessorStateSection::State) => {
+                &[StateChangeOperation::Delete, StateChangeOperation::Update]
+            }
             // A remembered key is all its row says, so it is forgotten and never rewritten.
             Self::Section(ProcessorStateSection::Keys) => &[StateChangeOperation::Delete],
             // Rows that wait to be sent, the rows and accumulators a window computes its result
-            // from, the record an inferencer carries, and facts about a branch.
+            // from, and facts about a branch.
             Self::Section(
                 ProcessorStateSection::Pending
                 | ProcessorStateSection::Left
                 | ProcessorStateSection::Right
                 | ProcessorStateSection::Rows
                 | ProcessorStateSection::Header
-                | ProcessorStateSection::Accumulators
-                | ProcessorStateSection::State,
+                | ProcessorStateSection::Accumulators,
             ) => &[],
         }
     }
@@ -387,10 +388,8 @@ impl OwnershipStateComponent {
             | Self::WasmProcessor
             | Self::WindowProcessor
             | Self::Inferencer
-            | Self::ReordererRows => StateReplication::Replicated,
-            Self::CorrelatorRecords => StateReplication::HeldWithoutReplica {
-                repair: "https://app.clickup.com/t/1k5v1m77hfz",
-            },
+            | Self::ReordererRows
+            | Self::CorrelatorRecords => StateReplication::Replicated,
             Self::RequiredWaitMessages => StateReplication::HeldWithoutReplica {
                 repair: "https://app.clickup.com/t/86bd1jt5r",
             },
@@ -457,17 +456,19 @@ impl OwnershipStateComponent {
     }
 
     /// Whether a backup archive carries this state. A state no replica keeps has no saved form, so
-    /// no archive carries it either, and an archive leaves out two states that replicas do keep.
+    /// no archive carries it either, and an archive leaves out three states that replicas do keep.
     /// Branch-aggregated metrics are never archived: a restored entity starts its metrics afresh.
     /// The rows a reorderer holds are left out until Graceful Lifecycle 05
-    /// (<https://app.clickup.com/t/86bd1jrzn>) archives them together with their acknowledgements:
-    /// a source sends a row it was never answered for again after a restore, so an archived copy
-    /// would come out beside it.
+    /// (<https://app.clickup.com/t/86bd1jrzn>) archives them together with their acknowledgements,
+    /// and the records a correlator holds until Graceful Lifecycle 06
+    /// (<https://app.clickup.com/t/86bd1jt22>) does: a source sends a row it was never answered for
+    /// again after a restore, so an archived copy would come out beside it.
     pub fn is_archived(self) -> bool {
         match self.replication() {
-            StateReplication::Replicated => {
-                !matches!(self, Self::BranchAggregated | Self::ReordererRows)
-            }
+            StateReplication::Replicated => !matches!(
+                self,
+                Self::BranchAggregated | Self::ReordererRows | Self::CorrelatorRecords
+            ),
             StateReplication::HeldWithoutReplica { .. } => false,
         }
     }

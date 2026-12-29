@@ -136,7 +136,9 @@ describe the acceptance policy used by the read. `domain` is `nil` for a cluster
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `nil` when the outcome has no node inspection. The report outlives the outcome
 and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
-each live node's held memory and committed records.
+committed records with the memories of each server, and how much memory each live node's graphs hold
+and how much room is left, as the node read it when it was asked. [Node
+Inspection](client-session-protocol.md#node-inspection) describes the projection.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}
@@ -145,10 +147,14 @@ each live node's held memory and committed records.
 ### Read The Cluster Status
 
 `outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `nil`
-otherwise. It describes the `node` that answered. `loaded_revision` is `nil` while that node has
-loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
-newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
-`json` is one lossless document of the same facts. The status outlives the outcome.
+otherwise. It describes the `node` that answered and any scheduled stateful units that currently
+have fewer assigned replicas than the cluster asks for. `loaded_revision` is `nil` while that node
+has loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs`
+while a newer revision does not build on the node, with its `revision`, the `domain` and the
+`reason`. `under_replicated_units` lists each `UnderReplicatedUnit` in domain, entity and unit
+order, with its `domain`, `entity_kind`, `entity`, `unit_kind`, `unit_index`, `replicas` and
+`requested_replicas`. `json` is one lossless document of the same facts. The status outlives the
+outcome.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:cluster_status}}
@@ -238,7 +244,8 @@ For page results, `counts` cover the selected cut, units carry their own counts,
 replicas, captured origin, `InspectionUnitKind` and `index`, `InspectionStage` distinguishes live
 and stored state, and sections expose schemas, omitted rows and positional watermark columns.
 Resume an opaque `continuation` with `AFTER` and the same table and `WHERE` condition (or selector
-for WASM); `STALE_CONTINUATION` requires a new read.
+for WASM), and go on until it is `nil`: a reply can hold few rows, or none, and still carry one. A
+change of the state does not end a read; `STALE_CONTINUATION` requires a new one.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Its `frame` is a read-only `IO::Buffer`. It and its derived slices keep the native frame alive after parent objects are closed or collected.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
@@ -396,8 +403,8 @@ one of the eleven [error classes](errors-and-diagnostics.md#the-message-error-re
 `'junction'` or `'emitter'`, and `error_node` that node's name. They are the values an error route
 reads as `error.class`, `error.node_kind` and `error.node`. All three are `nil` on every other
 notice, including a runtime notice about a connector failure. Here a junction's route divides by
-zero and writes no error arm: the row fails, so the submission settles as `PROCESSING_FAILED` with
-`REJECTED`, and every session of every node receives the error as a notice:
+zero and writes no error arm. The submission's result records that row as `REJECTED`. Every session
+on every node also receives the error as a notice.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/notices_test.rb:runtime_notice}}
@@ -472,6 +479,11 @@ for and takes their outcome. A batch beyond the grant waits for credit, so suppl
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/endpoints_test.rb:rejoin}}
 ```
+
+An outcome with result `ROW_OUTCOMES` gives the submitted `row_count` and the `incomplete` rows.
+Each entry carries a zero-based row index, a typed result and a message. Rows absent from the list
+completed. An interrupted row may have effects, so use the row results when deciding what to submit
+again.
 
 `release` gives up interest in a submission, returning an outcome only if it is already known.
 

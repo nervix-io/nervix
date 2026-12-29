@@ -39,18 +39,18 @@ use crate::runtime::ingestors::{
 /// The intake of an ingestor whose input passes through its quiesce control, which flushes the
 /// ingest group after each payload, as a WebSocket connection declares.
 pub(super) const WAITING_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
-    nervix_models::IngestorEntityKind::Websockets(
+    nervix_models::IngestorEntityCapabilities::of(nervix_models::IngestorEntityKind::Websockets(
         nervix_models::WebsocketsIngestorEntity::Connection,
-    )
-    .capabilities(),
+    )),
     IngestorAckPolicy::None,
 );
 
 /// The intake a paced ingestor's host has: its loop, not each intake, flushes the ingest group, and
 /// each payload it replays is a group of its own.
 pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
-    nervix_models::IngestorEntityKind::Prometheus(nervix_models::PrometheusIngestorEntity::Query)
-        .capabilities(),
+    nervix_models::IngestorEntityCapabilities::of(nervix_models::IngestorEntityKind::Prometheus(
+        nervix_models::PrometheusIngestorEntity::Query,
+    )),
     IngestorAckPolicy::None,
 );
 
@@ -58,8 +58,9 @@ pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::decl
 /// passes through its quiesce control, and its rows wait in the open ingest group until the group is
 /// full or its idle close is due.
 pub(super) const GROUPED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
-    nervix_models::IngestorEntityKind::Nats(nervix_models::NatsIngestorEntity::Subject)
-        .capabilities(),
+    nervix_models::IngestorEntityCapabilities::of(nervix_models::IngestorEntityKind::Nats(
+        nervix_models::NatsIngestorEntity::Subject,
+    )),
     IngestorAckPolicy::None,
 );
 
@@ -90,6 +91,10 @@ pub(super) struct UnfoldingDomain {
 
 impl UnfoldingDomain {
     pub(super) async fn start() -> Self {
+        Self::start_with_format(unfolding_wire_format()).await
+    }
+
+    pub(super) async fn start_with_format(wire_format: nervix_models::CodecWireFormat) -> Self {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("event_source");
         let executor = single_worker_executor();
@@ -101,8 +106,7 @@ impl UnfoldingDomain {
             &ClusterNodeName::parse("node-1").expect("valid name"),
         )
         .await;
-        let runtime =
-            start_endpoint_ingestor(runtime, &domain, &ingestor, unfolding_wire_format()).await;
+        let runtime = start_endpoint_ingestor(runtime, &domain, &ingestor, wire_format).await;
         let subscriber = RelaySubscriptionDefinition::new(
             Arc::new(compile_schema(&CreateSchema {
                 labels: Default::default(),
@@ -288,7 +292,7 @@ impl UnfoldingDomain {
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
             loop {
                 let snapshot = self.executor.snapshot();
-                if snapshot.relay_memory.reserved_bytes > 0 {
+                if snapshot.semaphore(CpuSemaphore::DataPath).waiting > 1 {
                     return;
                 }
                 nervix_primitives::task::yield_now().await;
@@ -500,7 +504,7 @@ async fn a_polls_line_counts_only_the_batches_not_taken_in_yet() {
     let executor = fixture.executor.clone();
     let holder = nervix_primitives::task::spawn(async move {
         let reservation = executor
-            .try_reserve(nervix_execution::MemoryClass::Relay, 0)
+            .try_reserve(nervix_execution::DataKind::Completion, 0)
             .expect("an empty charge fits");
         executor
             .run_behind(

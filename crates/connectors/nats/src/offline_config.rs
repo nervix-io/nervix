@@ -18,20 +18,23 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{OfflineClientConfigError, client_config_value};
-use nervix_models::{ClientConfigEntry, ConnectorKind, NATS_MAX_MESSAGE_SIZE_KEY};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _, OfflineClientConfigError};
+use nervix_connector_nats_declarations::{ADDR, MAX_MESSAGE_SIZE, NatsDeclarations};
+use nervix_models::ClientConfigEntry;
 
 /// Parse the current address without opening a connection or resolving its host.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::Nats)
-        .change_context(OfflineClientConfigError::key("addr"))?;
+    let reader = ClientConfigReader::for_connector::<NatsDeclarations>(config);
+    let address = reader
+        .required_config(&ADDR)
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
     address
         .parse::<async_nats::ServerAddr>()
-        .change_context(OfflineClientConfigError::key("addr"))?;
-    crate::client::receive_size(config)
-        .change_context(OfflineClientConfigError::key(NATS_MAX_MESSAGE_SIZE_KEY))?;
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
+    crate::client::receive_size(reader)
+        .change_context(OfflineClientConfigError::key(MAX_MESSAGE_SIZE.name))?;
     Ok(())
 }
 

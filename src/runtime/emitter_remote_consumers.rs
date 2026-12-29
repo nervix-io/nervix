@@ -36,6 +36,17 @@ impl Runtime {
                 .nodes
                 .get(&identity)
                 .assured("the emitter plans were decided from this same schedule");
+            if node.units.is_empty() {
+                for input in &emitter.inputs {
+                    consumers.entry(input.relay.clone()).or_default().add(
+                        None,
+                        &identity,
+                        emitter.mode,
+                        ReadUnits::Every,
+                    );
+                }
+                continue;
+            }
             for unit in node.units.keys().copied() {
                 let target_node = node.unit_execution_node(unit);
                 if target_node == Some(local_node_id) {

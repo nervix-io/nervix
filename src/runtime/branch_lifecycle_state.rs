@@ -36,6 +36,7 @@ use super::{
     SharedStateAssignment,
     branch_checkpoint_catalog::BranchCheckpointCatalog,
     branch_lru_state::{BranchLruSnapshotError, decode_branch_lru_snapshot},
+    state_replication::BranchOfferLedger,
 };
 
 /// The branch lifecycle of one branch-keyed entity as this node holds it.
@@ -70,6 +71,10 @@ pub(super) struct ReplicatedBranchLifecycle {
     /// Ends the task that offers the entity's changed branches to its replicas when this node lets
     /// go of the lifecycle.
     offers_end: CancellationToken,
+    /// Per-replica state ensuring at most one changed-branch offer or return wait runs per replica
+    /// of this entity at a time. Held as a separate `Arc` so sender tasks never retain a cycle back
+    /// to this lifecycle across an await.
+    branch_offers: Arc<BranchOfferLedger>,
     /// Whether that task started: the first branch snapshot task the owner starts for the entity
     /// starts it, once.
     offers_started: AtomicBool,
@@ -106,6 +111,7 @@ impl ReplicatedBranchLifecycle {
             catalog: BranchCheckpointCatalog::new(retained_removals),
             announcements: Mutex::default(),
             offers_end: CancellationToken::new(),
+            branch_offers: Arc::new(BranchOfferLedger::default()),
             offers_started: AtomicBool::new(false),
         }
     }
@@ -137,6 +143,11 @@ impl ReplicatedBranchLifecycle {
     /// lifecycle.
     pub(super) fn offers_ended(&self) -> CancellationToken {
         self.offers_end.clone()
+    }
+
+    /// The per-replica ledger coordinating changed-branch offers for this entity.
+    pub(super) fn branch_offers(&self) -> &Arc<BranchOfferLedger> {
+        &self.branch_offers
     }
 
     pub(super) fn placement_is_current(&self, placement: &RuntimeStatePlacement) -> bool {
@@ -343,12 +354,12 @@ impl RuntimeStatePlacement {
     pub(super) fn branch_lifecycle(&self) -> Option<Self> {
         let schema = match self.state {
             RuntimeState::Inferencer { schema, .. }
+            | RuntimeState::Correlator { schema }
             | RuntimeState::Deduplicator { schema }
             | RuntimeState::Reorderer { schema }
             | RuntimeState::WindowProcessor { schema }
             | RuntimeState::WasmProcessor { schema, .. } => schema,
             RuntimeState::BranchAggregated
-            | RuntimeState::Correlator { .. }
             | RuntimeState::KafkaOffset
             | RuntimeState::MaterializedRelay { .. }
             | RuntimeState::BranchLru { .. } => return None,
@@ -412,11 +423,11 @@ pub(super) enum LifecycleReach {
 ///
 /// Both are the same one, unless the node's own run of a unit has just saved a lifecycle only
 /// because another unit asked it to forget keys. The store needs that lifecycle at once, since a
-/// crash brings the forgotten keys back until it has it. The replicas do not. A replica drops its
-/// copy of every branch its lifecycle no longer names, and the unit that took a key over may not
-/// have a copy of the key's state on any other node yet. So the replicas are told of the lifecycle
-/// with the unit's next regular save, as they are of every other branch that ended, and this node
-/// keeps the one before for them until then.
+/// crash brings the forgotten keys back until it has it. The replicas do not: the unit that took
+/// the keys over asks only once every replica it has holds them too, so what this unit's replicas
+/// keep a little longer costs nothing but its room. They are told of the lifecycle with the unit's
+/// next regular save, as they are of every other branch that ended, and this node keeps the one
+/// before for them until then.
 #[derive(Debug)]
 pub(super) struct HeldLifecycles {
     /// The newest one, which a unit started again in this process goes on from.
@@ -851,18 +862,21 @@ mod tests {
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
                 wasm: record,
+                claimed_in: None,
             },
             BranchSnapshotEntry {
                 key: plain.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(2),
                 incarnation: 2,
                 wasm: BranchWasmStates::none(),
+                claimed_in: None,
             },
         ];
         let checkpoint = BranchLifecycleCheckpoint::new(PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 2,
-            payload: encode_branch_lru_snapshot(&entries).assured("a current lifecycle encodes"),
+            payload: encode_branch_lru_snapshot(&entries, None)
+                .assured("a current lifecycle encodes"),
         });
         let named = checkpoint.branches().assured("the lifecycle decodes");
 

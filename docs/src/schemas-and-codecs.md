@@ -95,7 +95,7 @@ CREATE SCHEMA attempt (
   [duration literal](filter-map-functions.md#duration-literals), such as `30s`, `250ms` or `1h 30m`,
   and unary minus makes it negative, `-30s`. The same literal binds a `DURATION` branch key field in
   a subscription or a `DESCRIBE RELAY`, `WHERE (window = 5m)`, and names one in a
-  [state read](state-inspection.md#filtering-with-where-and-direct-lookups), `WHERE branch.window = 5m`. Every unit
+  [state read](state-inspection.md#filtering-with-where-and-seeks), `WHERE branch.window = 5m`. Every unit
   has a fixed length and a day is 24 hours, so no literal, duration function or codec counts months
   or years.
 - **Reading one.** Text, the CLI, the web console and the JSON text of a row show a duration as its
@@ -175,8 +175,8 @@ in total`.
   decimal. See [Decimal Wire Fields](#decimal-wire-fields). A value whose unscaled integer
   holds more digits than the precision is refused with the batch, before any row is read, wherever such
   a column enters a node: a client's batch, a peer's stream, a stored checkpoint or a restored
-  archive. A route copies, compares and selects decimals. Write an exact constant in an expression
-  as `PARSE::<DECIMAL<10, 2>>('19.99')`, including in a subscription's `WHERE` predicate.
+  archive. A route copies, compares, selects and calculates decimals. Write an exact constant in an
+  expression as `PARSE::<DECIMAL<10, 2>>('19.99')`, including in a subscription's `WHERE` predicate.
   [`DESCRIBE RELAY`](sessions.md) names the branch of a decimal key field with its text, read
   exactly as the field's digits hold it, `WHERE (price = '19.9')`, which names the same branch as
   `'19.90'`; text with more digits than the field holds is refused rather than rounded. A state
@@ -189,13 +189,28 @@ in total`.
   of a `DECIMAL<40, 4>`, across both storage widths. `CASE`, `IF`, `coalesce`, `nullif`,
   `greatest`, `least` and `clamp` take one exact decimal type. A decimal and a number of another
   kind are refused: `input.price > input.amount` with an `F64` `amount` does not compile.
-- **Lists.** An `ARRAY` or `VEC` of decimals takes the list functions that take any element type,
-  `contains`, `min`, `max`, `first`, `last` and `count` among them.
+- **Lists.** An `ARRAY` or `VEC` of decimals takes `sum` (into any decimal with at least the
+  element's scale), `mean` (into any decimal, `F32`, or `F64`), `list_add`, `list_sub`, `list_mul`,
+  `list_div` and their `_scalar` forms, `list_abs`, `dot` (returning the decimal product type),
+  `distance`, `list_var_*`, `list_stddev_*`, `list_median`, `list_quantile`, `list_argmin`,
+  `list_argmax`, and every element-agnostic list function (`contains`, `min`, `max`, `first`,
+  `last`, `count`, `list_range`, `concat`, shape functions).
 - **Converting.** `PARSE` reads decimal text exactly. `CAST` changes the scale and precision when
   the value fits exactly, and converts between decimals, integers and floats by the rules in
   [Conversions](filter-map-functions.md#conversions). The same rules apply to list elements.
-- **Arithmetic.** Statement validation refuses arithmetic operators, numeric functions, aggregates
-  and list arithmetic on decimals, with a diagnostic that names the type.
+- **Calculating and aggregating.** `+`, `-`, `*`, `/` and `%` combine decimals of any digits into a
+  decimal whose digits follow from theirs. Every result is exact, except that `/` cuts the digits
+  beyond its own. Unary `-`, `abs`, `sign`, `floor`, `ceil`, `trunc`, `round` and
+  `round_half_even` keep the type of their argument. A result with more digits than its type holds
+  fails its own message. `SET tax = CAST(round(input.price * input.tax_rate, 2))` fills a
+  `DECIMAL<10, 2>` field and says how the digits beyond the cents are rounded. [Decimal
+  Arithmetic](filter-map-functions.md#decimal-arithmetic) gives the digits of every result. Window
+  processors aggregate decimals with exact `SUM` (into any decimal with at least the argument's
+  scale) and exact decimal `AVG` (from decimals or integers), exact `MIN`, `MAX`, `ARG_MIN`,
+  `ARG_MAX`, `FIRST`, `LAST`, `COLLECT_VEC`, `COLLECT_ARRAY`, `APPROX_COUNT_DISTINCT` and
+  `APPROX_TOP_K`, and closest-`F64` float `AVG`, variances, standard deviations, covariances,
+  `CORR`, `APPROX_QUANTILE` and `PERCENTILE_LINEAR_HISTOGRAM`. See [Window
+  Aggregates](filter-map-functions.md#window-aggregates).
 - **Keys and state.** A decimal may be a branch key field, a deduplication or reordering key, a
   hash-map key or value, a value a correlator's condition compares, and an element of an `ARRAY`
   or `VEC`. A hash-map lookup for `19.9` finds the same key as `19.90`. One number of one
@@ -215,8 +230,8 @@ created, with the field named:
 | `WIRE JSON` | An exact `number`, including inside a JSON `array` |
 | `JAQ` and `PROTOBUF` codecs | A number in the program's view. The [format's representation](#value-fidelity) determines which numbers survive |
 | `SYSLOG` codec | Refused when the codec is declared, with the decimal field named |
-| WASM processors | Refused, in an input or output schema: `cannot pass DECIMAL field 'price' to its guest` |
-| Roto UDFs | Refused, as an argument or a result, alone and as a list element |
+| WASM processors | An Arrow column with the field's exact precision and scale, including list elements. An oversized value a guest generates fails its row on that output ([WASM Processor Guests](wasm-processor-guests.md#batch-envelope)) |
+| Roto UDFs | A `DecimalColumn` argument or result. A flat list uses `VecDecimalColumn` ([User-Defined Functions](udfs.md#decimal-columns)) |
 | `VALUES` of ClickHouse, MongoDB and Iceberg emitters | Native decimal values and lists, subject to [each store's precision and scale rules](emitters.md#decimal-columns) |
 | `VALUES` of PostgreSQL and MySQL emitters | Refused, alone and as a list element |
 | OTEL fields and attributes, header writes, and the envelope expressions and properties of an emitter | Refused: each takes its own exact type, and none takes a `DECIMAL` |
@@ -673,7 +688,7 @@ Protobuf codecs compile `.proto` files from an uploaded resource, decode or enco
 ```plexus
 CREATE IF NOT EXISTS PROTOBUF CODEC notification_proto
   USING RESOURCE proto_bundle VERSION 1
-  CONFIG {'file' = 'notification.proto', 'include' = '.'}
+  CONFIG {file = 'notification.proto', include = '.'}
   MESSAGE 'nervix.test.Notification'
   TO SCHEMA notification
   WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id, payload: .payload}';
@@ -681,7 +696,10 @@ CREATE IF NOT EXISTS PROTOBUF CODEC notification_proto
 
 The resource contains the `.proto` files. `USING RESOURCE` requires `VERSION <n>` or
 `VERSION LATEST`, and the codec compiles its descriptors from the one version it stores.
-`CONFIG` declares compile parameters; `file`/`files` select source files and `include`/`includes` select import roots, all relative to the resource root. If no file is listed, all `.proto` files in the resource are compiled.
+`CONFIG` declares compile parameters using the four unquoted lower-case keys `file`, `files`,
+`include`, and `includes`: `file`/`files` select source files and `include`/`includes` select import
+roots, all relative to the resource root. Any other key, another letter case, or a quoted key is a
+syntax error at that token. If no file is listed, all `.proto` files in the resource are compiled.
 
 A protobuf codec that a [batching emitter](emitters.md#batching) encodes through names the message
 a batch is published as, after `MESSAGE`:
@@ -689,7 +707,7 @@ a batch is published as, after `MESSAGE`:
 ```plexus,ignore
 CREATE PROTOBUF CODEC notification_proto
   USING RESOURCE proto_bundle VERSION 1
-  CONFIG {'file' = 'notification.proto', 'include' = '.'}
+  CONFIG {file = 'notification.proto', include = '.'}
   MESSAGE 'nervix.test.Notification'
   BATCH MESSAGE 'nervix.test.NotificationBatch'
   TO SCHEMA notification
@@ -970,13 +988,13 @@ value, plus the output's position when an output is at fault. It never quotes pa
 mismatched field is described by its JSON kind and a program evaluation error omits the evaluator's
 message, which is logged at `trace` level instead.
 
-Decoding charges the node's relay memory for what it holds: the part of the payload it is reading,
-the value it parsed and every message it produced. It takes that memory before it holds it, and when
+Decoding reserves in Data, as a source's new work, what it holds: the part of the payload it is
+reading, the value it parsed and every message it produced. It takes that memory before it holds it, and when
 there is no room it waits, holding nothing, so its ingestor stops reading meanwhile; a full node
 never refuses a payload for its size. Only a value that, with the part of the payload it was read
-from and the messages it unfolds into, needs more than the whole relay class is refused, as a decode
-rejection that names the class, after the messages of the values before it. A payload larger than
-the class is read in parts, and a `YAML`, `TOML`, `XML` or `PROTOBUF` payload whose decoding needs
+from and the messages it unfolds into, needs more than the whole of Data is refused, as a decode
+rejection that names Data, after the messages of the values before it. A payload larger than Data
+is read in parts, and a `YAML`, `TOML`, `XML` or `PROTOBUF` payload whose decoding needs
 more than the whole class is refused at its first value. A hash map reads its resource file the
 same way: value by value through a `JAQ JSON` or `JAQ CBOR` codec, and one payload per line through
 every other codec ([Lookups](lookups.md)).

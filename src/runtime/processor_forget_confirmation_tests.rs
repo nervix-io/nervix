@@ -24,6 +24,7 @@ use nervix_interconnect::{
 
 use super::*;
 use crate::runtime::{
+    partition_claims::LocatedKey,
     partition_holdings::HolderReply,
     processor_partition_moves::{
         HolderKeyRequest, HolderStep, HolderStepStart, begin_holder_step, finish_forget,
@@ -58,7 +59,7 @@ impl RepartitionedUnit {
     /// key lies, so the unit publishes every key it restored until input or a claim settles it.
     fn inheriting(mut self) -> Self {
         self.inherit_partitions();
-        self.divide_relays_by(self.transition.current);
+        self.fixture.divide_relays_by(self.transition.current);
         self
     }
 
@@ -107,6 +108,7 @@ impl DrivenClaims<'_> {
             &clock,
             HolderKeyRequest {
                 epoch: self.unit.transition.epoch,
+                claimant: CLAIMANT,
                 key: Some(key.clone()),
                 step: HolderStep::Forget(reply),
             },
@@ -182,19 +184,7 @@ impl Holder {
     async fn run(unit: RepartitionedUnit) -> Self {
         let input = unit.feed();
         let processor = unit.start(&input).await;
-        unit.runtime
-            .inner
-            .executions
-            .get_mut(&unit.domain)
-            .expect("the unit's node runs its domain")
-            .node_tasks
-            .insert(
-                unit.fixture.template.owner.clone(),
-                scheduled_unit_without_reads(
-                    processor.commands.clone(),
-                    nervix_primitives::task::spawn(async {}),
-                ),
-            );
+        unit.run_beside(HOLDER, processor.commands.clone());
         Self {
             unit,
             input,
@@ -257,7 +247,7 @@ impl Holder {
     async fn runs(&self) -> Option<BTreeSet<String>> {
         let branches = self
             .processor
-            .inspected_branches(StateInspectionBranchSelection::All)
+            .inspected_branches()
             .await
             .expect("the holder names its branches");
         let mut named = BTreeSet::new();
@@ -334,6 +324,7 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
     // The save ends before it has begun to write, and the unit learns that it failed.
     holder.save = ClaimedLifecycleSave::default();
     let snapshot_due = holder.moves.lifecycle_saved(
+        &unit.runtime,
         &unit.domain,
         Some(LifecycleSaveEnd::Failed(Report::new(
             BranchLruSnapshotError::Persist { lsm: 1 },
@@ -355,9 +346,7 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
         &mut persisted,
     )
     .expect("the unit's own snapshot stores the list");
-    holder
-        .moves
-        .observe_stored_lifecycle(persisted, &holder.parts);
+    holder.observe_stored(persisted);
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(forgotten.now_or_never(), Some(true));
@@ -415,12 +404,23 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
 }
 
 /// While the holder saves its list for one forgotten key, a record can show that another key goes on
-/// here. That key is the holder's own from then on, so no other unit may find it here any more: one
-/// that did would take over the branch that runs the record. The forgotten key is still found, since
-/// a crash would bring it back.
+/// here, as the holder's partition decided before the record reached the holder. That key is the
+/// holder's own from then on, so no other unit may find it here any more: one that did would take
+/// over the branch that runs the record. The forgotten key is still found, since a crash would bring
+/// it back.
 #[nervix_primitives::test]
 async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_longer() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER).inheriting();
+    let epoch = unit.transition.epoch;
+    let own_partition = unit.runtime.install_test_branch_partition_of_epoch(
+        &unit.domain,
+        &unit.transition.parametrizer,
+        HOLDER,
+        epoch,
+        named("node-1"),
+    );
+    let kept_now = inherited_tenant_key("kept", 1, epoch);
+    own_partition.replace(1, [(kept_now.clone(), 4)]);
     let [given_away, kept] = ["given_away", "kept"]
         .map(|name| inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST));
     let restored = unit
@@ -435,20 +435,20 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     );
 
     assert!(
-        !holder.runs(&kept),
+        !holder.runs(&kept_now),
         "the record waits until the holder knows where its key lies"
     );
     let located = holder.progress(ClaimProgress::Located {
-        key: kept.clone(),
-        result: Ok(Some(HOLDER)),
+        key: kept_now.clone(),
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
     assert!(
-        located.is_none(),
+        located.install.is_none() && located.refused.is_none(),
         "the holder runs the key's branch already"
     );
     assert!(
-        holder.runs(&kept),
+        holder.runs(&kept_now),
         "the record runs in the branch the holder has"
     );
     assert!(
@@ -549,12 +549,16 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
     let held_in_memory = PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 6,
-        payload: encode_branch_lru_snapshot(&[BranchSnapshotEntry {
-            key: Some(gamma.clone()),
-            last_ingestion: Timestamp::from_unix_nanos(1_000),
-            incarnation: 4,
-            wasm: nervix_models::BranchWasmStates::none(),
-        }])
+        payload: encode_branch_lru_snapshot(
+            &[BranchSnapshotEntry {
+                key: Some(gamma.clone()),
+                last_ingestion: Timestamp::from_unix_nanos(1_000),
+                incarnation: 4,
+                wasm: nervix_models::BranchWasmStates::none(),
+                claimed_in: None,
+            }],
+            None,
+        )
         .expect("the list encodes"),
     };
     unit.runtime

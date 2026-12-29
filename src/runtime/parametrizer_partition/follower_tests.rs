@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_execution::Executor;
 use nervix_interconnect::{BranchPublicationResponse, Transport};
 use nervix_models::{
@@ -33,7 +33,8 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
-    tests::{at, tenant},
+    linked_branches::LinkedBranches,
+    tests::{at, ordered, tenant},
     *,
 };
 use crate::{
@@ -83,10 +84,9 @@ fn partition() -> BranchPartitionSubject {
     }
 }
 
-/// `default` with `by_tenant` on the owning node, which keeps two branches in one partition, and
-/// with a relay of its branches on the following node.
-fn scheduled() -> ScheduledDomain {
-    let key = CreateSchema {
+/// The key of the partition's branches.
+fn tenant_key() -> CreateSchema {
+    CreateSchema {
         labels: Default::default(),
         name: named("tenant_key"),
         fields: vec![SchemaField {
@@ -95,13 +95,42 @@ fn scheduled() -> ScheduledDomain {
             optional: false,
             sensitive: false,
         }],
-    };
-    let fingerprint = SchemaFingerprint::from_digest([1; 32]);
-    let parametrization = Some(ResolvedParametrization::parametrized(
+    }
+}
+
+fn parametrized_by_tenant() -> Option<ResolvedParametrization> {
+    Some(ResolvedParametrization::parametrized(
         by_tenant(),
-        key.clone(),
+        tenant_key(),
         ResolvedParametrizerPartitions::ONE,
-    ));
+    ))
+}
+
+fn fingerprint() -> SchemaFingerprint {
+    SchemaFingerprint::from_digest([1; 32])
+}
+
+/// A relay of the partition's branches, on the following node.
+pub(in crate::runtime) fn followed_relay() -> NodeSchedule {
+    NodeSchedule::new(
+        Model::Relay(CreateRelay {
+            labels: Default::default(),
+            name: named("tenant_events"),
+            schema: named("event"),
+            buffer: nonzero!(2usize),
+            parametrization: RelayParametrization::parametrized_by(by_tenant()),
+            materialized_state: None,
+        }),
+        fingerprint(),
+    )
+    .with_resolved_parametrization(parametrized_by_tenant())
+    .placed_on(Some(following()), vec![following()])
+}
+
+/// `default` with `by_tenant` on the owning node, which keeps two branches in one partition, and
+/// with a relay of its branches on the following node.
+fn scheduled() -> ScheduledDomain {
+    let key = tenant_key();
     let parametrizer = NodeSchedule::new(
         Model::Parametrizer(CreateParametrizer {
             labels: Default::default(),
@@ -111,43 +140,42 @@ fn scheduled() -> ScheduledDomain {
             partitions: ParametrizerPartitions::Direct(nonzero!(1u16)),
             max_branches: nonzero!(2u64),
         }),
-        fingerprint,
+        fingerprint(),
     )
-    .with_resolved_parametrization(parametrization.clone())
+    .with_resolved_parametrization(parametrized_by_tenant())
     .placed_on(Some(owning()), vec![owning()]);
-    let events = NodeSchedule::new(
-        Model::Relay(CreateRelay {
-            labels: Default::default(),
-            name: named("tenant_events"),
-            schema: named("event"),
-            buffer: nonzero!(2usize),
-            parametrization: RelayParametrization::parametrized_by(by_tenant()),
-            materialized_state: None,
-        }),
-        fingerprint,
-    )
-    .with_resolved_parametrization(parametrization)
-    .placed_on(Some(following()), vec![following()]);
     let mut nodes = test_event_relays(&[]);
-    nodes.push(NodeSchedule::new(Model::Schema(key), fingerprint));
+    nodes.push(NodeSchedule::new(Model::Schema(key), fingerprint()));
     nodes.push(parametrizer);
-    nodes.push(events);
+    nodes.push(followed_relay());
     ScheduledDomain::new(domain("default"), nodes, Vec::new())
 }
 
 /// The incarnation of each tenant's branch in `branches`.
-fn incarnations<'table>(
-    branches: impl IntoIterator<Item = (&'table BranchKey, u64)>,
-) -> BTreeMap<&'static str, u64> {
+fn incarnations(branches: &LinkedBranches) -> BTreeMap<&'static str, u64> {
     let mut held = BTreeMap::new();
-    for (key, incarnation) in branches {
+    for (key, entry) in branches.iter() {
         let name = TENANTS
             .into_iter()
-            .find(|name| &tenant(name) == key)
-            .assured("a table holds only tenants these tests place");
-        held.insert(name, incarnation);
+            .find(|name| tenant(name) == *key)
+            .expect("a table holds only tenants these tests place");
+        held.insert(name, entry.incarnation);
     }
     held
+}
+
+/// The runtime of a node whose owners look at their partitions every `maintenance_interval`, and never
+/// for expired branches.
+pub(super) fn runtime_looking_every(maintenance_interval: Duration) -> Runtime {
+    let mut settings = RuntimeSettings::resolve(Some(maintenance_interval), None)
+        .assured("any positive interval is a valid snapshot interval");
+    settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
+        branch_expiration_scan: Some(NO_MAINTENANCE_TICK),
+        ..Default::default()
+    })
+    .assured("any positive interval is a valid scan interval");
+    Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
+        .assured("a runtime without a state store opens nothing that can fail")
 }
 
 /// One node of the test cluster.
@@ -167,16 +195,7 @@ impl TestNode {
         maintenance_interval: Duration,
     ) -> Self {
         let transport = authority.interconnect("test", name).await;
-        let mut settings = RuntimeSettings::resolve(Some(maintenance_interval), None)
-            .assured("any positive interval is a valid snapshot interval");
-        settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
-            branch_expiration_scan: Some(NO_MAINTENANCE_TICK),
-            ..Default::default()
-        })
-        .assured("any positive interval is a valid scan interval");
-        let runtime =
-            Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
-                .assured("a runtime without a state store opens nothing that can fail");
+        let runtime = runtime_looking_every(maintenance_interval);
         attach_loopback_cluster_over(&runtime, name, transport.clone()).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),
@@ -337,9 +356,31 @@ impl OwnerAndFollower {
         );
     }
 
+    /// The follower's node begins to follow the partition anew, as one does that a unit has just
+    /// moved to. It knows none of the partition's branches then, and nobody tells the owner.
+    pub(in crate::runtime) fn follower_begins_anew(&self) {
+        let runtime = &self.follower.runtime;
+        let subject = partition();
+        runtime.install_partition_service(
+            &ParametrizerPartitionService::new(
+                subject.clone(),
+                None,
+                owning(),
+                RelayPartitioning::Whole,
+                tenant_order(),
+                self.follower.service().generation,
+                OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
+                None,
+                runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
+            ),
+            None,
+        );
+        assert!(self.followed().is_empty());
+    }
+
     /// Asks the owner for the branch of a first record of tenant `name`, as an entry point of its
     /// node does.
-    pub(super) async fn place(&self, name: &str, accepted_at: i64) {
+    pub(in crate::runtime) async fn place(&self, name: &str, accepted_at: i64) {
         self.owner
             .runtime
             .place_entrypoint_branch(
@@ -394,7 +435,7 @@ impl OwnerAndFollower {
             limit,
             ttl,
             vec![following()],
-            BranchRegistry::new(),
+            tenant_order(),
             nervix_models::CheckpointLineage::new(1).into(),
         );
         for BranchSnapshotEntry {
@@ -402,22 +443,26 @@ impl OwnerAndFollower {
             last_ingestion,
             incarnation,
             wasm,
+            claimed_in,
         } in checkpoint.entries
         {
-            owner.restore_entry(key, last_ingestion, incarnation, wasm);
+            owner.restore_entry(ordered(&key), last_ingestion, incarnation, wasm, claimed_in);
         }
         owner.registry.set_version(checkpoint.version);
         owner.table.version = checkpoint.version;
         let runtime = &self.owner.runtime;
+        let subject = partition();
         runtime.install_partition_service(
             &ParametrizerPartitionService::new(
-                partition(),
+                subject.clone(),
                 Some(owner),
                 owning(),
                 RelayPartitioning::Whole,
+                tenant_order(),
                 self.owner.service().generation,
-                OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&partition())),
+                OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
                 None,
+                runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
             ),
             None,
         );
@@ -425,24 +470,16 @@ impl OwnerAndFollower {
 
     /// The branches the owner decided on.
     async fn decided(&self) -> BTreeMap<&'static str, u64> {
-        self.with_owner(|owner| {
-            let branches = owner.table.branches.iter();
-            incarnations(branches.map(|(key, entry)| (key, entry.incarnation)))
-        })
-        .await
+        self.with_owner(|owner| incarnations(&owner.table.branches))
+            .await
     }
 
     /// The branches the follower knows of.
     pub(super) fn followed(&self) -> BTreeMap<&'static str, u64> {
-        let service = self.follower.service();
-        let view = service.view.load();
-        incarnations(
-            view.decided()
-                .map(|(key, decision)| (key, decision.incarnation)),
-        )
+        incarnations(&self.follower.service().view.load().branches)
     }
 
-    pub(super) async fn assert_follower_knows_what_was_decided(&self) {
+    pub(in crate::runtime) async fn assert_follower_knows_what_was_decided(&self) {
         assert_eq!(
             self.followed(),
             self.decided().await,

@@ -11,6 +11,25 @@ import java.util.List;
 
 /** Bounded valid cases driven by the registered Rust Bolero targets through an embedded JVM. */
 public final class Properties {
+    public static void submissionRows(Nervix.Submission submission) {
+        try (submission) {
+            var info = submission.info();
+            if (info.result() != Nervix.SubmissionResult.ROW_OUTCOMES
+                    || info.rowCount() != 5 || info.incomplete().size() != 3) {
+                throw new AssertionError("the submission must carry the three noncompleted rows");
+            }
+            var entries = info.incomplete();
+            if (entries.get(0).row() != 0 || entries.get(0).result() != Nervix.SubmissionRowResult.REJECTED
+                    || entries.get(0).message().isEmpty()
+                    || entries.get(1).row() != 2 || entries.get(1).result() != Nervix.SubmissionRowResult.ACK_TIMED_OUT
+                    || entries.get(1).message().isEmpty()
+                    || entries.get(2).row() != 4 || entries.get(2).result() != Nervix.SubmissionRowResult.INTERRUPTED
+                    || !entries.get(2).message().isEmpty()) {
+                throw new AssertionError("the JVM must preserve each index, result and diagnostic");
+            }
+        }
+    }
+
     private Properties() {}
     private static void require(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
@@ -168,9 +187,15 @@ public final class Properties {
         }
         require(status.node().equals("node-3") && status.loadedRevision() == null, "a node without graphs");
         require(status.refused().equals(new Nervix.RefusedGraphs(-1L, "orders", "relay 'paid' names no schema")), "every fact of the refusal");
-        require(status.json().equals("{\"node\":\"node-3\",\"graphs\":{\"loaded_revision\":null,\"refused\":{\"revision\":18446744073709551615,\"domain\":\"orders\",\"reason\":\"relay 'paid' names no schema\"}}}"), "the lossless projection");
+        require(status.underReplicatedUnits().equals(List.of(
+            new Nervix.UnderReplicatedUnit("orders", "DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.SINGLE, null, 0L, 1L),
+            new Nervix.UnderReplicatedUnit("orders", "RELAY", "latest", Nervix.InspectionUnitKind.PARTITION, 3L, 1L, 2L)
+        )), "every under-replicated unit");
+        require(status.json().equals(
+            "{\"node\":\"node-3\",\"graphs\":{\"loaded_revision\":null,\"refused\":{\"revision\":18446744073709551615,\"domain\":\"orders\",\"reason\":\"relay 'paid' names no schema\"}},\"under_replicated_units\":[{\"domain\":\"orders\",\"node\":{\"kind\":\"Deduplicator\",\"identifier\":\"ledger\"},\"unit\":\"Single\",\"replicas\":0,\"requested_replicas\":1},{\"domain\":\"orders\",\"node\":{\"kind\":\"Relay\",\"identifier\":\"latest\"},\"unit\":{\"Partition\":3},\"replicas\":1,\"requested_replicas\":2}]}"),
+            "the lossless projection");
         try (running) { status = running.clusterStatus(); }
-        require(status.loadedRevision() == -1L && status.refused() == null, "a node that runs its graphs");
+        require(status.loadedRevision() == -1L && status.refused() == null && status.underReplicatedUnits().isEmpty(), "a node that runs its graphs");
     }
     private static final class Input {
         private final byte[] bytes;

@@ -255,7 +255,7 @@ impl DeduplicatorUnit {
             self.stepped.context.clone(),
             &self.stepped.template,
             key.clone(),
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             incarnation,
             BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
@@ -527,7 +527,9 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
         ProcessorBranchSlot::Released(ReleasedProcessorBranch {
             last_activity: handed_over.restored_at,
             incarnation: handed_over.incarnation,
+            wasm_generation: None,
             checkpoints: Vec::new(),
+            claimed_copy: None,
             start: holder_start(1),
         }),
     );

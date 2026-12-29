@@ -298,6 +298,8 @@ fn release_acme(unit: &mut SteppedUnit) -> Option<BranchKey> {
             incarnation: 1,
             checkpoints: Vec::new(),
             start: holder_start(4),
+            claimed_copy: None,
+            wasm_generation: None,
         }),
     );
     acme

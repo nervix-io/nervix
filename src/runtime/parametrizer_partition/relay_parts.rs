@@ -16,7 +16,7 @@ use meticulous::OptionExt as _;
 use nervix_models::NodeRef;
 
 use super::{
-    BranchKey, BranchParts, BranchStanding, BranchTableView, ParametrizerPartitionService, ViewKey,
+    BranchKey, BranchParts, BranchStanding, BranchTableView, ParametrizerPartitionService,
 };
 use crate::runtime::relay_part::{PartUse, RelayEnd, RelayPart};
 
@@ -79,7 +79,14 @@ impl ParametrizerPartitionService {
                 let parts = match known {
                     Some(parts) => parts,
                     None => {
-                        let parts = self.hold_while_locked(key, incarnation);
+                        let Some(parts) = self.hold_while_locked(key, incarnation) else {
+                            let create = create
+                                .take()
+                                .assured("a newly created relay part is created at most once");
+                            let (part, used) = create(None, BranchStanding::Ended, 0);
+                            drop(part);
+                            return Ok(used);
+                        };
                         // The container is new, so it has no relay part to tell.
                         parts.follow_at(BranchStanding::Ended, 0);
                         parts
@@ -113,26 +120,23 @@ impl ParametrizerPartitionService {
     /// one the last lifetime something here still belongs to.
     pub(in crate::runtime) fn known_lifetime(&self, key: &BranchKey) -> Option<u64> {
         let view = self.view.load();
-        let entry = view.branches.get(&ViewKey(key.clone()))?;
-        match &entry.decision {
-            Some(decision) => Some(decision.incarnation),
-            None => Some(entry.parts.incarnation()),
+        if let Some(decision) = view.entry(key) {
+            return Some(decision.incarnation);
         }
+        Some(view.parts(key)?.incarnation())
     }
 
     /// Whether this node's view answers what became of `key`'s lifetime `incarnation`: it holds that
     /// lifetime, or the owner decided on it or a later one.
     pub(in crate::runtime) fn knows_lifetime(&self, key: &BranchKey, incarnation: u64) -> bool {
         let view = self.view.load();
-        let Some(entry) = view.branches.get(&ViewKey(key.clone())) else {
-            return false;
-        };
-        if let Some(decision) = &entry.decision
+        if let Some(decision) = view.entry(key)
             && decision.incarnation >= incarnation
         {
             return true;
         }
-        entry.parts.lifetime(incarnation).is_some()
+        view.parts(key)
+            .is_some_and(|parts| parts.lifetime(incarnation).is_some())
     }
 
     /// Take `part`, which nothing uses any more, out of `key`'s branch, and the branch's entry out
@@ -226,8 +230,8 @@ impl ParametrizerPartitionService {
         nervix::dispatch(reason = "a graph change goes over the branches of one partition unit")
     )]
     fn visit_lifetimes(view: &BranchTableView, mut visit: impl FnMut(&BranchParts)) {
-        for entry in view.branches.values() {
-            let mut current = Some(entry.parts.clone());
+        for root in view.branches.held_parts() {
+            let mut current = Some(root.clone());
             while let Some(parts) = current {
                 visit(&parts);
                 current = parts.earlier();

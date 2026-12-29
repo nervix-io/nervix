@@ -14,10 +14,10 @@ use nervix_models::{
     NatsStreamIngestor, NatsSubjectIngestor, PrometheusIngestMode, PrometheusIngestorEntity,
     PrometheusQueryIngestor, PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription,
     PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestorEntity,
-    RabbitMqQueueIngestor, RateLimit, RateLimits, RateQuantity, RedisIngestorEntity,
-    RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget, RetryPolicy,
-    SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsReceiveMax, SyslogIngestMode,
-    SyslogIngestorEntity, SyslogListenerIngestor, TransportIngestorInput,
+    RabbitMqQueueIngestor, RateLimit, RateLimitBehavior, RateLimits, RateQuantity,
+    RedisIngestorEntity, RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget,
+    RetryPolicy, SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsReceiveMax,
+    SyslogIngestMode, SyslogIngestorEntity, SyslogListenerIngestor, TransportIngestorInput,
     WebsocketsConnectionIngestor, WebsocketsEndpointIngestor, WebsocketsIngestMode,
     WebsocketsIngestorEntity, ZeroMqIngestMode, ZeroMqIngestorEntity, ZeroMqPullIngestor,
 };
@@ -96,14 +96,18 @@ impl Arbitrary<'_> {
 
     /// The batches session producers submit into a client ingestor.
     pub fn client_producer_source(&mut self) -> ClientProducerIngestor {
+        let mode = ClientIngestMode {
+            window: self.ack_window(),
+            ack_timeout: self.duration(),
+            retry_policy: self.retry_policy(),
+        };
+        let allowed = ClientProducerIngestor::CAPABILITIES
+            .rate_limit
+            .allowed_behaviors(mode.kind());
         ClientProducerIngestor {
             schema: self.name(),
-            mode: ClientIngestMode {
-                window: self.ack_window(),
-                ack_timeout: self.duration(),
-                retry_policy: self.retry_policy(),
-            },
-            rate_limits: self.rate_limits(),
+            mode,
+            rate_limits: self.rate_limits_for(allowed),
         }
     }
 
@@ -175,9 +179,13 @@ impl Arbitrary<'_> {
         let mut headers = Vec::new();
         for index in 0..(self.entropy().byte() % 3) {
             let value = if self.entropy.flag() {
+                let prefix = nervix_models::defined_names(nervix_models::ConnectorKind::Http)
+                    .client_schema(nervix_models::ConnectorKind::Http)
+                    .assured("HTTP declares a client schema")
+                    .secret_key_prefix()
+                    .assured("HTTP declares a secret key prefix");
                 nervix_models::HttpRequestHeaderValue::ClientSecret(format!(
-                    "{}fixture-{}'\"\\",
-                    nervix_models::HTTP_CLIENT_SECRET_KEY_PREFIX,
+                    "{prefix}fixture-{}'\"\\",
                     self.entropy().byte()
                 ))
             } else {
@@ -467,7 +475,7 @@ impl Arbitrary<'_> {
             queue_group: self.nats_queue_group_name(),
             instances: self.ingestor_instance_count(),
             mode: NatsIngestMode::NoAck,
-            rate_limits: self.rate_limits(),
+            rate_limits: RateLimits::NONE,
             quiesce: IngestQuiesceMode::Suspend,
         };
         self.quiescing_as_supported(source)
@@ -505,7 +513,7 @@ impl Arbitrary<'_> {
             client: self.name(),
             subscription: self.redis_subscription_target(),
             mode: RedisPubSubIngestMode::NoAck,
-            rate_limits: self.rate_limits(),
+            rate_limits: RateLimits::NONE,
             quiesce: IngestQuiesceMode::Suspend,
         };
         self.quiescing_as_supported(source)
@@ -577,7 +585,7 @@ impl Arbitrary<'_> {
             client: self.name(),
             headers,
             mode: WebsocketsIngestMode::NoAck,
-            rate_limits: self.rate_limits(),
+            rate_limits: RateLimits::NONE,
             quiesce: IngestQuiesceMode::Suspend,
         };
         self.quiescing_as_supported(source)
@@ -604,8 +612,8 @@ impl Arbitrary<'_> {
         self.quiescing_as_supported(source)
     }
 
-    /// `source` quiescing in one of the modes it supports, and writing `RATE LIMIT` clauses where
-    /// its entity holds its source back or throttles in its delivery mode.
+    /// `source` quiescing in one of the modes it supports, and writing `RATE LIMIT` clauses with
+    /// behaviors its entity accepts in its delivery mode.
     fn quiescing_as_supported<Source: IngestorEntityBody + IngestorDeclaration>(
         &mut self,
         mut source: Source,
@@ -613,8 +621,9 @@ impl Arbitrary<'_> {
         let quiesce = self.supported_quiesce(&source);
         *source.quiesce_mut() = quiesce;
         let delivery = source.acknowledgement().kind();
-        if Source::CAPABILITIES.rate_limit.handling(delivery).is_some() {
-            let limits = self.rate_limits();
+        let allowed = Source::CAPABILITIES.rate_limit.allowed_behaviors(delivery);
+        if !allowed.is_empty() {
+            let limits = self.rate_limits_for(allowed);
             if let Some(written) = source.rate_limits_mut() {
                 *written = limits;
             }
@@ -622,35 +631,55 @@ impl Arbitrary<'_> {
         source
     }
 
-    /// Up to two `RATE LIMIT` clauses, none included.
-    pub fn rate_limits(&mut self) -> RateLimits {
+    /// Up to two `RATE LIMIT` clauses, none included, using behaviors from `allowed`.
+    pub fn rate_limits_for(&mut self, allowed: &[RateLimitBehavior]) -> RateLimits {
         let count = self.entropy.byte() % 3;
         let mut clauses = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
-            clauses.push(self.rate_limit());
+            clauses.push(self.rate_limit_for(allowed));
         }
         RateLimits::from(clauses)
     }
 
+    /// Up to two `RATE LIMIT` clauses, none included, using either `PAUSE` or `SKIP`.
+    pub fn rate_limits(&mut self) -> RateLimits {
+        self.rate_limits_for(&[RateLimitBehavior::Pause, RateLimitBehavior::Skip])
+    }
+
     /// The one or two clauses a `SET RATE LIMIT` writes, which replaces every clause with at least
-    /// one.
-    pub fn written_rate_limits(&mut self) -> RateLimits {
+    /// one, using behaviors from `allowed`.
+    pub fn written_rate_limits_for(&mut self, allowed: &[RateLimitBehavior]) -> RateLimits {
         let count = 1 + self.entropy.byte() % 2;
         let mut clauses = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
-            clauses.push(self.rate_limit());
+            clauses.push(self.rate_limit_for(allowed));
         }
         RateLimits::from(clauses)
     }
 
     /// One `RATE LIMIT` clause as a statement writes it: positive counts, a period longer than
-    /// zero, and a measure or none.
-    pub fn rate_limit(&mut self) -> RateLimit {
+    /// zero, a measure or none, and a behavior chosen from `allowed`. In `Domain::Plexus`, a
+    /// `PAUSE` clause stays unmeasured while measured `PAUSE` is refused.
+    pub fn rate_limit_for(&mut self, allowed: &[RateLimitBehavior]) -> RateLimit {
+        let behavior = if let Some(count) = NonZeroUsize::new(allowed.len()) {
+            allowed[self.entropy.index(count)]
+        } else if self.entropy.flag() {
+            RateLimitBehavior::Pause
+        } else {
+            RateLimitBehavior::Skip
+        };
+        let measure =
+            if behavior == RateLimitBehavior::Pause && self.domain == crate::Domain::Plexus {
+                None
+            } else {
+                self.optional_expression()
+            };
         RateLimit {
             count: self.rate_quantity(),
-            measure: self.optional_expression(),
+            measure,
             period: self.positive_duration(),
             burst: self.rate_quantity(),
+            behavior,
         }
     }
 

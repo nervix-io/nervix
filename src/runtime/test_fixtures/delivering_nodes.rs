@@ -15,26 +15,18 @@
 
 use std::net::SocketAddr;
 
-use nervix_execution::{ExecutionConfig, MemoryBudgets, MemoryClass, OperationLimits, Reservation};
+use nervix_execution::{DataLimits, ExecutionConfig, OperationLimits};
 use nervix_interconnect::{
-    IncomingEnvelopes, RelayAdmission, RelayAdmissionDecision, RelayPayload, RelayPayloadRoute,
-    TransportOptions,
+    IncomingEnvelopes, RelayAdmission, RelayAdmissionDecision, RelayPayload, TransportOptions,
 };
-use nervix_models::{NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration, RemoteAckTiming, Unit};
+use nervix_models::{NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration};
 use nervix_primitives::time::timeout;
 use ubyte::ByteUnit;
 
 use super::*;
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
-    runtime::{
-        AckCompletion, Envelope, RecordMetadataColumns, RelayBoundaryFanout, RelayRecordBatch,
-        RemoteDispatcher,
-        relay_ask::{OutboundBatch, OutboundShares, SharedRelayBody},
-        relay_boundary::{RelayDeliveryChannel, RelayOutboundSlot},
-        relay_part::RelayPart,
-        relay_slicing::{DeliveryEnd, OutboundDelivery},
-    },
+    runtime::{AckCompletion, Envelope, RecordMetadataColumns, RelayRecordBatch, RemoteDispatcher},
 };
 
 /// Scheduler-independent hang guard for event-driven observations.
@@ -62,16 +54,9 @@ pub(in crate::runtime) struct TakenBatch {
     admission: RelayAdmission,
 }
 
-/// A batch of the unparametrized relay `orders` on its way to the reader `billing` on another node,
-/// with everything its delivery reads.
+/// A batch of the unparametrized relay `orders` on its way to the reader `billing` on another node.
 pub(in crate::runtime) struct LeavingBatch {
-    domain: DomainName,
-    relay: RelayName,
-    part: RelayPart,
     pub(in crate::runtime) records: RelayRecordBatch,
-    route: RelayPayloadRoute,
-    body: SharedRelayBody,
-    timing: RemoteAckTiming,
 }
 
 /// An address on loopback whose port the system chooses.
@@ -79,20 +64,23 @@ fn loopback() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-/// An executor whose whole relay memory is 288 KiB, for tests of asks too large for it.
+/// An executor whose transfer memory holds two of the small relay operations, so a large batch goes
+/// to another node in parts.
 pub(in crate::runtime) fn small_relay_memory() -> Executor {
+    let defaults = ExecutionConfig::default();
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay: ByteUnit::Kibibyte(288),
-            ..MemoryBudgets::default()
+        data: DataLimits {
+            data: ByteUnit::Kibibyte(109),
+            transfer_extra: ByteUnit::Kibibyte(1),
+            ..defaults.data
         },
         limits: OperationLimits {
-            relay_encoded_bytes: ByteUnit::Kibibyte(64),
-            relay_decoded_bytes: ByteUnit::Kibibyte(64),
-            relay_scratch_bytes: ByteUnit::Kibibyte(16),
-            ..OperationLimits::default()
+            relay_encoded_bytes: ByteUnit::Kibibyte(16),
+            relay_decoded_bytes: ByteUnit::Kibibyte(15),
+            relay_scratch_bytes: ByteUnit::Kibibyte(13),
+            ..defaults.limits
         },
-        ..ExecutionConfig::default()
+        ..defaults
     })
     .assured("the small relay memory holds two of the small relay operations")
 }
@@ -184,29 +172,6 @@ impl DeliveringNode {
         }
     }
 
-    /// Delivers `batch` to `receiver` on the channel `slot`, once it has the turn there, within the
-    /// bound the batch's timing sets.
-    pub(in crate::runtime) async fn deliver(
-        &self,
-        receiver: &ClusterNodeName,
-        slot: &RelayOutboundSlot,
-        batch: &LeavingBatch,
-    ) -> DeliveryEnd {
-        let _turn = slot
-            .lock_for_delivery()
-            .await
-            .assured("the test keeps the channel open");
-        self.dispatcher
-            .deliver(OutboundDelivery {
-                node: receiver,
-                batch: batch.outbound(),
-                channel: RelayDeliveryChannel::new(slot, None),
-                admitted: None,
-                deadline: self.dispatcher.delivery_deadline(batch.timing),
-            })
-            .await
-    }
-
     /// Completes the rows that `registrations` name, as the answers of a receiver do whose graph is
     /// done with them.
     pub(in crate::runtime) fn complete_rows(
@@ -217,43 +182,6 @@ impl DeliveringNode {
             self.runtime
                 .handle_remote_ack_resolution(registration.resolution(RemoteAckOutcome::Ack));
         }
-    }
-
-    /// Takes all relay memory that is free on this node except `room` bytes, as other work does.
-    pub(in crate::runtime) fn leave_relay_memory(&self, room: u64) -> Reservation {
-        let executor = self.dispatcher.executor();
-        let taken = executor
-            .memory(MemoryClass::Relay)
-            .available_bytes()
-            .checked_sub(room)
-            .assured("the default relay memory holds far more than one test batch");
-        executor
-            .try_reserve(MemoryClass::Relay, taken)
-            .assured("the room was read as free")
-    }
-
-    /// How much relay memory this node holds.
-    pub(in crate::runtime) fn relay_memory(&self) -> u64 {
-        self.dispatcher
-            .executor()
-            .memory(MemoryClass::Relay)
-            .reserved_bytes
-    }
-
-    /// Waits until this node holds `bytes` of relay memory.
-    pub(in crate::runtime) async fn until_relay_memory_is(&self, bytes: u64, what: &str) {
-        timeout(HANG_GUARD, async {
-            while self.relay_memory() != bytes {
-                nervix_primitives::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|elapsed| {
-            panic!(
-                "{what}: the node holds {} bytes of relay memory instead of {bytes}: {elapsed}",
-                self.relay_memory()
-            )
-        });
     }
 }
 
@@ -358,24 +286,7 @@ impl ReceivingRun {
 
 impl LeavingBatch {
     pub(in crate::runtime) fn new(records: RelayRecordBatch) -> Self {
-        let unit =
-            RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN).unit(Unit::SINGLE);
-        Self {
-            domain: domain("default"),
-            relay: named("orders"),
-            part: RelayPart::of_relay(unit),
-            records,
-            route: RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
-                first: RelayMessagePosition::new([1; 16], 0),
-                readers: vec![RoutedReader {
-                    node: test_reader("billing"),
-                    mode: AckMode::Attached,
-                }],
-                sessions: RoutedSessions::Served,
-            })),
-            body: SharedRelayBody::default(),
-            timing: RemoteAckTiming::default(),
-        }
+        Self { records }
     }
 
     /// A batch with one row for each of `acks`, which holds the row's share and has a text of
@@ -401,12 +312,6 @@ impl LeavingBatch {
         )
     }
 
-    /// A batch of `rows` rows with a text of `row_bytes` bytes each, for whose answers nobody
-    /// waits.
-    pub(in crate::runtime) fn unanswered(rows: usize, row_bytes: usize) -> Self {
-        Self::with_shares(row_bytes, vec![AckSet::empty(); rows])
-    }
-
     /// A batch of `rows` rows with a text of `row_bytes` bytes each. The source of each row waits
     /// for its answer.
     pub(in crate::runtime) fn acknowledged(
@@ -421,19 +326,5 @@ impl LeavingBatch {
             answers.push(answer);
         }
         (Self::with_shares(row_bytes, acks), answers)
-    }
-
-    /// The batch as its delivery reads it. The receiver's answers resolve the batch's own shares.
-    pub(in crate::runtime) fn outbound(&self) -> OutboundBatch<'_> {
-        OutboundBatch {
-            domain: &self.domain,
-            relay: &self.relay,
-            part: &self.part,
-            records: &self.records,
-            route: &self.route,
-            shares: OutboundShares::Own(&self.records.acks),
-            body: &self.body,
-            timing: self.timing,
-        }
     }
 }

@@ -89,7 +89,7 @@ impl SteppedUnit {
                 domain: domain.clone(),
                 parametrizer: parametrizer.clone(),
                 stop: stopped,
-                told_to_end: CancellationToken::new(),
+                tenure: context.tenure.clone(),
             })),
             None => None,
         };
@@ -138,8 +138,14 @@ impl SteppedUnit {
 
     /// Decides about `found` as the unit's loop does while no reset runs and the unit claims no key.
     pub(super) fn attend(&self, found: &FoundInput) -> Attention {
-        self.input()
-            .attend(&self.parts, &self.steps, None, None, found)
+        self.input().attend(
+            &self.parts,
+            &self.steps,
+            super::reset_backlog::ResetCover::default(),
+            &super::reset_backlog::ResetBacklog::default(),
+            None,
+            found,
+        )
     }
 
     /// Begins to open the branch of `found`, which the unit accepts now.

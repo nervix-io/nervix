@@ -9,8 +9,8 @@ use std::{
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use nervix_models::{
-    CommandExecutionReference, ModelKind, ModelName, ParametrizerName, ParseAsType, RelayName,
-    WasmStateResetReason, WasmStateResetScope,
+    CommandExecutionReference, ModelKind, ModelName, ParametrizerName, ParseAsType,
+    PartitionEpochNumber, RelayName, WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -32,7 +32,10 @@ use crate::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
         processor_template::RetainedStateOpening,
-        test_fixtures::{SilentOwner, processor_feed::ProcessorFeed, schedule_parametrizer},
+        test_fixtures::{
+            SilentOwner, node_worker_stack::on_a_node_worker_stack, processor_feed::ProcessorFeed,
+            schedule_parametrizer,
+        },
         window_state::{
             WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
@@ -72,6 +75,9 @@ struct OpenWindowFixture {
 struct RunningProcessor {
     commands: mpsc::Sender<ProcessorNodeCommand>,
     reads: mpsc::Sender<ProcessorUnitRead>,
+    course: watch::Sender<UnitCourse>,
+    tenure: watch::Sender<UnitTenure>,
+    restore: watch::Receiver<UnitRestore>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -239,13 +245,18 @@ impl OpenWindowFixture {
         }
     }
 
-    /// Publishes the input and output schemas, so completed windows enter their relay, which has no
-    /// reader.
-    fn publish_schemas(&self, runtime: &Runtime, domain: &DomainName) {
+    /// Publishes the schemas of the relays the fixture's processor reads and writes.
+    fn publish_relay_schemas(&self, runtime: &Runtime, domain: &DomainName) {
         runtime.inner.domain_routings.insert(
             domain.clone(),
             StdArc::new(ArcSwap::from_pointee(self.routing())),
         );
+    }
+
+    /// Publishes the input and output schemas, so completed windows enter their relay, which has no
+    /// reader.
+    fn publish_schemas(&self, runtime: &Runtime, domain: &DomainName) {
+        self.publish_relay_schemas(runtime, domain);
     }
 
     fn window_placement(
@@ -267,9 +278,25 @@ impl OpenWindowFixture {
     }
 
     /// Store what a node writes before it stops: the processor's branch lifecycle at revision
-    /// `lsm`, naming every branch with its lifetime, and the window each branch has open.
+    /// `lsm`, naming every branch with its lifetime, and the window each branch has open. The unit
+    /// stores the lifecycle in the partition transition its template takes part in.
     async fn store_checkpoints(
         &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        lsm: u64,
+        branches: &[OpenBranch],
+    ) {
+        let transition = self.template.partition_transition.as_ref();
+        let transition = transition.map(|transition| transition.epoch);
+        self.store_checkpoints_during(transition, runtime, domain, lsm, branches)
+            .await;
+    }
+
+    /// The same for a unit that took part in `transition` as it stored its lifecycle.
+    async fn store_checkpoints_during(
+        &self,
+        transition: Option<PartitionEpochNumber>,
         runtime: &Runtime,
         domain: &DomainName,
         lsm: u64,
@@ -282,11 +309,13 @@ impl OpenWindowFixture {
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: branch.incarnation,
                 wasm: nervix_models::BranchWasmStates::none(),
+                claimed_in: None,
             });
-            self.store_window(runtime, domain, branch).await;
+            self.store_window(runtime, domain, 1, branch).await;
         }
         let lifecycle =
-            encode_branch_lru_snapshot(&lifetimes).expect("a current branch lifecycle encodes");
+            encode_branch_lru_snapshot(&lifetimes, transition.map(StoredTransition::during))
+                .expect("a current branch lifecycle encodes");
         let placement = branch_lru_placement(runtime, domain, &self.template)
             .expect("the window processor's lifecycle is placed");
         runtime
@@ -298,10 +327,16 @@ impl OpenWindowFixture {
             .expect("the branch lifecycle checkpoint is stored");
     }
 
-    /// Store the window `branch` has open, which a branch that begins in that lifetime decodes as it
-    /// is built.
-    async fn store_window(&self, runtime: &Runtime, domain: &DomainName, branch: &OpenBranch) {
-        let window = self.open_window(runtime.executor(), branch).await;
+    /// Store the window `branch` has open as its checkpoint of revision `lsm`, as a run of the unit
+    /// or a claim of the branch's key does.
+    async fn store_window(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        lsm: u64,
+        branch: &OpenBranch,
+    ) {
+        let window = self.open_window(runtime.executor(), lsm, branch).await;
         runtime
             .inner
             .state_store
@@ -309,14 +344,15 @@ impl OpenWindowFixture {
             .expect("the runtime has a state store")
             .persist_latest_snapshot(
                 &self.window_placement(runtime, domain, &branch.key),
-                1,
+                lsm,
                 &window,
             )
             .expect("the open window checkpoint is stored");
     }
 
-    /// The checkpoint of the window `branch` has open: one row, opened by its lifetime.
-    async fn open_window(&self, executor: &Executor, branch: &OpenBranch) -> Vec<u8> {
+    /// The checkpoint of the window `branch` has open, as its revision `lsm`: one row, opened by
+    /// its lifetime.
+    async fn open_window(&self, executor: &Executor, lsm: u64, branch: &OpenBranch) -> Vec<u8> {
         let at = Timestamp::from_unix_nanos(1_000);
         let metadata = RuntimeRecordMetadata::from_ingested_at_watermarks(at, at);
         let record = test_runtime_row([("latency".to_string(), RuntimeValue::I64(branch.latency))])
@@ -346,7 +382,7 @@ impl OpenWindowFixture {
             copy: self.copy,
             pace: crate::runtime::window_state::WindowSavePace::Interval,
         };
-        encode_window_processor_snapshot(&window, 1, executor)
+        encode_window_processor_snapshot(&window, lsm, executor)
             .await
             .expect("a current window checkpoint seals")
     }
@@ -367,11 +403,23 @@ impl OpenWindowFixture {
             .latest_snapshot(runtime.executor())
             .await
             .expect("the published window encodes");
+        self.latencies_of(&published.payload, runtime.executor(), incarnation)
+            .await
+    }
+
+    /// The latencies of the rows the window checkpoint `payload` retains while its branch's
+    /// lifetime is `incarnation`, or nothing when that lifetime does not own the window.
+    async fn latencies_of(
+        &self,
+        payload: &[u8],
+        executor: &Executor,
+        incarnation: u64,
+    ) -> Option<Vec<i64>> {
         let input = self.input_schema.arrow_schema();
         let arguments = WindowArgumentColumns::snapshot_schema(&self.plan);
         let window = decode_window_processor_snapshot(
-            &published.payload,
-            runtime.executor(),
+            payload,
+            executor,
             WindowSnapshotSchemas {
                 input: &input,
                 arguments: &arguments,
@@ -379,7 +427,7 @@ impl OpenWindowFixture {
             incarnation,
         )
         .await
-        .expect("the published window decodes")?;
+        .expect("the window checkpoint decodes")?;
         let mut latencies = Vec::with_capacity(window.entries.len());
         for entry in &window.entries {
             let latency = entry
@@ -522,6 +570,12 @@ impl OpenWindowFixture {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(1);
         let (reads, read_rx) = mpsc::channel(1);
+        let (course, course_rx) = watch::channel(UnitCourse::RunsOn);
+        let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
+        let mut context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+        context.course = course_rx;
+        context.tenure = tenure_rx;
+        let (restore_tx, restore) = watch::channel(UnitRestore::Pending);
         let claim_reports = if in_transition {
             Some(commands.clone())
         } else {
@@ -529,7 +583,7 @@ impl OpenWindowFixture {
         };
         let parts = self.parts(runtime, domain);
         let task = nervix_primitives::task::spawn(run_processor_unit(
-            ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+            context,
             ProcessorUnitStart {
                 template: self.template.clone(),
                 parts,
@@ -540,7 +594,7 @@ impl OpenWindowFixture {
                 commands: command_rx,
                 reads: read_rx,
                 claim_reports,
-                told_to_end: CancellationToken::new(),
+                restore: restore_tx,
             },
             handoffs,
             expiration_scan_interval,
@@ -548,6 +602,9 @@ impl OpenWindowFixture {
         RunningProcessor {
             commands,
             reads,
+            course,
+            tenure,
+            restore,
             shutdown,
             task,
         }
@@ -630,47 +687,43 @@ impl RunningProcessor {
             .expect("the processor keeps its response")
     }
 
-    /// The branches the processor names for an inspection that reads `selection`, in the order it
-    /// names them, or its refusal.
-    async fn inspected_branches(
-        &self,
-        selection: nervix_models::StateInspectionBranchSelection,
-    ) -> error_stack::Result<Vec<Option<BranchKey>>, BranchStateReadError> {
-        let (response, answer) = oneshot::channel();
-        self.reads
-            .send(ProcessorUnitRead::SelectStateBranches {
-                selection,
-                response,
-            })
-            .await
-            .expect("the processor takes its read");
-        let selected = timeout(WAIT, answer)
-            .await
-            .expect("the processor answers its read")
-            .expect("the processor keeps its response")?;
-        let mut keys = Vec::with_capacity(selected.branches.len());
-        for branch in selected.branches {
-            keys.push(branch.key);
-        }
-        Ok(keys)
+    /// Has the processor hand its branches over through the handle a swap does it by.
+    async fn handoff(self) -> Vec<ProcessorBranchHandoff> {
+        self.end_by(ScheduledNodeTask::handoff).await
     }
 
-    async fn handoff(self) -> Vec<ProcessorBranchHandoff> {
-        let (response, handoffs) = oneshot::channel();
-        self.commands
-            .send(ProcessorNodeCommand::Handoff { response })
+    /// Drops the processor through the handle a drop does it by. It ends at once and releases every
+    /// input it holds as done.
+    async fn discard(self) {
+        self.end_by(ScheduledNodeTask::discard).await;
+    }
+
+    /// Has `end` end the processor through its handle, and returns what the processor leaves.
+    async fn end_by<T>(
+        self,
+        end: impl AsyncFnOnce(
+            ScheduledNodeTask,
+        ) -> error_stack::Result<
+            T,
+            crate::runtime::scheduled_node::ScheduledNodeHandoffError,
+        >,
+    ) -> T {
+        let unit = ScheduledNodeTask {
+            commands: self.commands,
+            reads: self.reads,
+            restore: self.restore,
+            change_turn: crate::runtime::state_change::ChangeTurn::default(),
+            claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
+            course: self.course,
+            tenure: self.tenure,
+            task: self.task,
+        };
+        let left = timeout(WAIT, end(unit))
             .await
-            .expect("the processor takes its handoff");
-        let handoffs = timeout(WAIT, handoffs)
-            .await
-            .expect("the processor hands its branches over")
-            .expect("the processor keeps its response");
-        timeout(WAIT, self.task)
-            .await
-            .expect("the processor task stops")
-            .expect("the processor task joins");
+            .expect("the processor ends, whatever its input waits for")
+            .expect("the processor answers what ends it and joins");
         drop(self.shutdown);
-        handoffs
+        left
     }
 
     async fn stop(self) {
@@ -804,9 +857,10 @@ async fn a_retired_transition_runs_the_input_that_waited_for_its_key() {
     // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
-        epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
+        epoch: PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -899,8 +953,6 @@ async fn a_retired_transition_runs_the_input_that_waited_for_its_key() {
 #[nervix_primitives::test]
 async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while_its_unit_answers()
 {
-    use nervix_models::StateInspectionBranchSelection as Selection;
-
     let mut fixture = OpenWindowFixture::new();
     let unit = Unit::partition(5);
     let partitions = |count: u16| {
@@ -911,9 +963,10 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
     // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
-        epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
+        epoch: PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -961,18 +1014,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         incarnation: 4,
         latency: 100,
     };
-    let window = fixture.open_window(runtime.executor(), &claimed).await;
-    runtime
-        .inner
-        .state_store
-        .clone()
-        .expect("the runtime has a state store")
-        .persist_latest_snapshot(
-            &fixture.window_placement(&runtime, &domain, &beta),
-            1,
-            &window,
-        )
-        .expect("the claimed window checkpoint is stored");
+    fixture.store_window(&runtime, &domain, 1, &claimed).await;
     input
         .publish(fixture.input_batch(&beta, 20, AckSet::empty()))
         .await;
@@ -1006,6 +1048,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         .send(ProcessorNodeCommand::PartitionClaim(
             ClaimProgress::Claimed {
                 key: beta_key,
+                copies: partition_claims::LocatedKey::only_in(Unit::partition(1)),
                 result: Ok(ClaimedKey::Installed {
                     origin: nervix_branches::ClaimOrigin {
                         holder: Unit::partition(1),
@@ -1013,6 +1056,8 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
                     },
                     incarnation: 4,
                     last_activity: Timestamp::from_unix_nanos(1_000),
+                    claimed_copy: None,
+                    checkpoint: None,
                 }),
                 offer: None,
             },
@@ -1022,7 +1067,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
     // The claimed branch's window waits for that room.
     filled.until_it_has_a_waiter().await;
     let inspected = processor
-        .inspected_branches(Selection::All)
+        .inspected_branches()
         .await
         .expect("a unit whose claimed branch waits for a place still names its branches");
     assert_eq!(
@@ -1048,7 +1093,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
     timeout(WAIT, async {
         loop {
             let inspected = processor
-                .inspected_branches(Selection::All)
+                .inspected_branches()
                 .await
                 .expect("the unit names its branches");
             if inspected == vec![beta.clone()] {
@@ -1098,9 +1143,10 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
     };
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
-        epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
+        epoch: PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -1142,7 +1188,9 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
             ProcessorBranchSlot::Released(ReleasedProcessorBranch {
                 last_activity: released_at,
                 incarnation: 4,
+                wasm_generation: None,
                 checkpoints: Vec::new(),
+                claimed_copy: None,
                 start: holder_start(1),
             }),
         );
@@ -1151,21 +1199,22 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
             &domain,
             &template,
             transition.clone(),
-            &instances,
+            &mut instances,
             commands.clone(),
             4,
         );
-        let Some(install) = moves.progress(
+        let outcome = moves.progress(
             &context,
             &template,
             &mut instances,
             &ListConfirmation::without_restored_branches(),
             ClaimProgress::Located {
                 key: beta_key.clone(),
-                result: Ok(Some(unit)),
+                result: Ok(Some(partition_claims::LocatedKey::only_in(unit))),
                 offer: None,
             },
-        ) else {
+        );
+        let Some(install) = outcome.install else {
             panic!("a released key whose origin is confirmed here resumes its retained branch");
         };
         let built = install.begin(&context, &template).outcome().await;
@@ -1183,137 +1232,6 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
              (forgotten while building: {forgotten_while_building})"
         );
     }
-}
-
-/// A processor whose input brings a key it has no branch for builds that branch as an attempt. A
-/// build that waits for capacity, as an inferencer's does while it reads its carried state, goes on
-/// on a task of its own. Here a window's build waits instead, because the test stores window state
-/// under the very lifetime the new branch is built for, so the build decodes it on the full bulk
-/// class. While the build waits the processor builds no further branch and still names those it has
-/// for an inspection. A checkpoint follows the build, and once a place frees the branch installs,
-/// continues the window its lifetime saved, runs the input that waited for it and is named by the
-/// checkpoint and by every later inspection.
-#[nervix_primitives::test]
-async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_inspections() {
-    use nervix_models::StateInspectionBranchSelection as Selection;
-
-    let fixture = OpenWindowFixture::new();
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let executor = single_worker_executor();
-    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
-    let alpha = string_branch_key("tenant", "alpha");
-    // A processor that never formed a lifecycle builds its first branch as lifetime 1.
-    let stored = OpenBranch {
-        key: alpha.clone(),
-        incarnation: 1,
-        latency: 10,
-    };
-    fixture.store_window(&runtime, &domain, &stored).await;
-    let input = fixture.feed(&runtime, &domain);
-    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
-    let restored = processor.restored_lifecycle().await;
-    assert_eq!(
-        branch_lifetimes(&restored),
-        Vec::new(),
-        "a processor that never formed a lifecycle restores no branch"
-    );
-
-    let filled = HeldBulkMemory::hold(&executor);
-    input
-        .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
-        .await;
-    // The new branch's build waits for that room.
-    filled.until_it_has_a_waiter().await;
-    assert_eq!(
-        processor
-            .inspected_branches(Selection::All)
-            .await
-            .expect("a processor whose new branch waits for capacity still names its branches"),
-        Vec::new(),
-        "the new branch is not installed while its build waits"
-    );
-
-    let (response, checkpoint) = oneshot::channel();
-    processor
-        .commands
-        .send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
-            response,
-        })
-        .await
-        .expect("the processor takes its checkpoint");
-    // The processor's commands hold one at a time, so a second command is taken only once the
-    // processor took the checkpoint, which waits for the build.
-    let (response, second_checkpoint) = oneshot::channel();
-    timeout(
-        WAIT,
-        processor.commands.send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
-            response,
-        }),
-    )
-    .await
-    .expect("the processor takes the checkpoint while its new branch waits")
-    .expect("the processor takes its command");
-    // Reads go on beside the build the checkpoint waits for.
-    assert_eq!(
-        processor
-            .inspected_branches(Selection::All)
-            .await
-            .expect("a processor whose checkpoint waits for a build still names its branches"),
-        Vec::new(),
-        "the new branch is not installed while its build waits"
-    );
-    assert!(
-        filled.has_waiter(),
-        "the new branch still waits for a place while the checkpoint follows it"
-    );
-
-    filled.release();
-    let checkpointed = timeout(WAIT, checkpoint)
-        .await
-        .expect("the checkpoint is answered once the new branch is built")
-        .expect("the processor keeps the checkpoint's response")
-        .expect("the processor checkpoints its branches");
-    assert_eq!(
-        branch_lifetimes(&checkpointed),
-        vec![(alpha.clone(), 1)],
-        "a checkpoint that followed the build names the branch it built"
-    );
-    timeout(WAIT, second_checkpoint)
-        .await
-        .expect("the command taken behind the checkpoint is answered after it")
-        .expect("the processor keeps the second checkpoint's response")
-        .expect("the processor checkpoints its branches again");
-    assert_eq!(
-        processor
-            .inspected_branches(Selection::All)
-            .await
-            .expect("the processor names its branches"),
-        vec![alpha.clone()],
-        "an inspection after the build names the branch it built"
-    );
-    // A branch answers a checkpoint before it takes input that already waits for it, so the batch it
-    // began with shows in a later checkpoint.
-    timeout(WAIT, async {
-        loop {
-            processor
-                .checkpoint()
-                .await
-                .expect("the processor checkpoints its branches");
-            if fixture
-                .published_latencies(&runtime, &domain, &alpha, 1)
-                .await
-                == Some(vec![10, 20])
-            {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the new branch continues its lifetime's window and runs the input that waited for it");
-    processor.stop().await;
 }
 
 /// On a node that has just started, a window processor task restores its branches before the
@@ -1509,9 +1427,11 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation,
             wasm: nervix_models::BranchWasmStates::none(),
+            claimed_in: None,
         });
     }
-    let stale = encode_branch_lru_snapshot(&former).expect("a current branch lifecycle encodes");
+    let stale =
+        encode_branch_lru_snapshot(&former, None).expect("a current branch lifecycle encodes");
     let lifecycle = branch_lru_placement(&runtime, &domain, &fixture.template)
         .expect("the window processor's lifecycle is placed");
     runtime
@@ -1678,12 +1598,16 @@ async fn a_stale_branch_list_leaves_the_present_branchs_window_alone() {
             }],
         )
         .await;
-    let stale = encode_branch_lru_snapshot(&[BranchSnapshotEntry {
-        key: acme.clone(),
-        last_ingestion: Timestamp::from_unix_nanos(1_000),
-        incarnation: REPLACED,
-        wasm: nervix_models::BranchWasmStates::none(),
-    }])
+    let stale = encode_branch_lru_snapshot(
+        &[BranchSnapshotEntry {
+            key: acme.clone(),
+            last_ingestion: Timestamp::from_unix_nanos(1_000),
+            incarnation: REPLACED,
+            wasm: nervix_models::BranchWasmStates::none(),
+            claimed_in: None,
+        }],
+        None,
+    )
     .expect("a current branch lifecycle encodes");
     let lifecycle = branch_lru_placement(&runtime, &domain, &fixture.template)
         .expect("the window processor's lifecycle is placed");
@@ -1852,7 +1776,7 @@ async fn removing_a_stale_lifetime_leaves_the_window_the_present_one_saved() {
             &runtime,
             &domain,
             &acme,
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             REPLACED,
         )
         .await;
@@ -1905,7 +1829,7 @@ async fn a_removed_branch_withdraws_the_window_it_saved() {
             &runtime,
             &domain,
             &acme,
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             LIFETIME,
         )
         .await;
@@ -1930,8 +1854,12 @@ async fn a_removed_branch_withdraws_the_window_it_saved() {
 
 /// A processor whose restore is waiting refuses to checkpoint or reset its unrestored branches
 /// while its input stays in the relay. It resumes the open windows before processing that input.
-#[nervix_primitives::test]
-async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_every_branch() {
+#[test]
+fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_every_branch() {
+    on_a_node_worker_stack(refuses_commands_until_it_has_restored());
+}
+
+async fn refuses_commands_until_it_has_restored() {
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
@@ -2061,8 +1989,6 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
 /// once, without a later attempt.
 #[nervix_primitives::test]
 async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_processor_answers() {
-    use nervix_models::StateInspectionBranchSelection as Selection;
-
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
@@ -2105,7 +2031,7 @@ async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_pr
         "the checkpoint names the unrestored processor, found {refused:?}"
     );
     let inspection = processor
-        .inspected_branches(Selection::All)
+        .inspected_branches()
         .await
         .expect_err("a processor whose restore waits names none of its branches");
     assert!(
@@ -2250,12 +2176,18 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             key: alpha.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 3,
+            wasm_generation: None,
+            claimed_in: None,
+            claimed_copy: None,
             pending_materialized: VecDeque::new(),
         },
         ProcessorBranchHandoff {
             key: beta.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 4,
+            wasm_generation: None,
+            claimed_in: None,
+            claimed_copy: None,
             pending_materialized: VecDeque::new(),
         },
     ];
@@ -2276,8 +2208,9 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
     let restored = successor.restored_lifecycle().await;
     assert_eq!(
         (restored.lsm, branch_lifetimes(&restored)),
-        (5, vec![(alpha.clone(), 3), (beta.clone(), 4)]),
-        "the successor resumes every handed-over branch under its lifetime"
+        (6, vec![(alpha.clone(), 3), (beta.clone(), 4)]),
+        "the successor resumes every handed-over branch under its lifetime, and its lifecycle has \
+         the next revision, because they were active later than the stored one says"
     );
     assert_eq!(
         fixture
@@ -2343,8 +2276,13 @@ async fn a_schema_change_carries_the_lifecycle_when_the_outgoing_restore_is_stil
 /// A handover gives the old processor time to restore its branch lifetimes and process the input
 /// that waits for them. The successor then opens the windows left by that work.
 #[cfg(feature = "testing")]
-#[nervix_primitives::test]
-async fn a_handoff_during_restore_processes_waiting_input_in_the_restored_branches() {
+#[test]
+fn a_handoff_during_restore_processes_waiting_input_in_the_restored_branches() {
+    on_a_node_worker_stack(hands_over_while_it_restores());
+}
+
+#[cfg(feature = "testing")]
+async fn hands_over_while_it_restores() {
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
@@ -2458,6 +2396,9 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
         key: alpha.clone(),
         restored_at: Timestamp::from_unix_nanos(2_000),
         incarnation: 6,
+        wasm_generation: None,
+        claimed_in: None,
+        claimed_copy: None,
         pending_materialized: VecDeque::new(),
     };
 
@@ -2563,96 +2504,6 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     );
 }
 
-/// The branches a pending restore has not installed hold rows no branch task can copy yet, so the
-/// processor refuses to name the branches any inspection reads, selecting none of them, rather than
-/// answering with fewer branches than its lifecycle names. Once a later attempt installs every
-/// branch, it names them in canonical order and exactly the branch a read selects.
-#[nervix_primitives::test]
-async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_inspection_reads() {
-    use nervix_models::StateInspectionBranchSelection as Selection;
-
-    let fixture = OpenWindowFixture::new();
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let executor = single_worker_executor();
-    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
-    let alpha = string_branch_key("tenant", "alpha");
-    let beta = string_branch_key("tenant", "beta");
-    let beta_fingerprint = beta
-        .as_ref()
-        .expect("a string branch key is concrete")
-        .fingerprint();
-    fixture
-        .store_checkpoints(
-            &runtime,
-            &domain,
-            5,
-            &[
-                OpenBranch {
-                    key: alpha.clone(),
-                    incarnation: 3,
-                    latency: 10,
-                },
-                OpenBranch {
-                    key: beta.clone(),
-                    incarnation: 4,
-                    latency: 100,
-                },
-            ],
-        )
-        .await;
-    let filled = HeldBulkMemory::hold(&executor);
-    let input = fixture.feed(&runtime, &domain);
-    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
-
-    for selection in [
-        Selection::All,
-        Selection::Unparametrized,
-        Selection::Branch(beta_fingerprint),
-    ] {
-        let refusal = processor
-            .inspected_branches(selection)
-            .await
-            .expect_err("a processor that has not restored its branches names none of them");
-        assert!(
-            matches!(refusal.current_context(), BranchStateReadError::Unrestored),
-            "the selection is refused as unrestored, found {refusal:?}"
-        );
-    }
-
-    filled.release();
-    let restored = processor.restored_lifecycle().await;
-    assert_eq!(
-        branch_lifetimes(&restored),
-        vec![(alpha.clone(), 3), (beta.clone(), 4)],
-        "the later attempt installs every branch its lifecycle names"
-    );
-    assert_eq!(
-        processor
-            .inspected_branches(Selection::All)
-            .await
-            .expect("a restored processor names its branches"),
-        vec![alpha.clone(), beta.clone()],
-        "a read of all branches names every restored branch in canonical order"
-    );
-    assert_eq!(
-        processor
-            .inspected_branches(Selection::Branch(beta_fingerprint))
-            .await
-            .expect("a restored processor names the branch a read selects"),
-        vec![beta.clone()],
-        "a read of one branch names exactly that branch"
-    );
-    assert_eq!(
-        processor
-            .inspected_branches(Selection::Unparametrized)
-            .await
-            .expect("a restored processor answers a read of its unparametrized state"),
-        Vec::<Option<BranchKey>>::new(),
-        "a parametrized processor holds no unparametrized state"
-    );
-    processor.stop().await;
-}
-
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
@@ -2696,6 +2547,12 @@ mod restore_waits;
 )]
 #[path = "processor_branch_restore_shuttle_tests.rs"]
 mod shuttle_checks;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_unit_reads_tests.rs"]
+mod unit_reads;
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

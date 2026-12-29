@@ -50,12 +50,14 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{
     ArrivingIngestMetadata, ArrivingPollMessage, BackoffHint, BodyChunk, BoundedBody,
-    ClientConfigError, ClientConfigResult, ConfiguredDeadline, HeldLine, HttpClientConfig,
-    IngestorConnector, IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer,
-    IngestorPollBody, IngestorPollMessage, IngestorResult, PacedIngestorConnector, ReadBody,
-    RefusedPollAnswer, RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
-    client_config_value, physical_time::actual_utc_now,
+    ClientConfigError, ClientConfigKey, ClientConfigReader, ClientConfigReaderExt as _,
+    ClientConfigResult, ConfiguredDeadline, ConnectorDeclarations, ConnectorDefinedNames, HeldLine,
+    HttpClientConfig, IngestorConnector, IngestorError, IngestorHost, IngestorPoll,
+    IngestorPollAnswer, IngestorPollBody, IngestorPollMessage, IngestorResult,
+    PacedIngestorConnector, ReadBody, RefusedPollAnswer, RetainedIngestHeaders,
+    RetainedIngestMetadata, RetainedIngestMetadataValue, physical_time::actual_utc_now,
 };
+use nervix_connector_http_declarations as http_decl;
 use nervix_dns::{LookupShare, OperationBudget};
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ExternalErrorCode, HttpRequestHeader, HttpResponseOutcome,
@@ -187,6 +189,10 @@ const FINAL_HEAD: &str = "receiving the final response head";
 /// The wait the client's `idle_timeout_ms` bounds while a response arrives.
 const NEXT_BODY_BYTES: &str = "waiting for the next bytes of the response body";
 
+impl ConnectorDeclarations for HttpRequestIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames = http_decl::HttpDeclarations::DEFINED_NAMES;
+}
+
 impl IngestorConnector for HttpRequestIngestor {
     const KIND: nervix_models::IngestorEntityKind =
         nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Request);
@@ -201,8 +207,9 @@ impl IngestorConnector for HttpRequestIngestor {
         let failed_open = IngestorError::Open {
             connector: HTTP.keyword(),
         };
-        let endpoint = Self::endpoint_from_config(&plan.config).change_context(failed_open)?;
-        let endpoint = Self::endpoint_url(&endpoint).change_context(failed_open)?;
+        let reader = ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&plan.config);
+        let endpoint = Self::endpoint_from_config(reader).change_context(failed_open)?;
+        let endpoint = Self::endpoint_url(endpoint).change_context(failed_open)?;
         let method = Method::from_bytes(plan.method.as_bytes())
             .map_err(|source| {
                 Report::new(source).change_context(HttpRequestIngestorError::InvalidMethod {
@@ -210,17 +217,18 @@ impl IngestorConnector for HttpRequestIngestor {
                 })
             })
             .change_context(failed_open)?;
-        let headers = declared_headers(&plan.headers, &plan.config, plan.header_limits)
+        let headers = declared_headers(&plan.headers, reader, plan.header_limits)
             .change_context(failed_open)?;
-        let transport = ClientTransport::declared(&plan.config).change_context(failed_open)?;
-        let reading = Self::reading(&plan.config, plan.response).change_context(failed_open)?;
-        let idle = ConfiguredDeadline::idle(&plan.config).change_context(failed_open)?;
+        let transport = ClientTransport::declared(reader).change_context(failed_open)?;
+        let reading = Self::reading(reader, plan.response).change_context(failed_open)?;
+        let idle = ConfiguredDeadline::idle(reader).change_context(failed_open)?;
         let whole_body_limit = plan.response.whole_body_limit();
         let dns = host.dns().change_context(failed_open)?;
         let arms = ResponseArms::open(plan.responses, Some(whole_body_limit), host.executor())
             .change_context(failed_open)?;
         let tls_policy = host.tls_policy();
-        let client_config = HttpClientConfig::new(&plan.config, HTTP.keyword(), &dns, &tls_policy);
+        let client_config = HttpClientConfig::new(reader, HTTP.keyword(), &dns, &tls_policy)
+            .with_proxy(&http_decl::PROXY);
         // A body read as it arrives may go on for as long as its peer keeps sending, so its
         // client takes no deadline for the whole exchange: the poll bounds each wait itself.
         let client = match reading {
@@ -537,26 +545,26 @@ impl HttpRequestIngestor {
         ]
     }
 
-    /// How an ingestor opened with `config` reads each response, as its plan says. A body read as
+    /// How an ingestor opened with `reader` reads each response, as its plan says. A body read as
     /// it arrives requires the client's `idle_timeout_ms`, which the registry already holds every
     /// such ingestor's client to.
     fn reading(
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
         response: HttpPollResponse,
     ) -> ClientConfigResult<ResponseReading> {
         match response {
             HttpPollResponse::Whole { .. } => Ok(ResponseReading::Whole),
             HttpPollResponse::ValueByValue { .. } => {
-                let head = ConfiguredDeadline::timeout(config)?.ok_or_else(|| {
+                let head = ConfiguredDeadline::timeout(reader)?.ok_or_else(|| {
                     Report::new(ClientConfigError::MissingRequired {
                         connector: HTTP,
-                        key: nervix_models::DeadlineKey::Timeout.key().to_string(),
+                        key: ClientConfigKey::TIMEOUT.name.to_string(),
                     })
                 })?;
-                let idle = ConfiguredDeadline::idle(config)?.ok_or_else(|| {
+                let idle = ConfiguredDeadline::idle(reader)?.ok_or_else(|| {
                     Report::new(ClientConfigError::MissingRequired {
                         connector: HTTP,
-                        key: nervix_models::DeadlineKey::IdleTimeout.key().to_string(),
+                        key: ClientConfigKey::IDLE_TIMEOUT.name.to_string(),
                     })
                 })?;
                 Ok(ResponseReading::Arriving { head, idle })
@@ -564,8 +572,8 @@ impl HttpRequestIngestor {
         }
     }
 
-    fn endpoint_from_config(config: &[ClientConfigEntry]) -> ClientConfigResult<String> {
-        client_config_value(config, "endpoint", HTTP)
+    fn endpoint_from_config<'a>(reader: ClientConfigReader<'a>) -> ClientConfigResult<&'a str> {
+        reader.required_config(&http_decl::ENDPOINT)
     }
 
     fn endpoint_url(endpoint: &str) -> Result<Url, Report<HttpRequestIngestorError>> {
@@ -944,7 +952,7 @@ mod tests {
     /// declared types and in the declared order.
     #[test]
     fn an_answered_poll_carries_its_declared_status_and_scheduled_instant() {
-        use nervix_models::{HttpIngestorEntity, IngestorEntityKind};
+        use nervix_models::{HttpIngestorEntity, IngestorEntityCapabilities, IngestorEntityKind};
 
         let scheduled_at = Timestamp::from_unix_nanos(1_234_567_890);
         let metadata = RetainedIngestMetadata::from_values(
@@ -963,9 +971,9 @@ mod tests {
                 RetainedIngestMetadataValue::Datetime(scheduled_at),
             ]
         );
-        let declared = IngestorEntityKind::Http(HttpIngestorEntity::Request)
-            .capabilities()
-            .metadata;
+        let declared =
+            IngestorEntityCapabilities::of(IngestorEntityKind::Http(HttpIngestorEntity::Request))
+                .metadata;
         let declared_types = declared
             .fields()
             .iter()
@@ -985,12 +993,14 @@ mod tests {
             key: "endpoint".to_string(),
             value: "https://example.com/api".to_string(),
         }];
+        let reader = ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&config);
         assert_eq!(
-            HttpRequestIngestor::endpoint_from_config(&config).expect("endpoint"),
+            HttpRequestIngestor::endpoint_from_config(reader).expect("endpoint"),
             "https://example.com/api"
         );
+        let empty = ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&[]);
         assert!(
-            HttpRequestIngestor::endpoint_from_config(&[])
+            HttpRequestIngestor::endpoint_from_config(empty)
                 .expect_err("missing HTTP endpoint")
                 .to_string()
                 .contains("missing HTTP client config key 'endpoint'")

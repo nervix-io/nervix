@@ -546,11 +546,12 @@ fn a_new_branch_waits_only_for_batches_of_its_own_key() {
 #[test]
 fn an_earlier_decision_sequence_never_overwrites_a_newer_branch_standing() {
     let unit = undivided_unit(1);
+    let acme = string_branch_key("tenant", "acme").expect("one string field forms a key");
     let (part, _used) = RelayPart::of_branch_used(
         unit.clone(),
         PartBranch {
-            key: key("acme"),
-            fingerprint: key("acme").fingerprint(),
+            fingerprint: acme.fingerprint(),
+            key: acme,
             incarnation: 1,
         },
         BranchStanding::Held,

@@ -522,7 +522,7 @@ nor a submitted batch can be withdrawn, so `RequestCancelled` never answers any 
 | `DetachDomainClockRequest` | `DomainClockDetachOutcome` |
 | `OpenIngestorRequest` | `OpenIngestorOutcome` |
 | `ProducerCreditRequest` | `ProducerCreditOutcome` |
-| `SubmitBatchRequest` | `SubmissionOutcome` |
+| `SubmitBatchRequest` | `SubmissionOutcome` or a sequence of `SubmissionRowsPart` replies |
 | `CloseIngestorRequest` | `CloseIngestorOutcome` |
 | `OpenEmitterRequest` | `OpenEmitterOutcome` |
 | `ReadEmitterBatchRequest` | `ReadEmitterBatchOutcome` |
@@ -712,7 +712,8 @@ timeout; such a session ends only with its transport.
 `Requested` when the target is in flight, or `NotInFlight` when it is not. The target still receives
 its own terminal reply: `RequestCancelled`, or its ordinary reply if it finished before the
 cancellation took hold or answers its cancellation itself, as a statement that changes state rows
-does. The two replies can arrive in either order.
+does. The two replies can arrive in either order. Nothing of the target follows its terminal reply:
+a record it was still sending ends with the parts already queued.
 
 Whether a cancellation stops an effect depends on one atomic decision per request. A request admits
 itself immediately before its first effect, and a cancellation that arrives first decides the
@@ -736,15 +737,16 @@ have admitted cannot be withdrawn.
 
 A command admits itself just before its durable admission or first effect. Transaction attach,
 subscribe, unsubscribe, clock requests, and producer and consumer opens admit themselves when the
-ordered lane starts serving them; a concurrent request, and a `DESCRIBE` that streams a summary, never admits itself, so cancelling one
-always stops it. A command cancelled after admission keeps the ordered lane until its work finishes,
-and an attach cancelled after admission still binds the transaction. A domain clock attach cancelled
-after admission also keeps the ordered lane until it is served, but then attaches nothing, because
-the server delivers only an attachment whose reply it queued; a domain clock detach cancelled after
-admission has still detached, and sending it again reports the session's state. A cancellation never
-rolls back admitted work: it is how a client stops waiting, not how it undoes a command, and undoing
-is a new command. `CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where
-a `CancelRequest` for the same command only ends this client's wait for it.
+ordered lane starts serving them; a concurrent request, a `DESCRIBE` that streams a summary and a
+`SHOW ... STATE` never admit themselves, so cancelling one always stops it. A command cancelled
+after admission keeps the ordered lane until its work finishes, and an attach cancelled after
+admission still binds the transaction. A domain clock attach cancelled after admission also keeps
+the ordered lane until it is served, but then attaches nothing, because the server delivers only an
+attachment whose reply it queued; a domain clock detach cancelled after admission has still
+detached, and sending it again reports the session's state. A cancellation never rolls back admitted
+work: it is how a client stops waiting, not how it undoes a command, and undoing is a new command.
+`CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where a
+`CancelRequest` for the same command only ends this client's wait for it.
 
 ### Rejections
 
@@ -2094,15 +2096,14 @@ and it cannot be opened while the session holds a transaction.
 `SubmitBatchRequest` carries the producer, the request identity of the granted credit it uses, and
 one canonical Arrow IPC stream as opaque bytes. One credit carries one batch of at most its bytes.
 The receive loop takes the credit and hands the batch, with the memory the credit holds, to the
-producer's task without waiting for anything; the batch's reply, a `SubmissionOutcome`, follows
-whenever its outcome is decided, and the batch's memory and its share of the window are released
-when that reply is queued. The session never decodes a batch: the node that executes the ingestor
-validates and admits it. A batch that names no granted credit of its producer, a credit already
-used, or a credit smaller than the batch is answered at once as not admitted with
-`CreditExceeded`, and the producer is closed and later ended as `ProtocolViolated`; the batches it
-already submitted still receive their outcomes. A batch answered as temporarily not admitted has
-released its credit with that answer, so the client asks for credit again before it sends the
-batch again.
+producer's task without waiting for anything. A `SubmissionOutcome` or an ordered sequence of
+`SubmissionRowsPart` replies follows when the outcome is decided. The producer releases the batch's
+memory and its share of the window before queuing the reply. The session never decodes a batch.
+The node that executes the ingestor validates and admits it. A batch that names no granted credit of its
+producer, a credit already used, or a credit smaller than the batch is answered at once as not
+admitted with `CreditExceeded`. The producer is closed and later ended as `ProtocolViolated`.
+Its earlier submissions still receive their outcomes. A temporarily refused batch has released its
+credit with that answer, so the client asks for credit before sending the batch again.
 
 `CloseIngestorRequest` stops admission for the producer: its queued batches are refused, its
 admitted batches are answered as they resolve, its credit requests still waiting are answered
@@ -2112,29 +2113,38 @@ every batch has its outcome, or `NotOpen` when the session holds no producer by 
 
 ### Outcomes, Admission, And Ends
 
-`SubmissionOutcome` carries one terminal `ClientSubmissionOutcome` and a bounded, non-sensitive
-message. The four outcomes keep the boundary's four facts apart:
+Every submitted batch has one terminal outcome. When any row has a result other than completed,
+the outcome lists those rows in submission order. Row indexes start at zero.
 
 - **`NotAdmitted`.** No row entered the graph. The cause is an `InvalidBatch` defect, `Suspended`,
   `Busy`, `Draining`, `ProducerEnded`, or `CreditExceeded`. `InvalidBatch` and `CreditExceeded` are
   final for the batch. The others refuse it for the attachment's sake: after `Suspended`, `Busy` or
   `Draining` the same batch can be admitted there once admission is open, and after any of them on
   the producer's next attachment.
-- **`Completed`.** The batch's ingestor acknowledgement root resolved successfully.
-- **`ProcessingFailed`.** The batch was admitted and its acknowledgement failed, with `AckTimedOut`
-  or `Rejected`. Some effects may have happened.
-- **`OutcomeUnknown`.** The batch may have been admitted, and no terminal result can be established:
-  `Interrupted` when the ingestor's execution stopped or the producer ended with the batch
-  unresolved, `OwnerLost` when the node that executes it, or the connection to that node, was lost.
+- **`Completed`.** Every row completed under the graph's acknowledgement rules. This reply
+  carries no row table.
+- **Row results.** The typed table names each row whose acknowledgement failed or remained
+  unresolved. A failure is `AckTimedOut` or `Rejected` and carries a bounded, non-sensitive
+  message. `Interrupted` names a row still unresolved when execution stopped or the producer
+  ended. The acknowledged rows complete even when other rows in the same batch fail or are
+  interrupted.
+- **`OutcomeUnknown`.** `OwnerLost` means the node executing the ingestor, or the connection to
+  it, was lost before the serving node could establish the batch's results.
 
-A transport receipt is never an outcome, and a reply is never sent before the outcome is decided.
-`Rejected` can be decided when one branch's acknowledgement fails, while another branch of the
-same submission still holds buffered work. It is not a flush or drain barrier. Later submissions
-follow the configured route buffering too, so their rows can share a branch buffer with those
-remaining rows.
+A row table can be larger than the connection's reply byte or collection limits. The server sends
+`SubmissionRowsPart` frames with the submission request ID after every row has a result. Each part
+carries the original row count, the total number of noncompleted rows and the offset of its first
+entry in that ordered list. Its entries carry the original row index, a typed result and up to
+256 bytes of diagnostic text. The frame's negotiated string limit may shorten that text.
+The client verifies the counts, order and original row indices across parts. It returns one batch
+outcome only after the complete table arrives.
+
+An individual row can be rejected when one of its routes fails, even if another route has already
+produced an effect. Later submissions follow the configured route buffering, so their rows can
+share a branch buffer with earlier rows.
 The session never replays a batch: the client decides. A batch that was not admitted left nothing in
-the graph, so sending it again unchanged repeats nothing; one that failed or whose outcome is unknown
-may already have had effects.
+the graph, so sending it again unchanged repeats nothing. A row that failed or whose outcome is
+unknown may already have had effects.
 
 `ProducerAdmissionChanged` tells the client that admission is `Suspended` or `Open` again. Changes
 are coalesced, so a client that reads late receives the newest state. `ProducerEnded` carries a
@@ -2940,9 +2950,8 @@ The protocol guarantees:
   after its refusal, as soon as its cause passes while the session lives, a cause that passed while
   the open was judged included; a session that reads late still receives it, and an ended session
   is told nothing.
-- **One outcome per batch.** Every submitted batch receives exactly one terminal outcome, never
-  completed before its acknowledgement root resolved, and a producer's end follows every outcome it
-  owed.
+- **One outcome per batch.** Every submitted batch receives exactly one terminal outcome after
+  its row results are decided. A producer's end follows every outcome it owed.
 - **Verifiable archives.** A backup's archive arrives with the size and digest its recorded outcome
   names, and a download that ends early leaves it retained for another attempt.
 
@@ -3119,30 +3128,95 @@ terminating flags. A row whose node's recorded run is recorded lost holds a `Nod
 incarnation, when the leader recorded the verdict in nanoseconds since the Unix epoch, and that
 leader's term, each required. A row without one is not lost, and the verdict is a state of its own
 beside the cordoned and terminating flags. A row's optional committed record contains the applied
-revision, optional CPU count and memory limit, the detected properties and the exact ordered tag map.
+revision, the incarnation of the run it describes, the optional CPU count, memory limit and RAM of
+the node's server (`host_memory`), the detected properties and the exact ordered tag map.
 Counts, byte sizes, revisions, incarnations and terms use unsigned 64-bit integers.
 
 The JSON projection names the verdict `lost`: `null`, or an object with `incarnation`, `since` as RFC
 3339 text in UTC with the fractional digits the instant needs, and `term`.
 
-A row of a live node carries its `held_memory`, which the answering node asked that node for when
-the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
-each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
-`Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`), or a
-`NodeHeldMemoryUnavailable` with the reason, display text only, when the node gave no figures. The
-total counts a buffer that batches share once; a line counts what holders of its kind hold now, so a
-batch that two kinds hold counts in both and the lines need not add up to the total. `State` counts
-what stateful processors, materialized relays and loaded lookup tables keep; `Sessions` the
-inferencers' loaded model sessions, each once on the node; `Runs` the working memory of model runs
-in progress; and `Guests` the linear memory and tables of WASM guests. A row of a node that is not
-live carries none. The JSON projection
-names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
-`{"Unavailable":{"reason":…}}`, with each `holder` under its schema name, such as `"State"`. A
-decoder accepts lines of any holder it knows in any order.
+A row of a live node carries its `memory`, which the answering node asked that node for when the
+command ran. It is a `NodeMemoryReading`, or a `NodeMemoryUnavailable` with the reason, display text
+only, when the answering node has no reading of the node's current run. A row of a node that is not
+live carries none.
+
+A `NodeMemoryReading` names the run that took it, `incarnation`, and when that run began to read,
+`observed_at`, in nanoseconds since the Unix epoch. The run is always the one the answering node knew
+as current when it wrote the row. The reading holds these figures, in bytes:
+
+- `held`, a `NodeHeldMemoryReport`: the required total of what the node's graphs hold, and a line,
+  holder and bytes, for each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`,
+  `WaitingForRoom`, `Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`,
+  `Branches`). The total counts a buffer that batches share once. A line counts what holders of its
+  kind hold now, so a batch that two kinds hold counts in both and the lines need not add up to the
+  total. `State` counts what stateful processors, materialized relays and loaded lookup tables keep;
+  `Sessions` the inferencers' loaded model sessions, each once on the node; `Runs` the working memory
+  of model runs in progress; `Guests` the linear memory and tables of WASM guests; and `Branches` the
+  retained per-branch runtime, partition, relay-owner, and metric-series structures of live
+  parametrized branches. A decoder accepts lines of any holder it knows in any order.
+- `data_limit`: Data, the most the node's graphs may hold, without the four extras.
+- `available_ram`: the RAM the operating system reports as available on the whole server.
+- `control_groups`: the control groups that limit the node's memory, or whose limit it could not
+  read, from the node's own group outwards. A `NodeControlGroupMemory` has the group's hierarchy and
+  path, its `limit`, all it uses (`used`) and the part of that which is file cache (`file_cache`). An
+  empty list says that no group sets a limit.
+
+`available_ram`, `control_groups` and each figure of a group are a value or a `NodeUnmeasured` with
+its reason: the operating system does not report the figure (`NotReported`), refused the read
+(`Unreadable`) or answered in an unknown form (`NotUnderstood`), or the node did not run the work
+that reads it (`NotTaken`). A missing figure is never zero.
+
+The wire carries the figures and not the room they leave. A reader works it out as the smallest of
+`data_limit` less the held total, `available_ram`, and each group's `limit` less the part of `used`
+that is not `file_cache`. A difference below zero is no room, a file cache without a figure counts
+as used, and a bound without its figures bounds nothing but leaves the result incomplete.
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the rule.
+
+The JSON projection names it `memory`: `null`, `{"Unavailable":{"reason":…}}` or `{"Reported":{…}}`.
+It holds the figures and the room they leave, so its reader need not work that out:
+
+```json
+{
+  "Reported": {
+    "incarnation": 1763747012882043911,
+    "observed_at": "2026-12-27T18:08:58.153Z",
+    "room": {
+      "bytes": 1073741824,
+      "bound": {"ControlGroup": {"hierarchy": "Unified", "path": "/"}},
+      "missing": [{"figure": "AvailableRam", "reason": "NotReported"}]
+    },
+    "data": {"limit_bytes": 4294967296, "room_bytes": 2147483648},
+    "held": {"total_bytes": 2147483648, "lines": [{"holder": "State", "bytes": 2147483648}]},
+    "available_ram_bytes": {"Unmeasured": "NotReported"},
+    "control_groups": {
+      "Value": [
+        {
+          "group": {"hierarchy": "Unified", "path": "/"},
+          "limit_bytes": {"Value": 8589934592},
+          "used_bytes": {"Value": 8053063680},
+          "file_cache_bytes": {"Value": 536870912},
+          "room_bytes": 1073741824
+        }
+      ]
+    }
+  }
+}
+```
+
+`bound` is `"Data"`, `"AvailableRam"` or the control group, and `missing` lists every figure without a
+value, which is empty when the room is complete. Each holder and reason has its schema name. A
+record's JSON lists the memories of its server once each under `physical_memory`, with the `id`,
+`class` and `total_bytes` that [Physical Memory](node-settings.md#physical-memory) defines.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
-undetected value with its recorded reason. The GPU inventory retains its per-device model and
-memory detections and driver detection. The ONNX Runtime observation is the runtime the node
+undetected value with its recorded reason. The GPU inventory retains its driver detection and each
+device in the driver's order: its model, its permanent identifier (`uuid`) and the memory it works
+in. That memory is a `NodeDedicatedGpuMemory` of its own, a `NodePartitionedGpuMemory` with the
+partitions a divided GPU has, or a `NodeHostRamGpuMemory`, which says that the GPU uses the server's
+RAM and adds none. A `NodeGpuPartition` has its own identifier, the number of the GPU instance whose
+memory it works in and the size of that memory; partitions of one GPU instance share it, so it counts
+once. The decoder refuses an identifier in another form. The ONNX Runtime observation is the runtime
+the node
 loaded at startup, which every running node has: it retains its version and execution-provider
 list, each detected or undetected with its reason, and its CUDA registration state. The decoder validates required flags and
 properties, declared choices, unique names, and the bounds of each record and of the reply. An
@@ -3153,8 +3227,9 @@ Large replies use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 ## Cluster Status
 
 A `SHOW CLUSTER STATUS` command returns `CommandOutcome.cluster_status`, which says what the status
-says of the node that answered: its required `node` name and its required `graphs`. What the status
-says of the cluster is in the message text only.
+says of the node that answered and of the cluster schedule: its required `node` name, its required
+`graphs`, and its required `under_replicated_units` list. The rest of what the status says of the
+cluster is in the message text.
 
 `NodeGraphs.loaded_revision` is the runtime revision whose committed graphs the node loaded last. It
 is absent while the node has loaded none since it started, and then the node runs no graph; a
@@ -3166,8 +3241,20 @@ domains of that revision too. A node with a loaded revision and a refusal still 
 the loaded one. Both revisions are unsigned 64-bit integers. [The Registry
 View](control-plane.md#the-registry-view) owns when a node loads its graphs.
 
-The JSON projection is `{"node":…,"graphs":{"loaded_revision":…,"refused":…}}`, with `null` for an
-absent revision or refusal, and `{"revision":…,"domain":…,"reason":…}` for a refusal.
+`ClusterStatus.under_replicated_units` lists every scheduled unit that keeps replicated state and
+currently has fewer assigned replicas than the committed `RUNTIME_STATE_REPLICA_COUNT`, in
+ascending `(domain, node, unit)` order with no duplicates. Each `UnderReplicatedUnit` names its
+required `domain`, its required `node` (`NodeRef`), its required `unit` (`PlacementUnit`), its
+actual assigned `replicas` count (`uint`), and the cluster's `requested_replicas` count (`uint`),
+with `replicas < requested_replicas` enforced by both encoder and decoder. Units that keep no
+replicated state (such as non-materialized relays and non-schedulable declarations) and internal
+parametrizer units omitted from `SHOW CLUSTER STATUS` are never listed.
+
+The JSON projection is
+`{"node":…,"graphs":{"loaded_revision":…,"refused":…},"under_replicated_units":[…]}`, with `null`
+for an absent revision or refusal, `{"revision":…,"domain":…,"reason":…}` for a refusal, and
+`{"domain":…,"node":{"kind":…,"identifier":…},"unit":…,"replicas":…,"requested_replicas":…}` for
+each under-replicated unit.
 
 ## Drop And Stop Reports
 
@@ -3270,13 +3357,14 @@ ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` 
 `partition`, `branch.<field>`, `state.<column>`, `ordering_key.<field>` or
 `correlation_key.<field>`), bounded unparametrized `NXRB`
 RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
-this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
--> `State` -> one key scope) with unique names within each scope, so a column of one scope may
-share its name with a column of another; unparametrized nodes carry no `Partition` or `Branch`
-columns. Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key
-each held row is ordered by, in the key schema's order. Only a correlator's `left` and `right`
-tables carry `CorrelationKey` columns: the fields of the key each waiting record waits under, in
-the key schema's order. A table carries the columns of at most one key scope.
+this page, and an optional `continuation`. A page that has not come to the end of its read carries
+one, also when it holds fewer rows than the statement asked for, or none. Columns appear in scope
+order (`Partition` -> `Branch` -> `State` -> one key scope) with unique names within each scope, so
+a column of one scope may share its name with a column of another; unparametrized nodes carry no
+`Partition` or `Branch` columns. Only a reorderer's `pending` table carries `OrderingKey` columns:
+the fields of the key each held row is ordered by, in the key schema's order. Only a correlator's
+`left` and `right` tables carry `CorrelationKey` columns: the fields of the key each waiting record
+waits under, in the key schema's order. A table carries the columns of at most one key scope.
 
 `StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
 STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
@@ -3323,6 +3411,10 @@ declared sensitive is a redacted cell, and any sensitive input or key redacts ev
 cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
 each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage`
 through their typed inspection surface.
+
+A `SHOW ... STATE` changes nothing and never admits itself. A `CancelRequest` therefore always stops
+it, answered as cancelled before admission, whatever it waits for and whether or not a WASM read has
+sent records by then.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one

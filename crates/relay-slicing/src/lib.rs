@@ -1,10 +1,11 @@
-//! The position of contiguous relay pieces under changing receiver bounds.
+//! How many rows of a batch travel next: the position of contiguous relay pieces under changing
+//! receiver bounds, and the rows whose records a room holds.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Judging a selected part by its size, shrinking an unadmitted range and advancing a
-//!   confirmed prefix exactly once.
+//! - **Owns.** Judging a selected part by its size, shrinking an unadmitted range, advancing a
+//!   confirmed prefix exactly once, and counting the rows whose records fit in a room.
 //! - **Depends on.** Typed receive bounds, byte sizes and integer row counts.
-//! - **Must not know.** Arrow, acknowledgement storage, graph policy or runtime tasks.
+//! - **Must not know.** Arrow, how a record is stored, graph policy or runtime tasks.
 
 #![cfg_attr(
     nervix_lint,
@@ -15,6 +16,10 @@ use std::num::NonZeroU64;
 
 use meticulous::OptionExt as _;
 use nervix_models::PeerReceiveBounds;
+
+mod record_sizes;
+
+pub use record_sizes::RecordSizes;
 
 /// What the cursor made of the size of the part it selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

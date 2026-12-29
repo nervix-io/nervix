@@ -322,6 +322,11 @@ pub(super) struct DisturbedIngestor {
     pub(super) hold: Option<Box<dyn IngestorReadHold>>,
 }
 
+impl nervix_connector::ConnectorDeclarations for DisturbedIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        <FakeIngestor as nervix_connector::ConnectorDeclarations>::DEFINED_NAMES;
+}
+
 #[async_trait]
 impl IngestorConnector for DisturbedIngestor {
     const KIND: nervix_models::IngestorEntityKind = FakeIngestor::KIND;

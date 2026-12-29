@@ -638,7 +638,11 @@ let rows = RecordBatch::try_new(
 match producer.send(producer.batch(&rows)?).await? {
     ProducerOutcome::Completed => println!("delivered"),
     ProducerOutcome::NotAdmitted { refusal, .. } => println!("not admitted: {refusal:?}"),
-    ProducerOutcome::ProcessingFailed { failure, .. } => println!("failed: {failure:?}"),
+    ProducerOutcome::Rows(rows) => {
+        for row in &rows.incomplete {
+            println!("submitted row {}: {:?}", row.row, row.result);
+        }
+    }
     ProducerOutcome::OutcomeUnknown { cause, .. } => println!("replay decision: {cause:?}"),
 }
 producer.close().await?;
@@ -660,6 +664,13 @@ stops reading outcomes stops being granted room for new batches. Cancelling a `s
 future never loses the batch or its outcome: `pending_submissions()` lists every submission the
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
+
+When a submitted batch has both successes and failures, `ProducerOutcome::Rows` gives the original
+row count and an ordered list of the rows that failed or were interrupted. Indices start at zero.
+Every row absent from that list completed. If row 7 of a 20-row batch fails, the list has one entry
+with index 6. A failed row carries its typed cause and a bounded message. An interrupted row has
+an unknown outcome and may already have effects. An entirely successful batch returns
+`ProducerOutcome::Completed`.
 
 The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
 and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
@@ -758,20 +769,34 @@ C and C++ endpoint accessors, credit and ownership are described in the
 
 Read `CommandOutcome::node_inspection` after `SHOW NODES` to get the typed result in either
 presentation format. Each row includes a `ClusterNodeName`, the four membership flags, an optional
-`NodeLoss`, an optional `NodeHeldMemory` and an optional committed record. A `NodeLoss` says that the
-node's recorded run is lost: its incarnation, when the leader recorded that and the leader's term. A
-live node's `NodeHeldMemory` is what its graphs held when the answering node asked it, its total and
-a line per kind of holder, or why it gave no figures. The record preserves exact tags and the typed detections, including
-reasons when a value is undetected. A selector that matches no nodes returns an empty report. A
-selector error on an individual node leaves its diagnostic on the outcome. See
-[Selecting nodes](placement.md#selecting-nodes).
+`NodeLoss`, an optional `InspectedNodeMemory` and an optional committed record. A `NodeLoss` says that
+the node's recorded run is lost: its incarnation, when the leader recorded that and the leader's
+term.
+
+A live node's `InspectedNodeMemory` is the `NodeMemoryReading` its current run took when the answering
+node asked it, or why there is none. The reading names the run and the time it was taken, and holds
+what the node's graphs held, the limit on that, the RAM available on the server and the figures of
+each control group that limits the node. `NodeMemoryReading::room` gives how much more memory the
+node can take, the `MemoryRoomBound` that leaves the least and every figure that is missing from the
+comparison. A figure is `Measured::Value`, or `Measured::Unmeasured` with its reason, never a zero in
+place of one that could not be read. [How Much Room A Server
+Has](sizing.md#how-much-room-a-server-has) explains the figures.
+
+The record names the run it describes and preserves exact tags and the typed detections, including
+reasons when a value is undetected. `NodeInspectionRecord::physical_memory` lists the memories of the
+node's server once each, by the identities [Physical Memory](node-settings.md#physical-memory)
+defines. A selector that matches no nodes returns an empty report. A selector error on an individual
+node leaves its diagnostic on the outcome. See [Selecting nodes](placement.md#selecting-nodes).
 
 ## Read The Cluster Status
 
 `CommandOutcome::cluster_status` says, after `SHOW CLUSTER STATUS`, which committed graphs the node
-that answered has loaded. `graphs.loaded_revision` is `None` while it has loaded none since it
+that answered has loaded and which scheduled stateful units currently have fewer assigned replicas
+than the cluster asks for. `graphs.loaded_revision` is `None` while it has loaded none since it
 started and runs no graph. `graphs.refused` names a newer revision whose graphs it could not load,
-with the domain that does not build and the reason. The rest of the status is in the message.
+with the domain that does not build and the reason. `under_replicated_units` lists each
+`UnderReplicatedUnit` in domain, node and unit order, with its actual `replicas` and
+`requested_replicas`. The rest of the status is in the message.
 
 ## Read Drop And Stop Reports
 
@@ -959,7 +984,8 @@ waits under), unparametrized `frames` matching `table.row_schema()`, returned `r
 `continuation`. Read a column by its scope: a key column may share its name with a `State` column.
 Typed cells
 preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds, every
-digit of a decimal, and bytes.
+digit of a decimal, and bytes. Go on with `AFTER` until a reply has no continuation: one can hold
+few rows, or none, and still carry it.
 `state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident
 memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
 [State Inspection](state-inspection.md).

@@ -164,8 +164,7 @@ impl SessionServiceImpl {
                     // A client whose templates name the instance that connects, MQTT's identity
                     // template, is validated as its first instance, which an emitter also connects
                     // as, using the same renderer; each ingestor instance renders its own on its host.
-                    let declaration = connector
-                        .client()
+                    let declaration = nervix_models::ClientDeclaration::of(connector)
                         .assured("a configured client has a client declaration");
                     for block in ClientConfigBlock::ALL {
                         let inspect = if listener.is_some() {

@@ -105,13 +105,16 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
         deliver(&mut transports, &frame).await;
 
         let class = frame.pool_class();
-        let memory = class.memory_class();
+        let memory = class.charge();
         let executor_b = transports.executor_b.clone();
         let body = wire::encode_rkyv(
             &executor_b,
             memory,
             class.control_body_limit(&executor_b),
-            frame.clone(),
+            wire::JointAsk::Control {
+                number: wire::JointRequestNumber::FIRST,
+                control: frame.clone(),
+            },
         )
         .await
         .expect("a test frame fits its class's control body limit");
@@ -122,7 +125,7 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
             "the frame is larger than a cooperative unit, so its decoding takes a data-path permit"
         );
         let held = HeldPermits::hold(&executor_b, CpuSemaphore::DataPath).await;
-        let reserved = executor_b.memory(memory).reserved_bytes;
+        let reserved = executor_b.reserved(memory);
         let charge = length
             .checked_mul(2)
             .expect("a test frame's body and decoding room fit u64");
@@ -141,7 +144,7 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
             "the frame waiting for a place with exactly its body and its decoding room",
             |executor| {
                 executor.snapshot().data_path.waiting == 1
-                    && executor.memory(memory).reserved_bytes == waiting_charge
+                    && executor.reserved(memory) == waiting_charge
             },
         )
         .await;
@@ -153,7 +156,7 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
                 "the sender's reset ending the frame's wait and returning its charge",
                 |executor| {
                     executor.snapshot().data_path.waiting == 0
-                        && executor.memory(memory).reserved_bytes == reserved
+                        && executor.reserved(memory) == reserved
                 },
             )
             .await;
@@ -177,7 +180,7 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
             eventually(
                 &executor_b,
                 "the frame's charge returning once the application drops it",
-                |executor| executor.memory(memory).reserved_bytes == reserved,
+                |executor| executor.reserved(memory) == reserved,
             )
             .await;
         }

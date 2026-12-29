@@ -264,9 +264,12 @@ fn client_stream(index: usize) -> u32 {
 
 /// An end that accepts a connection as the interconnect accepts one and drops every request it is
 /// sent unanswered, so h2 resets each stream with `CANCEL` and remembers it.
-async fn dropping_acceptor(io: tokio::io::DuplexStream) -> Result<(), h2::Error> {
+async fn dropping_acceptor(
+    io: tokio::io::DuplexStream,
+    state: TransportState,
+) -> Result<(), h2::Error> {
     let mut builder = server::Builder::new();
-    configure_server_builder(&mut builder, &TransportOptions::default())
+    configure_server_builder(&mut builder, &state.options, state.max_stream_slots())
         .expect("the default transport options configure an accepting connection");
     let mut connection = builder.handshake::<_, Bytes>(io).await?;
     while let Some(request) = connection.accept().await {
@@ -278,13 +281,15 @@ async fn dropping_acceptor(io: tokio::io::DuplexStream) -> Result<(), h2::Error>
 
 /// A scripted peer connected to an accepting end, the end's settings, and the task that drives the
 /// end.
-async fn accepting_end() -> (
+async fn accepting_end(
+    state: &TransportState,
+) -> (
     ScriptedPeer,
     BTreeMap<u16, u32>,
     JoinHandle<Result<(), h2::Error>>,
 ) {
     let (end_io, peer_io) = tokio::io::duplex(PIPE_BYTES);
-    let end = spawn(dropping_acceptor(end_io));
+    let end = spawn(dropping_acceptor(end_io, state.clone()));
     let (peer, settings) = ScriptedPeer::dial(peer_io).await;
     (peer, settings, end)
 }
@@ -396,7 +401,9 @@ async fn assert_forgotten_after_the_declared_memory(
 /// with, rather than leaving its peer to assume it.
 #[nervix_primitives::test]
 async fn each_end_announces_the_header_table_every_connection_starts_with() {
-    let (_peer, settings, end) = accepting_end().await;
+    let transports = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
+    let state = &transports.transport_a.inner;
+    let (_peer, settings, end) = accepting_end(state).await;
     assert_eq!(
         settings.get(&HEADER_TABLE_SIZE),
         Some(&4_096),
@@ -406,8 +413,6 @@ async fn each_end_announces_the_header_table_every_connection_starts_with() {
     end.await
         .discarded("the test ended the connection it no longer drives");
 
-    let transports = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
-    let state = &transports.transport_a.inner;
     for class in PoolClass::ALL {
         let (_client, driver, _peer, settings) = dialing_end(state, class).await;
         assert_eq!(
@@ -430,13 +435,15 @@ async fn each_end_announces_the_header_table_every_connection_starts_with() {
         .await;
 }
 
-/// An end that accepted a connection lets its peer open 129 streams at once, so it remembers the
-/// 258 streams it reset last, twice that as h2's default rule counts, and forgets the one it reset
-/// before them.
+/// An end that accepted a connection remembers the reset streams h2's default rule gives its
+/// maximum stream limit (twice the limit, and at least 50), and forgets the one it reset before
+/// them.
 #[nervix_primitives::test]
-async fn an_accepting_end_remembers_the_258_streams_it_reset_last() {
-    let (mut peer, _settings, end) = accepting_end().await;
-    let remembered = 258;
+async fn an_accepting_end_remembers_as_many_reset_streams_as_its_limit_gives() {
+    let transports = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
+    let state = &transports.transport_a.inner;
+    let (mut peer, _settings, end) = accepting_end(state).await;
+    let remembered = remembered_reset_streams(state.max_stream_slots());
     let mut reset = Vec::with_capacity(remembered + 1);
     for index in 0..=remembered {
         let stream = client_stream(index);
@@ -447,6 +454,14 @@ async fn an_accepting_end_remembers_the_258_streams_it_reset_last() {
     end.abort();
     end.await
         .discarded("the test ended the connection it no longer drives");
+    transports
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    transports
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }
 
 /// A peer that cancels every request it has open, all before the accepting end has taken the first
@@ -454,7 +469,9 @@ async fn an_accepting_end_remembers_the_258_streams_it_reset_last() {
 /// stream, so one write that opens and cancels them reaches the end as exactly that.
 #[nervix_primitives::test]
 async fn an_accepting_end_keeps_a_peer_that_cancels_every_stream_it_may_open() {
-    let (mut peer, settings, end) = accepting_end().await;
+    let transports = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
+    let state = &transports.transport_a.inner;
+    let (mut peer, settings, end) = accepting_end(state).await;
     let streams = settings
         .get(&MAX_CONCURRENT_STREAMS)
         .copied()
@@ -482,6 +499,14 @@ async fn an_accepting_end_keeps_a_peer_that_cancels_every_stream_it_may_open() {
     end.abort();
     end.await
         .discarded("the test ended the connection it no longer drives");
+    transports
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    transports
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }
 
 /// The end that dialed a connection remembers the reset streams h2's default rule gives its pool
@@ -492,11 +517,7 @@ async fn a_dialing_end_remembers_as_many_reset_streams_as_its_class_gives() {
     let transports = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
     let state = &transports.transport_a.inner;
     for class in PoolClass::ALL {
-        let remembered = match class {
-            PoolClass::Management | PoolClass::Relay => 128,
-            PoolClass::Commands => 258,
-            PoolClass::Replication | PoolClass::Bulk => 50,
-        };
+        let remembered = remembered_reset_streams(state.stream_slots_for_class(class));
         let (mut client, driver, mut peer, _settings) = dialing_end(state, class).await;
         let mut reset = Vec::with_capacity(remembered + 1);
         for _ in 0..=remembered {
@@ -523,7 +544,9 @@ async fn a_dialing_end_remembers_as_many_reset_streams_as_its_class_gives() {
 /// and forgets it then.
 #[nervix_primitives::test]
 async fn an_accepting_end_forgets_a_stream_five_seconds_after_it_reset_it() {
-    let (mut peer, _settings, end) = accepting_end().await;
+    let transports = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
+    let state = &transports.transport_a.inner;
+    let (mut peer, _settings, end) = accepting_end(state).await;
     pause();
     let marker = client_stream(0);
     peer.open_dropped_stream(marker).await;
@@ -536,6 +559,14 @@ async fn an_accepting_end_forgets_a_stream_five_seconds_after_it_reset_it() {
     end.abort();
     end.await
         .discarded("the test ended the connection it no longer drives");
+    transports
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    transports
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }
 
 /// The end that dialed a connection remembers a stream it reset for five seconds, h2's default,

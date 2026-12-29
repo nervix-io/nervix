@@ -147,6 +147,7 @@ impl RelayBoundaryServices {
         consumers: &RemoteRuntimeConsumers,
         change: RouteChange,
     ) {
+        let had_held = self.fanout.held_unplaced_len() > 0;
         let mut moved = Vec::new();
         for unit in self.fanout.units() {
             // No reader takes a unit that an earlier partition count had.
@@ -159,7 +160,7 @@ impl RelayBoundaryServices {
                 }
             };
             let left = unit.replace_remote_readers(readers);
-            if left.is_empty() {
+            if left.is_empty() && !had_held {
                 continue;
             }
             for route in &left {
@@ -181,12 +182,19 @@ impl RelayBoundaryServices {
         for moved in &moved {
             let remote = moved.unit.remote_readers();
             self.fanout.visit_parts(&moved.unit, |part| {
-                part.reassign_forwards(&remote, &subscribers);
+                if !moved.left.is_empty() {
+                    part.reassign_forwards(&remote, &subscribers);
+                }
+                let runs = part.replay_held_unplaced(&remote, &subscribers);
+                self.start_forwards(domain, relay, part, runs);
             });
         }
         // A run first waits for what an earlier lifetime of its branch still has for the same node,
         // so none starts before every part has been gone over.
         for moved in &moved {
+            if moved.left.is_empty() {
+                continue;
+            }
             self.fanout.visit_parts(&moved.unit, |part| {
                 self.start_forwards(domain, relay, part, part.take_idle_runs());
             });
@@ -200,8 +208,15 @@ impl RelayBoundaryServices {
         &self,
         dropped: &HashSet<NodeRef>,
     ) {
+        let had_held = self.fanout.held_unplaced_len() > 0;
         for unit in self.units.values() {
             unit.withdraw_dropped_remote_readers(dropped);
+            if had_held {
+                let remote = unit.remote_readers();
+                self.fanout.visit_parts(unit, |part| {
+                    let _ = part.replay_held_unplaced(&remote, &[]);
+                });
+            }
         }
     }
 }

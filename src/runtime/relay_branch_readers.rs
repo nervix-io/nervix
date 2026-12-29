@@ -388,6 +388,26 @@ impl RelayBranchReaders {
             .take_with_quiesce(ticket, counters)
     }
 
+    /// Takes every waiting batch whose branch key `matches` selects while keeping quiesce
+    /// accounting continuous across each take.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller's predicate only checks whether a waiting batch's key should be \
+                      refused"
+        )
+    )]
+    pub(super) fn take_waiting_matching(
+        &self,
+        matches: impl Fn(&Option<BranchKey>) -> bool,
+        counters: &Arc<NodeQuiesceCounters>,
+    ) -> Vec<(RelayRecordBatch, NodeQuiesceWorkGuard)> {
+        self.hold
+            .registration()
+            .unread()
+            .take_matching_with_quiesce(matches, counters)
+    }
+
     /// Ends the reader as the drop that destroys it does, and gives back what none of its branches
     /// took, for the caller to report and to release as done.
     #[cfg_attr(

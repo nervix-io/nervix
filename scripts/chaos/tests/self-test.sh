@@ -38,6 +38,7 @@ fi
 "${script_dir}/startup-status-self-test.sh"
 "${script_dir}/observation-helpers-self-test.sh"
 "${script_dir}/backup-fixture-self-test.sh"
+bash "${script_dir}/bigquery-fixture-self-test.sh"
 "${script_dir}/verifier-self-check-self-test.sh"
 bash "${script_dir}/binding-image-self-test.sh"
 
@@ -128,6 +129,33 @@ expect_restart_failure 'ineffective stop' stopped "${test_run_id}" "${test_proje
 jq '.[0].State.ExitCode = 137' "${inspection_stopped}" >"${tmp_dir}/forced.json"
 expect_restart_failure 'forced SIGKILL' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${tmp_dir}/forced.json" "${shutdown_log}"
+# The ended check leaves the moves to its caller: it admits an exit with status 1 exactly when the
+# node reports that its moves were disrupted, and otherwise requires what the stopped check does.
+jq '.[0].State.ExitCode = 1' "${inspection_stopped}" >"${tmp_dir}/exited-with-1.json"
+disrupted_log="${tmp_dir}/disrupted-shutdown.log"
+sed 's/outcome=Moved/outcome=Disrupted/' "${shutdown_log}" >"${disrupted_log}"
+"${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${shutdown_log}"
+"${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${tmp_dir}/exited-with-1.json" "${disrupted_log}"
+# Expects the ended check to fail for the CURRENT inspection and the shutdown LOG.
+expect_ended_failure() {
+    expect_restart_failure "$1" ended "${test_run_id}" "${test_project}" nervix-1 \
+        "${test_image_id}" "${inspection_before}" "$2" "$3"
+}
+expect_ended_failure 'an ineffective stop that a caller judges' "${inspection_before}" "${shutdown_log}"
+expect_ended_failure 'a forced SIGKILL that a caller judges' "${tmp_dir}/forced.json" "${disrupted_log}"
+expect_ended_failure 'status 1 after complete moves' "${tmp_dir}/exited-with-1.json" "${shutdown_log}"
+expect_ended_failure 'status 0 after disrupted moves' "${inspection_stopped}" "${disrupted_log}"
+grep -v 'shutdown save phase' "${disrupted_log}" >"${tmp_dir}/unsaved-shutdown.log"
+expect_ended_failure 'a disrupted stop without its save phase' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/unsaved-shutdown.log"
+{
+    cat "${disrupted_log}"
+    printf 'repeated termination signal received; abandoning graceful shutdown\n'
+} >"${tmp_dir}/abandoned-shutdown.log"
+expect_ended_failure 'an abandoned stop that a caller judges' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/abandoned-shutdown.log"
 printf '%s\n' 'shutdown move phase finished outcome=Disrupted' \
     >>"${shutdown_log}"
 expect_restart_failure 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
@@ -666,6 +694,7 @@ CHAOS_BINDING_IMAGE="${test_image_id}" \
 CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
 CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_RETRY_DIR="${tmp_dir}" \
 CHAOS_LIFE_LOAD_FILE="${expected}" \
 CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
 CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
@@ -679,9 +708,9 @@ CHAOS_NODE_1_ADDRESS="10.213.7.11" \
 CHAOS_NODE_2_ADDRESS="10.213.7.12" \
 CHAOS_NODE_3_ADDRESS="10.213.7.13" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile stateful --profile paced --profile endpoints --profile paused-endpoint \
+    --profile stateful --profile paced --profile endpoints --profile paused-endpoint --profile late-switch \
     --profile stopped-requests --profile kept-connections --profile hostname-handover \
-    --profile lifetimes --profile paused-subscriber --profile events --profile stopped-poll \
+    --profile lifetimes --profile paused-subscriber --profile events --profile stopped-poll --profile stopped-retry \
     --profile credential-renewal config --format json \
     >"${compose_json}"
 
@@ -711,12 +740,15 @@ jq -e --arg image "${placeholder_image}" \
     and .services["endpoint-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["endpoint-websocket"].labels["io.nervix.chaos.role"] == "load"
     and .services["paused-endpoint-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["late-switch-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["late-switch-repeat"].labels["io.nervix.chaos.role"] == "load"
     and .services["stopped-requests-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["kept-connections-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["hostname-handover-held-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["hostname-handover-connected-load"].labels["io.nervix.chaos.role"] == "load"
     and .services.prometheus.labels["io.nervix.chaos.role"] == "load"
     and ([.services["endpoint-load"], .services["endpoint-websocket"], .services["paused-endpoint-load"],
+          .services["late-switch-load"], .services["late-switch-repeat"],
           .services["stopped-requests-load"], .services["kept-connections-load"],
           .services["hostname-handover-held-load"], .services["hostname-handover-connected-load"],
           .services.prometheus]
@@ -751,11 +783,12 @@ jq -e --arg nervix "${placeholder_image}" \
         == [$kcat, $kcat, $kcat, $kcat, $kcat, $kcat]
     and [.services.probe.image, .services.observer.image] == [$probe, $probe]
     and [.services["endpoint-load"].image, .services["endpoint-websocket"].image,
-         .services["paused-endpoint-load"].image, .services["stopped-requests-load"].image,
+         .services["paused-endpoint-load"].image, .services["late-switch-load"].image,
+         .services["late-switch-repeat"].image, .services["stopped-requests-load"].image,
          .services["kept-connections-load"].image, .services["hostname-handover-held-load"].image,
          .services["hostname-handover-connected-load"].image, .services.prometheus.image,
          .services["certificate-probe"].image]
-        == [$python, $python, $python, $python, $python, $python, $python, $python, $python]
+        == [$python, $python, $python, $python, $python, $python, $python, $python, $python, $python, $python]
     and .services.postgres.image == $postgres
     and ([.services[].image] | all(. == $nervix or . == $kafka or . == $kcat or . == $probe or . == $python or . == $postgres))
 ' "${compose_json}" >/dev/null || fail "Compose does not start every tool service from its pinned image"
@@ -801,6 +834,7 @@ CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}" \
 CHAOS_STORAGE_DIR="${tmp_dir}/storage" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
 CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_RETRY_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_STATE_LOAD_FILE="${expected}" \
 CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
@@ -868,6 +902,7 @@ CHAOS_BINDING_IMAGE="${test_image_id}" \
 CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
 CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_RETRY_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_STATE_LOAD_FILE="${expected}" \
 CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
@@ -878,7 +913,8 @@ CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
 CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
 CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile events -f "${chaos_dir}/compose.node-settings.yaml" config --format json \
+    --profile events -f "${chaos_dir}/compose.node-settings.yaml" \
+    -f "${chaos_dir}/compose.capability-roll.yaml" config --format json \
     >"${node_settings_compose_json}"
 jq -e --arg image "${placeholder_image}" --arg scripts "${chaos_dir}" --arg launch "${tmp_dir}/node-launch" '
     [.services | to_entries[] | select(.key | test("^nervix-[123]$"))] as $nodes
@@ -893,9 +929,10 @@ jq -e --arg image "${placeholder_image}" --arg scripts "${chaos_dir}" --arg laun
               | {source, target, read_only}]
              == [{source: ($scripts + "/node-launch.sh"), target: "/opt/chaos/node-launch.sh", read_only: true},
                  {source: ($launch + "/" + $service), target: "/opt/chaos/node-launch", read_only: true}])
-        and ([.value.volumes[] | select(.target == "/var/lib/nervix")] | length) == 1)
+        and ([.value.volumes[] | select(.target == "/var/lib/nervix")] | length) == 1
+        and (.value.mem_limit | tonumber) == 4 * 1024 * 1024 * 1024)
 ' "${node_settings_compose_json}" >/dev/null \
-    || fail "the node-settings overlay does not start each node through the launcher with its own read-only directory"
+    || fail "the overlays of the capability roll do not start each node through the launcher with its own read-only directory and a container memory limit"
 
 # A controller killed while Pumba owns the pause cannot run its EXIT trap.
 # The external cleanup path must unpause that exact labeled node before removal.
@@ -1100,28 +1137,51 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/acknowledgements-self-test.sh"
 "${script_dir}/key-failures-self-test.sh"
 "${script_dir}/correlator-comparison-self-test.sh"
+"${script_dir}/correlator-takeover-self-test.sh"
 "${script_dir}/window-terminal-self-test.sh"
 "${script_dir}/returning-branch-self-test.sh"
 "${script_dir}/moved-branch-self-test.sh"
+"${script_dir}/missed-move-self-test.sh"
+"${script_dir}/missed-inherited-move-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
 "${script_dir}/returned-replica-self-test.sh"
+"${script_dir}/restarted-replica-self-test.sh"
+"${script_dir}/blocked-replica-self-test.sh"
+"${script_dir}/stopped-owner-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
+"${script_dir}/resumed-owner-self-test.sh"
+"${script_dir}/lost-relay-owner-self-test.sh"
+"${script_dir}/moved-relay-order-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/relay-holds-self-test.sh"
 "${script_dir}/moved-timers-self-test.sh"
+"${script_dir}/unplaced-reader-self-test.sh"
+"${script_dir}/prometheus-exposition-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/moved-partition-self-test.sh"
 "${script_dir}/moved-rows-self-test.sh"
 "${script_dir}/interrupted-copy-self-test.sh"
+"${script_dir}/stale-claim-self-test.sh"
+"${script_dir}/interrupted-takeover-self-test.sh"
+"${script_dir}/long-catalog-self-test.sh"
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
+"${script_dir}/late-switch-self-test.sh"
+"${script_dir}/grown-topic-self-test.sh"
+"${script_dir}/second-growth-self-test.sh"
+"${script_dir}/twice-grown-topic-self-test.sh"
+"${script_dir}/grown-timers-self-test.sh"
+"${script_dir}/restarted-partition-self-test.sh"
+"${script_dir}/reset-moving-keys-self-test.sh"
 "${script_dir}/backup-moving-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"
 "${script_dir}/stopped-requests-self-test.sh"
 "${script_dir}/stopped-confirmations-self-test.sh"
+"${script_dir}/stopped-timers-self-test.sh"
+"${script_dir}/stopped-retry-self-test.sh"
 "${script_dir}/iceberg-commit-drop-self-test.sh"
 "${script_dir}/paused-subscriber-self-test.sh"
 "${script_dir}/state-defaults-self-test.sh"
@@ -1131,6 +1191,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/many-rows-self-test.sh"
 "${script_dir}/crowded-links-self-test.sh"
+"${script_dir}/crowded-sender-self-test.sh"
 "${script_dir}/hostname-handover-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"
 "${script_dir}/restore-self-test.sh"

@@ -111,7 +111,7 @@ CREATE [IF NOT EXISTS] JAQ JSON|YAML|TOML|XML|CBOR CODEC <name>
 
 CREATE [IF NOT EXISTS] PROTOBUF CODEC <name>
   USING RESOURCE <resource> VERSION <n> | LATEST
-  CONFIG {'file' = '<path.proto>', 'include' = '.'}
+  CONFIG {file = '<path.proto>', include = '.'}
   MESSAGE '<package.Message>'
   [BATCH MESSAGE '<package.BatchMessage>']
   TO SCHEMA <schema>
@@ -326,7 +326,7 @@ Operations in one `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER 
 processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. An ingestor or emitter
 `ALTER` repeats its stored connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL
 METRICS EMITTER`, and preserves that pair. Its replacement body uses the same entity's grammar. See
-[Streams And State](relay.md#altering-relays) for relay operations and [Relay
+[Relays And State](relay.md#altering-relays) for relay operations and [Relay
 Partitions](relay.md#changing-the-partition-count) for `ALTER PARAMETRIZER ... SET PARTITIONS`,
 which moves each key's state to its new partition on a running domain, [Processors](processors.md)
 for the full processor operation shapes, and [Emitters](emitters.md#altering-emitters) and
@@ -342,7 +342,7 @@ The rest of the graph is built with:
 
 - `CREATE DOMAIN`, `CREATE UNPACED DOMAIN`, `CREATE PACED DOMAIN`
 - `CREATE USER`
-- `CREATE <CONNECTOR> CLIENT`, such as `CREATE KAFKA CLIENT`, and `ALTER CLIENT`
+- `CREATE <CONNECTOR> CLIENT`, such as `CREATE KAFKA CLIENT`, and `ALTER <CONNECTOR> CLIENT`
 - `CREATE VHOST`
 - `CREATE HTTP ENDPOINT`
 - `CREATE WEBSOCKETS ENDPOINT`
@@ -364,10 +364,9 @@ reference, locator and options; for example a `KAFKA TOPIC` body names its clien
 The generated [Connector Capabilities](./connector-capabilities.md) catalog lists the current pairs,
 and the [Ingestors](./ingestors.md) and [Emitters](./emitters.md) manuals give each complete body.
 Completion offers each composed head as one item. Inspection and addressing use the named Model
-kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity
-holds its source back or throttles excess payloads may write repeatable
-`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count>` clauses between its `MODE` and `ON QUIESCE`; see
-[Rate Limits](./ingestors.md#rate-limits).
+kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity accepts rate limits may write repeatable
+`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count> PAUSE | SKIP` clauses between its
+`MODE` and `ON QUIESCE`; see [Rate Limits](./ingestors.md#rate-limits).
 
 An endpoint ingestor's pause buffer writes when to respond after its size, using
 `RESPOND IMMEDIATE` or `RESPOND AFTER RESUME` where its delivery mode supports that choice.
@@ -699,8 +698,8 @@ Expression types match the full Nervix internal schema type set:
 - integers: `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - floating point: `F32`, `F64`
 - other scalars: `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
-- exact decimal numbers: `DECIMAL<p, s>`, which take [comparisons and the functions of any
-  type](schemas-and-codecs.md#decimals)
+- exact decimal numbers: `DECIMAL<p, s>`, which take comparisons, [arithmetic and
+  rounding](filter-map-functions.md#decimal-arithmetic), and the functions of any type
 - lists: `ARRAY<...>` and `VEC<...>`
 
 A conversion or a JSON read that is the whole value assigned to a declared field takes the field's
@@ -929,18 +928,20 @@ namespace goes to the driver for the block that contains it.
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
 requests per node. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
-`ALTER CLIENT`, `DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
-without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and the effective
+`DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
+without a connector in their head; `ALTER <CONNECTOR> CLIENT` repeats the client's connector. `DESCRIBE CLIENT <name>` reports the connector and the effective
 settings by block, marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>`
 preserves the blocks and their authored settings. Both inspection commands redact confidential values.
 
 ### Altering client settings
 
-Use `ALTER CLIENT` to change individual settings in one or more blocks. After `SET`, write the
-blocks in the same order as in `CREATE CLIENT`. Include only the blocks you need to change.
+Use `ALTER <CONNECTOR> CLIENT` to change individual settings in one or more blocks. The statement
+repeats the client's connector kind, as `CREATE` does; applying it to a client of another connector
+is refused before anything is saved. After `SET`, write the blocks in the same order as in
+`CREATE <CONNECTOR> CLIENT`. Include only the blocks you need to change.
 
 ```plexus
-ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
+ALTER KAFKA CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
   INGESTOR { 'fetch.max.bytes' = '20971520' };
 ```
 
@@ -953,7 +954,7 @@ definition in effect.
 Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
 
 ```plexus
-ALTER CLIENT partner SET MAX REQUESTS 4;
+ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
 ```
 
 A committed alteration of a running client's settings follows the
@@ -965,7 +966,7 @@ WebSocket clients and endpoints may also reference a signaling protocol:
 CREATE [IF NOT EXISTS] SIGNALING PROTOCOL <name>
   FORMAT JSON | YAML | TOML | XML | CBOR | RAW
        | PROTOBUF USING RESOURCE <resource> VERSION <n> | LATEST
-         CONFIG { '<key>' = '<value>' }
+         CONFIG { file = '<path.proto>', include = '.' }
          SEND MESSAGE '<message_type>' WAIT MESSAGE '<message_type>'
   ON CONNECT
   ( SEND JAQ '<program>'[, '<program>'...]
@@ -1132,7 +1133,9 @@ optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL
 `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
 `FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
-[State Inspection](state-inspection.md) for how a read is answered. The continuation a read returns
+[State Inspection](state-inspection.md) for how a read is answered. The rows of a table come in one
+[fixed order](state-inspection.md#the-order-of-a-read), so a read goes on where its last reply
+ended, whatever changed in the state since. The continuation a read returns
 is sealed with a secret only the cluster keeps, so a client passes it back without reading or
 changing it. `ROTATE CONTINUATION SECRET;` replaces that secret on every node without a selected
 domain, outside domain transactions; continuations issued before it are refused as
@@ -1266,8 +1269,11 @@ that publishes its running cluster parameters shows its interconnect liveness ti
 every prerequisite follows in the order nodes compare them. A timing that differs from the leader's
 carries the leader's value beside it, and a node that has not published a record this node can
 read shows `prerequisites: not published`. The node's committed
-[node record](node-settings.md#the-node-record) follows: the revision that committed it, its
-detected properties and its tags, or `record: not announced`:
+[node record](node-settings.md#the-node-record) follows: the revision that committed it, the
+[memories](node-settings.md#physical-memory) of its server, its detected properties and its tags, or
+`record: not announced`. Beneath its incarnation, each live node also shows what its graphs hold and
+[how much room its server has](sizing.md#how-much-room-a-server-has) for more, as the node reads it
+when the command asks:
 
 ```text
 leader: node-1
@@ -1277,6 +1283,12 @@ cluster created: 2026-11-08T12:00:00Z
 timing drift: node-2
 node: node-1 (leader)
   incarnation: 3
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
+  memory room: 9620726742 limited by data
+    read: incarnation 3 at 2026-12-27T18:08:58.153Z
+    data: room=9620726742 limit=9620726742 (counted by Nervix)
+    available RAM: room=52613349376 (reported by the operating system)
+    control group "/": room=16642998272 limit=17179869184 used=805306368 file-cache=268435456 (reported by cgroup v2)
   capabilities: committed node-1#3 node-cpu-count=8 memory-bytes=17179869184 database-volume-bytes=536870912000 relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576 vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 vm-dynamic-pattern-cache-capacity=64 vm-pattern-sets-per-batch=64 wasm-stack-bytes=524288 wasm-memory-reservation-bytes=4294967296 wasm-memory-guard-bytes=33554432 wasm-memory-growth-reservation-bytes=2147483648 wasm-parallel-compilation=false udf-watchdog=5s connector-retry-multiplier=2 connector-retry-jitter-percent=0 syslog-intake-queue-capacity=64 syslog-read-chunk-bytes=8192 listeners=ListenerBounds { max_connections: 1024, buffer_bytes: 417792, header_bytes: 16384, header_timeout: 30s, tls_timeout: 10s, idle_timeout: 60s, accept_retry_delay: 100ms, http_keepalive: true, http_body_bytes: 33554432, http_body_copy_bytes: 65536, http_body_timeout: 30s, http_refusal_drain_timeout: 5s, websocket_message_bytes: 67108864, websocket_frame_bytes: 16777216, grpc_header_bytes: 16384, grpc_concurrency: 128, grpc_request_timeout: 120s, grpc_max_streams: 256, grpc_keepalive_interval: 30s, grpc_keepalive_timeout: 20s, tcp_keepalive_time: 60s, tcp_keepalive_interval: 10s, tcp_keepalive_retries: 3 } <control-plane, session and client-link capabilities as name=value pairs>
   interconnect: handshakes=32 queue=1024 stream-window=65536 connection-window=262144 setup=5s request=10s progress=5s backoff=200ms max-backoff=5s jitter-permille=0
   membership: gossip-receive-queue-capacity=1024 gossip-tombstone-grace-period=1m
@@ -1296,6 +1308,8 @@ node: node-1 (leader)
   gossip-interval: 500ms
   clock-skew-tolerance: 500ms
   record: revision 41 (incarnation 3)
+  physical memory:
+    host: 67419930624
   properties:
     architecture: x86_64
     cpu.model: AMD EPYC 7763 64-Core Processor
@@ -1312,6 +1326,12 @@ node: node-1 (leader)
     zone=eu
 node: node-2
   incarnation: 7
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
+  memory room: 9620726742 limited by data
+    read: incarnation 7 at 2026-12-27T18:08:58.161Z
+    data: room=9620726742 limit=9620726742 (counted by Nervix)
+    available RAM: room=51539607552 (reported by the operating system)
+    control group "/": room=16911433728 limit=17179869184 used=536870912 file-cache=268435456 (reported by cgroup v2)
   capabilities: awaiting committed claim
   cluster identity: production
   trust root: <64 hexadecimal digits>

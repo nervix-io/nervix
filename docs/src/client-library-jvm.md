@@ -127,7 +127,10 @@ captured policy revision and acceptance limits. Revision values retain all 64 bi
 `outcome.nodeInspection()` returns an independently retained `NodeInspection` for either
 presentation of `SHOW NODES`. It returns `null` when the outcome has no node inspection.
 Read `names()` for the ordered matches and `json()` for the full membership, the verdict about a lost
-node, each live node's held memory and the committed record data. Close the handle when finished.
+node, the committed records with the memories of each server, and how much memory each live node's
+graphs hold and how much room is left, as the node read it when it was asked. [Node
+Inspection](client-session-protocol.md#node-inspection) describes the projection. Close the handle
+when finished.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
@@ -136,11 +139,14 @@ node, each live node's held memory and the committed record data. Close the hand
 ### Read The Cluster Status
 
 `outcome.clusterStatus()` returns a `ClusterStatus` record after `SHOW CLUSTER STATUS`, and `null`
-otherwise. It describes the `node()` that answered. `loadedRevision()` is `null` while that node has
-loaded no committed graph since it started and runs none. `refused()` is a `RefusedGraphs` record
-while a newer revision does not build on the node, with its `revision()`, the `domain()` and the
-`reason()`. `json()` is one lossless document of the same facts. The records are copies, so they
-outlive the outcome, and a revision keeps unsigned bits.
+otherwise. It describes the `node()` that answered and any scheduled stateful units that currently
+have fewer assigned replicas than the cluster asks for. `loadedRevision()` is `null` while that
+node has loaded no committed graph since it started and runs none. `refused()` is a `RefusedGraphs`
+record while a newer revision does not build on the node, with its `revision()`, the `domain()` and
+the `reason()`. `underReplicatedUnits()` lists each `UnderReplicatedUnit` in domain, entity and
+unit order, with its `domain()`, `entityKind()`, `entity()`, `unitKind()`, `unitIndex()`,
+`replicas()` and `requestedReplicas()`. `json()` is one lossless document of the same facts. The
+records are copies, so they outlive the outcome, and a revision keeps unsigned bits.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:cluster_status}}
@@ -233,7 +239,8 @@ For page results, `counts()` cover the selected cut, units carry their own count
 replicas, captured origin, `InspectionUnitKind` and `index()`, `InspectionStage` distinguishes live
 and stored state, and sections expose schemas, omitted rows and positional watermark columns.
 Resume an opaque `continuation()` with `AFTER` and the same table and `WHERE` condition (or
-selector for WASM); `STALE_CONTINUATION` requires a new read.
+selector for WASM), and go on until it is `null`: a reply can hold few rows, or none, and still
+carry one. A change of the state does not end a read; `STALE_CONTINUATION` requires a new one.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Inspection, table, unit, section, frame and schema handles close independently. A frame's read-only `ByteBuffer` and derived slices keep their native lease after every parent handle closes, including the frame itself.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
@@ -399,7 +406,7 @@ a runtime failure that is not a classified error of a graph node. Select errors 
 
 The suite creates a junction whose division always fails. Its route writes no error arm, so each
 failure is published as a runtime notice to every session on every node, and also negatively
-acknowledges the failed row, so the producer's submission fails processing as `REJECTED`:
+acknowledges the failed row. The submission's result records that row as `REJECTED`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/NoticeTests.java:logged_error}}
@@ -460,10 +467,12 @@ produced by other Arrow tooling.
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:submit}}
 ```
 
-`rejoin` waits for the retained result and returns credit. Branch on `SubmissionInfo.result()`:
-`COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `PROCESSING_FAILED` with its failure,
-or `OUTCOME_UNKNOWN` with its uncertainty. A failure or unknown outcome can already have effects.
-Java represents causes absent from that outcome class as `null`.
+`rejoin` waits for the retained result and returns credit. `SubmissionInfo.result()` gives
+`COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `ROW_OUTCOMES` with typed row
+results, or `OUTCOME_UNKNOWN` with its uncertainty. For `ROW_OUTCOMES`, `rowCount()` gives the
+submitted count and `incomplete()` gives the indexed rows that failed or were interrupted. Indices
+start at zero. Rows absent from that list completed. A failure or unknown outcome can already have
+effects. Java represents causes absent from an outcome class as `null`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:rejoin}}

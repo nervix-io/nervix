@@ -184,7 +184,8 @@ fn a_route_published_as_later_owner_histories_begin() {
             .assured("a model task panic fails the whole execution");
         let announcer = state
             .replication()
-            .offer(1)
+            .offer(1, || BTreeSet::from([named("node-2")]))
+            .pop()
             .expect("nothing offers a checkpoint of the state yet");
         assert_eq!(
             announcer.lineage(),

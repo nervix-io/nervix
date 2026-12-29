@@ -299,7 +299,7 @@ public final class Nervix {
         static ReopenReason of(int code) { return decode(values(), code); }
     }
     public enum SubmissionResult implements Coded {
-        NOT_ADMITTED(1), COMPLETED(2), PROCESSING_FAILED(3), OUTCOME_UNKNOWN(4);
+        NOT_ADMITTED(1), COMPLETED(2), ROW_OUTCOMES(3), OUTCOME_UNKNOWN(4);
         private final int code;
         SubmissionResult(int code) { this.code = code; }
         public int code() { return code; }
@@ -319,19 +319,25 @@ public final class Nervix {
         public int code() { return code; }
         static BatchDefect of(int code) { return decode(values(), code); }
     }
-    public enum ProcessingFailure implements Coded {
-        ACK_TIMED_OUT(1), REJECTED(2);
+    public enum SubmissionRowResult implements Coded {
+        ACK_TIMED_OUT(1), REJECTED(2), INTERRUPTED(3);
         private final int code;
-        ProcessingFailure(int code) { this.code = code; }
+        SubmissionRowResult(int code) { this.code = code; }
         public int code() { return code; }
-        static ProcessingFailure of(int code) { return decode(values(), code); }
+        static SubmissionRowResult of(int code) { return decode(values(), code); }
     }
     public enum Uncertainty implements Coded {
-        INTERRUPTED(1), OWNER_LOST(2), SESSION_LOST(3);
+        OWNER_LOST(2), SESSION_LOST(3);
         private final int code;
         Uncertainty(int code) { this.code = code; }
         public int code() { return code; }
-        static Uncertainty of(int code) { return decode(values(), code); }
+        static Uncertainty of(int code) {
+            return switch (code) {
+                case 2 -> OWNER_LOST;
+                case 3 -> SESSION_LOST;
+                default -> throw new IllegalArgumentException("unknown native uncertainty code " + code);
+            };
+        }
     }
     public enum CompletionStatus implements Coded {
         READY(1), MISSING_CONTEXT(2), STALE_CONTEXT(3), LOOKUP_FAILED(4);
@@ -731,21 +737,52 @@ public final class Nervix {
         }
     }
     /**
-     * What a cluster status says of the node that answered it. A revision retains unsigned bits.
+     * What a cluster status says of the node that answered it and the cluster schedule. A revision
+     * retains unsigned bits.
      *
      * @param node the node that answered
      * @param loadedRevision the runtime revision whose graphs the node loaded last, or null while it
      *     has loaded none since it started and runs no graph
      * @param refused the newest revision whose graphs the node could not load, or null
+     * @param underReplicatedUnits scheduled stateful units with fewer assigned replicas than the
+     *     cluster asks for, in domain, entity and unit order
      * @param json one lossless JSON document of the same facts
      */
-    public record ClusterStatus(String node, Long loadedRevision, RefusedGraphs refused, String json) {
+    public record ClusterStatus(String node, Long loadedRevision, RefusedGraphs refused, List<UnderReplicatedUnit> underReplicatedUnits, String json) {
+        public ClusterStatus {
+            underReplicatedUnits = List.copyOf(underReplicatedUnits);
+        }
         ClusterStatus(Object[] fields) {
             this(
                 (String) fields[0],
                 fields[1] == null ? null : (Long) ((long[]) fields[1])[0],
                 fields[2] == null ? null : new RefusedGraphs((Object[]) fields[2]),
-                (String) fields[3]);
+                Arrays.stream((Object[]) fields[3]).map(unit -> new UnderReplicatedUnit((Object[]) unit)).toList(),
+                (String) fields[4]);
+        }
+    }
+    /**
+     * One scheduled stateful unit that currently has fewer assigned replicas than the cluster asks
+     * for.
+     *
+     * @param domain the domain that owns the unit
+     * @param entityKind the graph node's kind as Plexus names it, such as {@code DEDUPLICATOR}
+     * @param entity the graph node's name within its domain
+     * @param unitKind whether the unit is a single execution, a partition, or an instance
+     * @param unitIndex the partition or instance number, or null for a single unit
+     * @param replicas how many replicas the committed schedule currently assigns to the unit
+     * @param requestedReplicas how many replicas the cluster asks for
+     */
+    public record UnderReplicatedUnit(String domain, String entityKind, String entity, InspectionUnitKind unitKind, Long unitIndex, long replicas, long requestedReplicas) {
+        UnderReplicatedUnit(Object[] fields) {
+            this(
+                (String) fields[0],
+                (String) fields[1],
+                (String) fields[2],
+                InspectionUnitKind.of(Math.toIntExact(((long[]) fields[4])[0])),
+                (Long) fields[3],
+                ((long[]) fields[4])[1],
+                ((long[]) fields[4])[2]);
         }
     }
     /**
@@ -826,24 +863,38 @@ public final class Nervix {
         public byte[] contract() { return contract.clone(); }
         public String attachment() { return attachment; }
     }
+    /** A row that did not complete, indexed from zero within the submission. */
+    public record SubmissionRow(long row, SubmissionRowResult result, String message) {
+        SubmissionRow(long row, int result, String message) {
+            this(row, SubmissionRowResult.of(result), message);
+        }
+    }
     public static final class SubmissionInfo {
         private final SubmissionResult result;
         private final String message;
         private final SubmissionRefusal refusal;
         private final BatchDefect defect;
-        private final ProcessingFailure failure;
         private final Uncertainty uncertainty;
-        SubmissionInfo(int result, String message, int refusal, int defect, int failure, int uncertainty) {
+        private final long rowCount;
+        private final List<SubmissionRow> incomplete;
+        SubmissionInfo(int result, String message, int refusal, int defect, int uncertainty,
+                       long rowCount, Object[] incomplete) {
             this.result = SubmissionResult.of(result); this.message = message;
             this.refusal = optional(SubmissionRefusal.values(), refusal); this.defect = optional(BatchDefect.values(), defect);
-            this.failure = optional(ProcessingFailure.values(), failure); this.uncertainty = optional(Uncertainty.values(), uncertainty);
+            this.uncertainty = uncertainty == 0 ? null : Uncertainty.of(uncertainty);
+            this.rowCount = rowCount;
+            this.incomplete = incomplete == null ? List.of()
+                : Arrays.stream(incomplete).map(SubmissionRow.class::cast).toList();
         }
         public SubmissionResult result() { return result; }
         public String message() { return message; }
         public SubmissionRefusal refusal() { return refusal; }
         public BatchDefect defect() { return defect; }
-        public ProcessingFailure failure() { return failure; }
         public Uncertainty uncertainty() { return uncertainty; }
+        /** The submitted row count when individual results were needed. */
+        public Long rowCount() { return rowCount == 0 ? null : rowCount; }
+        /** The rows that failed or were interrupted, in their original submission order. */
+        public List<SubmissionRow> incomplete() { return incomplete; }
     }
     public record Pending(long id, SubmissionInfo outcome) {}
     public static final class Suggestion {

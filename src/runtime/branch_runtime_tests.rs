@@ -655,6 +655,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let (_route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let mut route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,
@@ -687,6 +688,8 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
         branch_sender,
         pending: HashMap::default(),
         quiesce: OutputBufferQuiesceGauge::new(counters.clone()),
+        carrying: false,
+        carried: std::collections::VecDeque::new(),
     };
     let domain_clock = runtime
         .bind_domain_clock(&domain)
@@ -739,7 +742,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let BranchHandOver {
         batch: forced,
         work,
-    } = timeout(Duration::from_secs(1), branch_output.recv())
+    } = *timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the handoff flush must publish admitted route output before freezing")
         .expect("the branch entrypoint remains open");
@@ -827,6 +830,7 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,
@@ -859,6 +863,8 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
         branch_sender,
         pending: HashMap::default(),
         quiesce: OutputBufferQuiesceGauge::new(counters.clone()),
+        carrying: false,
+        carried: std::collections::VecDeque::new(),
     };
     let task = nervix_primitives::task::spawn(route_task.run(route_input, ending_rx, force_flush));
     let answered = async || {
@@ -915,7 +921,7 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
     let BranchHandOver {
         batch: forced,
         work,
-    } = timeout(Duration::from_secs(1), branch_output.recv())
+    } = *timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the thawed route flushes what it held")
         .expect("the branch entrypoint channel should remain open");
@@ -950,6 +956,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,
@@ -982,6 +989,8 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
         branch_sender,
         pending: HashMap::default(),
         quiesce: OutputBufferQuiesceGauge::new(counters.clone()),
+        carrying: false,
+        carried: std::collections::VecDeque::new(),
     };
     let task = nervix_primitives::task::spawn(route_task.run(route_input, ending_rx, force_flush));
 
@@ -1017,7 +1026,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     let BranchHandOver {
         batch: forced,
         work,
-    } = timeout(Duration::from_secs(1), branch_output.recv())
+    } = *timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the force flush should publish the buffered route output")
         .expect("the branch entrypoint channel should remain open");
@@ -1169,4 +1178,65 @@ fn a_hand_over_behind_its_branch_counts_as_waiting_until_the_lanes_hand_it_on() 
         .expect("the hand-over that waited is next for its branch");
     drop(next);
     assert_eq!(waiting(), 0);
+}
+
+/// Carried items from an in-place swap keep `MODE NO ACK` and live `MODE ACK` batches in FIFO
+/// order while dropping confirmed broker batches whose source already exited on shutdown.
+#[test]
+fn carried_route_items_keep_fifo_order_and_drop_abandoned_broker_acks() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let owner = NodeUnitRef::new(
+        NodeRef::new(ModelKind::Ingestor, named::<ModelName>("http_in")),
+        Unit::SINGLE,
+    );
+    let key = CarriedRouteKey {
+        domain,
+        owner,
+        root_relay: named("payments"),
+    };
+
+    // 1. Live MODE ACK batch (AtResolution completion still alive).
+    let (live_ack, _live_completion) = AckSet::root();
+    let mut batch_live = crate::runtime::test_fixtures::input_batch();
+    batch_live.acks = vec![live_ack];
+
+    // 2. Abandoned confirmed broker batch (AfterConfirmation completion dropped on connector stop).
+    let tracker = Arc::new(crate::runtime_ack::AckRootTracker::default());
+    let (broker_ack, broker_completion) =
+        AckSet::confirmed_roots(crate::runtime_ack::RootCounts::Domain(tracker));
+    drop(broker_completion);
+    let mut batch_abandoned = crate::runtime::test_fixtures::input_batch();
+    batch_abandoned.acks = vec![broker_ack];
+
+    // 3. Unobserved MODE NO ACK batch (AtResolution completion dropped by ingest_group).
+    let (no_ack_root, unobserved_completion) = AckSet::root();
+    drop(unobserved_completion);
+    let mut batch_no_ack = crate::runtime::test_fixtures::input_batch();
+    batch_no_ack.acks = vec![no_ack_root];
+
+    let mut queued = std::collections::VecDeque::new();
+    queued.push_back(CarriedRouteItem::Prepared(batch_live));
+    queued.push_back(CarriedRouteItem::Prepared(batch_abandoned));
+    queued.push_back(CarriedRouteItem::Prepared(batch_no_ack));
+    runtime.store_carried_route_items(key.clone(), queued);
+
+    // Prepend one older batch (e.g. from BranchExecutionRuntime) ahead of the stored queue.
+    let mut older = std::collections::VecDeque::new();
+    older.push_back(CarriedRouteItem::Prepared(
+        crate::runtime::test_fixtures::input_batch(),
+    ));
+    runtime.prepend_carried_route_items(key.clone(), older);
+
+    let taken = runtime.take_carried_route_items(&key);
+    assert_eq!(
+        taken.len(),
+        3,
+        "older prepended batch + live MODE ACK + unobserved MODE NO ACK stay; abandoned broker \
+         batch is dropped"
+    );
+    assert!(
+        runtime.take_carried_route_items(&key).is_empty(),
+        "taking carried items drains the route slot"
+    );
 }

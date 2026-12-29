@@ -477,3 +477,57 @@ async fn a_stop_leaves_an_unacknowledged_batch_that_waits_for_its_permit_to_the_
         fixture.finish().await;
     }
 }
+
+/// When a copy has already been told to stop before a batch or poll slice begins to decode, it
+/// must not start decoding it even when a schemaful codec could finish synchronously: unacknowledged
+/// input goes to the pause buffer for the next copy, and acknowledged input ends as stopped so its
+/// transport presents it again.
+#[nervix_primitives::test]
+async fn a_stop_already_in_effect_leaves_unstarted_input_to_the_next_copy() {
+    use crate::runtime::ingestors::endpoint::tests::event_wire_format;
+
+    for (input, intake, expected_buffered) in [
+        (InHand::Unacknowledged, WAITING_INTAKE, 1),
+        (InHand::Polled, PACED_INTAKE, 2),
+    ] {
+        let mut fixture = UnfoldingDomain::start_with_format(event_wire_format()).await;
+        let quiesce = buffering(&fixture, "1MiB");
+        let (stop, shutdown) = watch::channel(true);
+        let mut host = fixture.host(quiesce.clone(), shutdown, intake).await;
+
+        let taken = input.take_in(&mut host).await;
+        assert!(matches!(taken, Ok(None)), "{input:?}: {:?}", taken.err());
+        drop(host);
+        drop(stop);
+        assert_eq!(
+            quiesce.counters().buffered_records,
+            expected_buffered,
+            "{input:?}: unstarted input must be buffered for the next copy"
+        );
+        assert_eq!(fixture.admitted_work(), 0, "{input:?}");
+
+        let (_running, shutdown) = watch::channel(false);
+        let mut next = fixture.host(quiesce.clone(), shutdown, intake).await;
+        replay_everything(&mut next, &quiesce).await;
+        assert_eq!(
+            fixture.delivered_user_ids(2).await,
+            user_ids(3..=4),
+            "{input:?}"
+        );
+        fixture.finish().await;
+    }
+
+    let mut fixture = UnfoldingDomain::start_with_format(event_wire_format()).await;
+    let quiesce = buffering(&fixture, "1MiB");
+    let (_stop, shutdown) = watch::channel(true);
+    let mut host = fixture
+        .host(quiesce.clone(), shutdown, WAITING_INTAKE)
+        .await;
+    let Err(stopped) = InHand::Acknowledged.take_in(&mut host).await else {
+        panic!("an already-stopped copy refuses unstarted acknowledged input");
+    };
+    assert!(stopped.current_context().stopped(), "{stopped:#}");
+    assert_eq!(quiesce.counters().buffered_records, 0);
+    assert_eq!(fixture.admitted_work(), 0);
+    fixture.finish().await;
+}

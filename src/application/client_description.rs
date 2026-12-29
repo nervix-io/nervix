@@ -38,9 +38,7 @@ impl SessionServiceImpl {
         let client = model.configured_client().assured(
             "the view keys this model under the client kind, which only client variants report",
         );
-        let schema = client
-            .connector
-            .client()
+        let schema = nervix_models::ClientDeclaration::of(client.connector)
             .assured("every configured client has a connector declaration")
             .config;
         let mut lines = vec![

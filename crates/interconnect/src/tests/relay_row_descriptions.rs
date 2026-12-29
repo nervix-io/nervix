@@ -23,7 +23,7 @@ use super::{
 
 /// The least a grant request grows with each row: its two watermarks and its acknowledgement
 /// registration.
-const DESCRIBED_ROW_BYTES: usize = 48;
+pub(super) const DESCRIBED_ROW_BYTES: usize = 48;
 
 /// Rows that take three times the 64 KiB a small node allows one message.
 const ROWS_TOO_MANY: usize = 4096;
@@ -34,8 +34,21 @@ const PART_ROWS: usize = 300;
 /// How long a wait for something that must happen may take on a loaded host.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
+/// Sends `payload` to `receiving` as a delivery does, asking with the question it writes first.
+async fn send_asking(
+    sender: &Transport,
+    receiving: &ClusterNodeName,
+    payload: RelayPayload,
+    progress: &RelaySendProgress,
+) -> Result<(), Report<TransportError>> {
+    let question = sender.relay_question_charged(&payload).await?;
+    sender
+        .send_relay(receiving, payload, &question, progress)
+        .await
+}
+
 /// The next delivery `incoming` hands to the application, by the rows it describes.
-async fn received_rows(incoming: &mut IncomingEnvelopes) -> usize {
+pub(super) async fn received_rows(incoming: &mut IncomingEnvelopes) -> usize {
     let received = timeout(HANG_GUARD, incoming.recv())
         .await
         .expect("the granted delivery should enter the application queue")
@@ -64,10 +77,16 @@ async fn a_batch_its_sender_cannot_describe_at_once_reaches_nobody_and_leaves_it
         receiving.clone(),
         NodeEndpoint::new("localhost", receiver.local_addr().port()),
     );
+    let progress = RelaySendProgress::default();
 
     let refusal = timeout(
         HANG_GUARD,
-        sender.relay_ask(registered_rows(11, ROWS_TOO_MANY, 4096, &sending)),
+        send_asking(
+            &sender,
+            &receiving,
+            registered_rows(11, ROWS_TOO_MANY, 4096, &sending),
+            &progress,
+        ),
     )
     .await
     .expect("the refusal waits for nothing")
@@ -85,7 +104,12 @@ async fn a_batch_its_sender_cannot_describe_at_once_reaches_nobody_and_leaves_it
         "the same batch is refused the same way every time"
     );
     assert_eq!(
-        small.memory(MemoryClass::Relay).reserved_bytes,
+        progress.receiver_run(),
+        None,
+        "nothing of the batch was sent"
+    );
+    assert_eq!(
+        small.data_memory().total_bytes,
         0,
         "the description that did not fit keeps no memory"
     );
@@ -132,17 +156,21 @@ async fn a_batch_its_receiver_will_not_read_about_is_refused_early_and_leaves_it
         .initial_connection_window_bytes
         .div_ceil(options.initial_stream_window_bytes);
     let refusals = 4 * requests_that_fill_the_connection;
-    let ask = sender
-        .relay_ask(registered_rows(12, ROWS_TOO_MANY, 4096, &sending))
-        .await
-        .expect("the sender describes every row in one message");
 
     for _ in 0..refusals {
         let progress = RelaySendProgress::default();
-        let refusal = timeout(HANG_GUARD, sender.send_relay(&receiving, &ask, &progress))
-            .await
-            .expect("the receiver answers every request, the last one like the first")
-            .expect_err("sixty-four kibibytes never describe four thousand rows");
+        let refusal = timeout(
+            HANG_GUARD,
+            send_asking(
+                &sender,
+                &receiving,
+                registered_rows(12, ROWS_TOO_MANY, 4096, &sending),
+                &progress,
+            ),
+        )
+        .await
+        .expect("the receiver answers every request, the last one like the first")
+        .expect_err("sixty-four kibibytes never describe four thousand rows");
         assert!(
             matches!(
                 refusal.current_context(),
@@ -150,7 +178,11 @@ async fn a_batch_its_receiver_will_not_read_about_is_refused_early_and_leaves_it
             ),
             "the receiver's own reason reaches the sender, not {refusal:?}"
         );
-        assert!(!progress.may_be_held(), "the receiver holds nothing of it");
+        assert_eq!(
+            progress.undecided_run(),
+            None,
+            "the receiver holds nothing of it"
+        );
     }
     assert!(!RelayGrantRefusal::RowDescriptions.is_capacity());
     for (transport, direction) in [

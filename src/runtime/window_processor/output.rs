@@ -18,7 +18,7 @@ use error_stack::{Report, ResultExt as _};
 use super::{WindowProcessorError, WindowProcessorState, evaluate_window_aggregate};
 use crate::runtime::{
     message_error::{finalized_partial_output, partial_output_batch},
-    message_error_program::MessageErrorRemains,
+    message_error_program::{MessageErrorProgramInput, MessageErrorRemains},
     *,
 };
 
@@ -41,7 +41,7 @@ pub(super) async fn build_window_output(
         })?;
     let output = Arc::new(
         evaluate_window_aggregate(
-            dispatch.branch.runtime.executor(),
+            &dispatch.branch.executor,
             program,
             state,
             &schema,
@@ -158,8 +158,12 @@ pub(super) async fn report_failed_window_output(
                 execution_now: dispatch.execution_now,
             },
             output_index,
-            key,
-            metadata,
+            MessageErrorProgramInput {
+                record: None,
+                key,
+                metadata,
+                acks: &AckSet::empty(),
+            },
             error,
             MessageErrorRemains {
                 partial_output: failure

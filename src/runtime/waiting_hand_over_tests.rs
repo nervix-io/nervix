@@ -92,7 +92,7 @@ impl TenantEntry {
         let mut hand_overs = Vec::with_capacity(RECORDS);
         let completions = records.map(|(tenant, value)| {
             let TenantRecord { batch, completion } = TenantRecord::new(tenant, value);
-            hand_overs.push(BranchHandOver::counted_apart(batch));
+            hand_overs.push(Box::new(BranchHandOver::counted_apart(batch)));
             completion
         });
         Fed {

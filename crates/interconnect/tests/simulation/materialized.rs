@@ -1,8 +1,8 @@
 //! Layer: test harness outside the product layer order.
-//! Owns: typed materialized, collected-window, inferencer and held-row branch state transfer
-//!   across a partition, repair and transport-owner replacement. Native frame properties qualify
-//!   their representation; the window fixture additionally compares complete nested Arrow lists,
-//!   and the reorderer fixture every held row with its place and its order key.
+//! Owns: typed materialized, collected-window, inferencer, correlator and held-row branch state
+//!   transfer across a partition, repair and transport-owner replacement. Native frame properties
+//!   qualify their representation; the window fixture additionally compares complete nested Arrow
+//!   lists, and the reorderer fixture every held row with its place and its order key.
 //! May depend on: the production interconnect, shared simulation driver and Arrow fixtures.
 //! Must not know: server graphs, materialized snapshot decoding or disk durability.
 
@@ -10,10 +10,13 @@ use arrow_array::{Array as _, ArrayRef, FixedSizeListArray, Int64Array, StringAr
 use error_stack::Report;
 use futures_util::stream;
 use nervix_interconnect::{
-    FetchStateCheckpoint, IncomingByteStream, ReadMaterializedStatePage, RequestError,
-    StateCheckpointRead, StreamHandlerError, StreamingResponse,
+    FetchStateCheckpoint, IncomingByteStream, ReadStateTablePage, RequestError,
+    StateCheckpointRead, StateTableCopies, StreamHandlerError, StreamingResponse,
 };
-use nervix_models::{RemoteRuntimeField, RemoteRuntimeValue, StateInspectionBranchSelection, Unit};
+use nervix_models::{
+    PartitionEpochNumber, RemoteRuntimeField, RemoteRuntimeValue, ResolvedParametrizerPartitions,
+    StatePartitioning, StateTableRef, Unit,
+};
 
 use super::*;
 
@@ -60,38 +63,52 @@ enum CheckpointFixture {
     Materialized,
     MaterializedPage,
     Inferencer,
+    Correlator,
     Window,
     Reorderer,
 }
 impl CheckpointFixture {
     fn placement(self, tenant: &str) -> StatePlacementEnvelope {
         let mut placement = placement(tenant);
-        if let Self::Inferencer = self {
-            placement.state = RuntimeState::Inferencer {
-                schema: SchemaFingerprint::from_digest([7; 32]),
-                model: nervix_models::InferencerModelFingerprint::from_digest([9; 32]),
-            };
-            placement.kind = ModelKind::Inferencer;
-            placement.identifier = ModelName::parse("running").assured("valid inferencer name");
-        } else if let Self::Window = self {
-            placement.state = RuntimeState::WindowProcessor {
-                schema: SchemaFingerprint::from_digest([7; 32]),
-            };
-            placement.kind = ModelKind::WindowProcessor;
-            placement.identifier = ModelName::parse("collected").assured("valid window name");
-        } else if let Self::Reorderer = self {
-            placement.state = RuntimeState::Reorderer {
-                schema: SchemaFingerprint::from_digest([7; 32]),
-            };
-            placement.kind = ModelKind::Reorderer;
-            placement.identifier = ModelName::parse("by_time").assured("valid reorderer name");
+        match self {
+            Self::Materialized | Self::MaterializedPage => {}
+            Self::Inferencer => {
+                placement.state = RuntimeState::Inferencer {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                    model: nervix_models::InferencerModelFingerprint::from_digest([9; 32]),
+                };
+                placement.kind = ModelKind::Inferencer;
+                placement.identifier = ModelName::parse("running").assured("valid inferencer name");
+            }
+            Self::Correlator => {
+                placement.state = RuntimeState::Correlator {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                };
+                placement.kind = ModelKind::Correlator;
+                placement.identifier =
+                    ModelName::parse("settle_orders").assured("valid correlator name");
+            }
+            Self::Window => {
+                placement.state = RuntimeState::WindowProcessor {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                };
+                placement.kind = ModelKind::WindowProcessor;
+                placement.identifier = ModelName::parse("collected").assured("valid window name");
+            }
+            Self::Reorderer => {
+                placement.state = RuntimeState::Reorderer {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                };
+                placement.kind = ModelKind::Reorderer;
+                placement.identifier = ModelName::parse("by_time").assured("valid reorderer name");
+            }
         }
         placement
     }
     fn payload(self, tenant: &str, revision: u64) -> Vec<u8> {
         match self {
             Self::Materialized | Self::MaterializedPage => large_arrow_batch(),
-            Self::Inferencer => {
+            Self::Inferencer | Self::Correlator => {
                 let branch = if tenant == "acme" { 11_u8 } else { 110_u8 };
                 let mut payload = vec![branch; 3 * 1024 * 1024];
                 payload[..size_of::<u64>()].copy_from_slice(&revision.to_le_bytes());
@@ -198,7 +215,9 @@ impl CheckpointFixture {
         let expected = match self {
             Self::Window => Self::window_batch(tenant, revision),
             Self::Reorderer => Self::held_rows_batch(tenant, revision),
-            Self::Materialized | Self::MaterializedPage | Self::Inferencer => return,
+            Self::Materialized | Self::MaterializedPage | Self::Inferencer | Self::Correlator => {
+                return;
+            }
         };
         let mut reader = StreamReader::try_new(Cursor::new(payload), None)
             .assured("a transferred copy keeps its Arrow framing");
@@ -287,17 +306,14 @@ fn serve(transport: &Transport, revision: u64, fixture: CheckpointFixture) {
         .assured("one typed checkpoint stream handler per owner lifetime");
     let executor = Executor::default();
     transport
-        .register_stream_handler::<ReadMaterializedStatePage, _, _>(move |context, request| {
+        .register_stream_handler::<ReadStateTablePage, _, _>(move |context, request| {
             let executor = executor.clone();
             async move {
                 assert_eq!(context.peer_node_id().as_str(), "client");
-                assert_eq!(request.control_revision, revision);
-                assert_eq!(request.unit, Unit::SINGLE);
-                assert_eq!(request.schema, SchemaFingerprint::from_digest([7; 32]));
-                assert_eq!(request.max_rows, 3);
-                assert_eq!(request.selection, StateInspectionBranchSelection::All);
+                assert_eq!(request, page_request("server", revision));
                 let payload = large_arrow_batch();
-                assert!(u64::try_from(payload.len()).assured("fixture size") <= request.max_bytes);
+                let max_bytes = usize::try_from(request.max_bytes).assured("the bound fits usize");
+                assert!(payload.len() <= max_bytes);
                 let bytes = executor
                     .charge_owned(MemoryClass::Bulk, payload)
                     .await
@@ -371,6 +387,34 @@ fn materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks(
     });
 }
 
+/// The read of one page from the process that owns the fixture's records at `revision`.
+fn page_request(owner: &str, revision: u64) -> ReadStateTablePage {
+    let relay = RelayName::parse("profiles").assured("fixture relay");
+    let owner = ClusterNodeName::parse(owner).assured("valid fixture node");
+    let epoch = std::num::NonZeroU64::new(revision).assured("fixture revisions are positive");
+    ReadStateTablePage {
+        domain: DomainName::parse("simulated").assured("fixture domain"),
+        table: StateTableRef::Relay(relay),
+        unit: Unit::SINGLE,
+        control_revision: revision,
+        schema: SchemaFingerprint::from_digest([7; 32]),
+        partitioning: StatePartitioning::Partitions {
+            epoch: PartitionEpochNumber::new(epoch),
+            count: ResolvedParametrizerPartitions::ONE,
+        },
+        copies: StateTableCopies::Held,
+        names_every_branch: false,
+        where_clause: None,
+        after: None,
+        until: None,
+        max_rows: std::num::NonZeroU64::new(3).assured("three is positive"),
+        max_bytes: 4 * 1024 * 1024,
+        preferred_body_bytes: 4 * 1024 * 1024,
+        examines_for: Duration::from_secs(5),
+        target: ClusterNodeIdentity::new(owner, ClusterNodeIncarnation::new(revision)),
+    }
+}
+
 async fn open_state_stream(
     client: &Transport,
     peer: &ClusterNodeName,
@@ -380,29 +424,13 @@ async fn open_state_stream(
 ) -> Result<IncomingByteStream, Report<RequestError>> {
     if let CheckpointFixture::MaterializedPage = fixture {
         client
-            .request_stream_by(
+            .request_stream_waiting_until(
                 peer,
-                ReadMaterializedStatePage {
-                    domain: DomainName::parse("simulated").assured("fixture domain"),
-                    relay: RelayName::parse("profiles").assured("fixture relay"),
-                    unit: Unit::SINGLE,
-                    control_revision: revision,
-                    schema: SchemaFingerprint::from_digest([7; 32]),
-                    selection: StateInspectionBranchSelection::All,
-                    where_clause: None,
-                    after: None,
-                    max_rows: 3,
-                    max_bytes: 4 * 1024 * 1024,
-                    remaining: None,
-                    target: ClusterNodeIdentity::new(
-                        peer.clone(),
-                        ClusterNodeIncarnation::new(revision),
-                    ),
-                },
-                // An inspection read waits as long as the session that asked for it does.
+                // The page may wait for others on both nodes as long as the read that asks for it.
                 nervix_interconnect::ExchangeDeadline::Caller(
                     nervix_primitives::time::Instant::now() + Duration::from_secs(10),
                 ),
+                || page_request(peer.as_str(), revision),
             )
             .await
     } else {
@@ -644,6 +672,20 @@ fn inferencer_branch_state_transfers_reconnect_to_the_replacement_owner() {
     }
     .check(checkpoint_config, |run| {
         exchange_fixture(run, CheckpointFixture::Inferencer)
+    });
+}
+
+#[test]
+fn correlator_branch_state_transfers_reconnect_to_the_replacement_owner() {
+    Scenario {
+        name: "correlator state owner replacement",
+        fault_plan: "lose a multi-chunk copy of a branch's waiting records under partition, \
+                     repair, replace the transport owner, and verify complete distinct branch and \
+                     revision bytes",
+        seeds: &[71, 73],
+    }
+    .check(checkpoint_config, |run| {
+        exchange_fixture(run, CheckpointFixture::Correlator)
     });
 }
 

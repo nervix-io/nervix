@@ -380,6 +380,15 @@ impl BranchParts {
     /// tell its relay parts. Each part is told outside the container's lock, because one that
     /// nothing uses any more leaves its container at once.
     pub(in crate::runtime) fn follow_at(&self, standing: BranchStanding, sequence: u64) {
+        self.follow_at_inner(standing, sequence, true);
+    }
+
+    fn follow_at_inner(
+        &self,
+        standing: BranchStanding,
+        sequence: u64,
+        remove_branch_metrics: bool,
+    ) {
         let relays = {
             let mut held = self.0.held.lock();
             if sequence < held.standing_sequence {
@@ -398,7 +407,11 @@ impl BranchParts {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "a branch changes standing only on a partition table decision, not per batch",
-                    part.follow_at(standing, sequence)
+                    if remove_branch_metrics {
+                        part.follow_at(standing, sequence)
+                    } else {
+                        part.end_earlier_at(sequence)
+                    }
                 );
             }
         }
@@ -426,7 +439,7 @@ impl BranchParts {
     pub(in crate::runtime) fn end_earlier_at(&self, sequence: u64) {
         let mut current = self.earlier();
         while let Some(parts) = current {
-            parts.follow_at(BranchStanding::Ended, sequence);
+            parts.follow_at_inner(BranchStanding::Ended, sequence, false);
             current = parts.earlier();
         }
     }

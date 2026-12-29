@@ -128,6 +128,19 @@ impl WindowCheckpointLayout {
             .change_context(WindowSnapshotError::Execution)?
     }
 
+    /// The restore metadata parsing a checkpoint of `native_bytes` works within, which its layout
+    /// keeps.
+    pub(in crate::runtime) fn metadata_share(
+        native_bytes: u64,
+    ) -> error_stack::Result<u64, WindowSnapshotError> {
+        let metadata_bytes = native_bytes
+            .checked_mul(8)
+            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
+        metadata_bytes
+            .checked_add(4 * 64 * 1024)
+            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))
+    }
+
     /// Draw the parse's working metadata from the restore-metadata share its caller's operation
     /// holds: a backup's conversion of a stored window, or an inspection's capture of a published
     /// one. A share without room reports the shortfall that operation gives everything back for
@@ -136,12 +149,7 @@ impl WindowCheckpointLayout {
         executor: &Executor,
         native_bytes: u64,
     ) -> error_stack::Result<nervix_execution::Reservation, WindowSnapshotError> {
-        let metadata_bytes = native_bytes
-            .checked_mul(8)
-            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
-        let working_bytes = metadata_bytes
-            .checked_add(4 * 64 * 1024)
-            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
+        let working_bytes = Self::metadata_share(native_bytes)?;
         executor
             .reserve(MemoryClass::RestoreMetadata, working_bytes)
             .await

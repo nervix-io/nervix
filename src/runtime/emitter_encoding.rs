@@ -21,7 +21,7 @@
 
 use async_trait::async_trait;
 use nervix_connector::{EmitterLifecycle, EmitterRecordPosition, RecordEmitter};
-use nervix_execution::{Cancellation, Cancelled, CpuSemaphore, ExecutionError, MemoryClass};
+use nervix_execution::{Cancellation, Cancelled, CpuSemaphore, DataKind, ExecutionError};
 use nervix_models::EmitterBatchPolicy;
 
 use super::{
@@ -207,8 +207,8 @@ impl EmitterConnector for EncodedRecordEmitter {
 }
 
 impl EmitterConnectorContext {
-    /// Run one encoding behind the node's data-path semaphore, under a relay charge of `bytes` of
-    /// input.
+    /// Run one encoding behind the node's data-path semaphore, under an emitting charge of `bytes`
+    /// of input.
     ///
     /// A codec whose transformations run a JAQ program can take any time per row, so its encoding
     /// never runs on the emitter's own task; it runs behind the data-path semaphore beside other
@@ -231,9 +231,15 @@ impl EmitterConnectorContext {
     where
         T: Send + 'static,
     {
-        let executor = self.runtime.executor();
+        let executor = &self.executor;
+        #[cfg(feature = "testing")]
+        self.runtime
+            .inner
+            .fault_injection
+            .pause_emitter_encoding_if_armed(&self.emitter)
+            .await;
         let charge = bytes.min(executor.limits().relay_encoded_bytes.as_u64());
-        let reservation = match executor.reserve(MemoryClass::Relay, charge).await {
+        let reservation = match executor.reserve(DataKind::Emitting, charge).await {
             Ok(reservation) => reservation,
             Err(error) => {
                 return Err(error
@@ -703,7 +709,7 @@ mod tests {
     use crate::{
         runtime::test_fixtures::{
             FilledCpuPlace, emitter_context, input_batch_with, input_schema, named,
-            single_worker_executor,
+            node_worker_stack::on_a_node_worker_stack, single_worker_executor,
         },
         runtime_schema::{RuntimeSchemaError, compile_codec, test_runtime_row},
     };
@@ -926,8 +932,12 @@ mod tests {
         ))
     }
 
-    #[nervix_primitives::test]
-    async fn each_record_carries_its_rows_envelope_unchanged_and_a_row_without_one_is_refused() {
+    #[test]
+    fn each_record_carries_its_rows_envelope_unchanged_and_a_row_without_one_is_refused() {
+        on_a_node_worker_stack(writes_each_envelope_unchanged());
+    }
+
+    async fn writes_each_envelope_unchanged() {
         let policy = EmitterBatchPolicy {
             max_messages: BatchMessageLimit::try_from(4_u32)
                 .assured("the fixture supplies a positive message limit"),
@@ -1162,6 +1172,7 @@ mod tests {
             nervix_models::EmitterEntityKind::Kafka(nervix_models::KafkaEmitterEntity::Topic),
         );
         EmitterConnectorContext {
+            executor: runtime.executor().clone(),
             runtime,
             interactions,
             ..context
@@ -1194,7 +1205,7 @@ mod tests {
         let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
         assert_eq!(data_path.admitted, 1);
         assert_eq!(data_path.completed, 1);
-        assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+        assert_eq!(snapshot.data.total_bytes, 0);
     }
 
     /// The emitter already accepted the rows it encodes, so a transformed encoding that finds every
@@ -1278,6 +1289,6 @@ mod tests {
         let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
         assert!(data_path.admitted >= 1);
         assert_eq!(data_path.admitted, data_path.completed);
-        assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+        assert_eq!(snapshot.data.total_bytes, 0);
     }
 }

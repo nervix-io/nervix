@@ -19,7 +19,7 @@ use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
-use nervix_execution::{ChargedBytes, MemoryClass};
+use nervix_execution::ChargedBytes;
 use nervix_interconnect::{
     RelayDelivery, RelayMessagePosition, RelayPayload, RelayPayloadBranch, RelayPayloadRoute,
     RoutedReader, RoutedRelayBatch, RoutedSessions, SessionHandOver,
@@ -35,7 +35,6 @@ use crate::{
     runtime::{
         BranchKey, RecordMetadataColumns, RelayBoundaryFanout, RelayPartitioning,
         parametrizer_partition::BranchStanding,
-        relay_ask::{OutboundBatch, OutboundShares, SharedRelayBody},
         relay_batch::RelayRecordBatch,
         relay_part::{PartBranch, RelayPart},
         test_fixtures::{named, test_reader},
@@ -55,8 +54,6 @@ struct OutboundCase {
     schema: GeneratedSchema,
     /// The batch, whose rows have a share where their source waits for an answer.
     batch: RelayRecordBatch,
-    /// Where the answer to the first row goes. The identities of the other rows follow its own.
-    first_answer: RemoteAckRegistration,
     /// Where the answer to each row goes, unless nobody waits for one.
     acks: Vec<Option<RemoteAckRegistration>>,
     /// Where the receiver's decision goes.
@@ -166,7 +163,6 @@ impl OutboundCase {
         Self {
             schema,
             batch,
-            first_answer,
             acks,
             admission,
             delivery: RelayDelivery {
@@ -223,26 +219,26 @@ impl OutboundCase {
         let batch_ipc =
             crate::runtime_schema::granted_relay_body(runtime.executor(), encoded.to_vec());
         drop(encoded);
-        let outbound = OutboundBatch {
-            domain: &self.domain,
-            relay: &self.relay,
-            part: &self.part(runtime),
-            records: &self.batch,
-            route: &self.route,
-            shares: OutboundShares::Own(&self.batch.acks),
-            body: &SharedRelayBody::default(),
-            timing: nervix_models::RemoteAckTiming::default(),
-        };
-        let payload = outbound.payload_for_test(
-            self.delivery,
-            self.first_answer.clone(),
-            self.admission.clone(),
+        let part = self.part(runtime);
+        let decoded_bytes = batch_payload_bytes(self.batch.batch.batch());
+        let payload = RelayPayload {
+            ack_timing: nervix_models::RemoteAckTiming::default(),
+            decoded_bytes,
+            delivery: self.delivery,
+            route: self.route.clone(),
+            domain: self.domain.clone(),
+            relay: self.relay.clone(),
+            unit: part.unit().unit(),
+            branch: RelayPayloadBranch::new(
+                BranchKey::to_remote_key(&self.batch.key),
+                part.incarnation(),
+            ),
             batch_ipc,
-        );
-        assert_eq!(
-            payload.decoded_bytes,
-            batch_payload_bytes(self.batch.batch.batch())
-        );
+            metadata: self.batch.metadata.to_remote(),
+            acks: self.acks.clone(),
+            admission: Some(self.admission.clone()),
+        };
+        assert_eq!(payload.decoded_bytes, decoded_bytes);
         payload
     }
 }
@@ -446,12 +442,12 @@ fn a_decoded_body_keeps_its_bytes_and_columns_charged_and_returns_the_rest_of_it
             .checked_add(decode_room)
             .assured("a bounded body and its decode room fit in u64");
         let grant = executor
-            .try_reserve(MemoryClass::Relay, granted)
-            .assured("an idle relay budget takes one grant");
+            .try_reserve(nervix_execution::DataKind::Arriving, granted)
+            .assured("an idle Data takes one grant");
         // The body arrives as a grant delivers it: charged for its own bytes and the room to
         // decode them. Replacing the sender's body returns that body's own charge.
         payload.batch_ipc = ChargedBytes::from_owned(body, grant);
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, granted);
+        assert_eq!(executor.data_memory().total_bytes, granted);
 
         let decoded = receiver
             .decode_remote_rows(&case.schema.compiled, &mut payload)
@@ -466,9 +462,9 @@ fn a_decoded_body_keeps_its_bytes_and_columns_charged_and_returns_the_rest_of_it
             kept < granted,
             "decoding a bounded body needs less than its grant"
         );
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, kept);
+        assert_eq!(executor.data_memory().total_bytes, kept);
         drop(payload);
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     });
 }
 

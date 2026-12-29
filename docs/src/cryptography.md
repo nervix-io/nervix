@@ -292,7 +292,25 @@ depends on the build that created or checks it.
 | Iterations | 1,000 through 1,000,000, 210,000 by default | Section 2.7 approves PBKDF2 from 1,000 iterations. The upper bound limits the work one credential can request. |
 | Pseudorandom function | HMAC-SHA-512 | An approved PRF of [SP 800-132](https://csrc.nist.gov/pubs/sp/800/132/final). |
 
-`UserPassword` holds one password inside the profile, and its debug form never shows the password.
+`UserPassword` holds one password inside the profile, clears its buffer when dropped, and its debug
+form never shows the password. Likewise `CreateUser`, client `ExecutionHandle`, `ConnectOptions`,
+and parse-error reports redact user password material from debug output and clear transient
+password buffers on release.
+
+The shared Plexus grammar marks user password positions so that `nervix-cli`, `nervix-plexus-format`,
+the web console, and the server keep user passwords out of saved CLI and browser command history,
+history search, hints, autocomplete, diagnostic frames, previews, ordinary request digests, and
+telemetry — protecting the whole submission whenever a password boundary cannot be cleanly
+recovered. A masked rendering (`<redacted>`) is not a valid literal and can never execute as a
+password or retry; retrying an uncertain `CREATE USER` under its execution reference still verifies
+the submitted password against the admitted credential. Any later credential command must register
+its password position in that same grammar owner in the change that introduces it.
+
+Use interactive credential entry over TLS for non-local clusters. Shell arguments (`--password`,
+`--command`), Plexus source files on disk, prior `.nervix_client_history` files written by earlier
+releases (which Nervix never rewrites), and browser login URLs (`?auth=...`) remain separate
+exposure surfaces outside Nervix's own output.
+
 It refuses an input longer than 128 bytes before counting its characters. The boundary's
 `nervix_crypto::password` takes `Iterations`, `Salt` and `Password` values that can only be built
 inside the module's own approval conditions: at least 1,000 iterations, a salt of at least 16 bytes
@@ -572,6 +590,7 @@ preserves their digest bytes, ordering, prefixes and stored representations.
 | `src/resource.rs`: archive staging, bundle construction, extraction and manifest checksums | Identify immutable content and detect mismatched copies. The authenticated user and committed catalog own the upload; the interconnect authenticates replicas. Archives and manifests are not signed. |
 | `src/runtime/snapshot_staging.rs` and `snapshot_staging/encoding.rs` | Identify and measure an immutable staged artifact for its selected checkpoint or archive section. Staging ownership and the selected descriptor determine where it belongs. |
 | `src/runtime/reorderer_state/fixture.rs`: `ReordererCopy::into_bytes` | Check in tests that a staged copy of held rows reads back as the bytes its artifact recorded. The fixture owns both sides. |
+| `src/runtime/published_processor_state_inspection/key_order.rs`: `DeduplicatorKey::digest`, `ReorderKeyPart::write_to` | Name and order the remembered keys a deduplicator's branch first saw at one time, so a read of its state can go on behind one of them. The digest neither hides a key's values nor proves where they came from. |
 | `src/runtime/checkpoint_server_fixtures.rs`: `CheckpointServer::description` | Describe in tests the checkpoint one node serves, so the node that reads it can check what arrived. The fixture owns both sides. |
 | `src/runtime/state_checkpoint_transfer.rs` | Compare fetched bytes with the exact descriptor selected over the authenticated interconnect. Peer and placement admission are independent. |
 | `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,copies,shared_snapshot,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication, receipt and restore, and name each chunk set by its digest so two copies of one revision never share chunks. The database and installation authority select the generation, and the authenticated interconnect delivers a received copy's description; the digest does not authenticate an adversarially rewritten store. |

@@ -54,8 +54,8 @@ mod tests;
 use std::fmt;
 
 use error_stack::{Report, ResultExt as _};
+use nervix_connector_declarations::ClientConfigReader;
 use nervix_execution::{Executor, MemoryClass};
-use nervix_models::ClientConfigEntry;
 use nervix_primitives::{
     publication::ArcSwapOption,
     sync::{Arc, StdArc},
@@ -171,12 +171,12 @@ impl ReplacementCaTls {
     ///
     /// A file that cannot be read or used refuses the client here, whether or not it connects.
     pub async fn open(
-        entries: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
         reading: HostTrustReading,
         policy: &OutwardTlsPolicy,
         executor: &Executor,
     ) -> Result<Self, Report<TlsClientConfigError>> {
-        let tls = client_tls_paths(entries);
+        let tls = client_tls_paths(reader);
         let policy = policy.clone();
         let trust = Self::prepare(executor, move || Self::read(&tls, reading, policy)).await?;
         Ok(Self {

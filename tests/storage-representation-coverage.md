@@ -9,18 +9,22 @@ licensing refusals, and statement/archive/canonical domains include `DESCRIBE LI
 `client-state-inspection` and the shared host inspection property preserve cluster-license scope
 without manufacturing a domain or graph-node identity.
 
-Statement and consensus record domains include `SHOW RELAY ... MATERIALIZED STATE <table> [WHERE ...]`
-and `SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> ... STATE <table> [WHERE ...]`
+Statement and consensus record domains include
+`SHOW RELAY ... MATERIALIZED STATE <table> [WHERE ...]` and
+`SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> ... STATE <table> [WHERE ...]`
 with their required table name, optional structured `Expression` `WHERE` condition, page and format
 clauses (`SHOW WASM PROCESSOR ... STATE` keeps its `FOR` branch selector).
-`interconnect-materialized-state-inspection` and `interconnect-processor-state-inspection` preserve
-the optional `table`, `where_clause` (`Expression`), `examined_offsets`, partition catalog and
-indexed tensor sections, paired with malformed-input targets. `client-state-inspection` and
-`client-published-processor-sections` preserve `StateTablePage` (table name, `Partition`/`Branch`/`State`
-scoped columns, verified unparametrized frames, returned rows, optional continuation) alongside
-`StateInspectionPage` and `StateInspectionRefusal` (with optional detail) through the session codec,
-paired with malformed-input targets. These observations remain in memory; the current consensus
-namespace and encoding identify the statement layout before decoding.
+`interconnect-state-table-page` preserves the request for one page of any of these tables (table,
+unit, state identity, partition epoch and count, `where_clause` (`Expression`), the positions the
+page begins after and ends at, bounds) with its descriptor and refusals, and
+`interconnect-state-counts` the counts and key catalogs behind a `DESCRIBE`, each paired with a
+malformed-input target. `state-inspection-cursor` preserves the position a continuation names by its
+values. `client-state-inspection` and `client-published-processor-sections` preserve
+`StateTablePage` (table name, `Partition`/`Branch`/`State` scoped columns, verified unparametrized
+frames, returned rows, optional continuation) alongside `StateInspectionPage` and
+`StateInspectionRefusal` (with optional detail) through the session codec, paired with
+malformed-input targets. These observations remain in memory; the current consensus namespace and
+encoding identify the statement layout before decoding.
 
 Names drawn from `nervix-arbitrary` include current Plexus keyword spellings where their name
 kind and domain admit them. The [property register](../docs/src/property-testing-and-fuzzing.md)
@@ -79,17 +83,19 @@ assignments, each inferencer's state declaration, with its state schema, `INITIA
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_36a5afc2511c8c23_` consensus namespace identifies the current Model layout before decoding.
-The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus. The Model
-archive and canonical Plexus properties compare the complete kind and the endpoint's name, VHOST
-and path. The HTTP entity generator
+The `raft_4ec3eb2ff2a1c891_` consensus namespace identifies the current Model layout before decoding.
+The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus, and the
+emitter generator covers `PROMETHEUS EXPOSITION EMITTER` with `COUNTER`, `GAUGE`, and `HISTOGRAM`
+(explicit `BUCKETS`) families, `LABELS`, and `MAX SERIES`. The Model archive and canonical Plexus properties compare the complete
+kind, the endpoint's name, VHOST and path, and every Prometheus exposition emitter's endpoint,
+metric family, `MAX SERIES`, `VALUES` and `LABELS`. The HTTP entity generator
 writes ordered `ON RESPONSE` arms, with and without a body condition, a code program and the clauses
 that read a body, and the required `ANY` action. The expression generator
 draws each conversion function, and each `JSON_VALUE` and `TRY_JSON_VALUE` read, with and without
 a written result type. Archive and canonical
 properties compare the complete expression, including the presence of that argument. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
-properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
+properties preserve connector-kinded `ALTER <CONNECTOR> CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, including NATS subjects, Redis pub/sub and WebSocket connections,
 the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
@@ -120,7 +126,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_36a5afc2511c8c23_` consensus namespace identifies the
+and the `raft_4ec3eb2ff2a1c891_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -128,7 +134,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_36a5afc2511c8c23_` namespace and `ClusterState` encoding 113
+`raft_4ec3eb2ff2a1c891_` namespace and `ClusterState` encoding 121
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -137,8 +143,9 @@ labels on domains, logical resources and users and
 the one label edit, setting and removing keys, that administrative label commands and transaction
 statements store, each node's control-plane cadences, fatal shutdown deadline,
 trace export and web console pacing capabilities, measured database
-volume and both databases' open-file limits in its committed capability claim, node-local relay
-memory and replica check cadences and stop report threshold without a fixed ingestor error retry,
+volume, server RAM and both databases' open-file limits in its committed capability claim, the
+permanent identifier of each GPU and hardware partition it lists with the memory each works in, its
+Data and four extras, its replica check cadence and stop report threshold without a fixed ingestor error retry,
 a checkpoint transfer bound or a per-snapshot staging bound,
 interconnect
 capabilities that announce only the transport's handshake, queue, window and backoff policy, with
@@ -188,7 +195,7 @@ contain synthetic data and describe the current shapes.
 | Label mutation sequences | `entity-label-mutations` | The complete map equals an independently updated string map after every merge or idempotent removal |
 | Malformed current label maps | `entity-label-decoding` | Current archived invalid-key bytes and invalid or duplicate JSON assignments are refused; the complete valid archive remains unchanged |
 | Committed cluster parameters | `cluster-parameters` | All 41 class-typed parameter values, including the coherent remote ACK timing group and UDF compile budget, duration nanoseconds, byte limits, counts and revision identities survive validated archive and JSON round trips with complete equality |
-| Committed node records and their typed announcement messages | `node-records` | Complete commit revision, node name, incarnation, explicit unknown or positive CPU and memory measurements, transport/DNS/database/consensus policy, runtime, shutdown, operational (web console pacing included) and engine/connector host capacities, all four positive receive bounds, every detected and undetected property outcome and tags at their bounds survive canonical durable encoding and validated JSON; current announcement requests and every publication outcome survive the same validated archive codec |
+| Committed node records and their typed announcement messages | `node-records` | Complete commit revision, node name, incarnation, explicit unknown or positive CPU and memory measurements, transport/DNS/database/consensus policy, runtime, shutdown, operational (web console pacing included) and engine/connector host capacities, Data and the four extras, all four positive receive bounds, every detected and undetected property outcome and tags at their bounds survive canonical durable encoding and validated JSON; current announcement requests and every publication outcome survive the same validated archive codec |
 | Verdicts that a node's recorded run is lost, the commands that record and withdraw them, and their typed refusals | `node-losses` | The complete run, time and leader term of a verdict, the run, time and tenure of each command, and every refusal survive the production canonical storage codec |
 | A domain's Models and the record of each of its units in control-plane storage | `scheduled-units` | The complete Models, and each unit's complete record, including its generation, unit kind, full-width ordinal, primary, assigned nodes and ownership state, survive archive encoding unchanged |
 | What one change writes of a domain's schedule | `domain-writes` | The writes between two states turn the first into exactly the second, name no unit both place alike, survive archive encoding unchanged, and hold a whole state when they create it |
@@ -214,6 +221,8 @@ contain synthetic data and describe the current shapes.
 | Short, stale and arbitrary Kafka offset transfer streams | `runtime-kafka-offset-transfer-headers-malformed` | `HeaderLength` for a stream that ends inside its header, `Revision` for one whose revision does not advance the held one or precedes the described one, and otherwise the revision and digest the header spells; every stream forwards exactly the bytes behind its header, at every split |
 | Sealed window processor state | `runtime-window-snapshots` | Every retained row's sequence, ingestion time, branch bits and input and argument values, the next sequence, the branch lifetime and every aggregate's typed state; another branch lifetime restores nothing |
 | Malformed window snapshots | `runtime-window-snapshots-malformed` | A sealed window damaged once, or arbitrary bytes behind the snapshot magic, fail with the snapshot's typed failure, open nothing for the branch lifetime, or open a window that seals back to the same bytes |
+| Saved correlator branch | `runtime-correlator-snapshots` | Every waiting record's side and place, row bits, both watermarks, key, arrival time and observed values, which records shared those values, and the branch lifetime; a copy written in pieces is the copy written whole, and a restored branch saves the same bytes |
+| Malformed correlator copies | `runtime-correlator-snapshots-malformed` | A copy damaged once, or arbitrary bytes behind its magic, are refused for a reason of the stored bytes and bring no record back, or open as a branch that saves back to the same bytes |
 | Rows a reorderer's branch holds | `runtime-reorderer-snapshots` | Every held row's values, watermarks, received time, arrival sequence and typed order key, every route's rows and flush deadline, the branch lifetime and its next arrival sequence, from the copy encoded in memory and the one sealed in pieces; another revision restores nothing |
 | Malformed copies of held rows | `runtime-reorderer-snapshots-malformed` | A copy damaged once, or arbitrary bytes behind the copy's magic, fail with the copy's typed failure, or open as rows whose own copy opens and encodes to the same bytes |
 | Resource store directories and manifests | `resource-store-layout` | Every installed version reads back its complete manifest and the archive built for it after every other installation, after staging cleanup and after another version's removal; the removed version alone fails with `ReadFile` |
@@ -362,4 +371,4 @@ The consensus current-shape signature and the interconnect fingerprint advance
 with this archived Model layout. Textual backup documents continue to use the current Plexus
 reader under the existing archive-format contract.
 
-Inferencer tensor state uses the registered `inferencer-state-snapshots` lossless frame/size property, `inferencer-state-snapshots-malformed` rejection property and `inferencer-native-snapshot-projection` native conversion property. The placement/key and runtime-state wire generators include the schema and typed model fingerprint. The frame carries its exact revision, optional branch incarnation, shapes and F32 bits.
+Inferencer tensor state uses the registered `inferencer-state-snapshots` lossless frame/size property, `inferencer-state-snapshots-malformed` rejection property and `inferencer-native-snapshot-projection` native conversion property. The placement/key and runtime-state wire generators include the schema and typed model fingerprint. The frame carries the exact revision it was published at, optional branch incarnation, shapes and F32 bits, and is read under that revision and later ones.

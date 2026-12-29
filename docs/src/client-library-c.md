@@ -129,9 +129,11 @@ captured with the same read. C++ uses the same handle with its usual RAII owner.
 
 `nx_outcome_node_inspection` retains the typed result of `SHOW NODES` for either presentation
 format. The count and indexed name accessors read the ordered matches. The JSON accessor exposes
-the membership flags, the verdict about a lost node, each live node's held memory and the committed records. The accessors borrow UTF-8 bytes for the lifetime
-of the node inspection handle. Release it with `nx_node_inspection_free`. C++ can own the same
-handle with a typed deleter.
+the membership flags, the verdict about a lost node, the committed records with the memories of each
+server, and how much memory each live node's graphs hold and how much room is left, as the node read
+it when it was asked. [Node Inspection](client-session-protocol.md#node-inspection) describes the
+projection. The accessors borrow UTF-8 bytes for the lifetime of the node inspection handle. Release
+it with `nx_node_inspection_free`. C++ can own the same handle with a typed deleter.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:node_inspection}}
@@ -140,11 +142,16 @@ handle with a typed deleter.
 ### Read The Cluster Status
 
 `nx_outcome_cluster_status` retains an `nx_cluster_status` after `SHOW CLUSTER STATUS`; every other
-outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered.
+outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered and any
+scheduled stateful units that currently have fewer assigned replicas than the cluster asks for.
 `nx_cluster_status_loaded_revision` returns false while that node has loaded no committed graph
 since it started and runs none. `nx_cluster_status_refused_graphs` returns true while a newer
-revision does not build on it, and gives that revision, the domain and the reason. Names and JSON
-borrow the status, which outlives the outcome and is released with `nx_cluster_status_free`.
+revision does not build on it, and gives that revision, the domain and the reason.
+`nx_cluster_status_under_replicated_unit_count` and `nx_cluster_status_under_replicated_unit` read
+each under-replicated unit's domain, entity kind as Plexus names it, entity name, `nx_unit_kind`,
+optional unit index, assigned replica count and requested replica count in canonical order. Names
+and JSON borrow the status, which outlives the outcome and is released with
+`nx_cluster_status_free`.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:cluster_status}}
@@ -224,7 +231,8 @@ by, or `correlation_key.<field>`, the fields of the key a correlator's waiting r
 `nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
 borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
 detail string (such as offered table names for `UNKNOWN_TABLE` or column names for
-`UNKNOWN_COLUMN`).
+`UNKNOWN_COLUMN`). Go on with `AFTER` until a reply has no continuation: one can hold few rows, or
+none, and still carry it.
 
 `DESCRIBE LICENSE;`, `SHOW OPERATIONS;` and `SHOW WASM PROCESSOR <processor> STATE` continue to use
 the unit/section `StateInspectionPage` form on the same `nx_inspection` handle. `DESCRIBE LICENSE;`
@@ -514,7 +522,7 @@ exactly as described; the binding keeps no acknowledgement or reconnect state of
   it returns, and nothing is converted. `nx_producer_submit` waits for credit, checks the batch
   against the producer's schema and row limit, and returns the submission's identity;
   `nx_producer_rejoin` waits for its outcome and takes it, and `nx_submission_outcome_*` read its
-  class, typed cause and message. `nx_producer_pending` lists what the producer holds and
+  class, typed row results, and any batch-wide cause and message. `nx_producer_pending` lists what the producer holds and
   `nx_producer_release` lets a submission go. A host that writes canonical Arrow IPC itself submits
   it with `nx_producer_submit_ipc`, which copies it and leaves its checking to the server.
 - **Consuming.** `nx_consumer_next` returns a reference-counted `nx_delivery`: its identity,
@@ -565,8 +573,12 @@ takes unscaled words in native byte order, which `nx_decimal_words` writes from 
 
 A submission owns credit until its outcome is taken with `nx_producer_rejoin` or released with
 `nx_producer_release`. Cancelling a rejoin leaves that submission pending; use its original
-identity to wait again. Inspect Completed, NotAdmitted, ProcessingFailed and OutcomeUnknown as
-different classes, with their typed causes (B-14). A submission that was not sent when its session
+identity to wait again. Read the class with `nx_submission_outcome_result`. For
+`NX_SUBMISSION_ROW_OUTCOMES`, `nx_submission_outcome_row_count` gives the submitted count and
+`nx_submission_outcome_incomplete_count` gives the number of recorded entries. Read each entry with
+`nx_submission_outcome_row` to get its original zero-based index, cause and borrowed message. An
+index absent from the entries completed. The same functions and ownership rules apply in C++.
+See B-14 for the typed batch-wide refusal and uncertainty. A submission that was not sent when its session
 ended stays with its producer, which reopens the session for it without another call and sends it
 there.
 

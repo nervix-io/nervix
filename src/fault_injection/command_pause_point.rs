@@ -22,6 +22,8 @@ use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementB
 pub(super) enum CommandPausePoint {
     /// The owner's answer to a count read of one unit of an inspected entity.
     StateCountAnswer(DomainNodeRef, Unit),
+    /// A planned reply of a state table read that is about to ask one unit of the entity for a page.
+    StateTablePage(DomainNodeRef, Unit),
     /// The next page of a statement's change of one unit's state, before it takes the unit's turn.
     StateChange(DomainNodeUnitRef),
     /// One owner's holdings answer to an operator's parametrizer description.
@@ -30,6 +32,8 @@ pub(super) enum CommandPausePoint {
         parametrizer: ParametrizerName,
         owner: ClusterNodeName,
     },
+    /// One node's answer to another node's question about its memory, once it took the reading.
+    NodeMemoryAnswer(ClusterNodeName),
     ExplicitCommitFailure {
         node: ClusterNodeName,
         transaction_id: String,

@@ -1,4 +1,4 @@
-# Streams And State
+# Relays And State
 
 `RELAY` declares a named, schedulable runtime node between producers and consumers. A relay has one
 primary owner for each partition its parametrizer declares. A relay with one partition or no
@@ -13,7 +13,7 @@ CREATE IF NOT EXISTS RELAY notifications
   CAPACITY 1;
 ```
 
-## Streams, Branch Keys, And Branches
+## Relays, Branch Keys, And Branches
 
 A relay carries records along the path formed by the graph nodes that share a parametrizer. A branch
 of that path has one key, such as a tenant and user pair, and a part of its own on every relay of
@@ -107,12 +107,20 @@ batches to the owner of that partition. An owner accepts a batch from another no
 partition it owns, and only when the key it decodes lands in that partition. Each partition owner
 delivers its batches to the relay's runtime consumers of that partition and to every session
 subscription of the relay, so a whole-relay consumer and a subscription receive every partition. One
-key's records pass through one partition owner, which keeps their order; records of different keys
-are not ordered with each other. Processors and generators that use the parametrizer run one unit
-per partition, each reading its own partition (see
-[Processors](processors.md#partitioned-processing)). An emitter reads every partition of its input
-relays unless it declares [instances](emitters.md#emitter-instances): then each partition owner
-delivers that partition only to the instance that serves it.
+key's records pass through one partition owner, which keeps their order across normal delivery and
+planned moves (`DRAIN NODE`, `RELOCATE`, placement changes and graceful node shutdown): a reader's
+server assigns each routed batch a turn on its branch's part before confirming receipt to the relay
+owner, and grants places in turn order, so a moved relay's new owner cannot overtake a batch the
+former owner already confirmed even when the branch's part is full and the planned move does not
+wait on that reader. Records of different keys in different partitions are not ordered with each
+other. Failover and forced recovery are cluster disruptions rather than drained handoffs: any batch
+the former owner had already confirmed on the reader's server keeps its earlier turn, but an
+unconfirmed batch still in flight from the former owner or retried by an acknowledging source after
+the loss can arrive out of order relative to records sent by the new owner until the former owner
+stops delivering. Processors and generators that use the parametrizer run one unit per partition,
+each reading its own partition (see [Processors](processors.md#partitioned-processing)). An emitter
+reads every partition of its input relays unless it declares [instances](emitters.md#emitter-instances):
+then each partition owner delivers that partition only to the instance that serves it.
 
 `SHOW CLUSTER STATUS` prints one schedule line per partition of a partitioned relay, naming the
 partition after the relay, such as
@@ -183,10 +191,13 @@ partition applies the share of the count that schedules it: a partition of the n
 under the new count, and a partition kept only for the keys the previous count placed there its
 share under the previous count. A key that still lies outside its partition counts toward the
 partition that holds it until it moves. A key that a partition took over stays there until its former
-partition has let it go, even as the least recently used one. Until then a full partition can hold a
-few branches more than its share, and its next new key or maintenance pass brings it back. A partition
-that neither count schedules holds only keys waiting to move or expire; it takes no new key, so no
-share applies to it.
+partition has let it go, even as the least recently used one. Until then a full partition can hold
+more branches than its share: a few, or [all it took
+over](partitioned-branches.md#repartitioning) while a server that keeps their state is out of reach.
+Its next new key or maintenance pass brings it back. A partition that starts again while keys move
+does not know at once which keys it took over or gave away. It evicts no key that another partition
+may still have, and counts none that it may have given away. A partition that neither count
+schedules holds only keys waiting to move or expire; it takes no new key, so no share applies to it.
 
 ### Changing the partition count
 
@@ -210,7 +221,8 @@ A key whose partition changes keeps its state. The partition the new count place
 it the first time it receives one of the key's records: that record and the key's later records
 wait while the partition that held the key drains the key's pending work, checkpoints its state and
 hands it over, and then the key continues with its deduplicator keys, its window, its WASM guest
-state, its inferencer's declared state and its materialized row. A direct materialized relay's partition does not wait for a record: it
+state, its inferencer's declared state and its materialized row. The change itself waits until every
+record a correlator holds has paired or timed out, so none of those has to move. A direct materialized relay's partition does not wait for a record: it
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that
@@ -226,6 +238,14 @@ next `acme` record that passes the filter finds them there. The old partitions o
 one key of the domain at a time, and a key whose record already waits does not queue behind them.
 With an inherited count nobody knows a key's new partition before a record shows it, so there the
 key is handed over from the first scan after such a record on, without the wait for the `TTL`.
+
+A materialized relay also hands over its saved row once a record shows where the row's branch goes
+on under an inherited count. For example, a customer's orders can arrive on a new Kafka partition
+while the customer's saved profile receives no updates. The profile follows its branch, and the
+partition change can end without a profile write. If the branch stays in the same numbered
+partition, that partition keeps the row and records that it belongs to the new layout.
+During this background move, the old unit keeps a copy until the new unit and its assigned
+replicas have the saved row.
 
 A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
@@ -248,10 +268,12 @@ was already running when the partition count changes ends as cancelled instead.
 `SHOW DEDUPLICATOR ... STATE` and `SHOW WINDOW PROCESSOR ... STATE` list a moving key under
 exactly one partition: its holder until the claimant installs the key, and the claimant from then
 on. The holder's retained checkpoint remains available for transfer until forget completes, and
-contributes no second branch, row or byte count. Selection happens before row limits and paging.
-If installation or forget changes the selected branch catalogs during a read, that read is refused
-as `not_ready`; retry it with a fresh inspection. Continuations keep their usual generation and
-control-revision fences.
+contributes no second branch, row or byte count. A read goes on while keys move, and it returns a
+moving key once, from the partition that counts when the read comes to it. Only a move that the read
+meets half done is refused as `not_ready`; send the statement again. A continuation issued under the
+previous count is refused as `stale_continuation`, because the position it names belongs to the
+partitions of that count. One issued after the change began goes on, also once every key has moved.
+[State Inspection](state-inspection.md#partition-transitions) describes the order of such a read.
 
 While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` shows the
 parametrizer's description first and then the progress of each node's units as the node answers.
@@ -444,11 +466,11 @@ one, and a source of their own keeps the others flowing. When the relay's owner 
 node, a batch no longer waits at its route once it is on its way there, so the route then goes on
 with other branches and waits only with a second batch of the same one.
 
-A producer on another node also waits while the owner has no relay memory left to grant its next
+A producer on another node also waits while the owner has no room in Data left to grant its next
 delivery, whose charge covers the acknowledgement watches of the rows it sends, until the owner has
-reported enough earlier rows, and while its own node has no relay memory left to store the
-acknowledgements of the rows it sends; see [Capacity Planning](./capacity-planning.md) and [Held
-Deliveries](./interconnect.md#held-deliveries).
+reported enough earlier rows, and while its own node's total has no room left for its delivery's
+charge; see [Capacity Planning](./capacity-planning.md) and
+[Held Deliveries](./interconnect.md#held-deliveries).
 
 The capacity is a positive integer, through `18446744073709551615` on native 64-bit targets.
 Creation and `ALTER RELAY ... SET CAPACITY` retain the exact accepted value in storage, replicated
@@ -612,9 +634,8 @@ format is text. `LIMIT` is positive and cannot exceed the serving node's inspect
 parametrizer's key fields), and `state.<column>` (the relay's fields plus its appended
 `ingested_at_low_watermark` and `ingested_at_high_watermark` columns). A `DECIMAL` field compares
 only with another `DECIMAL`, of any digits, since no literal writes one yet. Every non-WASM
-`SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuation
-fencing and refusals; [State Inspection](state-inspection.md) describes how a read is answered
-across them.
+`SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuations
+and refusals; [State Inspection](state-inspection.md) describes how a read is answered across them.
 
 Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope holding
 `StateTablePage`. For a parametrized relay, its columns begin with `partition` (`U32`) and each
@@ -624,8 +645,9 @@ referencing them in `WHERE` is refused as `invalid_condition`. A user payload fi
 watermark-like name retains its name and type; the appended watermark receives a distinct name.
 `WHERE` may test a sensitive field or branch key, while returned sensitive cells remain `Redacted`
 (rendered as `"<masked>"` in text). Stopped-state inspection reads stored state without starting
-the domain and filters stored copies identically. Empty results carry `rows: 0`, no frames and no
-continuation. Unfiltered totals, owner placement and resident memory remain in `DESCRIBE RELAY`.
+the domain and filters stored copies identically. A reply without a row carries `rows: 0` and no
+frames. It still carries a continuation when the read has not come to its end. Unfiltered totals,
+owner placement and resident memory remain in `DESCRIBE RELAY`.
 
 Text prints the entity header, `table: record`, `rows: <n>`, one compact JSON line per row keyed by
 column display name (`partition`, `branch.<field>`, `state.<column>`), and any `continuation`. JSON
@@ -633,28 +655,34 @@ is one document containing the same envelope with `outcome: "table"`; cells carr
 floating-point bits, datetime nanoseconds and base64 bytes, preserving values that ordinary JSON
 numbers cannot express exactly. Programs should read the typed envelope rather than parse text.
 
-Rows are ordered by unit and canonical branch key, with the unparametrized execution first. A bounded
-reply may include a continuation even when fewer than `LIMIT` rows fit; the continuation position
-counts examined rows and binds the table name and canonical `WHERE` condition. Resume with the same
-relay, table and `WHERE` condition, `LIMIT n AFTER 'token'`. Tokens bind the committed control
-revision, schema, all captured source lifetimes/origins and the last examined branch/offset. A
-changed cut or mismatched table/`WHERE` is refused as `stale_continuation`; obtain a fresh first
-page. Inspection retains no historical cursor cache and does not provide a snapshot spanning
-independent requests.
+Rows come by partition, and within a partition by the values of the branch key, so with a key of
+`(tenant, user_id)` all users of `alpha` stand together. A condition on the first fields of the key,
+such as `branch.tenant = 'alpha'`, goes straight to those branches. A large relay is read in pieces:
+when a reply carries a `continuation`, send the same statement with `LIMIT n AFTER '<continuation>'`
+to go on from there. Go on until a reply carries none. A reply can hold fewer rows than `LIMIT`, or
+none at all, and still carry a continuation, for example when its time was up before it found a row.
 
-A token is sealed with a secret only the cluster keeps: a client passes it back verbatim and can
-neither read the position inside it nor change it. It continues the read through any node and after
-restarts, and only the read it was issued for, with the same statement, relay and selector. A token
-changed in any character, shortened or used with another read is refused as `stale_continuation`.
-`ROTATE CONTINUATION SECRET;` replaces the secret, so every token issued before it is refused as
-`stale_continuation` and a new read starts from its first page; see
+A continuation names the last branch the read looked at, by its key's values. Records may arrive and
+branches may begin and end before it is used. The next reply goes on behind that branch, so a row
+that exists for the whole read is returned exactly once. A continuation ends with a change of the
+relay's schema or of the parametrizer's partition count, and is then refused as
+`stale_continuation`; start a new read. The replies of one read do not show one common moment,
+because each looks at a branch when its turn comes.
+
+A continuation is a token sealed with a secret only the cluster keeps: a client passes it back
+verbatim and can neither read the position inside it nor change it. It continues the read through
+any node and after restarts, and only the read it was issued for, with the same relay, table and
+condition. A token changed in any character, shortened or used with another read is refused as
+`stale_continuation`. `ROTATE CONTINUATION SECRET;` replaces the secret, so every token issued
+before it is refused as `stale_continuation` and a new read starts from its beginning; see
 [Continuations](state-inspection.md#continuations).
 
-A non-owner requests a bounded native Arrow page from each unit owner through the interconnect's
-snapshot subquota. Selection and row/byte bounds apply before transport. Session reply encoding
-checks the complete envelope and rendering against the actual reply bound; a page that cannot fit
-returns typed `reply_too_large`. Other typed refusals include `unknown_entity`, `not_materialized`,
-`invalid_selection`, `invalid_limit`, `owner_unavailable`, `not_ready` and `deadline`. Refusals keep
+A partition that lives on another node is read there, one partition after the other. Its owner
+selects the rows, so only those cross the network, as bounded native Arrow pages in the
+interconnect's snapshot subquota. The node that answers the statement checks the complete reply and
+its rendering against the session's reply bound; a row that can never fit is refused as
+`reply_too_large`. Other typed refusals include `unknown_entity`, `not_materialized`,
+`invalid_limit`, `invalid_condition`, `owner_unavailable`, `not_ready` and `deadline`. Refusals keep
 the command's unsuccessful disposition and use the requested text or JSON format.
 
 `DESCRIBE RELAY <relay>` reports the owner and state replicas immediately after `kind: RELAY`, then
@@ -673,11 +701,11 @@ partition 3: owner=node-2 replicas=-
 
 For a materialized relay, this command also reports `branches:`, `rows:` and `state bytes:` for each
 execution unit. For example, `partition 2: rows: 4` means partition 2 holds four materialized rows.
-The counts come from the same owner read as `SHOW RELAY ... MATERIALIZED STATE`, including stored
-state when the domain is stopped. The count request has a row limit of zero. An owner that cannot
-answer produces a refusal for each count, such as `partition 2: rows: unavailable (owner_unavailable)`.
-If the buffer-metrics request fails, the description still shows the state summary and marks buffer
-metrics as unavailable.
+Each unit's owner counts what `SHOW RELAY ... MATERIALIZED STATE` would read, including stored state
+when the domain is stopped, and sends no row. An owner that cannot answer produces a refusal for
+each count, such as `partition 2: rows: unavailable (owner_unavailable)`. If the buffer-metrics
+request fails, the description still shows the state summary and marks buffer metrics as
+unavailable.
 
 ### Delete Materialized Records
 
@@ -779,8 +807,7 @@ This is still recovery-oriented state, not transactional exactly-once storage.
 
 ## Runtime Capacity And Snapshots
 
-Nervix resolves materialized row-view metadata against the relay memory budget at both capture and
-restore. The same bound applies to branch identity metadata; streamed record sections remain
+Nervix resolves materialized row-view metadata against Data at both capture and restore. The same bound applies to branch identity metadata; streamed record sections remain
 independently charged and bounded. Temporary snapshots use the node's validated staging quotas,
 and chunk readers and writers use the executor bulk chunk bound. Configure these capacities and
 remote delivery timing through [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).

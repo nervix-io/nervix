@@ -11,14 +11,22 @@ parameter is refused where it is written.
 `just test-unit-binary <executable> <filters>` replays a compiled unit-test executable without
 rebuilding it; its evidence applies only to the source inputs that produced that executable.
 
-The materialized-state inspection feature observes exact typed owner rows before saving its
-first cut and before checking that a later publication invalidates its saved continuation.
-Subscription receipt remains independent delivery evidence. Readiness probes preserve the saved
-token and its unit origins; a separate assertion confirms the owner cut changed before the one
-resume attempt expects `stale_continuation`. Both one- and three-node examples keep their
-30-second observation bounds and exact paging, counts and redaction assertions. The native
-publication regression holds the materialized consumer unpolled while the real relay fan-out
-delivers a subscription row, then runs the real state task and checks both inspection identities.
+The materialized-state inspection feature observes exact typed owner rows before it saves its first
+page, and a separate assertion confirms that the relay's rows changed before the one resume attempt.
+That attempt returns the branch the first page had not reached. Subscription receipt remains
+independent delivery evidence, and readiness probes preserve the saved token. Both one- and
+three-node examples keep their 30-second observation bounds and exact paging, counts and redaction
+assertions. The owner test `a_record_is_listed_once_the_relays_task_applied_it` holds the
+materialized consumer unpolled while the real relay fan-out delivers a subscription row, then runs
+the real state task and checks that the table shows the row only then.
+
+`just test-state-reads` selects the nine features that read state through its public statements.
+`state_reads_in_key_order.feature` reads whole tables in small replies through every node in turn
+while records keep arriving, and checks the order of the rows and that each row that lasted arrived
+once. Its examples about a changing schedule hold one reply before it asks for the page of a named
+partition, so a relocation or the end of a partition count change falls inside that reply. The hold
+is one-shot, and ordinary fault cleanup releases it after a failure. Arguments pass to the ordinary
+scenario runner, for example `--tags @state_reads_in_key_order`.
 
 `just test-partition-state-inspection --concurrency 1 --retry 0` selects the eight one- and
 three-node deduplicator/window cases for growing and shrinking a running branch. The native server
@@ -444,6 +452,14 @@ Plexus formatter, CLI and diagnostic report tool those cases use. The paced-driv
 Rust driver and Python package prerequisites in the full `tests-deps` path. Arguments after the
 focused recipe, including a quoted scenario name, reach the same scenario runner intact.
 
+`just test-prometheus-exposition` runs all three Prometheus exposition features together
+(`prometheus_exposition_endpoint.feature`, `prometheus_exposition_emitter.feature`, and
+`prometheus_exposition_lifecycle.feature`) through the ordinary in-process harness on one- and
+three-node clusters with zero retries, using the same build prerequisites and positional argument
+forwarding. It covers endpoint publication and TLS scrapes, counter/gauge/histogram families,
+`MAX SERIES` and label validation, and owner failover, drain, `ALTER`, `DROP`, `STOP`/`START`,
+restart, and `DESCRIBE EMITTER` series reporting.
+
 `just test-restore-codec-replies` prepares the server assets, CLI and diagnostic reporter and runs
 only the restore reply rejection feature with the ordinary scenario runner. It forwards caller
 arguments by the same quoting rule. The bounded peer forwards the original upload to a real node,
@@ -721,7 +737,7 @@ resubmitting an outcome that might already have produced output.
 | Unaccepted addresses | No task: a listening socket at a chosen loopback address and the one connection that fills its accept queue, so the kernel drops every later handshake. The scenario world owns both until the scenario ends | `tests/common/unaccepted_address.rs` |
 | Backup cut holds | No harness task: the fault injector's lease, committed-pause, drain or capture gate holds each backup cut that reaches it on that cut's own task in the node, and its pause-application gate holds each node's wait for the cluster to ready a revision that pauses the domain on the task applying that revision, until the scenario releases the gate or for the duration the scenario timed from each arrival. Its copy gate holds one named node, on the task that answers its capture request, after it knows which state to read and before it reads any, until a step lets the node copy | `src/fault_injection/backup_cut.rs`, driven by the backup steps in `tests/backup/mod.rs`, `tests/backup/wait.rs` and `tests/backup/copy_order.rs` |
 | Ingestor intake pauses | No harness task: the fault injector holds the loop of an ingestor the scenario named, on the loop's own task and once, between what the loop read and its host's intake. A step releases it, and teardown releases every pause before it stops the nodes, because a node's shutdown waits for what the loop read | `src/fault_injection/ingestor_intake_pause.rs`, driven by the steps in `tests/ingestor_intake.rs` |
-| Held applications | No harness task: a node's state machine holds back one committed entry the scenario named, a licensing write or the admission or outcome of a command, and every entry after it, on the node's own application task. A step releases it, and teardown releases every held application before it stops the nodes | `crates/consensus/src/application_hold.rs`, driven through `src/fault_injection/consensus.rs` by the steps in `tests/licensing.rs` and `tests/scenarios.rs` |
+| Held applications | No harness task: a node's state machine holds back one committed entry the scenario named, a licensing write, the admission or outcome of a command, or the publication or readiness of the WASM reset a command requested, and every entry after it, on the node's own application task. A step releases it, and teardown releases every held application before it stops the nodes | `crates/consensus/src/application_hold.rs`, driven through `src/fault_injection/consensus.rs` by the steps in `tests/licensing.rs` and `tests/scenarios.rs` |
 | Iceberg staging file removal holds | No harness task: the fault injector's hold for a named Iceberg emitter holds the first removal of the staging files of a commit its catalog applied, on the emitter's own task in whichever node opened it, once the commit has acknowledged its rows and kept its report. The hold lasts until the host ends that commit there, as a drop does, or teardown releases every hold before it stops the nodes | `crates/connectors/iceberg/src/table/staging_removal_hold.rs`, driven through `src/fault_injection/iceberg_staging_removal.rs` by the steps in `tests/iceberg_delivery/mod.rs` |
 | Replica acknowledgement holds | No harness task: the fault injector holds every acknowledgement one named node returns to another for the runtime state it copied, before it is sent and on the replica's own task or the one that sends it. A step releases them and lets every later one pass, and the hold also observes that one ended undelivered. Teardown releases every hold before it stops the nodes, because a replica task that acknowledges inside its own loop ends only once the acknowledgement was sent or its owner left | `src/fault_injection/replica_acknowledgement_hold.rs`, driven by the steps in `tests/scenarios.rs` |
 | Replica request delays | No harness task: the fault injector holds back every question, or every fetch, that one named replica sends about one kind of runtime state, for the duration a step armed, on the task that serves the request in the node that is asked. Each wait ends with that duration, so teardown has nothing to release | `src/fault_injection/replica_copy_delays.rs`, driven by the steps in `tests/backup/snapshot_receive.rs` |
@@ -2519,19 +2535,20 @@ expiration, and the exact recreated keys and payloads on one- and three-node clu
 belong to the fixture and its observations; product retention and deadline policies keep their own
 contracts.
 
-The remote materialized reuse scenario requires the generator node's relay memory to read zero while
-that node retains the generation it reuses. Relay memory is a node-wide class: a delivery the node
-sends keeps its encoded body and request charged while it asks its receiver and its record storage
+The remote materialized reuse scenario requires the generator node's work in motion to read zero
+while that node retains the generation it reuses. The node's total is node-wide: a delivery the node
+sends keeps its encoded body charged until the receiving owner admits it and its record storage
 until the outcomes of its records return, and a fan-out grant the node issues for one of its
 sessions' subscriptions reserves the body, the largest decoded batch and decode scratch. While the
 generator delivered each 100-millisecond occurrence to an output relay on another node, a
 200-millisecond poll read zero only between two deliveries, and a loaded runner can stretch each
 delivery until no poll falls between them. The scenario therefore makes the node idle before it
 reads the gauge: the output relay is relocated onto the generator's node, its last subscription is
-deleted, and the source owner fills its relay memory so that it refuses every relay grant. Zero is
-then the steady state unless something retains relay memory, and the scenario also requires the
-retained generation's charge in `state_read_cache`. The 30-second waits and the five complete
-observations of each round are unchanged.
+deleted, and the source owner fills its Data so that it refuses every relay grant, which keeps any
+delivery the generator's node still sends charged. Zero is then the steady state unless something
+retains work in motion, and the scenario also requires the retained generation's charge in
+`state_read_cache`. The 30-second waits and the five complete observations of each round are
+unchanged.
 
 Collection and route-flush timing assertions measure observed row arrival from the HTTP publication
 instant. Concurrent branch posts retain one publication origin, and every expected row must match
@@ -3656,6 +3673,45 @@ it ends; `NERVIX_TESTCONTAINERS_MODE=reusable`, which `just test-scenarios-reuse
 for the next run instead. Scenarios still provision the topics, queues, tables, and other entities
 they use explicitly.
 
+### BigQuery
+
+`just test-environment --test bigquery_contract` runs the local BigQuery contract. It starts the
+containers on demand. Run the same command with `NERVIX_TESTCONTAINERS_MODE=reusable` to exercise
+reattachment to the same two containers. The [fixture image pins](https://github.com/nervix-io/nervix/blob/main/docker/bigquery/images.json)
+select BigQuery emulator 0.8.1 and its nginx proxy by digest. The proxy presents the test authority's
+certificate on two dynamic loopback ports. The private emulator serves REST on 9050 and Storage
+Write gRPC on 9060. The proxy wraps both in TLS. The harness publishes the
+verified origins after an authenticated datasets read and a completed `SELECT 1` within the shared
+startup budget. Each attempt gets a unique US dataset in `nervix-test`. Its scope owns provisioning
+and cleanup, including a failed setup or a cancelled test. A retry uses a fresh dataset. Setup,
+Storage Write requests and SQL observation use independent clients and synthetic credentials.
+
+The contract submits scalar-bound GoogleSQL jobs and follows a returned page token without
+interpreting it. It checks four ordered matches over two pages, including a missing device, and
+grouped counts. It also checks exact numeric, binary, timestamp and nested values. The emulator
+requires `GetWriteStream` to initialize a newly provisioned table's `_default` stream. That lookup
+returns the generated stream's name. The fixture retains that observation and sends each append to
+the requested `_default` resource. The repeated two-row append yields four rows. The second case
+sends the writer descriptor once across two requests and checks the exact stored rows by SQL.
+
+The contract records emulator-specific behavior. The pinned image reports an offset of two for
+each two-row append without a request offset and returns a null member inside a present empty record
+on the tested protobuf path. The SQL cases separately verify absent, empty and nonempty lists. A
+failed job's successful HTTP submission returns a terminal error. The image's subsequent job read
+reports `DONE` with that error omitted. For a `NUMERIC` column, the write case sends maximum `U64`
+as decimal text and checks all digits on readback.
+
+The separate TLS script peers check the request method, destination, synthetic authorization, and
+JSON or protobuf input. Their scripts can control when to release a response or close a connection.
+Use them for outcomes such as token renewal, permission and billing refusals, missing pages, a
+terminal job error, row errors, a schema update, and a write whose reply was lost after acceptance.
+The emulator exercises local data and transport behavior. IAM enforcement, billing, workload
+identity and production performance require their own evidence. The
+[packaged-image fixture](./cluster-chaos.md#bigquery-fixture) uses the same image pins and proxy
+configuration.
+
+### Broker and store fixtures
+
 The RabbitMQ fixture publishes its management HTTP port beside the AMQP endpoints. Its AMQP TLS
 listener requires a client certificate the scenario certificate authority issued, so an `amqps`
 client that presents none is refused by the broker. The scenario server certificate also carries
@@ -3738,7 +3794,7 @@ The front also serves a second token endpoint, `{{kafka_unexplained_token_url}}`
 admitted clients. It issues an admitted client the same token, and refuses any other client with
 an error body whose first byte is a zero byte, so the refusal's text is empty. A scenario admits
 its client only after it has started against that endpoint, to show that a client reports a
-refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, once it is admitted.
+refusal that gives no reason and signs in by itself, without `ALTER KAFKA CLIENT`, once it is admitted.
 
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting

@@ -21,6 +21,9 @@ enum AdmittedBatch {
     Buffer(RelayRecordBatch),
     /// The batch failed or was refused, and its acknowledgements are answered.
     Answered,
+    /// An in-place swap woke an owner question on a resting partition; carry these parts to the
+    /// local replacement route in arrival order.
+    Carry(Vec<RelayRecordBatch>),
     /// An enforced stop ends the route, which refuses the batch, held in these parts, and everything
     /// else.
     Enforced(Vec<RelayRecordBatch>),
@@ -101,7 +104,7 @@ impl IngestorRouteTask {
         input: EntrypointInput,
     ) -> Vec<RelayRecordBatch> {
         let branches = match prepare_parametrized_entrypoint_input(
-            self.runtime_handle.executor(),
+            &self.executor,
             &self.remote_ack_timing,
             input,
             self.template.ack_boundary,
@@ -164,10 +167,10 @@ impl IngestorRouteTask {
         };
         if let Err(error) = self
             .branch_sender
-            .send(BranchHandOver { batch, work })
+            .send(Box::new(BranchHandOver { batch, work }))
             .await
         {
-            let BranchHandOver { batch, work } = error.0;
+            let BranchHandOver { batch, work } = *error.0;
             let enforced = ending.borrow().stop() == Some(RouteStop::Now);
             if enforced {
                 refuse_batch_for_stop(&batch);
@@ -184,6 +187,35 @@ impl IngestorRouteTask {
         }
     }
 
+    fn carried_key(&self) -> CarriedRouteKey {
+        CarriedRouteKey {
+            domain: self.domain.clone(),
+            owner: self.template.branch.owner.clone(),
+            root_relay: self.template.branch.root_relay.clone(),
+        }
+    }
+
+    fn finish_carried(&mut self, stop: RouteStop) {
+        if self.carried.is_empty() {
+            return;
+        }
+        if stop == RouteStop::ReplaceInPlace {
+            self.runtime_handle
+                .store_carried_route_items(self.carried_key(), std::mem::take(&mut self.carried));
+            return;
+        }
+        let reason = if stop == RouteStop::Now {
+            ENFORCED_ROUTE_STOP
+        } else {
+            UNNAMED_BRANCH_AT_ROUTE_STOP
+        };
+        for item in self.carried.drain(..) {
+            if !item.is_abandoned() {
+                item.refuse(reason);
+            }
+        }
+    }
+
     /// Takes `input` into the route's branch buffers, once the branch of each of its batches is
     /// known. Returns whether the route goes on: an enforced stop that ended it meanwhile refused
     /// what was left of the input.
@@ -193,6 +225,10 @@ impl IngestorRouteTask {
         domain_clock: &DomainClock,
         ending: &watch::Receiver<RouteEnding>,
     ) -> bool {
+        if self.carrying {
+            self.carried.push_back(CarriedRouteItem::Raw(input));
+            return true;
+        }
         let mut prepared = self.prepare_input(input).await.into_iter();
         while let Some(batch) = prepared.next() {
             nervix_primitives::task::consume_budget().await;
@@ -201,6 +237,17 @@ impl IngestorRouteTask {
                     self.accept_prepared(batch, domain_clock, ending).await;
                 }
                 AdmittedBatch::Answered => {}
+                AdmittedBatch::Carry(batches) => {
+                    self.flush_all(ending).await;
+                    self.carrying = true;
+                    self.carried.extend(
+                        batches
+                            .into_iter()
+                            .chain(prepared)
+                            .map(CarriedRouteItem::Prepared),
+                    );
+                    return true;
+                }
                 AdmittedBatch::Enforced(held) => {
                     for refused in held.into_iter().chain(prepared) {
                         refuse_batch_for_stop(&refused);
@@ -210,6 +257,39 @@ impl IngestorRouteTask {
             }
         }
         true
+    }
+
+    /// Accepts one already-prepared batch carried over from an outgoing copy of this route.
+    async fn accept_carried_prepared(
+        &mut self,
+        batch: RelayRecordBatch,
+        domain_clock: &DomainClock,
+        ending: &watch::Receiver<RouteEnding>,
+    ) -> bool {
+        if self.carrying {
+            self.carried.push_back(CarriedRouteItem::Prepared(batch));
+            return true;
+        }
+        match self.admit(batch, domain_clock, ending).await {
+            AdmittedBatch::Buffer(batch) => {
+                self.accept_prepared(batch, domain_clock, ending).await;
+                true
+            }
+            AdmittedBatch::Answered => true,
+            AdmittedBatch::Carry(batches) => {
+                self.flush_all(ending).await;
+                self.carrying = true;
+                self.carried
+                    .extend(batches.into_iter().map(CarriedRouteItem::Prepared));
+                true
+            }
+            AdmittedBatch::Enforced(held) => {
+                for refused in held {
+                    refuse_batch_for_stop(&refused);
+                }
+                false
+            }
+        }
     }
 
     /// Learns the branch of `batch` before the route buffers it: a branch this node knows is told
@@ -289,6 +369,9 @@ impl IngestorRouteTask {
                     refuse_unnamed_batch(&self.domain, &self.ingestor, refused, &error);
                 }
                 return AdmittedBatch::Answered;
+            }
+            RouteBranch::Carry => {
+                return AdmittedBatch::Carry(std::iter::once(first).chain(remainder).collect());
             }
             RouteBranch::Enforced => {
                 return AdmittedBatch::Enforced(std::iter::once(first).chain(remainder).collect());
@@ -500,10 +583,14 @@ impl IngestorRouteTask {
                 }
             }
         }
+        for item in self.carried.drain(..) {
+            item.refuse(ENFORCED_ROUTE_STOP);
+        }
     }
 
     /// Ends this route as `stop` asks: a planned stop hands everything it holds and has not taken
-    /// yet to its branches, and an enforced stop refuses all of it.
+    /// yet to its branches, an in-place replacement carries batches whose owner rests to the local
+    /// successor route, and an enforced stop refuses all of it.
     async fn end(
         &mut self,
         stop: RouteStop,
@@ -512,11 +599,61 @@ impl IngestorRouteTask {
         ending: &watch::Receiver<RouteEnding>,
     ) {
         match stop {
-            RouteStop::Finish | RouteStop::FinishWithDomain => {
+            RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain => {
                 self.drain_and_flush(input, domain_clock, ending).await;
+                self.finish_carried(stop);
             }
             RouteStop::Now => self.refuse_held(input).await,
         }
+    }
+
+    /// Processes items carried over from an outgoing in-place copy of this route before reading
+    /// newly arrived input. Returns `Some(stop)` if the route was told to end while draining.
+    async fn drain_initial_carried(
+        &mut self,
+        domain_clock: &DomainClock,
+        ending: &watch::Receiver<RouteEnding>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
+    ) -> Option<RouteStop> {
+        let mut initial = self
+            .runtime_handle
+            .take_carried_route_items(&self.carried_key());
+        while let Some(item) = initial.pop_front() {
+            nervix_primitives::task::consume_budget().await;
+            let continued = match item {
+                CarriedRouteItem::Raw(message) => self.accept(message, domain_clock, ending).await,
+                CarriedRouteItem::Prepared(batch) => {
+                    self.accept_carried_prepared(batch, domain_clock, ending)
+                        .await
+                }
+            };
+            if !continued {
+                for refused in initial {
+                    refused.refuse(ENFORCED_ROUTE_STOP);
+                }
+                self.refuse_held(input).await;
+                return Some(RouteStop::Now);
+            }
+            let told = *ending.borrow();
+            if let RouteEnding::Ending(stop) = told {
+                if stop == RouteStop::Now {
+                    for refused in initial {
+                        refused.refuse(ENFORCED_ROUTE_STOP);
+                    }
+                    self.refuse_held(input).await;
+                    return Some(RouteStop::Now);
+                }
+                if self.carrying {
+                    self.carried.extend(initial);
+                    return Some(stop);
+                }
+            }
+        }
+        let told = *ending.borrow();
+        if let RouteEnding::Ending(stop) = told {
+            return Some(stop);
+        }
+        None
     }
 
     /// Whether a route buffer holds a batch no flush has published yet.
@@ -568,6 +705,15 @@ impl IngestorRouteTask {
             &self.runtime_handle,
             DomainNodeUnitRef::new(ownership_entity, self.template.branch.owner.unit),
         );
+        if let Some(stop) = self
+            .drain_initial_carried(&domain_clock, &ending, &mut input)
+            .await
+        {
+            if stop != RouteStop::Now {
+                self.end(stop, &mut input, &domain_clock, &ending).await;
+            }
+            return;
+        }
         loop {
             nervix_primitives::task::consume_budget().await;
             self.runtime_handle
@@ -663,6 +809,8 @@ impl IngestorRouteTask {
                 message = input.recv() => {
                     let Some(message) = message else {
                         self.flush_all(&ending).await;
+                        let stop = ending.borrow().stop().unwrap_or(RouteStop::Finish);
+                        self.finish_carried(stop);
                         break;
                     };
                     if !self.accept(message, &domain_clock, &ending).await {
@@ -709,8 +857,10 @@ impl IngestorRouteRuntime {
             runtime_handle.unit_quiesce_counters(&domain, template.branch.owner.clone()),
         );
         let force_flush = runtime_handle.force_flush_participant(&domain, quiesce.counters());
+        let executor = runtime_handle.unit_executor(&quiesce.counters());
         let task = nervix_primitives::task::spawn(
             IngestorRouteTask {
+                executor,
                 remote_ack_timing: runtime_handle.remote_ack_timing().clone(),
                 held: super::held_batches::HeldBatchLine::of(
                     runtime_handle.executor(),
@@ -723,6 +873,8 @@ impl IngestorRouteRuntime {
                 branch_sender: branch_runtime.sender(),
                 pending: HashMap::default(),
                 quiesce,
+                carrying: false,
+                carried: std::collections::VecDeque::new(),
             }
             .run(input, ending_rx, force_flush),
         );
@@ -753,7 +905,7 @@ impl IngestorRouteRuntime {
     /// end while the route task refuses what it held.
     pub(in crate::runtime) async fn stop(&self, stop: RouteStop) {
         match stop {
-            RouteStop::Finish | RouteStop::FinishWithDomain => {
+            RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain => {
                 self.branch_runtime.begin_stop(stop);
                 self.ending.send_replace(RouteEnding::Ending(stop));
             }

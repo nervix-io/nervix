@@ -599,7 +599,7 @@ async fn an_ending_route_refuses_every_later_batch_of_a_branch_its_partition_rem
     BranchExecutionRuntime::dispatch_hand_over(context, &mut branches, admitted, &mut lanes).await;
     let (route, mut input) = mpsc::channel(1);
     route
-        .send(BranchHandOver::counted_apart(untaken.batch))
+        .send(Box::new(BranchHandOver::counted_apart(untaken.batch)))
         .await
         .expect("the route's input has room for one batch");
 

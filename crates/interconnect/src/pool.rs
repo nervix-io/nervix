@@ -16,7 +16,7 @@
 )]
 
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{Charge, DataKind, Executor, MemoryClass};
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::{AsRefStr, EnumCount};
 
@@ -102,47 +102,15 @@ impl PoolClass {
         }
     }
 
-    pub const fn stream_slots_per_connection(self) -> usize {
+    /// What a frame of this pool is charged to. Relay frames, the grants and acknowledgements of
+    /// transfers between nodes included, are transfer bytes in the node's total: they may use the
+    /// Transfer Extra, so an acknowledgement that frees a sender's memory moves on a full node.
+    pub(crate) const fn charge(self) -> Charge {
         match self {
-            Self::Management | Self::Relay => 64,
-            // 32 shared command slots, as many again for each kind of request a partition's owner
-            // or a unit sends while shared ones wait for it, and one for a branch-table page.
-            Self::Commands => 129,
-            // One ordered append stream per follower, and room beside it for the ownership
-            // handoff requests that share this pool.
-            Self::Replication => 8,
-            Self::Bulk => 4,
-        }
-    }
-
-    /// The most streams a connection of any class carries. A server announces its stream limit
-    /// before the binding tells it which class the connection has, so it announces this one.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::constant(
-            fixed,
-            reason = "the largest stream count of the interconnect chapter's pool layout"
-        )
-    )]
-    pub(crate) const MOST_STREAM_SLOTS_PER_CONNECTION: usize = {
-        let mut most = 0;
-        let mut position = 0;
-        while position < Self::COUNT {
-            let slots = Self::ALL[position].stream_slots_per_connection();
-            if slots > most {
-                most = slots;
-            }
-            position += 1;
-        }
-        most
-    };
-
-    pub(crate) const fn memory_class(self) -> MemoryClass {
-        match self {
-            Self::Management => MemoryClass::Management,
-            Self::Commands | Self::Replication => MemoryClass::Commands,
-            Self::Relay => MemoryClass::Relay,
-            Self::Bulk => MemoryClass::Bulk,
+            Self::Management => Charge::Class(MemoryClass::Management),
+            Self::Commands | Self::Replication => Charge::Class(MemoryClass::Commands),
+            Self::Relay => Charge::Data(DataKind::Transfer),
+            Self::Bulk => Charge::Class(MemoryClass::Bulk),
         }
     }
 

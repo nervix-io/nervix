@@ -491,6 +491,10 @@ impl Runtime {
         self.clear_parametrizer_partitions(domain).await;
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;
+        self.clear_carried_route_items_for_domain(
+            domain,
+            branch_runtime::UNNAMED_BRANCH_AT_ROUTE_STOP,
+        );
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);
@@ -1024,6 +1028,7 @@ impl Runtime {
                         domain,
                         shutdown_tx: &shutdown_tx,
                         codecs: &codecs,
+                        endpoint_routes: &endpoint_routes,
                         deps,
                     },
                     emitter,
@@ -1088,6 +1093,10 @@ impl Runtime {
                 endpoint_routes,
                 node_tasks,
                 units_run_on_since: None,
+                units_rest_since: self
+                    .domain_clock_lifecycle(domain)
+                    .ok()
+                    .and_then(|clock| clock.stop_units_rest()),
                 emitter_tasks,
                 generator_tasks,
                 reingestor_tasks,
@@ -1283,6 +1292,7 @@ impl Runtime {
             endpoint_routes,
             node_tasks: HashMap::default(),
             units_run_on_since: None,
+            units_rest_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),

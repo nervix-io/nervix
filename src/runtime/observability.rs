@@ -130,12 +130,12 @@ pub(crate) struct IngestorDescribe {
 /// The rate-limit counters of one ingestor unit on the node that executes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IngestorRateLimitTotals {
-    /// How many times the unit held its source back.
-    pub(crate) held_total: u64,
-    /// Payloads consumed because an allowance had no room at arrival.
+    /// How many times the unit paused its source.
+    pub(crate) paused_total: u64,
+    /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub(crate) throttled_total: u64,
-    /// How long it held its source back, in milliseconds of the physical clock.
-    pub(crate) hold_millis_total: u64,
+    /// How long it paused its source, in milliseconds of the physical clock.
+    pub(crate) pause_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.
     pub(crate) rejected_total: u64,
     /// Payloads consumed because a clause's measure failed on them.
@@ -169,15 +169,15 @@ impl Runtime {
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             kind,
         );
-        let hold_millis = counters.hold_seconds.get() * 1000.0;
-        let hold_millis_total = hold_millis.checked_approx_into::<u64>().assured(
-            "the counter sums the nonnegative, finite seconds of every hold, far below u64 \
+        let pause_millis = counters.pause_seconds.get() * 1000.0;
+        let pause_millis_total = pause_millis.checked_approx_into::<u64>().assured(
+            "the counter sums the nonnegative, finite seconds of every pause, far below u64 \
              milliseconds",
         );
         Some(IngestorRateLimitTotals {
-            held_total: counters.held.get(),
+            paused_total: counters.paused.get(),
             throttled_total: counters.throttled.get(),
-            hold_millis_total,
+            pause_millis_total,
             rejected_total: counters.rejected.get(),
             program_rejections_total: counters.program_rejections.get(),
         })
@@ -272,6 +272,31 @@ impl Runtime {
         _reason: Option<BranchEvictionReason>,
     ) {
         // The partition's decision records the one removal, never a follower's local teardown.
+    }
+
+    pub(super) fn local_physical_node_id(&self) -> Option<ClusterNodeName> {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        dispatcher
+            .as_deref()
+            .map(|dispatcher| dispatcher.local_node_id().clone())
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "entry-point route startup installs one retained gauge handle for its \
+                      lifetime"
+        )
+    )]
+    pub(super) fn install_entrypoint_branches(
+        &self,
+        key: crate::metrics::EntrypointBranchMetricKey,
+        physical_node_id: Option<ClusterNodeName>,
+    ) -> crate::metrics::EntrypointBranchMetricHandle {
+        self.inner
+            .metrics
+            .install_entrypoint_branches(key, physical_node_id)
     }
 
     pub(super) fn observe_owned_branch_created(
@@ -821,7 +846,7 @@ impl Runtime {
             let Ok(view) = self.branch_partition_view_for_unit(domain, &parametrizer, unit) else {
                 continue;
             };
-            branches.extend(view.decided().map(|(key, _)| {
+            branches.extend(view.keys().map(|key| {
                 nervix_dataflow_graph::DataflowBranchStatistics {
                     branch: key.fingerprint().to_string(),
                     statistics: Default::default(),

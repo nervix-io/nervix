@@ -63,6 +63,7 @@ native targets and none of them is compiled there.
 | `OnceLock` | `sync::blocking` | The standard library's | Opaque, with a scheduling point before and after each read and write; no initializing read | Real: the standard library's, outside every model |
 | `LazyLock` | `sync::blocking` | The standard library's | Unavailable | Real: the standard library's, outside every model |
 | Task spawning, joining, yielding, aborting, tracking, the cooperative budget, and polling a future outside it with `unconstrained` | `task` | Tokio's and Tokio Util's | Modeled: Shuttle's Tokio, with the boundary's abort-on-drop handle; Shuttle keeps no cooperative budget, so `unconstrained` only forwards the poll | Real: Tokio's and Tokio Util's, outside every model |
+| Polling a future only within the cooperative budget | `task::within_budget` | The boundary's own, over Tokio's budget | The boundary's own; Shuttle keeps no cooperative budget, so it only forwards the poll | The boundary's own, over Tokio's budget, outside every model |
 | Blocking the runtime worker thread that calls it: the declared owners outside the executor | `task::block_in_place` | Tokio's | Unavailable | Real: Tokio's, outside every model |
 | Running admitted CPU callbacks or draining the ordered consensus lane in simulation | `task::spawn_cpu` | Tokio's blocking pool. Turmoil uses a simulated task yielding between callbacks | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
 | Running one synchronous job | `task::spawn_blocking` | Tokio's blocking pool. Turmoil runs the callback in one task of the calling simulated host | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
@@ -191,12 +192,12 @@ runner's step and wall bounds. Its production owner uses the boundary's watch an
 primitives; the permission adds no product thread or executor bypass.
 
 The executor admits decoded materialized snapshots into `state_read` and optional retained
-generator source views into `state_read_cache`. Each pool derives its capacity from the relay
-budget and counts independently in the startup total. A snapshot reserves its complete retained
+generator source views into `state_read_cache`. Each pool derives its capacity from the node's
+memory. A snapshot reserves its complete retained
 charge in the cache before returning its active-read charges. When that immediate reservation
 finds no room, the generator keeps only the current uncached read and its `state_read` admission
-through evaluation and dispatch. Neither active nor retained source views occupy the relay
-capacity that their evaluation, IPC encoding and remote acknowledgement storage need to finish.
+through evaluation and dispatch. Neither active nor retained source views occupy the room in Data
+that their evaluation, IPC encoding and remote acknowledgement storage need to finish.
 Retention adds no wait, worker pool or execution-mode backend.
 
 A live WASM guest's linear memory and table are charged to `state_read` too, for as long as the
@@ -242,6 +243,15 @@ every answer its broker gave before a publish failed this way. A future polled o
 is never made to yield, so its owner bounds how much it polls. Shuttle keeps no cooperative budget,
 and there `unconstrained` only forwards the poll. `std::time::Duration` remains a value in every
 mode.
+
+`nervix_primitives::task::within_budget` is the opposite, for a task that polls many futures at
+once, as one that owns a `FuturesUnordered` does. A Tokio primitive polled without budget does not
+wake its future at once, so the set goes on polling every other ready future, each in vain, before
+it lets the task yield. A turn then costs as many polls as the set has futures, and with thousands
+of them, finishing all costs the square of their number. A future within the budget is not polled
+once the budget is spent. It wakes itself instead, which ends the turn after a few of them. This is
+an operation of the boundary's own and no wrapper around one it re-exports: only the future handed
+to it pays for it, with one check of the budget for each poll and no allocation.
 The bounded executor still owns job admission, semaphore isolation, memory charges and cooperative
 cancellation; choosing a task primitive grants none of those permissions by itself.
 
@@ -420,11 +430,11 @@ No CPU work has priority over other CPU work: control work shares the CPUs with 
 | Form | Where it runs | What runs this way |
 | --- | --- | --- |
 | Inline (`CpuForm::Inline`) | In its caller's poll, on the async worker that runs it | Small, bounded work: control messages, acknowledgements, hellos and answers, loading the cluster signer from its stored key, and small fixed encodes such as a snapshot header |
-| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies and the `DESCRIBE INFERENCER` route scan |
+| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies, the `DESCRIBE INFERENCER` route scan, the walk of a state read over a unit's branches and the census of a relay's moving keys |
 | Behind the data-path semaphore (`CpuForm::Behind(CpuSemaphore::DataPath)`) | On a protected blocking thread, once granted a data-path permit | Data-plane and interconnect work that cannot yield, listed below |
 | Behind the control semaphore (`CpuForm::Behind(CpuSemaphore::Control)`) | On a protected blocking thread, once granted a control permit | Heavy control-plane work that cannot yield, listed below |
 | Behind the password semaphore | On a protected blocking thread, once granted a password permit | Password hashing and verification |
-| Plain blocking (`Executor::run_blocking` over `task::spawn_blocking`, no permit) | On the runtime's shared blocking threads | Probes that use little CPU and may never return: node detection's CPU-model and GPU probes and its ONNX Runtime probe, which loads the library every node needs; and operator file reads |
+| Plain blocking (`Executor::run_blocking` over `task::spawn_blocking`, no permit) | On the runtime's shared blocking threads | Probes that use little CPU and may never return: node detection's CPU-model and GPU probes and its ONNX Runtime probe, which loads the library every node needs; operator file reads; and, only while a shared thread is free (`Executor::run_blocking_if_free`), the operating system's memory figures of a node's memory reading |
 
 Connector-related blocking calls take the node's connector semaphore, and the consensus store keeps
 its writes ordered on one lane of its own, as
@@ -436,7 +446,9 @@ well under that bound. Cooperative work keeps each unit under it: a unit of byte
 hashing or copying one chunk of a payload, takes at most `COOPERATIVE_UNIT_BYTES` (64 KiB), and a
 unit of a loop over small items, each of which checks, moves or inserts one small value in about
 0.1 µs or less, takes at most `COOPERATIVE_UNIT_ITEMS` (1,024 items). The owner ends each unit with
-`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them.
+`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them. A
+loop that goes through the bytes of its items, as one that digests keys does, counts those too, and
+its unit ends after 64 KiB of them at the latest.
 
 Work whose time follows the bytes it holds and which is usually small, such as decoding or encoding
 one message, runs as `CpuForm::BySize(semaphore)`: inline while the job's charge is at most
@@ -482,17 +494,20 @@ operator code: UDF calls, JAQ transformations, the JAQ programs an HTTP request'
 
 Heavy control-plane work that cannot yield runs behind the control semaphore: compiling a UDF, a
 WASM module or a protobuf descriptor and inspecting an ONNX model for a statement (model validation
-and resources), licensing decision verification, generating a cluster identity or rotation key and signing a document with it (ML-DSA-65), restore archive parsing and planning and the
-restore conversions of deduplicator, window and materialized state, backup section conversions and
-captures, state-inspection captures, selections and encodes of processor, window, inferencer,
-materialized and published state, session events larger than `INLINE_JOB_BYTES`, which run as
-`BySize(Control)`, a state-inspection page stream's descriptor, Arrow bodies and resident container,
-encoded by the owner and decoded by the reader as `BySize(Control)`, so a page never waits behind
-the data work whose state it reads, and the inspection of a stored artifact's mapped staging. Its
-one default permit keeps compiles from piling up on the node's CPUs. Consensus traffic and every
-interconnect exchange other than an inspection page never take a control permit, so they never
-queue behind a compile, and a statement never waits behind operator code, which holds data-path
-permits.
+and resources), licensing decision verification, generating a cluster identity or rotation key and
+signing a document with it (ML-DSA-65), restore archive parsing and planning and the restore
+conversions of deduplicator, window and materialized state, backup section conversions and captures,
+the gathering of a state-inspection page's columns, the scans behind the counts of a `DESCRIBE`, the
+frames of a state read's reply, session events larger than `INLINE_JOB_BYTES`, which run as
+`BySize(Control)`, a state-inspection page stream's descriptor and Arrow bodies, encoded by the
+owner and decoded by the reader as `BySize(Control)`, so a page never waits behind the data work
+whose state it reads, and the inspection of a stored artifact's mapped staging. Two steps of a state
+inspection run inline for up to 1,024 items and behind this semaphore above that
+(`CpuForm::for_items`): putting the pages of moving keys into one order, and counting the rows a
+branch of a reorderer or correlator holds. Its one default permit keeps compiles from piling up on
+the node's CPUs. Consensus traffic and every interconnect exchange other than an inspection page
+never take a control permit, so they never queue behind a compile, and a statement never waits
+behind operator code, which holds data-path permits.
 
 ## Blocking Work Outside The Executor
 
@@ -526,6 +541,14 @@ total. Node detection's probes and operator file reads run on the same shared th
 `task::spawn_blocking` and no permit: they use little CPU, and a probe that never returns holds only
 its own thread.
 
+`Executor::run_blocking_if_free` runs such a job only while a shared thread is free, and answers at
+once that it did not run while none is. Work that only observes the node uses it, so an inspection or
+a scrape never waits behind calls that may be stuck: a [memory reading](sizing.md#how-much-room-a-server-has)
+reads the operating system's figures this way and gives a reason in their place when every thread is
+taken. The executor counts the jobs it has handed to the shared threads and compares that count with
+their number. The count orders nothing and holds no place: another job can take the last free thread
+between the comparison and the hand-over, and the job then waits for a thread as any other does.
+
 NATS authentication reads its immutable mounted credentials file through ordinary blocking I/O.
 Ingestor composition and the emitter host supply the actual node executor. The file's length is
 charged to credentials memory before its bytes are allocated, and the charge stays until the
@@ -548,6 +571,73 @@ a file whose owners block in different ways, such as the CLI's, has a permission
 
 The boundary check rejects either item in a file no permission lists it for, and a listed item its
 file no longer names.
+
+## Data Admission
+
+Work in motion does not reserve in a memory class. It reserves in the node's total of the memory its
+graphs hold (`HeldMemory`), by its kind (`DataKind`), and Data is the limit on that total
+([Execution Capabilities](node-settings.md#execution-capabilities) sizes it). There are no pools:
+one total, and extras that let some kinds of request go past Data.
+
+| Kind | What it reserves for | How far it may take the total | When it is served |
+| --- | --- | --- | --- |
+| Source | What a source brings in: the decoding of an ingestor's read, an endpoint's request input, a client producer's credit, a generator's output, a lookup's file | Data | Last |
+| Arriving | A batch arriving from another node: a receiver's relay grant and the read of its grant request | Data | After accepted work |
+| Completion | Finishing work the node accepted: programs, models, guests, windows, ingest groups, the decoding of a received body, of an endpoint request's body and of a client producer's batch | Data and the Data Completion Extra | First |
+| Transfer | Transfers between nodes on either node: encoding a batch to send, the interconnect's relay frames, acknowledgement watches and record storage, a cancellation's fence | Data and the Transfer Extra | First |
+| Emitting | Sends to external systems: an emitter's encoding | Data and the Emitting Extra | First |
+| Quiesce | Work a quiesce does itself | Data and the Quiesce Extra | First |
+
+A request names its size and is granted whole, or waits holding nothing; a request larger than
+everything its kind may use is refused at once (`AdmissionError::ExceedsBudget`). Freed memory goes
+to accepted work first, then to arriving batches, then to sources, and each kind's requests are
+served in the order they asked. A request of one accepted kind whose extra has no room does not hold
+back another accepted kind, and while any accepted work waits, nothing without an extra is served.
+`try_reserve` and `Reservation::try_grow_to` never overtake a waiting request.
+
+Input is admitted once, as new work from a source, at the point where it waits holding nothing:
+before an endpoint reads a request's body, before a client producer's credit is granted, and, for
+an ingestor, when it decodes what it read, which holds the ingestor back from reading more. Work
+that then follows on input whose room is already held, the decoding of a request's body or of a
+credited batch, is accepted work, so it never waits behind sources while that room is held.
+
+A reservation keeps how many of its bytes its extra let it take past Data, and gives exactly those
+back to that extra when it ends or narrows. Whenever memory frees and the extras' use adds up to more
+than the total holds above Data, the use leaks back into Data, the extra taken first first, and a
+reservation whose bytes already leaked gives them back from that leak. Bytes that join the total
+without a reservation, such as a batch kept after the step that made it, count against Data and
+against no extra: they hold back sources and arriving batches and leave every extra's room to the
+work that drains them.
+
+While a quiesce holds a unit, the unit's accepted work may go on into the Quiesce Extra once its own
+extra is full, so a pause completes on a node whose Data is stalled. Every unit's quiesce counters
+carry a quiesce scope (`QuiesceScope`), engaged by an entity gate operation for its domain from its
+engagement until its hold ends, by a domain's stop drain until its teardown ends, by a node's local
+drain, and by each force flush a unit owes. A processor branch, an ingestor route, an emitter, a
+reingestor and a generator run their work through `Executor::within_quiesce_scope` with their unit's
+scope, and so do their deliveries to another node: a producer's delivery to its relay's owner
+encodes its body and stores its records through the producing unit's executor, and a relay owner's
+delivery to the relay's consumers on other nodes through the relay unit's. An engagement serves
+the waiting requests it lets through. An executor binds only a scope of its own node, so the scope
+of an owner built without an executor lets nothing through.
+
+A copy the WASM host makes of a guest buffer counts in the total. The input it hands the guest is a
+Completion reservation, taken before the guest call and given back when the call returns. What the
+host reads out of a guest after the call, an emitted envelope, a saved state, a state description
+or an error reason, and the spill of a message larger than the guest's buffer count as held memory
+without waiting, for as long as the copy lives: the guest has already produced them, so a wait
+there would hold its call.
+
+A request that fits within Data while nothing waits takes its bytes with one compare-and-swap on the
+total. Everything else goes through one owner that keeps the extras' use and the waiting requests
+under a lock, and a release takes that lock only while something waits or to give back room it took
+past Data. A waiting request counts itself and then reads the total by read-modify-write before it
+checks for room the last time, and a release takes its bytes off the total by read-modify-write and
+then reads the count, so either the release serves the request or the request sees the release; an
+engagement reads the count by read-modify-write after it marks its scope. The Loom models
+`execution.data.release-meets-waiter` and `execution.data.engagement-meets-waiter` hold those two
+claims, and the Shuttle checks of `data::shuttle_checks` explore a release, a hold's end and an
+engagement racing a waiting request, and a withdrawal racing its grant.
 
 ## Executor Memory Admission
 
@@ -612,9 +702,9 @@ bulk memory or an open bulk stream:
   holds before it opens its stream. The receive gives that chunk's share back with its last write,
   before its copy is synchronized or selected, which take a share of bulk memory of their own.
 - An operation that keeps memory across steps that take classes of their own keeps it in the class
-  it takes first, and admits it together with one share of that class for the steps that may need
-  it (`Executor::allowance_of`), so no step waits for the class while the operation holds part of
-  it.
+  it takes first. The description of a relay keeps the census of its moving keys in state-read
+  memory, and admits it together with one share of that class for the steps that may need it
+  (`Executor::allowance_of`), so no step waits for the class while the operation holds part of it.
 
 An operation that keeps memory of a class for as long as it runs, and learns only on the way that a
 step needs more of it, gives all of it back before it waits. A restore keeps its archive's

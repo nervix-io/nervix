@@ -92,5 +92,110 @@ pub(super) fn benches(criterion: &mut Criterion) {
             }
         }
     }
+    decimal_list_arithmetic_benches(&runtime, &mut group);
     group.finish();
+}
+
+fn decimal_list_arithmetic_benches(
+    runtime: &BenchmarkRuntime,
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
+    use arrow_array::{Decimal128Array, Decimal256Array};
+    use nervix_models::i256;
+
+    for (label, elem_ty, add_ty, mul_ty, scalar_expr) in [
+        (
+            "decimal128",
+            DataType::Decimal128(10, 2),
+            DataType::Decimal128(11, 2),
+            DataType::Decimal128(13, 2),
+            "PARSE::<DECIMAL<2, 0>>('2')",
+        ),
+        (
+            "decimal256",
+            DataType::Decimal256(40, 4),
+            DataType::Decimal256(41, 4),
+            DataType::Decimal256(43, 4),
+            "PARSE::<DECIMAL<2, 0>>('2')",
+        ),
+    ] {
+        for width in [64_usize, 4_096] {
+            let child = StdArc::new(Field::new("item", elem_ty.clone(), false));
+            let data_type = DataType::List(child.clone());
+            let source = StdArc::new(Schema::new(vec![Field::new(
+                "items",
+                data_type.clone(),
+                false,
+            )]));
+            let lengths = [width, width / 2, width, 0];
+            let count: usize = lengths.iter().sum();
+            let values: arrow_array::ArrayRef = match elem_ty {
+                DataType::Decimal128(_, _) => StdArc::new(
+                    Decimal128Array::from_iter_values((0..count).map(|index| {
+                        i128::try_from(index % 127).assured("benchmark values are below 127") * 100
+                    }))
+                    .with_data_type(elem_ty.clone()),
+                ),
+                DataType::Decimal256(_, _) => StdArc::new(
+                    Decimal256Array::from_iter_values((0..count).map(|index| {
+                        i256::from_i128(
+                            i128::try_from(index % 127).assured("benchmark values are below 127")
+                                * 10_000,
+                        )
+                    }))
+                    .with_data_type(elem_ty.clone()),
+                ),
+                _ => unreachable!(),
+            };
+            let items: arrow_array::ArrayRef = StdArc::new(ListArray::new(
+                child,
+                OffsetBuffer::from_lengths(lengths),
+                values,
+                None,
+            ));
+            let batch = TypedBatch::try_new(source.clone(), vec![TypedArray::Generic(items)])
+                .verified("the decimal list benchmark matches its schema");
+            for (name, expression, out_elem) in [
+                (
+                    "add",
+                    "list_add(input.items, input.items)".to_string(),
+                    add_ty.clone(),
+                ),
+                (
+                    "scalar",
+                    format!("list_mul_scalar(input.items, {scalar_expr})"),
+                    mul_ty.clone(),
+                ),
+                (
+                    "absolute",
+                    "list_abs(input.items)".to_string(),
+                    elem_ty.clone(),
+                ),
+            ] {
+                let out_list = DataType::List(StdArc::new(Field::new("item", out_elem, false)));
+                let output = StdArc::new(Schema::new(vec![Field::new("result", out_list, false)]));
+                let program = parse_program(&format!("SET result = {expression}"))
+                    .verified("the decimal list benchmark expression is valid Plexus");
+                let compiled = compile_program_with_options_for_bindings(
+                    &program,
+                    output,
+                    [CompileBinding::writable("input", source.clone())],
+                    CompileOptions::default(),
+                )
+                .verified("the decimal list benchmark compiles");
+                let compiled = Arc::new(compiled);
+                assert!(runtime.execute(&compiled, &batch).is_ok());
+                group.throughput(Throughput::Elements(
+                    u64::try_from(count).assured("bounded benchmark lane count"),
+                ));
+                group.bench_with_input(
+                    BenchmarkId::new(format!("{label}/{name}"), width),
+                    &width,
+                    |bencher, _| {
+                        bencher.iter(|| runtime.execute(black_box(&compiled), black_box(&batch)))
+                    },
+                );
+            }
+        }
+    }
 }

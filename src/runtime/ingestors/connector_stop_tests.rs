@@ -34,8 +34,9 @@ use crate::runtime::reconnect_backoff::reconnect_policy;
 /// The intake of an ingestor whose pause only suspends it and whose input nothing acknowledges, as
 /// a Kafka topic declares it.
 const SUSPENDED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
-    nervix_models::IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic)
-        .capabilities(),
+    nervix_models::IngestorEntityCapabilities::of(nervix_models::IngestorEntityKind::Kafka(
+        nervix_models::KafkaIngestorEntity::Topic,
+    )),
     IngestorAckPolicy::None,
 );
 
@@ -279,7 +280,10 @@ async fn a_parallel_broker_batch_settles_its_excess_position_with_the_admitted_r
             max_backoff: Duration::from_millis(2),
         },
     };
-    let intake = IngestorIntakePolicy::declared(kind.capabilities(), acknowledgement);
+    let intake = IngestorIntakePolicy::declared(
+        nervix_models::IngestorEntityCapabilities::of(kind),
+        acknowledgement,
+    );
     let host = fixture.host(quiesce, shutdown.clone(), intake).await;
     let observations = Arc::new(Mutex::new(IngestorObservations::default()));
     let mut connector = empty_ingestor(observations.clone());

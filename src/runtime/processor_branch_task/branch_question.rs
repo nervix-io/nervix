@@ -75,8 +75,8 @@ pub(super) struct BranchQuestion {
     pub(super) parametrizer: ParametrizerName,
     /// The domain's shutdown, which is what tells the unit to stop.
     pub(super) stop: watch::Receiver<bool>,
-    /// Cancelled once a handover or the drop of the processor tells the unit to end.
-    pub(super) told_to_end: CancellationToken,
+    /// What the unit's handle told it of its end and of its state.
+    pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
 impl BranchQuestion {
@@ -192,7 +192,7 @@ impl BranchQuestion {
                 Ok(()) => return ActivityReport::GoesOn,
                 Err(refusal) => refusal,
             };
-            if !ends && self.told_to_end.is_cancelled() {
+            if !ends && UnitTenure::ends(&self.tenure) {
                 ends = true;
                 continue;
             }
@@ -268,7 +268,7 @@ impl BranchQuestion {
     pub(super) async fn wait_out(&self, mut partition_move: PartitionMoveWait) {
         nervix_primitives::select! {
             biased;
-            () = self.told_to_end.cancelled() => {}
+            () = UnitTenure::until_it_ends(&self.tenure) => {}
             () = self.stopping() => {}
             () = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,

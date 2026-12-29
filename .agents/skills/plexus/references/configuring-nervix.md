@@ -28,6 +28,8 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
+| How much more memory a node can take now and which limit leaves the least, in `DESCRIBE CLUSTER`, `SHOW NODES` and the `nervix_physical_memory_*` metrics | `Sizing A Node` → `How Much Room A Server Has` |
+| Which memories a server has, how two equal GPUs are told apart, GPU partitions and GPUs that use the server's RAM | `Node Settings` → `Physical Memory` |
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
@@ -89,8 +91,8 @@ For transaction preview scopes, operation and step impact, actual engagement, an
 inspection, read [Transaction Quiescence And Impact Inspection](https://docs.nervix.io/transaction-quiescence.html)
 directly. It is an architecture chapter and is outside the curated Plexus index.
 
-For how a `SHOW ... STATE` read is answered (owner routing, read origins, complete counts,
-continuation fences, refusals, bounds and sensitivity) and how a `DELETE ... STATE` or
+For how a `SHOW ... STATE` read is answered (the order of its rows, seeks, owner routing,
+continuations, refusals, bounds and sensitivity) and how a `DELETE ... STATE` or
 `UPDATE ... STATE` runs, read [State Inspection](https://docs.nervix.io/state-inspection.html)
 directly. It is an architecture chapter and is outside the curated Plexus index.
 
@@ -218,7 +220,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Carry ONNX state between rows of each branch | `INFERENCER` with `STATE SCHEMA`, `INITIALIZE` and `SAVE`; read `Runtime Nodes` → `Carried state` for the schema, initialization, port binding and reset contract |
 | Run custom guest processing | `WASM PROCESSOR` |
 | Reuse trusted batch-column logic inside expressions | `UDF` |
-| Match records from left and right relay sets | `CORRELATOR` |
+| Match records from left and right relay sets | `CORRELATOR` with `CORRELATE BY SCHEMA <schema>` and independent `LEFT` and `RIGHT` key constructions |
 | Change or remove the parametrization | `REINGESTOR` |
 | Produce timed records from one materialized relay | `GENERATOR` |
 | Publish records outside Nervix | `<CONNECTOR> <ENTITY> EMITTER`, selected from the declared pairs |
@@ -226,10 +228,14 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Read a session-local filtered view | `CREATE SUBSCRIPTION` |
 | Follow the active domain's clock from a client session | `ATTACH DOMAIN CLOCK` |
 
-For deduplication, define the identifying fields in an internal schema. `INHERIT` copies matching
-fields and `SET` computes or renames them in written order. The remembered key is separate from
-the branch key that places the record. Use `SHOW DEDUPLICATOR ... STATE` to read the typed fields
-and first-seen time, and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
+For deduplication, reordering and correlation, define the key fields in an internal schema and
+construct the key with `INHERIT` and ordered `SET` (separately for `LEFT` and `RIGHT` on a
+correlator). The processor key is separate from the branch key that places the record, follows
+schema declaration order for reordering, supports nested `ARRAY`/`VEC` fields, and uses the same
+`NULL = NULL` equality rule as Plexus `=`, `!=`, `IN`, simple `CASE` and `nullif`. Read
+`Runtime Nodes` for `SHOW DEDUPLICATOR ... STATE keys` (`seen_at` collision suffixing),
+`SHOW REORDERER ... STATE pending` (`ordering_key.<field>`), `SHOW CORRELATOR ... STATE left|right`
+(`correlation_key.<field>`), and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
 
 Use materialized relay dependencies when a node needs the latest record from another compatible
 relay. Do not use them to scan across branches. To correct a wrong value of such a record without
@@ -319,6 +325,10 @@ connection, retry and deadline limits.
   unfolds into several messages is acknowledged and redelivered as a whole; a `JAQ JSON` or
   `JAQ CBOR` payload's messages move on while the rest of it is read, and a failure ends it there,
   keeping the messages before it.
+- Protobuf codecs (`CREATE PROTOBUF CODEC`) and protobuf signaling protocols (`FORMAT PROTOBUF`)
+  write their `CONFIG { ... }` keys unquoted in lower case using only `file`, `files`, `include`,
+  and `includes`; quoted keys, other letter cases, and unknown names fail at parse time. See
+  [Schemas And Codecs](../../../../docs/src/schemas-and-codecs.md#codecs).
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
   use only `MODE NO ACK` on a `SYSLOG LISTENER` ingestor and a `SYSLOG COLLECTOR` emitter,
@@ -337,10 +347,10 @@ connection, retry and deadline limits.
   or reingestor whose input mixes it with other branches moves at its pace. `ALTER PARAMETRIZER
   <parametrizer> SET PARTITIONS <n>` changes the count on a running domain and moves each key's
   state to its new partition; confirm with `DESCRIBE PARAMETRIZER` that no previous count is still
-  moving before changing it again; read `Streams And State` → `Changing the partition count`. `MAX
+  moving before changing it again; read `Relays And State` → `Changing the partition count`. `MAX
   BRANCHES` is the parametrizer's total, which its partitions share, so it must be at least the
   partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX BRANCHES <n>` changes it, and
-  `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams And State` → `The Branch
+  `DESCRIBE PARAMETRIZER` shows each partition's share; read `Relays And State` → `The Branch
   Maximum`. For automatic or grouped transport partition inheritance, source agreement and
   Kafka/Pulsar reader placement, read `Partitioned Branches` → `Inherited Partitions` before
   choosing a declaration. Do not invent a count while discovery is pending or choose a transport
@@ -356,7 +366,8 @@ connection, retry and deadline limits.
   supplies the complete retry policy plus the confirmation window and timeout when that mode
   confirms asynchronously. No operational mode variable is inferred.
 - Write an envelope clause or `PROPERTIES` key only where the emitter's entity declares it, after
-  the payload and before the construction, in the documented order; see
+  the payload and before the construction, in the documented order; write declared `PROPERTIES`
+  keys without quotes in lower case (exact declared spelling); see
   [Emitters → Envelope clauses](../../../../docs/src/emitters.md#envelope-clauses).
 - For Pulsar subscription ownership and the required creation position of an owned subscription,
   read [Ingestors → Pulsar](../../../../docs/src/ingestors.md#pulsar). Distinguish creation policy
@@ -801,7 +812,11 @@ connection, retry and deadline limits.
   restart, move or backup loses no state. Losing the owner loses the changes since the last copy,
   and a process crash without a replica those since the last disk write, although their sources
   were answered and send nothing again; say so when a user picks the replica count or the interval
-  of a processor that must not lose state. A failed callback, a failed save included, negatively
+  of a processor that must not lose state. Newly bootstrapped clusters default
+  `RUNTIME_STATE_REPLICA_COUNT` to `1` (`0` remains valid to disable replicas, and existing
+  clusters keep their committed value); any stateful unit assigned fewer replicas than requested
+  shows `requested_replicas=<n>` in `SHOW CLUSTER STATUS` (and in `ClusterStatus.under_replicated_units`
+  and `nervix_placement_under_replicated_units{domain}`). A failed callback, a failed save included, negatively
   acknowledges its inputs, and the guest continues from its newest save. Output leaves before that
   save, so a redelivered input can emit again: the path stays at least once, and a guest that must
   not double-count redelivered input has to recognize it.
@@ -856,16 +871,21 @@ Choose checks relevant to the configured graph:
   and `state.<column>`, masking `SENSITIVE` payload fields and branch-key fields in returned rows.
   `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `SHOW WASM PROCESSOR`
   and `RESET WASM PROCESSOR`.
-- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];` and
-  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`
-  remove the rows the same condition lists in a `SHOW`. Check the reply per partition, and run the
-  `SHOW` again to see what a cancelled or failed statement left.
+- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  and `DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];`
+  remove the rows the same condition lists in a `SHOW`. For an inferencer, deleting a branch's
+  carried record resets it so its next accepted message starts from `INITIALIZE`. Check the reply
+  per partition, and run the `SHOW` again to see what a cancelled or failed statement left.
 - `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
-  corrects fields of the records the condition selects. An expression reads `state.<field>`,
+  and `UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
+  correct fields of the records the condition selects. An expression reads `state.<field>`,
   `branch.<field>` and constants. The rules for types, `OPTIONAL` and `SENSITIVE` fields are those of a
-  route's `SET`, and functions must be deterministic. A branch key field and the watermarks cannot be
-  set. Look at the values with a `SHOW` before you repeat an `UPDATE` whose answer was lost: no client
-  sends it again by itself, because a second `SET quota = state.quota + 1` raises a quota twice.
+  route's `SET`, and functions must be deterministic (for an inferencer, results keep exact `F32`
+  bits and declared shapes, and unadorned numeric literals take `F32`). A branch key field and the
+  watermarks cannot be set, and `header` stays read-only. Look at the values with a `SHOW` before
+  you repeat an `UPDATE` whose answer was lost: no client sends it again by itself, because a
+  second `SET quota = state.quota + 1` raises a quota twice.
 - `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and, at
   each unit's owner, how far every selected branch's newest save has been copied to the owner's disk
   and to each replica, with the same selection and paging clauses, and the guest's own description
@@ -1014,9 +1034,9 @@ Choose checks relevant to the configured graph:
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)
   before using a backup's source UUID to interpret recovery or cloning.
 - `DESCRIBE CLUSTER;` lists the prerequisites every live node brings and the nodes whose Raft
-  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, each live node's
-  held memory as that node reports it when asked, then each node's committed record: its detected
-  properties and its tags. Read
+  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, what each live node's
+  graphs hold and how much room is left as that node reads it when asked, then each node's committed
+  record: the memories of its server, its detected properties and its tags. Read
   [The Node Record](../../../../docs/src/node-settings.md#the-node-record) for what each property
   means and how tags are given. A node refused as it
   joins, or by its startup checks, names the setting and both values; read

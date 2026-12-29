@@ -34,7 +34,9 @@ pub enum WasmStateResetRuntimeAction {
         published: bool,
     },
     /// Apply the currently committed schedule while the reset gate remains held. Replicas install
-    /// the new generation before the execution owner saves its fresh guests' first state.
+    /// the new generation before the execution owner saves its fresh guests' first state. The
+    /// receiver applies what its own copy of the cluster state holds, so the leader asks an owner
+    /// only once that copy holds the phase it committed.
     ActivateCommittedSchedule,
     /// Restore the preceding branch tasks after a failure before generation publication.
     Abort,

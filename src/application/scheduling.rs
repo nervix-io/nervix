@@ -327,7 +327,7 @@ enum ShutdownDrainCordon {
 }
 
 /// Whether the release of a stopping node's drain cordon can commit without voters that are
-/// stopping too.
+/// stopping too, and so can the move of a unit to a node that stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShutdownReleaseQuorum {
     /// The stopping node and the voters that are live and not terminating form a quorum, so the
@@ -1730,7 +1730,7 @@ impl SessionServiceImpl {
     }
 
     /// Whether this stopping node and the voters that are live and not terminating can commit the
-    /// release of its drain cordon.
+    /// release of its drain cordon, or who takes a unit over.
     async fn shutdown_release_quorum(
         &self,
         local_node_id: &ClusterNodeName,
@@ -2170,13 +2170,18 @@ impl SessionServiceImpl {
             if excluded.contains(&label) {
                 continue;
             }
-            let needs_relocation = group.members.iter().any(|member| {
-                scheduled
-                    .placement
-                    .unit(member)
-                    .is_some_and(|unit| unit.is_assigned_to(node_id))
-            });
-            if needs_relocation {
+            // A planned move keeps the drained node as a replica of what it handed over, so a drain
+            // counts only what the node still runs, for a group as for a unit outside one.
+            let mut runs_on_drained_node = false;
+            for member in &group.members {
+                if let Some(placed) = scheduled.node(&member.node)
+                    && placed.unit_execution_node(member.unit) == Some(node_id)
+                {
+                    runs_on_drained_node = true;
+                    break;
+                }
+            }
+            if runs_on_drained_node {
                 return Self::relocate_placement_group_assignment(
                     scheduled,
                     desired,

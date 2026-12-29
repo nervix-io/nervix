@@ -449,6 +449,10 @@ impl<F: EmitterFamily> FakeEmitter<F> {
     }
 }
 
+impl<F: EmitterFamily> ConnectorDeclarations for FakeEmitter<F> {
+    const DEFINED_NAMES: ConnectorDefinedNames = nervix_models::defined_names(F::KIND.connector());
+}
+
 impl<F: EmitterFamily> EmitterConnector for FakeEmitter<F> {
     const KIND: EmitterEntityKind = F::KIND;
     type Plan = Self;

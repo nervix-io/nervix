@@ -293,7 +293,7 @@ impl Runtime {
                     PersistedRuntimeStateEntry {
                         lineage,
                         lsm: 0,
-                        payload: encode_branch_lru_snapshot(&[]).map_err(|error| {
+                        payload: encode_branch_lru_snapshot(&[], None).map_err(|error| {
                             OwnershipHandoffError::checkpoint(error.to_string())
                         })?,
                     },
@@ -532,8 +532,9 @@ impl Runtime {
     /// The checkpoint a handoff carries for an expected placement that no walk of the frozen
     /// entity's state captured and no running guest or model stored.
     ///
-    /// A reorderer branch keeps its held rows only in its routed publication, and stores its newest
-    /// one first. Every other placement carries the newest checkpoint on this node's storage.
+    /// A reorderer branch keeps its held rows only in its routed publication, a correlator branch its
+    /// waiting records, and both store their newest one first. Every other placement carries the
+    /// newest checkpoint on this node's storage.
     pub(super) async fn uncaptured_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -541,7 +542,10 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
-        if placement.state.kind() == RuntimeStateKind::Reorderer {
+        if matches!(
+            placement.state.kind(),
+            RuntimeStateKind::Reorderer | RuntimeStateKind::Correlator
+        ) {
             return self.held_rows_handoff_checkpoint(placement, store).await;
         }
         store

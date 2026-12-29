@@ -32,29 +32,36 @@ use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, 
 use nervix_primitives::sync::Arc;
 
 use super::{
-    ExecutionBuildError, ExecutionRevision, ExecutionStep, RelayPartitioning,
-    RelaySubscriptionDefinition, RelayUnitRef, Runtime, RuntimeError,
+    ExecutionBuildError, ExecutionRevision, ExecutionStep, RelayBoundaryServices,
+    RelayPartitioning, RelaySubscriptionDefinition, RelayUnitRef, ResolvedParametrization, Runtime,
+    RuntimeError,
     entity_swap_restore::{EntitySwapJournal, RelayRepartitionSwap},
 };
+use crate::registry::NodePartitionTransition;
 
-/// How the previous partition count placed the keys of every relay of `revision` whose parametrizer
-/// is in a partition transition.
+/// The partition transitions that the routing snapshot publishes with the relay units of
+/// `revision`.
 pub(super) fn relay_transitions(
     revision: &ExecutionRevision,
-) -> super::HashMap<RelayName, RelayPartitioning> {
+) -> super::HashMap<RelayName, NodePartitionTransition> {
     let mut transitions = super::HashMap::default();
     for node in revision.nodes.values() {
         if node.kind() != ModelKind::Relay {
             continue;
         }
         if let Some(transition) = &node.partition_transition {
-            transitions.insert(
-                RelayName::from(&node.identifier),
-                RelayPartitioning::of_partitions(transition.previous),
-            );
+            transitions.insert(RelayName::from(&node.identifier), transition.clone());
         }
     }
     transitions
+}
+
+impl RelayBoundaryServices {
+    /// Whether `parametrization` divides this relay into other units than the ones these services
+    /// serve.
+    pub(super) fn is_repartitioned_by(&self, parametrization: &ResolvedParametrization) -> bool {
+        self.partitioning != RelayPartitioning::of(Some(parametrization))
+    }
 }
 
 impl Runtime {
@@ -84,11 +91,10 @@ impl Runtime {
                 return Ok(BTreeSet::new());
             };
             for relay in revision.activation.relays.values() {
-                let desired = RelayPartitioning::of(Some(&relay.parametrization));
                 let Some(services) = execution.relay_services.get(&relay.name) else {
                     continue;
                 };
-                if services.partitioning != desired {
+                if services.is_repartitioned_by(&relay.parametrization) {
                     repartitioned.push((relay.clone(), services.clone()));
                 }
             }
@@ -128,6 +134,7 @@ impl Runtime {
             .await;
             let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
             let services = Arc::new(previous.repartitioned(partitioning));
+            RelayBoundaryServices::adopt_deferred_owner_deliveries(&services);
             {
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(execution_unavailable());

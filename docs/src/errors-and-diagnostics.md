@@ -768,11 +768,11 @@ mismatch, an AVRO array nested to another depth than the internal `ARRAY` and `V
 on bytes the format carries natively. A rule whose field's innermost elements are not
 of the rule's type is the registry's `InvalidModel` refusal of the codec.
 
-A `DECIMAL`, alone or as a list element, is refused by the boundary that cannot carry it, under an
-error of its own that names the field: `RegistryError::CodecDecimalField` for any codec before its
-wire fields are compared, `WasmDecimalField` for the input and output schemas of a WASM processor,
-and `UdfDecimalArgument` and `UdfDecimalReturn` for a UDF. A store's refusal is its declared
-`RejectedType`, and an expression's is the VM's compile error.
+A codec unable to carry a `DECIMAL` reports `RegistryError::CodecDecimalField` with the field's
+name. A store's refusal is its declared `RejectedType`, and an expression's is the VM's compile
+error. When a WASM guest generates an oversized decimal value, the output route's
+`ON VALIDATION ERROR` arms receive the row and the name of the field. A Roto decimal operation
+that overflows reports a row error with code `overflow`.
 
 Codec compilation, decoding and encoding return `CodecError` reports. The codec context names the
 codec, and the field when one is at fault, and the typed reason stays beneath it: a
@@ -2011,8 +2011,12 @@ in memory, applies backpressure, and restarts resolution from the first dependen
 These are successful *resolution outcomes*, not error reports. A missing record during an ownership
 handoff may take the same declared policy when a remote description says rejected, absent, or not
 ready. A transport failure or an executed remote failure does not become absence. A remote read
-has no deadline of its own: a busy owner delays the message rather than failing it. When the
-interconnect's liveness ends the owner or its connection, the read ends as a transport failure.
+has no deadline of its own: a busy owner delays the message rather than failing it. When a
+connection to a live owner breaks while describing or transferring a snapshot, the read waits
+for a replacement connection and asks again from the start; if an installed routing revision
+moves the unit to another owner before the read completes, that handoff becomes absence so the
+reader follows the new owner. When the owner leaves cluster membership, the domain stops, or an
+executed remote read fails, the read ends as a failure.
 
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner
@@ -2338,9 +2342,10 @@ without running the model again.
 
 Inference inspection uses the shared typed state-inspection refusals. A stateless inferencer is
 `NOT_MATERIALIZED`; missing installed state or an unavailable owner is refused rather than replaced
-with zeros. Native tensor access retains `InferencerError::StateTensor { index }` beneath the
-page's typed column error. Invalid positions and changed publication cuts refuse continuation;
-row, byte, descriptor and executor admission bounds keep their existing typed outcomes.
+with zeros. Native tensor access retains `InferencerError::StateTensor { index }` beneath the page's
+typed column error. A continuation whose position does not belong to the table is refused as stale,
+and a later publication never refuses one. A page that uses up its rows, bytes, memory or time ends
+with what it has.
 
 ### Client Inspection Admission
 
@@ -2929,9 +2934,8 @@ operation as fields. The payload is never presented again, whatever the arms do:
 acknowledgement root resolves with the rest of its batch once what the arms send is accepted, and
 `nervix_ingestor_rate_limit_rejected_total` or `nervix_ingestor_rate_limit_program_rejections_total`
 counts a permanent rejection; `nervix_ingestor_rate_limit_throttled_total` counts a throttle.
-A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with cause
-`rejected` and the same record as its detail, while the ingestor's own arms run beside that answer
-with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
+A `CLIENT PRODUCER` batch rejected this way records each row as `Rejected` in its outcome. The
+ingestor's own arms receive the rate limit error with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
 payload, ends the intake of its batch as `IngestorIntakeError::RateLimit`, which the host reports as
 an ingestor error before the batch is presented again.
 
@@ -3289,34 +3293,32 @@ that refuses the reservation reports `BulkReceiveWindowRefused` naming the peer,
 with `BulkReceiveWindowUnbacked`, which carries the window and the budget as numbers.
 
 The interconnect validates and bounds the wire request before its operation handler runs. A delivery
-that finds no free correlation position waits for one in the order it asked. Only a registry whose
-positions have all used up their identities ends it, with `CorrelationIdentityExhausted`, or one
-that ended with its runtime, with `CorrelationOwnerEnded`. An ask waits for relay memory as one
-charge for its records, its encoded batch and its encoded request, because that lack of room is
-temporary. Rows that take more than the node's whole relay budget report `ExceedsRelayMemory`, with
-the budget's typed `AdmissionError` beneath it. Rows that are longer encoded than the node writes
-for one relay operation report `ExceedsEncodedLimit`, with the body's `EncodedPastLimit` beneath it.
-Rows that take more to describe than one of the two nodes allows one message report
-`DescriptionLimit`, which names that node. Several rows whose charge is larger than what an ask
-waits for, and that find no room for it at once, report `NoRoomAtOnce`. The delivery asks for fewer
-of them in each case, so only a single row that is too large fails, and none fails for
-`NoRoomAtOnce`. A receiver that cannot issue a relay grant answers with a typed `RelayGrantRefusal`,
-never an HTTP status, and the sender decides from the refusal's class, a method of the refusal,
-without reading any text. A grant request waits for the relay memory its reading, decoding and
-operation need, as one charge taken while the grant holds nothing of the budget, for as long as its
-sender declared it may be held: half the delivery's dispatch timeout. A grant still without room
-when that wait ends is answered with the memory refusal, a capacity refusal the delivery is held
-back on, and so is a budget closed because the node stops. A delivery larger than the whole relay
-budget is answered with the receive bound its sender cuts the batch to, and with the memory refusal
-only when its batch is too small to cut. The sender's transport reports the refusal as
+correlation that has no free position reports `CorrelationCapacity`; an exhausted generation reports
+`CorrelationIdentityExhausted`. A delivery the sender's total has no room for waits for room, as
+transfer work, before its body is encoded, or sends fewer of its rows first, because that lack of
+room is temporary. It reports `AdmissionTotalTimeout`, with the typed `AdmissionError` beneath it,
+once its five-minute bound has passed. A batch that takes more than transfer work may ever hold is
+not refused either: it goes in parts that fit. When the parts that are out get no answer for as long
+as that bound, the rows after them report `PartsUnanswered`, naming a node that owes answers and the
+bound. `CorrelationMemory`, with the `AdmissionError` beneath it as well, is left for a total that
+closed because the node stops. A receiver that cannot issue a relay grant answers with a typed
+`RelayGrantRefusal`, never an HTTP status, and the sender decides from the refusal's class, a method
+of the refusal, without reading any text. A grant request waits for the room in Data its reading,
+decoding and operation need, as one charge taken while the grant holds nothing of the node's total,
+for as long as its sender declared it may be held: half the delivery's dispatch timeout. A grant
+still without room when that wait ends is answered with the memory refusal, a capacity refusal the
+delivery is held back on, and so is a total closed because the node stops. A delivery with more rows
+than the receiver's Data has room for is refused with `RowDescriptions` before it waits, and its
+sender goes on with fewer rows at a time. The sender's transport reports the refusal as
 `TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
 refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
 refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
 and the refusal and keeps the transport report beneath it. A delivery still held when its bound
 passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. These refusals
-judge no payload and preserve ingestor retry ownership. An ask dropped before its receiver decided
-it, and a registry that ends, resolve the shares they hold negatively once. Stale generations and
-registrar runs are ordinary unmatched reports logged at `debug`, and never resolve current work.
+judge no payload and preserve ingestor retry ownership. Ending a registered delivery before
+admission or shutting its owner down resolves its held shares negatively once. Stale generations and
+registrar runs are ordinary unmatched reports
+logged at `debug`, and never resolve current work.
 
 A transport error describes connection, admission, framing, deadline, or delivery failure. A remote
 control response instead preserves a typed failure *subject* and one of four classes: rejected by
@@ -3438,41 +3440,43 @@ beneath it: no admission registration, a body that is not one Arrow section of t
 metadata or acknowledgement sidecars whose row count differs from the body's, acknowledgement
 registrations on a subscription fan-out, a branch key that does not decode, a key that lands in
 another partition than the one the payload names (`RemoteRelayDecodeError::Unit`, naming the
-addressed unit), or rows that do not assemble into a relay batch. A batch of a partitioned relay
-that names no concrete key has no partition: the producer refuses it with
-`RelayPartitionError::UnparametrizedBatchOfPartitionedRelay` and fails its record acknowledgements.
-The Arrow body, `BranchKeyError` or relay batch failure stays beneath that. An Arrow body that is
-not one canonical IPC stream framed within its own bytes is `ArrowBodyError::Framing`, naming the
-`IpcFramingDefect`: a message without its continuation marker, a stream cut inside a message, a
-negative length, metadata that is not an Arrow message, a column buffer outside its message's body,
-or bytes behind the end-of-stream marker. The decoder refuses it before it allocates or reads
-anything from a declared length, for a relay body and for an Arrow section of a sealed snapshot or a
-backup archive alike. A client batch names the same defects as the reason of its `Malformed` defect.
-A stream that is framed within its bytes and declares what Arrow's reader would panic on, a field
-type Nervix does not carry or a record batch at odds with its own schema, is refused by the same
-scan as `ArrowBodyError::Decode`, a defect of the body, before the reader reads it. Should the
-reader still panic on a body the scan admitted, that ends its decode job, and the decoder reports it
-as `ArrowBodyError::Decode` too rather than as work the node could not execute: decoding the same
-body again would panic again. On the encoding side, a writer whose output outgrows its carriage's
-limit before the body is complete is `ArrowBodyError::EncodedPastLimit`, carrying the bytes it
-reached and the limit, with Arrow's writer error beneath; any other writer failure stays
-`ArrowBodyError::Encode`. A processor state page owner decides on that variant alone to carry the
-rows in smaller bodies, and refuses a single row past the limit as `reply_too_large`. A delivery to
-another node decides on it alone to ask for fewer rows. A decoded batch the local relay boundary
-refuses is the separate `RuntimeError::DispatchRemoteRelay`. Remote payload handling returns these
-as `error-stack` reports: the receiver logs the whole chain, and a payload it refused before
-admitting it is answered with the chain rendered as the reason. [Cluster
-Interconnect](./interconnect.md) defines the exchange forms, limits, deadlines, and relay
-acknowledgement boundaries. A receiver sends a record acknowledgement back until it is delivered, so
-none is lost between two live nodes. A record acknowledgement whose receiver leaves the cluster, or
-whose admitting receiver run ends, becomes an ordinary negative acknowledgement: the node that
-forwarded it fails it with a reason that names the receiver and which of the two ended it, and the
-ingestor retries the record as it retries any failed acknowledgement; see [Record Acknowledgements
-Follow The Receiver Run](./interconnect.md#record-acknowledgements-follow-the-receiver-run). Local
-interconnect transport, typed request, and streaming-handler failures carry reports through their
-callers. A layer that changes the failure's meaning adds context to the existing report, so the
-caller can still inspect the transport or producer cause. The HTTP/2 and rkyv boundary sends the
-classified remote result or its rejection text, rather than serializing the local cause chain.
+addressed unit), or rows that do not assemble into a relay batch. A batch of a partitioned relay that
+names no concrete key has no partition: the producer refuses it with
+`RelayPartitionError::UnparametrizedBatchOfPartitionedRelay` and fails its record acknowledgements. The Arrow body, `BranchKeyError` or relay batch failure stays beneath
+that. An Arrow body that is not one canonical IPC stream framed within its own bytes is
+`ArrowBodyError::Framing`, naming the `IpcFramingDefect`: a message without its continuation
+marker, a stream cut inside a message, a negative length, metadata that is not an Arrow message, a
+column buffer outside its message's body, or bytes behind the end-of-stream marker. The decoder
+refuses it before it allocates or reads anything from a declared length, for a relay body and for
+an Arrow section of a sealed snapshot or a backup archive alike. A client batch names the same
+defects as the reason of its `Malformed` defect. A stream that is framed within its bytes and
+declares what Arrow's reader would panic on, a field type Nervix does not carry or a record batch
+at odds with its own schema, is refused by the same scan as `ArrowBodyError::Decode`, a defect of
+the body, before the reader reads it. Should the reader still panic on a body the scan admitted,
+that ends its decode job, and the decoder reports it as `ArrowBodyError::Decode` too rather than
+as work the node could not execute: decoding the same body again would panic again. On the
+encoding side, a writer whose output outgrows its carriage's limit before the body is complete is
+`ArrowBodyError::EncodedPastLimit`, carrying the bytes it reached and the limit, with Arrow's
+writer error beneath; any other writer failure stays `ArrowBodyError::Encode`. Two owners decide on
+that variant alone to carry the rows in smaller bodies. A processor state page refuses a single row
+past the limit as `reply_too_large`, and a relay delivery fails one with this error beneath
+`RelayRefusal::RemoteEncoding`. A decoded
+batch the local relay boundary refuses is the separate
+`RuntimeError::DispatchRemoteRelay`. Remote payload handling returns these as `error-stack`
+reports: the receiver logs the whole chain, and a payload it refused before admitting it is
+answered with the chain rendered as the reason.
+[Cluster Interconnect](./interconnect.md)
+defines the exchange forms, limits, deadlines, and relay acknowledgement boundaries. A receiver
+sends a record acknowledgement back until it is delivered, so none is lost between two live nodes.
+A record acknowledgement whose receiver leaves the cluster, or whose admitting receiver run ends,
+becomes an ordinary negative acknowledgement: the node that forwarded it fails it with a reason that
+names the receiver and which of the two ended it, and the ingestor retries the record as it retries
+any failed acknowledgement; see
+[Record Acknowledgements Follow The Receiver Run](./interconnect.md#record-acknowledgements-follow-the-receiver-run).
+Local interconnect transport, typed request, and streaming-handler failures carry reports through
+their callers. A layer that changes the failure's meaning adds context to the existing report, so
+the caller can still inspect the transport or producer cause. The HTTP/2 and rkyv boundary sends
+the classified remote result or its rejection text, rather than serializing the local cause chain.
 
 ```mermaid
 sequenceDiagram
@@ -3706,12 +3710,21 @@ names no branch field value. Materialized-state inspection refuses a missing sch
 schema or resolved branch metadata as `not_ready`; it never substitutes an empty sensitivity set.
 Local and remote report failures retain their complete cause chain in that `debug` record.
 
-State inspection during a partition transition reports `not_ready` when the read may include a
-branch its holder released and was not yet told to forget, or when a unit's move stamp changed
-between the read's first stamps and that unit's page. It returns no partial page or inflated counts.
-A full memory class holds an inspection back until it has room, within the read deadline, and is
-never a refusal. Unavailable owners and expired read deadlines retain their existing typed outcomes.
-These refusals contain no branch field values.
+While a partition count changes, a table read reports `not_ready` when two copies of a branch count
+the same, so it never lists a branch twice. The description of a relay reports it when installation
+or forget changes a unit's keys between their census and their count, so it never prints inflated
+counts. A census that exceeds the session byte budget is `reply_too_large`. A full memory class
+holds an inspection back until it has room and is never a refusal: a table page that has looked at
+nothing when its time is up says so, and its reply ends with a continuation. A count that runs short
+of the share of a description that keeps a census is reported at `debug` as `not_ready` and never
+reaches the reader, because the description asks again within a larger share.
+
+An owner that refuses a page names the later committed state that explains it, when it has applied
+one. The coordinator then plans the rest of its reply by that state, and only the refusal of an
+unchanged schedule reaches the reader ([When the schedule changes during a
+reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). A table read reports
+`deadline` only when it could not even be planned in its time. Unavailable owners keep their typed
+outcome. These refusals contain no branch field values.
 
 ### State Changes
 
@@ -3936,17 +3949,16 @@ another kind, with outputs left untouched, and a non-null output pointer require
 A producer answers with typed values rather than command dispositions. A refused open carries a
 `ClientProducerRefusal`, every submitted batch one `ClientSubmissionOutcome`, and an ended producer
 one `ClientProducerEndReason`; see [Producers](./client-session-protocol.md#producers). The outcome
-classes are the failure classification for a batch, and a client decides from them alone:
-`NotAdmitted` guarantees that no row entered the graph, `ProcessingFailed` reports an admitted batch
-whose acknowledgement failed and may have had effects, and `OutcomeUnknown` reports a batch whose
-effects cannot be established. An invalid batch names one `ClientBatchDefect`; its message and the
-detail of a processing failure are bounded to 1 KiB, never quote a payload value, and are display
-text only. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
+classes tell the application which results it can use. `NotAdmitted` guarantees that no row
+entered the graph. `Rows` names each admitted row that failed or was interrupted. A failed or
+interrupted row can still have effects. `OutcomeUnknown` describes a whole batch whose results
+could not be established. An invalid batch names one `ClientBatchDefect` and carries up to 1 KiB
+of display text. A row failure carries up to 256 bytes of display text. Both forms omit payload
+values. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
 resends on its declared backoff, not a failure. A node with no room or data-path permit free to
 decode a batch holds the batch until they free; it answers `Busy` only while it stops and its executor
-admits no more work. A batch that fails after it was
-dispatched resolves its acknowledgement root negatively, which the producer receives as
-`ProcessingFailed` with `Rejected`.
+admits no more work. A negative acknowledgement after dispatch gives that row the `Rejected`
+result. The notice stream carries the graph node's diagnostic when its error policy publishes one.
 
 A consumer open is either `Opened` or a typed `EmitterOpenRefusal` for the domain, emitter kind,
 schema, execution availability or capacity. A settlement is an ordinary typed outcome:
@@ -4328,7 +4340,7 @@ the point where a value could otherwise enter a diagnostic:
 | A WASM guest's saved state and a checkpoint transfer | The revision, the lengths and the digest; never guest bytes |
 | A backup or a restore | The section path, the entity and the check that failed; never archive contents, password hashes, resource bytes, payload columns or branch field values |
 | Credentials that do not authenticate a call | The refusal alone, in the call's status |
-| A client batch's defect and the detail of a processing failure | Display text bounded to 1 KiB that quotes no payload value |
+| A client batch's defect or a row failure | Display text bounded to 1 KiB for a batch defect and 256 bytes for a row failure, without payload values |
 | A failure another node executed | That node's operator description, as opaque text beside an already typed class and subject |
 | A branch | The fingerprint of its key, as the next section describes |
 

@@ -31,7 +31,6 @@ use super::{
     },
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
-    swap_stops::UpstreamStops,
     *,
 };
 
@@ -58,6 +57,88 @@ impl EntitySwapContext<'_> {
     /// What `owner` reads on this node once the swap has replaced it.
     pub(super) fn inputs_after(&self, owner: &NodeUnitRef) -> UnitInputs {
         UnitInputs::of(self.revision, owner, self.local_node_id)
+    }
+}
+
+/// What a swap's change does to one processor it replaces or moves.
+#[derive(Clone, Copy)]
+pub(super) struct ProcessorChange {
+    /// Whether the change replaces the processor, and with it every unit that runs here. Otherwise
+    /// it moves units of it, and the units that keep their place run on.
+    replaces: bool,
+    /// Whether the change deletes the keys the deduplicator stored.
+    purges_deduplicator: bool,
+    /// Whether the change ends the state the processor's units keep, so that nothing goes on from
+    /// it: a new key ends the order in which a reorderer admitted the rows it holds.
+    ends_state: bool,
+    /// Whether the change also resets the state of the WASM processor.
+    resets_state: bool,
+}
+
+impl ProcessorChange {
+    /// What `change` does to `processor`, which it replaces when `replaces`, and moves units of
+    /// otherwise.
+    ///
+    /// The change aspects own which node-local state a change invalidates, so the swap applies that
+    /// contract rather than re-deriving it per processor kind.
+    pub(super) fn of(change: &EntitySwapExecution, processor: &NodeRef, replaces: bool) -> Self {
+        let mut purges_deduplicator = false;
+        let mut ends_state = false;
+        for purge in change.state_purges.get(processor).into_iter().flatten() {
+            match purge {
+                nervix_models::StatePurge::DeduplicatorKeyspace => purges_deduplicator = true,
+                // The rows a reorderer holds were admitted under the key this swap replaces, so
+                // each branch of the previous task releases them in that key's order as it hands
+                // over, before the replacement takes any input.
+                nervix_models::StatePurge::ReordererBuffer => ends_state = true,
+                // Each branch of the previous task cuts and reports the records that still wait in
+                // it as it hands over, and leaves a saved copy without any, so the replacement
+                // starts with none and there is nothing to purge.
+                nervix_models::StatePurge::CorrelationBuffer => {}
+                // Window, inferencer and WASM state is carried through the branch handoff rather
+                // than persisted per keyspace, so their replacements start from the flushed
+                // snapshot instead of a purge.
+                nervix_models::StatePurge::WindowAccumulator
+                | nervix_models::StatePurge::InferencerWarmState
+                | nervix_models::StatePurge::WasmGuestState => {}
+            }
+        }
+        let resets_state = processor.kind == ModelKind::WasmProcessor
+            && change.dynamic_updates.iter().any(|update| {
+                matches!(
+                    update,
+                    DynamicExecutionUpdate::WasmStateReset { processor: reset, .. }
+                        if *reset == processor.identifier
+                )
+            });
+        Self {
+            replaces,
+            purges_deduplicator,
+            ends_state,
+            resets_state,
+        }
+    }
+
+    /// What becomes of `unit` of the processor, which this node runs as `installed` plans it and
+    /// the swap to `revision` ends: who goes on from its state, if anybody does.
+    pub(super) fn course_of(
+        self,
+        unit: &NodeUnitRef,
+        installed: &ExecutionRevision,
+        revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> UnitCourse {
+        if self.ends_state || !revision.continues_unit_state(installed, unit) {
+            return UnitCourse::Ends;
+        }
+        let goes_on_here = revision.nodes.get(&unit.node).is_some_and(|node| {
+            Runtime::scheduled_unit_executes_locally(node, unit.unit, local_node_id)
+        });
+        if goes_on_here {
+            UnitCourse::Replaced
+        } else {
+            UnitCourse::HandedOver
+        }
     }
 }
 
@@ -544,7 +625,13 @@ impl Runtime {
         for unit in self.running_ingestor_units(domain, &ingestor) {
             nervix_primitives::task::consume_budget().await;
             self.keep_ingestor_listener(context.revision, &ingestor, unit, context.local_node_id);
-            self.stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+            let route_stop = Self::ingestor_swap_route_stop(
+                context.revision,
+                &ingestor,
+                unit,
+                context.local_node_id,
+            );
+            self.stop_ingestor_unit(domain, &ingestor, unit, route_stop)
                 .await
                 .change_context_lazy(build)?;
             journal.step(step).record_stopped(unit);
@@ -572,6 +659,7 @@ impl Runtime {
         domain: &DomainName,
         entity: &NodeRef,
         revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
@@ -627,10 +715,11 @@ impl Runtime {
                 entrypoints: old_entrypoints,
             }
         };
+        let route_stop = Self::reingestor_swap_route_stop(revision, entity, local_node_id);
         // A route that waits for the owner of a branch's partition holds up the task that feeds it,
         // so each route learns of its stop first.
         for route in &old_entrypoints {
-            route.begin_stop(RouteStop::Finish);
+            route.begin_stop(route_stop);
         }
         // The tasks end first: what they flush goes to the routes, which finish it afterwards.
         for task in old_tasks {
@@ -639,7 +728,7 @@ impl Runtime {
         }
         for runtime in old_entrypoints {
             nervix_primitives::task::consume_budget().await;
-            runtime.stop(RouteStop::Finish).await;
+            runtime.stop(route_stop).await;
         }
         Ok(())
     }
@@ -862,22 +951,51 @@ impl Runtime {
         Ok(())
     }
 
-    /// Stops the task of each of `units` of the processor `entity`, which all run on this node, and
-    /// keeps the branches it hands over in `journal`: for the unit's replacement or, if the swap
-    /// fails afterwards, for the task itself. A processor `revision` does not plan, or the
+    /// The units of the processor or emitter `entity` to swap whose task runs on this node: those
+    /// the swap stops.
+    pub(super) fn running_units_to_swap(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+        replace_all: bool,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> Vec<Unit> {
+        let units =
+            self.processor_units_to_swap(domain, entity, revision, replace_all, local_node_id);
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return Vec::new();
+        };
+        let mut running = Vec::with_capacity(units.len());
+        for unit in units {
+            let owner = NodeUnitRef::new(entity.clone(), unit);
+            let runs_here = match entity.kind {
+                ModelKind::Emitter => execution.emitter_tasks.contains_key(&owner),
+                _ => execution.node_tasks.contains_key(&owner),
+            };
+            if runs_here {
+                running.push(unit);
+            }
+        }
+        running
+    }
+
+    /// Stops the task of each unit of the processor `entity` to swap where it runs on this node,
+    /// and keeps the branches it hands over in `journal`: for the unit's replacement or, if the
+    /// swap fails afterwards, for the task itself. A processor `revision` does not plan, or the
     /// installed execution lacks, fails the swap before anything of it stops.
     ///
     /// The swap has already held the processor's input relays, so nothing new reaches it, and holds
     /// none of the relays it delivers into. So each task finishes the input it already received and
     /// delivers what its routes buffered, with no limit of its own. The registrations of a stopped
     /// unit stay, for its replacement to read on through.
-    pub(super) async fn stop_swapped_processor_units(
+    pub(super) async fn stop_swapped_processor(
         &self,
         domain: &DomainName,
         entity: &NodeRef,
         revision: &ExecutionRevision,
-        units: &[Unit],
-        stops: UpstreamStops<'_>,
+        change: ProcessorChange,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
@@ -914,9 +1032,11 @@ impl Runtime {
             })
             .change_context(build()));
         }
-        for unit in units {
+        for unit in
+            self.running_units_to_swap(domain, entity, revision, change.replaces, local_node_id)
+        {
             nervix_primitives::task::consume_budget().await;
-            let owner = NodeUnitRef::new(entity.clone(), *unit);
+            let owner = NodeUnitRef::new(entity.clone(), unit);
             let task = {
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(unavailable());
@@ -928,7 +1048,7 @@ impl Runtime {
                 journal.record_processor_stop(owner.clone(), plan);
                 task
             };
-            task.put_on_course(stops.course_of(&owner, revision, &installed));
+            task.put_on_course(change.course_of(&owner, &installed, revision, local_node_id));
             let handoffs = task
                 .handoff()
                 .await
@@ -937,6 +1057,9 @@ impl Runtime {
                 })
                 .change_context_lazy(build)?;
             journal.keep_processor_handoffs(&owner, handoffs);
+            #[cfg(feature = "testing")]
+            self.hold_or_fail_entity_swap(domain, entity, local_node_id)
+                .await?;
         }
         Ok(())
     }
@@ -948,8 +1071,7 @@ impl Runtime {
         &self,
         context: EntitySwapContext<'_>,
         entity: &NodeRef,
-        state_purges: &BTreeMap<NodeRef, Vec<nervix_models::StatePurge>>,
-        replace_all: bool,
+        change: ProcessorChange,
         journal: &mut EntitySwapJournal,
         deferred: &mut DeferredSwapWork,
     ) -> error_stack::Result<(), RuntimeError> {
@@ -960,6 +1082,8 @@ impl Runtime {
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
+        self.stop_swapped_processor(domain, entity, revision, change, local_node_id, journal)
+            .await?;
         let desired_specs = &revision.processors;
         let missing_desired = || {
             Report::new(ExecutionBuildError::MissingDesiredNode {
@@ -982,33 +1106,16 @@ impl Runtime {
         else {
             return Err(missing_desired());
         };
-        // The change aspects own which node-local state a swap invalidates, so the runtime
-        // applies that contract rather than re-deriving it per processor kind. A purge deletes
-        // state the previous task reads, so it waits until nothing else of the swap can fail, and
-        // the units whose state it deletes start their replacements only after it.
-        let mut purges_state = false;
-        for purge in state_purges.get(entity).into_iter().flatten() {
-            match purge {
-                nervix_models::StatePurge::DeduplicatorKeyspace => {
-                    purges_state = true;
-                    deferred.purge(SwapStatePurge::Deduplicator(DeduplicatorName::from(
-                        &entity.identifier,
-                    )));
-                }
-                // A reorderer's previous task released the rows it held, in the order of the key
-                // this swap replaces, as it stopped. Window, correlator, inferencer and WASM state
-                // is carried through the branch handoff rather than persisted per keyspace, so
-                // their replacements start from the flushed snapshot instead of a purge.
-                nervix_models::StatePurge::ReordererBuffer
-                | nervix_models::StatePurge::WindowAccumulator
-                | nervix_models::StatePurge::CorrelationBuffer
-                | nervix_models::StatePurge::InferencerWarmState
-                | nervix_models::StatePurge::WasmGuestState => {}
-            }
+        // A purge deletes state the previous task reads, so it waits until nothing else of the
+        // swap can fail, and the replacements start only after it.
+        if change.purges_deduplicator {
+            deferred.purge(SwapStatePurge::Deduplicator(DeduplicatorName::from(
+                &entity.identifier,
+            )));
         }
 
         let units =
-            self.processor_units_to_swap(domain, entity, revision, replace_all, local_node_id);
+            self.processor_units_to_swap(domain, entity, revision, change.replaces, local_node_id);
         for unit in units {
             nervix_primitives::task::consume_budget().await;
             let owner = NodeUnitRef::new(entity.clone(), unit);
@@ -1022,9 +1129,8 @@ impl Runtime {
             } else {
                 None
             };
-            // Every input of the replacement must have its relay boundary before any state that
-            // only the previous task reads is deleted, so starting the replacement cannot fail
-            // once it is.
+            // Every input of the replacement must have its relay boundary before the swap's last
+            // step, so starting the replacement cannot fail then.
             if executes_locally {
                 let mut missing_boundary = None;
                 {
@@ -1046,7 +1152,7 @@ impl Runtime {
                 }
             }
             #[cfg(feature = "testing")]
-            if journal.stopped_reader(&owner) || executes_locally {
+            if !journal.stopped_reader(&owner) && executes_locally {
                 self.hold_or_fail_entity_swap(domain, entity, local_node_id)
                     .await?;
             }
@@ -1080,10 +1186,10 @@ impl Runtime {
                 owner,
                 replacement,
             };
-            if purges_state {
-                deferred.attach_later(attach);
-            } else {
+            if change.resets_state {
                 self.attach_processor_unit(domain, attach, journal)?;
+            } else {
+                deferred.attach_later(attach);
             }
         }
         Ok(())

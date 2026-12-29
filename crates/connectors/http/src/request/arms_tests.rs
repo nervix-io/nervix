@@ -521,12 +521,13 @@ async fn judging_a_body_is_one_data_path_job_and_keeps_the_body_counted() {
     assert_eq!(judged.body.bytes.as_ptr(), arrived_at);
     assert_eq!(held(), counted);
     assert_eq!(
-        executor.memory(MemoryClass::Relay).reserved_bytes,
-        0,
+        executor.data_memory().total_bytes,
+        counted,
         "the job returned its charge"
     );
     drop(judged.body);
     assert_eq!(held(), 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 /// The registry compiles every program at `CREATE` and holds every condition to a format, so a plan

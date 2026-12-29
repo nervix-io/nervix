@@ -14,11 +14,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::ClusterNodeName;
-use nervix_primitives::sync::{Arc, watch};
+use nervix_execution::{DataKind, Executor};
+use nervix_models::{
+    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, RemoteAckRegistration,
+};
+use nervix_primitives::sync::{Arc, atomic::Ordering, watch};
 
 use super::{
-    ADMISSION_SWEEPS, DeliveryRow, RelayAdmissionUpdate, RemoteDispatchError,
+    ADMISSION_SWEEPS, CLAIMS_CLOSED, DeliveryRow, RelayAdmissionUpdate, RemoteDispatchError,
     RemoteDispatchRegistry, TestMembership,
     model::{AdmissionUpdate, CorrelationModel, RecordExpectation},
 };
@@ -64,6 +67,8 @@ impl RecordWitness {
 
 pub(super) struct CorrelationCase {
     owners: RemoteDispatchRegistry,
+    /// The executor whose relay class the case's records are charged to.
+    executor: Executor,
     model: CorrelationModel,
     /// Which receiver runs the case ended, which the registry and the model both read.
     membership: TestMembership,
@@ -84,10 +89,16 @@ impl CorrelationCase {
             None => 1,
         };
         let owners = RemoteDispatchRegistry::new(capacity);
-        let snapshot = owners.executor.snapshot().relay_memory;
-        assert_eq!(snapshot.reserved_bytes, 0);
+        let executor = Executor::default();
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
+        // Record storage is transfer work: it may take the total up to Data and the Transfer Extra.
+        let memory_capacity = executor
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .assured("the default Data and Transfer Extra add up to a byte count");
         let mut case = Self {
             owners,
+            executor,
             model: CorrelationModel::new(capacity),
             membership: TestMembership::default(),
             records: Vec::new(),
@@ -99,7 +110,7 @@ impl CorrelationCase {
             // Captured sweep policy occupies one header in the same allocation. It stays charged
             // until the last attached record ends, independently of the number of empty rows.
             bytes_per_delivery: std::mem::size_of::<DeliveryRow>(),
-            memory_capacity: snapshot.capacity_bytes,
+            memory_capacity,
         };
         case.assert_matches();
         for chunk in bytes.get(1..).unwrap_or_default().chunks(STEP_BYTES) {
@@ -147,21 +158,17 @@ impl CorrelationCase {
     fn register_rows(&mut self, receiver: ClusterNodeName, count: usize, mask: u8, single: bool) {
         let mut rows = self.rows(count, mask);
         let expected = self.model.register_rows(receiver.clone(), &rows.records);
-        if expected.is_none() && !self.model.closed {
-            // A delivery waits while every position is taken. This one stops waiting at once.
-            assert_eq!(self.owners.deliveries.standing().free, 0);
-            return;
-        }
         let actual = if single {
             let root = rows
                 .acks
                 .pop()
                 .assured("single registration prepared exactly one row");
             self.owners
-                .register_ack(receiver, root)
+                .register_ack(&self.executor, receiver, root)
                 .map(|id| vec![Some(id)])
         } else {
-            self.owners.register_acks(receiver, rows.acks)
+            self.owners
+                .register_acks(&self.executor, receiver, rows.acks)
         };
         match (expected, actual) {
             (Some(expected), Ok(actual)) => {
@@ -170,7 +177,9 @@ impl CorrelationCase {
             }
             (None, Err(error)) => assert_eq!(
                 *error.current_context(),
-                RemoteDispatchError::CorrelationOwnerEnded
+                RemoteDispatchError::CorrelationCapacity {
+                    capacity: self.model.capacity
+                },
             ),
             (expected, actual) => {
                 panic!("registration differs: expected={expected:?}, actual={actual:?}")
@@ -180,10 +189,6 @@ impl CorrelationCase {
 
     fn register_admission(&mut self) {
         let expected = self.model.register_admission();
-        if expected.is_none() && !self.model.closed {
-            assert_eq!(self.owners.admissions.standing().free, 0);
-            return;
-        }
         match (expected, self.owners.register_admission()) {
             (Some(expected), Ok((actual, updates))) => {
                 assert_eq!(actual, expected);
@@ -192,7 +197,9 @@ impl CorrelationCase {
             }
             (None, Err(error)) => assert_eq!(
                 *error.current_context(),
-                RemoteDispatchError::CorrelationOwnerEnded
+                RemoteDispatchError::CorrelationCapacity {
+                    capacity: self.model.capacity
+                },
             ),
             (expected, actual) => {
                 panic!("admission differs: expected={expected:?}, actual={actual:?}")
@@ -205,48 +212,65 @@ impl CorrelationCase {
         drop(self.admissions.remove(&id));
     }
 
+    fn registration(id: u64) -> RemoteAckRegistration {
+        RemoteAckRegistration {
+            ack_id: id,
+            registrar: ClusterNodeIdentity::new(Self::node(0), ClusterNodeIncarnation::new(1)),
+        }
+    }
+
     /// The process epoch of one of three receiver runs, chosen by `parameter`.
     fn receiver_run(parameter: u8) -> u64 {
         u64::from(parameter % 3)
     }
 
-    /// One receiver run admits two records and an identity that may name none.
-    fn admit_several(&mut self, selection: u8, parameter: u8) {
+    fn admit_batch(&mut self, selection: u8, parameter: u8) {
+        let first = self.model.select(selection, parameter);
+        let second = self.model.select(selection ^ 8, parameter);
+        // Keep both detached entries and non-record registrations in the same public bulk path.
+        let foreign = self.model.select(5, parameter);
+        let ids = [Some(first), None, Some(second), Some(foreign)];
         let run = Self::receiver_run(parameter);
-        for selection in [selection, selection ^ 8, 5] {
-            let id = self.model.select(selection, parameter);
-            self.model.admit(id, run);
-            self.probes.insert(id);
-            self.owners.admit_ack(id, run);
+        let mut registrations = Vec::new();
+        for id in ids {
+            if let Some(id) = id {
+                self.model.admit(id, run);
+                self.probes.insert(id);
+                registrations.push(Some(Self::registration(id)));
+            } else {
+                registrations.push(None);
+            }
         }
+        self.owners.admit_acks(&registrations, run);
     }
 
-    /// A delivery takes a position and is given up before anything is stored in it, as one is that
-    /// finds no relay memory before its bound passes.
-    fn abandon(&mut self, parameter: u8) {
-        let (expected, lane) = if parameter % 2 == 0 {
-            (self.model.abandon_records(), &self.owners.deliveries)
-        } else {
-            (self.model.abandon_admission(), &self.owners.admissions)
-        };
-        if expected.is_none() && !self.model.closed {
-            assert_eq!(lane.standing().free, 0);
-            return;
-        }
-        match (expected, self.owners.reserve_now(lane)) {
-            (Some(expected), Ok(reserved)) => {
-                assert_eq!(reserved.id(), expected);
-                self.probes.insert(expected);
-            }
-            (None, Err(error)) => assert_eq!(
-                *error.current_context(),
-                RemoteDispatchError::CorrelationOwnerEnded
-            ),
-            (expected, actual) => {
-                let actual = actual.map(|reserved| reserved.id());
-                panic!("a position differs: expected={expected:?}, actual={actual:?}")
-            }
-        }
+    fn memory_refusal(&mut self, parameter: u8, mask: u8) {
+        let reserved = self
+            .model
+            .memory(self.bytes_per_row, self.bytes_per_delivery);
+        let available = self
+            .memory_capacity
+            .checked_sub(reserved)
+            .assured("bounded deliveries fit in the room for transfer work");
+        let reservation = self
+            .executor
+            .try_reserve(nervix_execution::DataKind::Transfer, available)
+            .assured("this case is the sole owner of the executor's total");
+        let rows = self.rows(1 + usize::from(parameter % 4), mask | 1);
+        self.model.refuse(&rows.records);
+        let error = self
+            .owners
+            .register_acks(&self.executor, Self::node(parameter), rows.acks)
+            .expect_err("record storage cannot fit while all of its room is held");
+        assert_eq!(
+            *error.current_context(),
+            RemoteDispatchError::CorrelationMemory
+        );
+        assert_eq!(
+            self.executor.snapshot().data.total_bytes,
+            self.memory_capacity
+        );
+        drop(reservation);
     }
 
     /// Sweeps once or many times, after a newer run replaced a receiver run or membership removed
@@ -307,7 +331,7 @@ impl CorrelationCase {
                 self.model.admit(id, run);
                 self.owners.admit_ack(id, run);
             }
-            6 => self.admit_several(selection, parameter),
+            6 => self.admit_batch(selection, parameter),
             7 => {
                 let expected = self.model.progress(id, None);
                 assert_eq!(self.owners.report_ack(id), expected);
@@ -333,7 +357,7 @@ impl CorrelationCase {
             }
             12 => self.sweep(selection, parameter),
             13 => assert_eq!(self.owners.holds_ack(id), self.model.holds(id)),
-            14 => self.abandon(parameter),
+            14 => self.memory_refusal(parameter, mask),
             _ => self.shutdown(),
         }
     }
@@ -344,30 +368,24 @@ impl CorrelationCase {
             self.owners.swept_positions().collect::<Vec<_>>(),
             expected_positions
         );
-        for (side, lane) in [&self.owners.deliveries, &self.owners.admissions]
-            .into_iter()
-            .enumerate()
-        {
-            let standing = lane.standing();
-            let returned = self.model.free[side].len();
-            assert_eq!(standing.claimed, self.model.claimed[side]);
-            assert_eq!(standing.returned, returned);
-            assert_eq!(standing.sealed, self.model.closed);
-            if !self.model.closed {
-                assert_eq!(
-                    standing.free,
-                    self.model.capacity - self.model.claimed[side] + returned,
-                    "a delivery waits only while no position is free"
-                );
-            }
-        }
-        let memory = self.owners.executor.snapshot().relay_memory;
+        let sealed = if self.model.closed { CLAIMS_CLOSED } else { 0 };
         assert_eq!(
-            memory.reserved_bytes,
+            self.owners.next_delivery.load(Ordering::Relaxed),
+            self.model.claimed[0] | sealed
+        );
+        assert_eq!(
+            self.owners.next_admission.load(Ordering::Relaxed),
+            self.model.claimed[1] | sealed
+        );
+        assert_eq!(self.owners.deliveries.len(), self.model.free[0].len());
+        assert_eq!(self.owners.admissions.len(), self.model.free[1].len());
+        assert_eq!(self.owners.deliveries.is_closed(), self.model.closed);
+        assert_eq!(self.owners.admissions.is_closed(), self.model.closed);
+        assert_eq!(
+            self.executor.snapshot().data.total_bytes,
             self.model
                 .memory(self.bytes_per_row, self.bytes_per_delivery)
         );
-        assert_eq!(memory.capacity_bytes, self.memory_capacity);
         assert_eq!(self.records.len(), self.model.records.len());
         for (actual, expected) in self.records.iter_mut().zip(&self.model.records) {
             actual.assert_matches(expected);
@@ -437,10 +455,7 @@ impl CorrelationCase {
                 );
             }
         }
-        assert_eq!(
-            self.owners.executor.snapshot().relay_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(self.executor.snapshot().data.total_bytes, 0);
         self.shutdown();
         self.assert_matches();
         self.shutdown();

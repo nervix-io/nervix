@@ -30,8 +30,11 @@
 use nervix_interconnect::{RelayAdmission, RelayAdmissionDecision, RoutedReader, RoutedSessions};
 use nervix_relay_channel::{PlacesClosed, Reserved, TryTake};
 
+#[cfg(feature = "testing")]
+use super::relay_held_messages::RelayMessageHold;
 use super::{
-    relay_boundary::OwnerDelivery,
+    domain_clock::DomainStopping,
+    relay_boundary::{DeferredLocalAdmission, OwnerDelivery},
     relay_held_messages::RelayHeldMessages,
     relay_part::{Audience, RelayEnd, RelayPart},
     relay_transit::RelayTransitStay,
@@ -52,7 +55,7 @@ impl Departure {
         Self(CancellationToken::new())
     }
 
-    fn announce(&self) {
+    pub(super) fn announce(&self) {
         self.0.cancel();
     }
 
@@ -174,7 +177,10 @@ pub(super) enum Reached {
 #[must_use = "the relay counts the batch until this is dropped, for the answer of its sender"]
 pub(super) struct Entered {
     pub(super) reached: Reached,
-    _transit: Arc<RelayTransitStay>,
+    /// Whether another node has gone on from an earlier copy of the state these rows end in here,
+    /// so every reader still receives the batch while the source is told to send the rows again.
+    pub(super) state_left_behind: bool,
+    _transit: Option<Arc<RelayTransitStay>>,
 }
 
 /// A batch's turn in a part, with the permits of every gate it passes.
@@ -183,6 +189,42 @@ pub(super) struct Entry<'part> {
     _permits: GatePermits<'part>,
     /// Counts the batch among what waits for room, from its first wait until the relay counts it.
     _waiting: Option<nervix_execution::HeldBytes>,
+    /// An active consumer of this unit is unplaced while the domain is stopping on this node, so
+    /// this batch is parked in the part's unplaced queue rather than fanned out immediately.
+    hold_unplaced_while_stopping: bool,
+}
+
+/// A routed batch that has taken its FIFO turn and been admitted before pausing at the
+/// `pause_remote_relay_dispatch_if_armed` test seam, without holding any gate permit across the
+/// pause.
+#[cfg(feature = "testing")]
+pub(super) struct PausedRoutedEntry {
+    pub(super) place: Reserved,
+    pub(super) hold: Arc<RelayMessageHold>,
+    pub(super) transit: Arc<RelayTransitStay>,
+    pub(super) reached: Reached,
+    _waiting: Option<nervix_execution::HeldBytes>,
+}
+
+async fn wait_for_unplaced_or_stopping(
+    unplaced_changes: &mut watch::Receiver<u64>,
+    domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+) {
+    match domain_stopping {
+        Some(stopping) => {
+            nervix_primitives::select! {
+                biased;
+                _ = unplaced_changes.changed() => {}
+                _ = stopping.wait_for(|state| *state != DomainStopping::Nowhere) => {}
+            }
+        }
+        None => {
+            unplaced_changes.changed().await.discarded(
+                "closing the unplaced-reader watch means the relay unit ended; the caller \
+                 re-checks its route on the next iteration",
+            );
+        }
+    }
 }
 
 impl<'part> Entrance<'part, '_> {
@@ -211,6 +253,7 @@ impl<'part> Entrance<'part, '_> {
             }
             TryTake::Closed => return Err(self.relay_ended()),
         };
+        let mut domain_stopping: Option<watch::Receiver<DomainStopping>> = None;
         if let Entering::Relay { .. } = self.entering {
             let faults = &self.runtime.inner.fault_injection;
             faults.pause_owner_relay_fanout_if_armed(self.domain).await;
@@ -230,15 +273,56 @@ impl<'part> Entrance<'part, '_> {
                     // so what the permits find stays so until the batch is stored. The end of the
                     // relay here waits for no permit: the parts it finds take nothing more, and a
                     // sender whose part it missed finds the route ended.
-                    if let Entering::Relay { route } = self.entering
-                        && (!unit.is_current_route(route) || route.ended().is_cancelled())
-                    {
-                        return Err(NotEntered::RouteChanged);
+                    if let Entering::Relay { route } = self.entering {
+                        if !unit.is_current_route(route) || route.ended().is_cancelled() {
+                            return Err(NotEntered::RouteChanged);
+                        }
+                        if unit.has_unplaced_readers() {
+                            if domain_stopping.is_none() {
+                                let bound = nervix_primitives::expect_lint!(
+                                    nervix::lifecycle_call,
+                                    "binds the domain clock only on the cold path when an active \
+                                     consumer is unplaced so the batch can watch for domain stop",
+                                    self.runtime.bind_domain_clock(self.domain)
+                                );
+                                if let Ok(clock) = bound {
+                                    domain_stopping = Some(clock.follow_stopping());
+                                }
+                            }
+                            let stopping = domain_stopping
+                                .as_ref()
+                                .is_some_and(|s| *s.borrow() != DomainStopping::Nowhere);
+                            if stopping {
+                                return Ok(Entry {
+                                    place,
+                                    _permits: permits,
+                                    _waiting: waiting,
+                                    hold_unplaced_while_stopping: true,
+                                });
+                            }
+                            // Subscribe and mark unchanged before dropping the gate permits so a
+                            // schedule swap that places or drops the consumer immediately after
+                            // the gate opens cannot be missed, and schedule installation never
+                            // deadlocks on this wait.
+                            let mut unplaced_changes = unit.subscribe_unplaced_changed();
+                            unplaced_changes.mark_unchanged();
+                            drop(permits);
+                            if waiting.is_none() {
+                                waiting = Some(held_messages.wait_for_room(self.batch));
+                            }
+                            self.while_wanted(wait_for_unplaced_or_stopping(
+                                &mut unplaced_changes,
+                                domain_stopping.as_mut(),
+                            ))
+                            .await?;
+                            continue;
+                        }
                     }
                     return Ok(Entry {
                         place,
                         _permits: permits,
                         _waiting: waiting,
+                        hold_unplaced_while_stopping: false,
                     });
                 }
                 Err(closed) => closed,
@@ -248,6 +332,83 @@ impl<'part> Entrance<'part, '_> {
             }
             self.while_wanted(closed.wait_open()).await?;
         }
+    }
+
+    /// Takes the FIFO turn, validates readers, admits the transport delivery, and starts transit
+    /// accounting for a routed batch before pausing at the test-only
+    /// `pause_remote_relay_dispatch_if_armed` seam. Drops gate permits before returning so a local
+    /// swap on this node cannot deadlock against the pause.
+    #[cfg(feature = "testing")]
+    pub(super) async fn enter_routed_before_pause(
+        &self,
+        span: RelayMessageSpan,
+    ) -> Result<PausedRoutedEntry, NotEntered> {
+        let entry = self.enter().await?;
+        let unit = self.part.unit();
+        let reached = self.who_gets_it()?;
+        let held_messages = unit.relay().held_messages();
+        held_messages.claim_borrowed(self.batch);
+        let bytes = self.batch.held_bytes();
+        let Some(hold) = RelayHeldMessages::admit_routed(held_messages, span, bytes) else {
+            return Err(NotEntered::RelayEnded(RelayEnd::Dropped));
+        };
+        if !self.sender.admit() {
+            return Err(NotEntered::SenderGone);
+        }
+        let transit = Arc::new(RelayTransitStay::begin(unit.transit().clone()));
+        let Entry {
+            place,
+            _permits,
+            _waiting,
+            ..
+        } = entry;
+        drop(_permits);
+        Ok(PausedRoutedEntry {
+            place,
+            hold,
+            transit,
+            reached,
+            _waiting,
+        })
+    }
+
+    /// Completes storing a routed batch whose turn was reserved and admitted by
+    /// [`Self::enter_routed_before_pause`] once the test dispatch pause has been released.
+    #[cfg(feature = "testing")]
+    pub(super) async fn finish_routed_after_pause(
+        &self,
+        paused: PausedRoutedEntry,
+        readers: &[RoutedReader],
+        sessions: RoutedSessions,
+    ) -> Result<Entered, NotEntered> {
+        let unit = self.part.unit();
+        let _permits = loop {
+            nervix_primitives::task::consume_budget().await;
+            match unit.try_pass_arrival_gates() {
+                Ok(permits) => break permits,
+                Err(closed) => closed.wait_open().await,
+            }
+        };
+        let PausedRoutedEntry {
+            place,
+            hold,
+            transit,
+            reached,
+            _waiting,
+        } = paused;
+        let _ = self.part.publish(
+            place,
+            self.batch,
+            hold,
+            transit.clone(),
+            Sender::Producer(None),
+            Audience::Named { readers, sessions },
+        )?;
+        Ok(Entered {
+            reached,
+            state_left_behind: false,
+            _transit: Some(transit),
+        })
     }
 
     /// Runs `wait` for as long as the batch's sender still wants it here and its way in holds.
@@ -285,7 +446,6 @@ impl<'part> Entrance<'part, '_> {
         entry: Entry<'part>,
     ) -> Result<Entered, NotEntered> {
         let unit = self.part.unit();
-        let reached = self.who_gets_it()?;
         let held_messages = unit.relay().held_messages();
         held_messages.claim_borrowed(self.batch);
         let bytes = self.batch.held_bytes();
@@ -300,12 +460,25 @@ impl<'part> Entrance<'part, '_> {
         let Some(hold) = hold else {
             return Err(NotEntered::RelayEnded(RelayEnd::Dropped));
         };
+        if entry.hold_unplaced_while_stopping {
+            self.part
+                .hold_unplaced_while_stopping(entry.place, self.batch, hold, self.sender)?;
+            return Ok(Entered {
+                reached: Reached::All,
+                state_left_behind: false,
+                _transit: None,
+            });
+        }
+        let reached = self.who_gets_it()?;
+        let state_left_behind =
+            matches!(self.entering, Entering::Relay { .. }) && unit.loses_state();
         // A drain that reads the relay after the sender heard that the relay took the batch finds
         // it counted, here or in what counts it next.
         let transit = Arc::new(RelayTransitStay::begin(unit.transit().clone()));
         let entered = Entered {
             reached,
-            _transit: transit.clone(),
+            state_left_behind,
+            _transit: Some(transit.clone()),
         };
         let runs = match self.entering {
             Entering::Relay { .. } => {
@@ -419,6 +592,33 @@ impl RelayBoundaryServices {
                 return Ok(());
             }
             let unit = sending.part.unit();
+            // Keep post-swap batches strictly behind any deferred batches of the same branch
+            // still draining onto the replacement owner.
+            if self.deferred_owner_deliveries.is_active() {
+                let wait = self
+                    .deferred_owner_deliveries
+                    .wait_until_drained_or_handoff(unit.unit(), &batch.key);
+                let waited = match sending.producer {
+                    Some(producer) => producer.run_until_cancelled(wait).await,
+                    None => {
+                        wait.await;
+                        Some(())
+                    }
+                };
+                if waited.is_none() {
+                    return RelayRejection::refuse(batch, RelayRefusal::ProducerLifetimeEnded);
+                }
+            }
+            if self.try_defer_for_planned_move(
+                sending.runtime,
+                sending.domain,
+                sending.relay,
+                unit.unit(),
+                batch,
+            ) {
+                sending.depart();
+                return Ok(());
+            }
             let route = unit.owner_route();
             if route.ended().is_cancelled() && unit.is_current_route(&route) {
                 // A route is replaced before it ends, except at the end of the relay here.
@@ -470,7 +670,13 @@ impl RelayBoundaryServices {
             };
             let refusal = match entered {
                 // The producer counts the batch among its own work until it answered its share.
-                Ok(_) => {
+                Ok(entered) => {
+                    if entered.state_left_behind {
+                        let reason = RelayRefusal::StateLeftBehind.to_string();
+                        for ack in batch.attached_acks() {
+                            ack.no_ack(reason.clone());
+                        }
+                    }
                     sending.depart();
                     return Ok(());
                 }
@@ -484,6 +690,80 @@ impl RelayBoundaryServices {
                 Err(NotEntered::ReaderGone) => RelayRefusal::ReaderEnded,
             };
             return RelayRejection::refuse(batch, refusal);
+        }
+    }
+
+    /// Delivers a deferred swap-handoff batch directly onto a local owner unit without re-waiting
+    /// on [`DeferredOwnerDeliveries`].
+    pub(super) async fn enqueue_deferred_owner_batch(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        relay: &RelayName,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+    ) -> DeferredLocalAdmission {
+        if self.is_dropped() {
+            return DeferredLocalAdmission::Dropped;
+        }
+        let part = match self.bind_part(&batch.key, None) {
+            Ok(part) => part,
+            Err(cause) => {
+                let reason = cause.current_context().to_string();
+                for ack in &batch.acks {
+                    ack.no_ack(reason.clone());
+                }
+                return DeferredLocalAdmission::Failed;
+            }
+        };
+        let relay_unit = part.part().unit();
+        if relay_unit.unit() != unit {
+            return DeferredLocalAdmission::MovedElsewhere;
+        }
+        let route = relay_unit.owner_route();
+        if !route.is_local(self.local_node()) {
+            return DeferredLocalAdmission::MovedElsewhere;
+        }
+        if self.remote_dispatcher.is_none() && !relay_unit.remote_readers().is_empty() {
+            let reason = RelayRefusal::RemoteDispatcherUnavailable.to_string();
+            for ack in &batch.acks {
+                ack.no_ack(reason.clone());
+            }
+            return DeferredLocalAdmission::Failed;
+        }
+        let entrance = Entrance {
+            runtime,
+            domain,
+            relay,
+            part: part.part(),
+            batch,
+            entering: Entering::Relay { route: &route },
+            sender: Sender::Producer(None),
+        };
+        match entrance.pass(self).await {
+            Ok(entered) => {
+                if entered.state_left_behind {
+                    let reason = RelayRefusal::StateLeftBehind.to_string();
+                    for ack in batch.attached_acks() {
+                        ack.no_ack(reason.clone());
+                    }
+                }
+                DeferredLocalAdmission::Admitted
+            }
+            Err(NotEntered::RelayEnded(RelayEnd::Dropped)) => DeferredLocalAdmission::Dropped,
+            Err(NotEntered::RouteChanged) => DeferredLocalAdmission::MovedElsewhere,
+            Err(
+                NotEntered::SenderGone
+                | NotEntered::RelayEnded(RelayEnd::Stopped)
+                | NotEntered::NoReader
+                | NotEntered::ReaderGone,
+            ) => {
+                let reason = RelayRefusal::ServiceLifetimeEnded.to_string();
+                for ack in &batch.acks {
+                    ack.no_ack(reason.clone());
+                }
+                DeferredLocalAdmission::Failed
+            }
         }
     }
 

@@ -2,9 +2,10 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The sizes a runtime value's remote form takes and writes when archived, and what
-//!   converting it back and rendering its canonical JSON text take; and the buffer layout a
-//!   projection of rows into new arrays allocates, writes into an Arrow IPC body and gathers
-//!   through, counted from the rows themselves, with the capacities that build exactly that layout.
+//!   converting it back and rendering its canonical JSON text take; what the rows of an Arrow array
+//!   carry, however much longer the array they were cut from is; and the buffer layout a projection
+//!   of rows into new arrays allocates, writes into an Arrow IPC body and gathers through, counted
+//!   from the rows themselves, with the capacities that build exactly that layout.
 //! - **Depends on.** The runtime value and row representations, the remote value forms, Arrow's
 //!   buffer layout and the IPC writer's padding, and the collection sizes std defines.
 //! - **Must not know.** Who charges these sizes, which memory class they draw on, or what the
@@ -21,8 +22,10 @@
     )
 )]
 
+use std::ops::Range;
+
 use arch_into::ArchInto as _;
-use arrow_array::{Array, ArrayRef, cast::AsArray as _};
+use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray as _};
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::Report;
@@ -515,18 +518,6 @@ pub(crate) const ARROW_BUFFER_ALIGNMENT: u64 = 64;
 const GATHER_EXTEND_CAPTURE_BYTES: usize =
     2 * std::mem::size_of::<&[u8]>() + std::mem::size_of::<usize>();
 
-/// What a projection of rows takes at most, for rows a page counts by their bytes alone
-/// ([`RowsLayout::bound`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LayoutBound {
-    /// The projected arrays' buffers.
-    pub(crate) projected: u64,
-    /// The body Arrow's IPC writer writes for them.
-    pub(crate) body: u64,
-    /// What gathering the rows holds beside the buffers.
-    pub(crate) gather: u64,
-}
-
 /// What a projection of rows of one schema holds, array by array of the schema in depth-first
 /// order (a column's array, then the array of the item field it nests), counted from the rows
 /// themselves: the elements each array holds and the value bytes each text or bytes array holds.
@@ -571,6 +562,17 @@ impl RowsLayout {
             node.elements = elements;
             node.value_bytes = value_bytes;
         }
+        Ok(layout)
+    }
+
+    /// The layout of all rows of `batch`, a slice of a larger batch counting its own rows only.
+    pub(crate) fn of_batch(batch: &RecordBatch) -> error_stack::Result<Self, RuntimeSchemaError> {
+        let mut layout = Self::new(batch.schema_ref())?;
+        let rows = batch.num_rows();
+        for column in 0..batch.num_columns() {
+            layout.count_rows(column, batch, column, 0..rows)?;
+        }
+        layout.rows = rows.arch_into();
         Ok(layout)
     }
 
@@ -663,7 +665,26 @@ impl RowsLayout {
         source: usize,
     ) -> error_stack::Result<(), RuntimeSchemaError> {
         let batch = row.batch.batch();
-        let Some(&start) = self.columns.get(column) else {
+        let end = row.row.checked_add(1).ok_or_else(|| {
+            Report::new(RuntimeSchemaError::RowOutOfBounds {
+                row: row.row,
+                rows: batch.num_rows(),
+            })
+        })?;
+        self.count_rows(column, batch, source, row.row..end)
+    }
+
+    /// Counts what the rows `rows` of `batch` hold in its column `source` as this layout's
+    /// `column`. A text, bytes or list column reads its offsets at both ends of the range only, so
+    /// the count takes one step for each array, whatever the number of rows.
+    fn count_rows(
+        &mut self,
+        column: usize,
+        batch: &RecordBatch,
+        source: usize,
+        rows: Range<usize>,
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        let Some(&node) = self.columns.get(column) else {
             return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
                 column,
                 columns: self.columns.len(),
@@ -675,13 +696,7 @@ impl RowsLayout {
                 columns: batch.num_columns(),
             }));
         };
-        let end = row.row.checked_add(1).ok_or_else(|| {
-            Report::new(RuntimeSchemaError::RowOutOfBounds {
-                row: row.row,
-                rows: batch.num_rows(),
-            })
-        })?;
-        self.count(start, array.as_ref(), row.row, end)
+        self.count(node, array.as_ref(), rows.start, rows.end)
     }
 
     /// Counts `row` itself, once its columns are counted.
@@ -793,6 +808,43 @@ impl RowsLayout {
         Some(bytes)
     }
 
+    /// The most Arrow's IPC writer adds to the values of any rows of this layout's schema to align
+    /// their buffers, however many rows there are. Nothing when that does not fit a `u64`.
+    pub(crate) fn body_padding(&self) -> Option<u64> {
+        let mut bytes = 0_u64;
+        for node in &self.nodes {
+            let padding = node.buffers().checked_mul(ARROW_BUFFER_ALIGNMENT)?;
+            bytes = bytes.checked_add(padding)?;
+        }
+        Some(bytes)
+    }
+
+    /// The most each row adds to what a section's body says of nulls. An array says it of all of its
+    /// elements once one of them is null. A row has as many elements in a list of fixed size as that
+    /// size, and none that is null in a list of any other size. Nothing when that does not fit a
+    /// `u64`.
+    pub(crate) fn row_validity_bytes(&self) -> Option<u64> {
+        let mut bits = 0_u64;
+        for (index, start) in self.columns.iter().enumerate() {
+            let end = match self.columns.get(index.checked_add(1)?) {
+                Some(next) => *next,
+                None => self.nodes.len(),
+            };
+            let mut elements = 1_u64;
+            for node in self.nodes.get(*start..end)? {
+                if node.may_be_null {
+                    bits = bits.checked_add(elements)?;
+                }
+                match node.shape {
+                    NodeShape::FixedList(size) => elements = elements.checked_mul(size)?,
+                    NodeShape::List => break,
+                    NodeShape::Null | NodeShape::Fixed(_) | NodeShape::Bits | NodeShape::Bytes => {}
+                }
+            }
+        }
+        Some(bits.div_ceil(8))
+    }
+
     /// What directly constructing the columns holds: their buffers and shared array allocations,
     /// and the temporary array data and buffer lists used to build null list columns.
     pub(crate) fn direct_projection_bytes(&self) -> Option<u64> {
@@ -902,58 +954,6 @@ impl RowsLayout {
         self.rows = 0;
     }
 
-    /// What a projection of at most `rows` rows of `schema` takes at most when the rows hold
-    /// `bytes` bytes of their batches' columns, as a page counts each row in the one-row slice of
-    /// its batch: every value, offset and validity bit a row's projection holds also takes its place
-    /// in that slice, whose offsets carry one more than the row's and whose bits round up to a
-    /// byte, and every nested element takes at least one bit of it. So the projected buffers and
-    /// the body hold those bytes and, for every array, its buffers' rounding to 64 bytes, the one
-    /// offset more an array of offsets carries and the validity a nullable array allocates beside
-    /// them; and the gather holds what it holds for that many rows.
-    pub(crate) fn bound(
-        schema: &ArrowSchema,
-        rows: u64,
-        bytes: u64,
-    ) -> error_stack::Result<LayoutBound, RuntimeSchemaError> {
-        let mut layout = Self::new(schema)?;
-        layout.rows = rows;
-        let too_large = || Report::new(RuntimeSchemaError::LayoutUnaddressable);
-        let mut slack = 0_u64;
-        for (index, node) in layout.nodes.iter().enumerate() {
-            let column = layout.columns.binary_search(&index).is_ok();
-            let elements = if column {
-                rows
-            } else {
-                bytes.checked_mul(8).ok_or_else(too_large)?
-            };
-            let own = node
-                .buffers()
-                .checked_sub(u64::from(node.may_be_null))
-                .ok_or_else(too_large)?;
-            let mut node_slack = own
-                .checked_mul(ARROW_BUFFER_ALIGNMENT)
-                .ok_or_else(too_large)?;
-            if let NodeShape::Bytes | NodeShape::List = node.shape {
-                let offset: u64 = std::mem::size_of::<i32>().arch_into();
-                node_slack = node_slack.checked_add(offset).ok_or_else(too_large)?;
-            }
-            if node.may_be_null {
-                let validity = elements
-                    .div_ceil(8)
-                    .checked_add(ARROW_BUFFER_ALIGNMENT)
-                    .ok_or_else(too_large)?;
-                node_slack = node_slack.checked_add(validity).ok_or_else(too_large)?;
-            }
-            slack = slack.checked_add(node_slack).ok_or_else(too_large)?;
-        }
-        let held = bytes.checked_add(slack).ok_or_else(too_large)?;
-        Ok(LayoutBound {
-            projected: held,
-            body: held,
-            gather: layout.gather_working().ok_or_else(too_large)?,
-        })
-    }
-
     /// The capacities that gather column `column` at exactly the counted sizes.
     pub(super) fn capacities(&self, column: usize) -> Option<Capacities> {
         let start = *self.columns.get(column)?;
@@ -984,6 +984,41 @@ fn offset_span(offsets: &[i32], start: usize, end: usize) -> Option<usize> {
     let first = usize::try_from(*offsets.get(start)?).ok()?;
     let last = usize::try_from(*offsets.get(end)?).ok()?;
     last.checked_sub(first)
+}
+
+/// The bytes the rows of `array` carry: what their values, their offsets and the validity bits of
+/// `array` take for these rows alone. Nothing for an array Arrow cannot measure.
+///
+/// An array cut from a longer one shares that array's buffers. Arrow measures the cut of each
+/// buffer, but a cut list keeps the elements of every list of the longer array, and Arrow measures
+/// them all. So only the elements these rows' own lists hold are measured here.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+pub(crate) fn carried_bytes(array: &dyn Array) -> Option<u64> {
+    let (offsets, elements) = if let Some(list) = array.as_list_opt::<i32>() {
+        let offsets = list.value_offsets();
+        let first = usize::try_from(*offsets.first()?).ok()?;
+        let count = offset_span(offsets, 0, list.len())?;
+        let offsets = list.len().checked_mul(std::mem::size_of::<i32>())?;
+        (offsets, list.values().slice(first, count))
+    } else if let Some(list) = array.as_fixed_size_list_opt() {
+        // A cut list of a fixed size holds the elements of its own rows only, and no offsets.
+        (0, ArrayRef::clone(list.values()))
+    } else {
+        let bytes = array.to_data().get_slice_memory_size().ok()?;
+        return Some(bytes.arch_into());
+    };
+    let validity = if array.nulls().is_some() {
+        array.len().div_ceil(8)
+    } else {
+        0
+    };
+    let own: u64 = offsets.checked_add(validity)?.arch_into();
+    own.checked_add(carried_bytes(elements.as_ref())?)
 }
 
 impl RuntimeValue {
@@ -1078,5 +1113,94 @@ impl RuntimeValue {
             | Self::F64(_) => Some(0),
             Self::Decimal(_) => Some(std::mem::size_of::<DecimalValue>().arch_into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{ArrayRef, FixedSizeListArray, Int64Array, ListArray, StringArray};
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use nervix_primitives::sync::StdArc;
+
+    use super::*;
+
+    /// How many elements the list of each of the tests' rows holds.
+    const LENGTHS: [usize; 5] = [3, 0, 1, 7, 2];
+
+    fn item(array: &ArrayRef) -> StdArc<ArrowField> {
+        StdArc::new(ArrowField::new("item", array.data_type().clone(), false))
+    }
+
+    /// Lists of [`LENGTHS`] elements taken from `elements` in order.
+    fn lists(elements: ArrayRef) -> ArrayRef {
+        let offsets = OffsetBuffer::<i32>::from_lengths(LENGTHS);
+        StdArc::new(ListArray::new(item(&elements), offsets, elements, None))
+    }
+
+    /// Lists of two elements each, taken from `elements` in order.
+    fn pairs(elements: ArrayRef) -> ArrayRef {
+        StdArc::new(FixedSizeListArray::new(item(&elements), 2, elements, None))
+    }
+
+    fn integers(count: i64) -> ArrayRef {
+        StdArc::new(Int64Array::from_iter_values(0..count))
+    }
+
+    fn texts(count: usize) -> ArrayRef {
+        StdArc::new(StringArray::from_iter_values(
+            (0..count).map(|index| "x".repeat(index)),
+        ))
+    }
+
+    fn carried(array: &ArrayRef) -> u64 {
+        carried_bytes(array.as_ref()).expect("Arrow measures the test's arrays")
+    }
+
+    /// Wherever a column is cut in two, the halves together carry what the whole column does,
+    /// also when its rows hold lists.
+    #[test]
+    fn the_two_halves_of_a_cut_column_carry_what_the_column_does() {
+        let elements: usize = LENGTHS.iter().sum();
+        assert_eq!(elements, 13);
+        let columns = [
+            integers(5),
+            texts(5),
+            lists(integers(13)),
+            lists(texts(13)),
+            lists(pairs(integers(26))),
+            pairs(integers(10)),
+            pairs(lists(integers(13)).slice(0, 4)),
+        ];
+        for column in columns {
+            let whole = carried(&column);
+            for cut in 0..=column.len() {
+                let first = carried(&column.slice(0, cut));
+                let rest = carried(&column.slice(cut, column.len() - cut));
+                assert_eq!(first + rest, whole, "{} cut at {cut}", column.data_type());
+            }
+        }
+    }
+
+    /// A list carries its offset and its own elements, and a list within it the same. A column
+    /// that may hold nulls carries a bit for each row beside them.
+    #[test]
+    fn a_list_carries_its_offset_and_its_own_elements() {
+        let column = lists(integers(13));
+        assert_eq!(carried(&column), 5 * 4 + 13 * 8);
+        assert_eq!(carried(&column.slice(3, 1)), 4 + 7 * 8);
+        assert_eq!(carried(&column.slice(1, 1)), 4);
+
+        let nested = lists(pairs(integers(26)));
+        assert_eq!(carried(&nested.slice(3, 1)), 4 + 7 * 2 * 8);
+
+        let elements = integers(13);
+        let nullable: ArrayRef = StdArc::new(ListArray::new(
+            item(&elements),
+            OffsetBuffer::<i32>::from_lengths(LENGTHS),
+            elements,
+            Some(NullBuffer::from(vec![true, false, true, true, true])),
+        ));
+        assert_eq!(carried(&nullable), 1 + 5 * 4 + 13 * 8);
+        assert_eq!(carried(&nullable.slice(3, 1)), 1 + 4 + 7 * 8);
     }
 }

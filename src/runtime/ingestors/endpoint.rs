@@ -54,6 +54,10 @@ pub(in crate::runtime) struct EndpointIntake {
 macro_rules! endpoint_entity {
     ($name:ident, $connector:ident, $entity:ident) => {
         pub(in crate::runtime) struct $name(EndpointIntake);
+        impl nervix_connector::ConnectorDeclarations for $name {
+            const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+                nervix_models::defined_names(nervix_models::ConnectorKind::$connector);
+        }
         #[async_trait]
         impl IngestorConnector for $name {
             const KIND: nervix_models::IngestorEntityKind =
@@ -346,7 +350,7 @@ pub(super) mod tests {
     }
 
     /// The JSON codec of the fixture's `event_wire` wire schema.
-    pub(super) fn event_wire_format() -> CodecWireFormat {
+    pub(in crate::runtime::ingestors) fn event_wire_format() -> CodecWireFormat {
         CodecWireFormat::Json {
             wire_schema: named::<WireSchemaName>("event_wire"),
         }
@@ -1925,12 +1929,12 @@ pub(super) mod tests {
 
         let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
         quiesce.release(IngestorQuiesceCause::EntityHold);
-        // The drain reaches the first body's unfolding, which charges the payload's memory before
-        // it asks the data-path semaphore for a permit.
+        // The drain reaches the first body's unfolding, which charges the payload's memory and
+        // then waits for a data-path permit behind the fill's own waiting job.
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
             loop {
                 let snapshot = executor.snapshot();
-                if snapshot.relay_memory.reserved_bytes > 0 {
+                if snapshot.semaphore(CpuSemaphore::DataPath).waiting > 1 {
                     return;
                 }
                 nervix_primitives::task::yield_now().await;

@@ -93,6 +93,7 @@ impl PartitionedRelay {
             records.push(MaterializedGenerationRecord {
                 _identity: None,
                 branch: string_branch_key("tenant", &tenant),
+                standing: Default::default(),
                 row: test_runtime_row([
                     ("tenant".to_string(), RuntimeValue::String(tenant)),
                     (
@@ -112,7 +113,7 @@ impl PartitionedRelay {
             .encode_resident_container(&Executor::default())
             .await
             .assured("a bounded generation encodes")
-            .bytes
+            .as_ref()
             .to_vec()
     }
 
@@ -724,9 +725,7 @@ mod shuttle_checks {
                                 unit,
                                 &rows,
                                 unit.checkpoint_lineage.current(),
-                                RelayContainerSource::Sealed(SealedSource::borrowed(
-                                    &executor, container,
-                                )),
+                                SealedSource::borrowed(&executor, container),
                             )
                             .await
                             .assured("a unit the class holds is prepared");

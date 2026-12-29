@@ -117,7 +117,9 @@ impl PooledClientHost {
         reason = "the host opens one shared instance when the first local emitter attaches"
     )
 )]
-pub trait PooledClient: Send + Sync + Sized + 'static {
+pub trait PooledClient:
+    nervix_connector_declarations::ConnectorDeclarations + Send + Sync + Sized + 'static
+{
     /// The connector whose client statement this pool serves, which keys the host's pooled-client
     /// service and names the pool in the host's diagnostics.
     const CONNECTOR: ConnectorKind;

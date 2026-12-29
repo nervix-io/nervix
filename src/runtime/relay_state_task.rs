@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** The state task's lifetime and stop, applying the unit's batches to its replicated
 //!   materialized state as the latest record by timestamp, deleting the row of a branch the
-//!   parametrizer partition removes, and, while the relay's parametrizer changes its partition
-//!   count, the order in which the unit's claims, parked batches and holder steps apply.
+//!   parametrizer partition removes, once the node's lists of branches decide about that row, and,
+//!   while the relay's parametrizer changes its partition count, the order in which the unit's
+//!   claims, parked batches and holder steps apply.
 //! - **Depends on.** The relay's fan-in, its replicated materialized state, the relay interaction,
 //!   the parametrizer partition's published table, the unit's ownership freeze and its partition
 //!   moves.
@@ -30,13 +31,16 @@ use std::ops::ControlFlow;
 use nervix_interconnect::{RemoteOperationFailure, RemoteOperationSubject};
 
 use super::{
+    branch_listing::ListConfirmations,
     materialized_partition_moves::{
-        MaterializedPartitionMoves, MovingRelayUnit, ParkedRowBatch, RelayStateCommand,
+        MaterializedPartitionMoves, MovingRelayUnit, NewestRow, ParkedRowBatch, RelayStateCommand,
         RowAdmission, RowClaimProgress, SettledRows,
     },
     materialized_state::RecordMove,
-    parametrizer_partition::{FollowedBranch, FollowedEndings},
+    parametrizer_partition::FollowedBranch,
     partition_claims::UnitPartitionTransition,
+    partition_key_offers::OfferedKey,
+    relay_boundary::until_branch_partition_change,
     relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
     state_change::{
         ChangeTurn,
@@ -141,6 +145,8 @@ struct RelayStateRun {
     state: MaterializedRelayStateOriginator,
     parametrizer: Option<ParametrizerName>,
     moves: Option<MaterializedPartitionMoves>,
+    /// From when on the lists of branches on this node decide which rows the unit deletes.
+    lists: ListConfirmations,
     /// The unit's ownership freeze and its work counts, which a claimed row's install is admitted
     /// with: a planned move captures the unit's rows while the unit is frozen, without asking this
     /// task.
@@ -149,6 +155,16 @@ struct RelayStateRun {
     /// The records a statement looks for, kept while one of them is still on its way here or its
     /// former holder still keeps a copy.
     sought: Option<RecordLookup>,
+}
+
+/// What becomes of a batch whose key's row the unit may not hold yet.
+enum BatchBranch {
+    /// It writes the row. The unit holds one already, or the partition's list names the branch.
+    Listed,
+    /// It writes the row, although nobody could say whether the partition has the branch.
+    Unlisted,
+    /// It writes nothing: the partition has removed the branch.
+    Removed,
 }
 
 impl RelayStateRun {
@@ -166,10 +182,10 @@ impl RelayStateRun {
         });
     }
 
-    /// Resolves when the unit's moves can go on with what they left waiting for this node, and never
-    /// while nothing waits.
-    async fn moves_can_go_on(&mut self) {
-        match self.moves.as_mut() {
+    /// Resolves when the unit's `moves` can go on with what they left waiting for this node, and
+    /// never while nothing waits.
+    async fn can_go_on(moves: &mut Option<MaterializedPartitionMoves>) {
+        match moves {
             Some(moves) => moves.can_go_on().await,
             None => std::future::pending().await,
         }
@@ -187,10 +203,12 @@ impl RelayStateRun {
     /// Outside a partition transition the unit's own table on this node decides. While the
     /// partition count changes, a row may lie outside its key's partition, so a row is deleted only
     /// once no published view of the current or the previous count holds its branch. A table this
-    /// node cannot read authorizes no deletion, nor does one that `confirmation` still waits for:
-    /// it can lack a branch that began while this node was out of reach.
-    fn follow_partition(&mut self, confirmation: &ListConfirmation) -> ControlFlow<()> {
-        if !confirmation.every_list_decides() {
+    /// node cannot read authorizes no deletion, nor does one that its owner has yet to confirm for
+    /// the row: it can lack a branch that began while this node was out of reach.
+    fn follow_partition(&mut self) -> ControlFlow<()> {
+        // Settled before any list is read, and not asked again for a single row below.
+        let decided = self.lists.decided();
+        if !decided.cover(None) {
             return ControlFlow::Continue(());
         }
         let Some(parametrizer) = self.parametrizer.clone() else {
@@ -210,26 +228,35 @@ impl RelayStateRun {
                 Some(view)
             }
         };
+        // A row that waits for no confirmation of its own needs no look at what is noted about it.
+        let everything_decided = decided.cover_everything();
         let read = self.state.read().clone();
         let flow = read.with_held_keys(|held| {
             for key in held {
                 let Some(concrete) = key.as_ref() else {
                     continue;
                 };
-                let removed = match (&own_view, &transition) {
-                    (Some(view), _) => view.entry(concrete).is_none(),
-                    (None, Some(transition)) => {
-                        self.runtime.branch_partition_views_hold_key(
-                            &self.domain,
-                            &parametrizer,
-                            transition,
-                            concrete,
-                        ) == Some(false)
-                    }
-                    (None, None) => false,
+                let listed = match (&own_view, &transition) {
+                    (Some(view), _) => Some(view.entry(concrete).is_some()),
+                    (None, Some(transition)) => self.runtime.branch_partition_views_hold_key(
+                        &self.domain,
+                        &parametrizer,
+                        transition,
+                        concrete,
+                    ),
+                    (None, None) => None,
                 };
-                if !removed {
-                    continue;
+                match listed {
+                    Some(true) => {
+                        if !everything_decided {
+                            self.state.note_listed(key);
+                        }
+                        continue;
+                    }
+                    Some(false)
+                        if everything_decided
+                            || decided.cover(self.state.awaited_listing(key)) => {}
+                    Some(false) | None => continue,
                 }
                 if let Err(error) = self
                     .runtime
@@ -315,49 +342,83 @@ impl RelayStateRun {
     /// hold yet, the parametrizer partition decides: a batch of a branch the partition has removed
     /// writes no row, since its value went with the branch. A table nobody could read keeps the
     /// batch, so an unreachable owner never loses a value.
-    async fn admit_key(&mut self, key: &Option<BranchKey>) -> ControlFlow<(), bool> {
-        let stored = self
-            .state
-            .read()
-            .published_record(key)
-            .map(|published| published.branch().clone());
-        if let Some(stored) = stored {
-            if (key
-                .as_ref()
-                .is_some_and(|key| key.external_partition().is_some())
-                || self.moves.is_some())
-                && !BranchKey::same_origin(&stored, key)
-                && let Err(error) = self.state.rebind_key(key)
-            {
-                self.runtime.events().report_error(format!("{error:#}"));
-                return ControlFlow::Break(());
-            }
-            return ControlFlow::Continue(true);
+    async fn admit_key(&mut self, key: &Option<BranchKey>) -> ControlFlow<(), BatchBranch> {
+        if self.take_origin(key)? {
+            return ControlFlow::Continue(BatchBranch::Listed);
         }
         let (Some(parametrizer), Some(concrete)) = (self.parametrizer.as_ref(), key.as_ref())
         else {
-            return ControlFlow::Continue(true);
+            return ControlFlow::Continue(BatchBranch::Listed);
         };
         if self
             .runtime
             .branch_partition_view_for_unit(&self.domain, parametrizer, self.unit)
             .is_ok_and(|view| view.entry(concrete).is_some())
         {
-            return ControlFlow::Continue(true);
+            return ControlFlow::Continue(BatchBranch::Listed);
         }
         let followed = self
             .runtime
             .follow_branch(&self.domain, parametrizer, concrete)
             .await;
-        ControlFlow::Continue(followed != FollowedBranch::Removed)
+        ControlFlow::Continue(match followed {
+            FollowedBranch::Held(_) => BatchBranch::Listed,
+            FollowedBranch::Removed => BatchBranch::Removed,
+            FollowedBranch::Unknown => {
+                // The unit is about to keep the record of a branch that this node's tables may
+                // lack. They are marked before the record is stored, and nobody here lists branches
+                // by them until their owners answered. So whoever can find the record waits for its
+                // branch.
+                let transition = self.moves.as_ref().map(|moves| moves.transition());
+                self.runtime.followed_partition_tables(
+                    &self.domain,
+                    parametrizer,
+                    self.unit,
+                    transition,
+                );
+                BatchBranch::Unlisted
+            }
+        })
+    }
+
+    /// Notes that no list on this node named the branch of `key` as the unit took its row. The
+    /// lists decide about the row once their owners have confirmed them from now on.
+    fn await_listing(&mut self, key: &Option<BranchKey>) {
+        self.state.note_unlisted(key, self.lists.await_next());
+    }
+
+    /// Gives the row this unit holds for `key` the origin that `key` carries, and answers whether
+    /// the unit holds one.
+    fn take_origin(&mut self, key: &Option<BranchKey>) -> ControlFlow<(), bool> {
+        let stored = self
+            .state
+            .read()
+            .published_record(key)
+            .map(|published| published.branch().clone());
+        let Some(stored) = stored else {
+            return ControlFlow::Continue(false);
+        };
+        if (key
+            .as_ref()
+            .is_some_and(|key| key.external_partition().is_some())
+            || self.moves.is_some())
+            && BranchKey::replaces_origin(&stored, key)
+            && let Err(error) = self.state.rebind_key(key)
+        {
+            self.runtime.events().report_error(format!("{error:#}"));
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(true)
     }
 
     /// Applies one batch to the unit's rows, keeping each branch's latest record by timestamp.
     async fn apply(&mut self, batch: RelayRecordBatch) -> ControlFlow<()> {
         let branch_key = batch.key.clone();
-        if !self.admit_key(&branch_key).await? {
-            return ControlFlow::Continue(());
-        }
+        let unlisted = match self.admit_key(&branch_key).await? {
+            BatchBranch::Listed => false,
+            BatchBranch::Unlisted => true,
+            BatchBranch::Removed => return ControlFlow::Continue(()),
+        };
         let messages = match batch.try_into_messages() {
             Ok(messages) => messages,
             Err(error_and_batch) => {
@@ -386,11 +447,13 @@ impl RelayStateRun {
             );
             return ControlFlow::Break(());
         }
+        if unlisted {
+            self.await_listing(&branch_key);
+        }
         ControlFlow::Continue(())
     }
 
-    /// Handles one claim step another unit asks of this one, one claim of this unit's progress, or
-    /// one change a statement asks of the unit's records.
+    /// Handles a question or step in a row move, or a statement's change to the unit's records.
     async fn command(&mut self, command: RelayStateCommand) -> ControlFlow<()> {
         match command {
             RelayStateCommand::PartitionKey(request) => {
@@ -412,6 +475,21 @@ impl RelayStateRun {
                 ControlFlow::Continue(())
             }
             RelayStateCommand::PartitionClaim(progress) => self.claim_progressed(progress).await,
+            RelayStateCommand::PartitionDemand(demanded) => {
+                if let Some(moves) = self.moves.as_mut() {
+                    moves
+                        .take_demand(&self.runtime, &self.state, demanded)
+                        .await;
+                }
+                ControlFlow::Continue(())
+            }
+            RelayStateCommand::PartitionOfHeldRow(question) => {
+                if let Some(moves) = self.moves.as_ref() {
+                    moves.answer_held_row(&self.runtime, self.state.read(), question);
+                }
+                ControlFlow::Continue(())
+            }
+            RelayStateCommand::PartitionOffer(offered) => self.take_offer(offered).await,
             RelayStateCommand::TransitionRetired => self.retire().await,
             RelayStateCommand::ChangeRecords(change) => self.change_records(change).await,
         }
@@ -424,6 +502,29 @@ impl RelayStateRun {
         let Some(moves) = self.moves.as_mut() else {
             return ControlFlow::Continue(());
         };
+        // This unit cannot tell any more where the record that a statement looks for is. The
+        // statement sees its lookup dropped and waits for the unit's end.
+        if progress.is_given_up() {
+            self.sought = None;
+        }
+        // The offer's work guard was admitted before any freeze. The freeze waits for that
+        // guard, so the offer must finish without waiting for the freeze to end.
+        if moves.progress_for_offer(&progress) {
+            let settled =
+                match moves.settle_offer_progress(&self.runtime, &mut self.state, progress) {
+                    Ok(settled) => settled,
+                    Err(error) => {
+                        warn!(
+                            domain = self.domain.as_str(),
+                            relay = self.relay.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "materialized relay assignment changed while confirming an offered row"
+                        );
+                        return ControlFlow::Break(());
+                    }
+                };
+            return self.settle(settled).await;
+        }
         let install = if progress.installs_claimed_row() {
             let Some(work) = self.freeze.begin_own_work(&self.counters) else {
                 moves.install_once_thawed(self.freeze.clone(), progress);
@@ -433,7 +534,7 @@ impl RelayStateRun {
         } else {
             None
         };
-        let settled = moves.progress(&self.runtime, progress);
+        let settled = moves.progress(&self.runtime, self.state.read(), progress);
         let flow = self.settle(settled).await;
         drop(install);
         flow
@@ -480,11 +581,86 @@ impl RelayStateRun {
         ControlFlow::Continue(())
     }
 
+    /// Has the owners of the lists that decide about the unit's rows confirm them, if the unit holds
+    /// the row of a branch.
+    fn ask_owners(&self) -> ListConfirmation {
+        match &self.parametrizer {
+            Some(parametrizer) if self.state.read().holds_branches() => {
+                let transition = self.moves.as_ref().map(|moves| moves.transition());
+                ListConfirmation::ask(
+                    &self.runtime,
+                    &self.domain,
+                    parametrizer,
+                    self.unit,
+                    transition,
+                )
+            }
+            Some(_) | None => ListConfirmation::without_restored_branches(),
+        }
+    }
+
+    /// Has the lists confirmed once more for the rows whose branch none of them named, once the
+    /// owners have answered the unit's last question.
+    fn confirm_lists_for_unlisted_rows(&mut self) {
+        if self.lists.next_is_due() {
+            let confirmation = self.ask_owners();
+            self.lists.go_on_with(confirmation);
+        }
+    }
+
+    /// Counts an offered row as work before reading the holds that prevent starting it.
+    async fn take_offer(&mut self, offered: OfferedKey) -> ControlFlow<()> {
+        let Some(moves) = self.moves.as_mut() else {
+            return ControlFlow::Continue(());
+        };
+        let Some(work) = self.freeze.begin_own_work(&self.counters) else {
+            return ControlFlow::Continue(());
+        };
+        let Ok(clock) = self.runtime.bind_passive_domain_clock(&self.domain) else {
+            return ControlFlow::Continue(());
+        };
+        let unit = NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &self.relay), self.unit);
+        if clock.holds_intake()
+            || clock.is_stopping()
+            || self.runtime.gates_unit(&self.domain, &unit)
+        {
+            return ControlFlow::Continue(());
+        }
+        let Ok(Some(incarnation)) = self.runtime.transition_branch_incarnation(
+            &self.domain,
+            moves.transition(),
+            &offered.key,
+        ) else {
+            return ControlFlow::Continue(());
+        };
+        if let Err(error) = moves
+            .take_offer(&self.runtime, &mut self.state, offered, incarnation, work)
+            .await
+        {
+            warn!(
+                domain = self.domain.as_str(),
+                relay = self.relay.as_str(),
+                error = %format_args!("{error:#}"),
+                "materialized relay assignment changed while confirming an offered row"
+            );
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Ends the unit's part in its parametrizer's partition transition, which retired. The leader
     /// retires a transition once no unit holds or claims a row outside its partition, so a claim
     /// still in flight finds no row: the batches it parked apply here, in arrival order. A
     /// claimant still in the transition elsewhere is told this unit is not ready until it retires
     /// too.
+    ///
+    /// From here on the unit goes by the list of its own partition alone. It may have claimed a row
+    /// whose branch the partition took over while this node was out of its owner's reach, and that
+    /// list lacks the branch until the owner has confirmed it.
+    ///
+    /// The unit compares its rows with that list once more in any case. While another partition's
+    /// owner had yet to answer, it deleted no row, and nothing announces again which branches ended
+    /// meanwhile.
     async fn retire(&mut self) -> ControlFlow<()> {
         let Some(mut retired) = self.moves.take() else {
             return ControlFlow::Continue(());
@@ -495,16 +671,34 @@ impl RelayStateRun {
             self.apply(batch).await?;
             drop(work);
         }
+        let confirmation = self.ask_owners().or_answered_at_once();
+        self.lists.open_with(confirmation);
         ControlFlow::Continue(())
     }
 
+    /// Whether a list on this node names the branch of `key` in a partition of the change that the
+    /// unit takes part in.
+    fn lists_name_moving(&self, key: &BranchKey) -> bool {
+        let Some(moves) = &self.moves else {
+            return false;
+        };
+        let transition = moves.transition();
+        self.runtime.branch_partition_views_hold_key(
+            &self.domain,
+            &transition.parametrizer,
+            transition,
+            key,
+        ) == Some(true)
+    }
+
     /// Installs a claimed row before anything else of its key, then applies the batches its claim
-    /// released, in arrival order.
+    /// released, in arrival order. Older rows of the key that other units have go only after that.
     async fn settle(&mut self, settled: SettledRows) -> ControlFlow<()> {
         let SettledRows {
             claimed,
             forgotten,
             batches,
+            newest,
         } = settled;
         if let Some(page) = forgotten {
             for key in page.keys() {
@@ -514,11 +708,9 @@ impl RelayStateRun {
         }
         if let Some(claimed) = claimed {
             let branch = Some(claimed.key.clone());
-            if let Err(error) = self
-                .runtime
-                .apply_materialized_stream_records(&mut self.state, &branch, [claimed.row.clone()])
-                .await
-            {
+            // The unit can hold a row of the key from before another unit took the key over.
+            self.take_origin(&branch)?;
+            if let Err(error) = self.state.install_claimed_row(&branch, claimed.row.clone()) {
                 warn!(
                     domain = self.domain.as_str(),
                     relay = self.relay.as_str(),
@@ -533,14 +725,17 @@ impl RelayStateRun {
             self.state.note_move(
                 &branch,
                 RecordMove::Claimed {
-                    origin: claimed.origin,
+                    origin: claimed.origin(),
                     forgotten: false,
                 },
             );
+            if !self.lists_name_moving(&claimed.key) {
+                self.await_listing(&branch);
+            }
             let revision = self.state.read().current_lsm();
             if let Some(moves) = self.moves.as_mut() {
                 moves
-                    .installed(&self.runtime, self.state.read(), claimed, revision)
+                    .installed(&self.runtime, &self.state, claimed, revision)
                     .await;
             }
         }
@@ -548,22 +743,42 @@ impl RelayStateRun {
             nervix_primitives::task::consume_budget().await;
             self.apply(parked.batch).await?;
         }
+        if let Some(newest) = newest {
+            self.supersede(newest).await;
+        }
         ControlFlow::Continue(())
     }
 
-    /// Refuses every batch still waiting for its key's claim when the unit ends: its key's row stays
-    /// in its holder, and its source sends it again.
-    /// Refuses the batches the unit parked while their keys' claims settled, which no successor
-    /// takes over.
+    /// Has the other units forget their older rows of the key in `newest`, whose newest row this
+    /// unit holds.
+    ///
+    /// Where the unit has lost that row since, nothing tells the others so. Their rows go with the
+    /// key's branch, and until then the next batch of the key finds them.
+    async fn supersede(&mut self, newest: NewestRow) {
+        let branch = Some(newest.key.clone());
+        if !self.state.read().holds_row(&branch) {
+            return;
+        }
+        let Some(last) = newest.copies.clone().into_forget_order(self.unit).pop() else {
+            return;
+        };
+        self.state.note_move(&branch, RecordMove::Newest { last });
+        let revision = self.state.read().current_lsm();
+        if let Some(moves) = self.moves.as_mut() {
+            moves
+                .supersede(&self.runtime, &self.state, newest, revision)
+                .await;
+        }
+    }
+
+    /// Refuses every batch that still waits for its key's claim when the unit ends. No successor
+    /// takes it over, and the key's row stays in its holder.
     fn end(&mut self) {
         let Some(moves) = self.moves.as_mut() else {
             return;
         };
         for parked in moves.drain_parked() {
-            for ack in parked.batch.acks.iter() {
-                ack.no_ack("the materialized relay unit stopped before its key's claim settled");
-            }
-            drop(parked.work);
+            parked.refuse("the materialized relay unit stopped before its key's claim settled");
         }
     }
 }
@@ -608,7 +823,21 @@ impl Runtime {
         let domain = domain.clone();
         // The task subscribes before it reads the table for any batch, so no removal published
         // after that read goes unseen.
-        let mut endings = FollowedEndings::new(self, &domain, parametrizer.as_ref(), unit);
+        let mut partition_changes = parametrizer
+            .as_ref()
+            .and_then(|parametrizer| self.branch_partition_changes(&domain, parametrizer, unit));
+        let followed_parametrizer = parametrizer.clone();
+        // The unit compares the rows it starts with once with a table that is still its owner's,
+        // since this node can have missed the end of a branch as well as a beginning. It asks
+        // before its task runs, so whoever finds the unit here and lists its branches finds the
+        // question too.
+        let mut lists = ListConfirmations::of_empty_unit();
+        lists.open_with(match &parametrizer {
+            Some(parametrizer) if state.read().holds_branches() => {
+                ListConfirmation::ask(self, &domain, parametrizer, unit, transition.as_ref())
+            }
+            Some(_) | None => ListConfirmation::without_restored_branches(),
+        });
         // While its parametrizer's keys move between units, another unit's partition removes the
         // branch of a row this unit holds for it without waking this unit, so the unit looks again
         // on the branch expiry scan's cadence.
@@ -659,7 +888,7 @@ impl Runtime {
                         transition,
                         saves: runtime.relay_saves(state.read()),
                     };
-                    Some(state.read().with_held_keys(|held| {
+                    Some(state.read().with_held_standings(|held| {
                         MaterializedPartitionMoves::begin(
                             &runtime,
                             moving,
@@ -680,31 +909,16 @@ impl Runtime {
                 state,
                 parametrizer,
                 moves,
+                lists,
                 freeze: freeze_watch.clone(),
                 counters: quiesce_counters,
                 sought: None,
-            };
-            // The unit compares the rows it starts with once with a table that is still its
-            // owner's, since this node can have missed the end of a branch as well as a beginning.
-            let starts_with_branches = run.state.read().with_held_keys(|held| {
-                for key in held {
-                    if key.is_some() {
-                        return true;
-                    }
-                }
-                false
-            });
-            let mut confirmation = match &run.parametrizer {
-                Some(parametrizer) if starts_with_branches => {
-                    let transition = run.moves.as_ref().map(|moves| moves.transition());
-                    ListConfirmation::ask(&runtime, &domain, parametrizer, unit, transition)
-                }
-                Some(_) | None => ListConfirmation::without_restored_branches(),
             };
             let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
                 run.find_records();
+                run.confirm_lists_for_unlisted_rows();
                 let freeze = freeze_watch.observe();
                 let frozen = freeze.is_frozen();
                 if let Some(moves) = run.moves.as_mut() {
@@ -712,8 +926,11 @@ impl Runtime {
                 }
                 let rechecks_holdings = run.moves.is_some() && run.parametrizer.is_some();
                 if !frozen && rechecks_holdings && Instant::now() >= next_holdings_recheck {
-                    if run.follow_partition(&confirmation).is_break() {
+                    if run.follow_partition().is_break() {
                         break 'state_task;
+                    }
+                    if let Some(moves) = &run.moves {
+                        moves.offer_after_scan();
                     }
                     next_holdings_recheck = Instant::now() + holdings_recheck_interval;
                     continue;
@@ -755,12 +972,18 @@ impl Runtime {
                 let next = nervix_primitives::select! {
                     biased;
                     () = freeze.changed(), if frozen => StateTaskWake::LookAgain,
-                    () = run.moves_can_go_on() => {
+                    () = RelayStateRun::can_go_on(&mut run.moves) => {
                         run.go_on_with_moves().await;
                         StateTaskWake::LookAgain
                     }
-                    () = endings.changed(), if !frozen => StateTaskWake::PartitionChanged,
-                    () = confirmation.progressed(), if !frozen && !confirmation.is_settled() => {
+                    () = until_branch_partition_change(
+                        &runtime,
+                        &domain,
+                        followed_parametrizer.as_ref(),
+                        unit,
+                        &mut partition_changes,
+                    ), if !frozen => StateTaskWake::PartitionChanged,
+                    () = run.lists.progressed(), if !frozen && !run.lists.is_settled() => {
                         StateTaskWake::PartitionChanged
                     }
                     next = interaction.next_with_input(wake, !parked_full) => {
@@ -770,7 +993,7 @@ impl Runtime {
                 let next = match next {
                     StateTaskWake::LookAgain => continue 'state_task,
                     StateTaskWake::PartitionChanged => {
-                        if run.follow_partition(&confirmation).is_break() {
+                        if run.follow_partition().is_break() {
                             break 'state_task;
                         }
                         continue 'state_task;

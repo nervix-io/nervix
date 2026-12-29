@@ -9,9 +9,8 @@
 //! - **Must not know.** How a session or the interconnect carries these values, how a batch is
 //!   decoded or admitted, or which node serves a producer.
 //!
-//! One submitted batch is one ingestor acknowledgement unit, so every outcome describes a whole
-//! batch. Transport receipt is never an outcome: a batch is either not admitted, completed, failed
-//! after admission, or of unknown outcome.
+//! A batch holds one place in a producer's acknowledgement window. Each admitted row is
+//! acknowledged under the graph's rules. One outcome answers the batch after its rows resolve.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,6 +23,7 @@ use std::{
     time::Duration,
 };
 
+use meticulous::{OptionExt as _, ResultExt as _};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, EnumIter, IntoStaticStr};
@@ -49,6 +49,15 @@ pub const MAX_CLIENT_PRODUCERS_PER_SESSION: usize = 32;
     )
 )]
 pub const MAX_CLIENT_PRODUCER_BATCHES: u32 = 1024;
+/// The largest diagnostic a producer can receive for one failed row, in UTF-8 bytes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "bounds each row's non-sensitive submission diagnostic"
+    )
+)]
+pub const MAX_CLIENT_ROW_DETAIL_BYTES: usize = 256;
 
 const _: () = assert!(
     MAX_CLIENT_PRODUCERS_PER_SESSION > 0 && MAX_CLIENT_PRODUCER_BATCHES > 0,
@@ -224,6 +233,9 @@ pub struct ClientProducerDescription {
     /// The number of STARTs the domain had committed when the producer attached.
     pub generation: u64,
     pub contract: ClientEndpointContract,
+    /// The archive writes the policy before the link's root so the opening description does not
+    /// set the minimum size of every other producer reply.
+    #[rkyv(with = rkyv::with::AsBox)]
     pub policy: ClientProducerPolicy,
     pub grant: ClientProducerGrant,
     pub admission: ClientProducerAdmission,
@@ -308,50 +320,182 @@ pub enum ClientProducerRefusal {
     InTransaction,
 }
 
+/// The result of an admitted row that did not complete.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum ClientRowResult {
+    Failed {
+        failure: ClientProcessingFailure,
+        /// A bounded description that never includes the row or its values.
+        message: String,
+    },
+    /// Execution ended before this row's acknowledgement could be established.
+    Interrupted,
+}
+
+impl ClientRowResult {
+    /// The current diagnostic for a row failure. Forwarding can carry the cause compactly and
+    /// give the producer the same message on either node.
+    pub fn failed(failure: ClientProcessingFailure) -> Self {
+        let message = match failure {
+            ClientProcessingFailure::AckTimedOut => {
+                "the acknowledgement made no progress within the configured time"
+            }
+            ClientProcessingFailure::Rejected => "a route or downstream node rejected this row",
+        };
+        Self::Failed {
+            failure,
+            message: message.to_owned(),
+        }
+    }
+}
+
+/// A noncompleted row at its zero-based position in the original submission.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct ClientRowOutcome {
+    pub row: u32,
+    pub result: ClientRowResult,
+}
+
+/// The complete answer to an admitted batch with at least one noncompleted row. The entries
+/// increase by row index. Every row absent from the list completed.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct ClientSubmissionRows {
+    pub row_count: NonZeroU32,
+    pub incomplete: Vec<ClientRowOutcome>,
+}
+
+impl ClientSubmissionRows {
+    /// Checks the shape before sending or accepting a complete table of row results.
+    pub fn is_canonical(&self) -> bool {
+        ClientRowOutcome::canonical_sequence(&self.incomplete, self.row_count)
+    }
+}
+
+impl ClientRowOutcome {
+    /// Each entry names a different submitted row, in input order, and carries a bounded detail.
+    pub fn canonical_sequence(rows: &[Self], row_count: NonZeroU32) -> bool {
+        !rows.is_empty()
+            && rows.last().is_some_and(|row| row.row < row_count.get())
+            && rows.windows(2).all(|pair| pair[0].row < pair[1].row)
+            && rows.iter().all(|row| match &row.result {
+                ClientRowResult::Failed { message, .. } => {
+                    message.len() <= MAX_CLIENT_ROW_DETAIL_BYTES
+                }
+                ClientRowResult::Interrupted => true,
+            })
+    }
+}
+
 /// The terminal outcome of one submitted batch.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum ClientSubmissionOutcome {
     /// No row of the batch entered the graph.
     NotAdmitted(ClientSubmissionRefusal),
-    /// The batch's ingestor acknowledgement root resolved successfully under the graph's policies.
+    /// Every row completed under the graph's acknowledgement rules.
     Completed,
-    /// The batch's ingestor acknowledgement root failed. Some routes or external effects may already
-    /// have completed, and admitted work may still complete after a timeout.
-    ProcessingFailed(ClientProcessingFailure),
+    /// The graph established the result of each admitted row, and some did not complete.
+    Rows(Box<ClientSubmissionRows>),
     /// The batch may have been admitted and processed, but no terminal result can be established.
     OutcomeUnknown(ClientOutcomeUncertainty),
 }
 
+/// Chooses the compact outcome or produces the ordered entries of the row table. The result
+/// mapping is independent of the content of each diagnostic.
+fn incomplete_submission_rows<T>(
+    results: impl ExactSizeIterator<Item = Option<T>>,
+) -> Option<(NonZeroU32, impl Iterator<Item = (u32, T)>)> {
+    let count = results.len();
+    let mut incomplete = results
+        .enumerate()
+        .filter_map(|(index, result)| {
+            let result = result?;
+            let row = u32::try_from(index).assured("the row index fits the producer's grant");
+            Some((row, result))
+        })
+        .peekable();
+    incomplete.peek()?;
+    let count = u32::try_from(count).assured("the row count fits the producer's grant");
+    let row_count = NonZeroU32::new(count).assured("a result identifies one of the submitted rows");
+    Some((row_count, incomplete))
+}
+
 impl ClientSubmissionOutcome {
+    /// Builds the compact batch outcome from one decision per admitted row, in submission order.
+    /// A row without a failure or interruption completed.
+    pub fn from_row_results(
+        results: impl ExactSizeIterator<Item = Option<ClientRowResult>>,
+    ) -> Self {
+        let Some((row_count, incomplete)) = incomplete_submission_rows(results) else {
+            return Self::Completed;
+        };
+        Self::Rows(Box::new(ClientSubmissionRows {
+            row_count,
+            incomplete: incomplete
+                .map(|(row, result)| ClientRowOutcome { row, result })
+                .collect(),
+        }))
+    }
+
     /// The bounded label of the outcome class, as metrics count it.
     pub const fn class_label(&self) -> &'static str {
         match self {
             Self::NotAdmitted(_) => "not_admitted",
             Self::Completed => "completed",
-            Self::ProcessingFailed(_) => "processing_failed",
+            Self::Rows(_) => "row_outcomes",
             Self::OutcomeUnknown(_) => "outcome_unknown",
         }
     }
 
-    /// The bounded label of the outcome's cause, or `none` for a completed batch.
+    /// The bounded label for a batch-wide cause. A row outcome carries its causes in its entries.
     pub fn cause_label(&self) -> &'static str {
         match self {
             Self::NotAdmitted(refusal) => refusal.label(),
-            Self::Completed => "none",
-            Self::ProcessingFailed(failure) => failure.into(),
+            Self::Completed | Self::Rows(_) => "none",
             Self::OutcomeUnknown(uncertainty) => uncertainty.into(),
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn the_submission_outcome_keeps_each_noncompleted_row_once() {
+        let kinds = kani::any::<[u8; 3]>().map(|kind| kind & 3);
+        let results = kinds.map(|kind| (kind != 0).then_some(kind));
+        let incomplete = kinds.iter().filter(|kind| **kind != 0).count();
+        kani::cover!(incomplete == 0);
+        kani::cover!(incomplete == 1);
+        kani::cover!(incomplete == 2);
+        kani::cover!(incomplete == 3);
+        let report = incomplete_submission_rows(results.into_iter());
+        if incomplete == 0 {
+            assert!(report.is_none());
+            return;
+        }
+        let (row_count, mut actual) = report.assured("noncompleted rows require a result table");
+        assert_eq!(row_count.get(), 3);
+        for (index, kind) in kinds.into_iter().enumerate() {
+            if kind == 0 {
+                continue;
+            }
+            let (row, actual_kind) = actual
+                .next()
+                .assured("the table contains every noncompleted row");
+            assert_eq!(usize::try_from(row), Ok(index));
+            assert_eq!(actual_kind, kind);
+        }
+        assert!(actual.next().is_none());
     }
 }
 
@@ -472,7 +616,7 @@ pub enum ClientProcessingFailure {
     /// not cancelled and may still complete.
     #[strum(serialize = "ack_timeout")]
     AckTimedOut,
-    /// A route, a policy or a downstream node negatively acknowledged the batch.
+    /// A route, a policy or a downstream node negatively acknowledged the row.
     #[strum(serialize = "rejected")]
     Rejected,
 }
@@ -496,10 +640,6 @@ pub enum ClientProcessingFailure {
     EnumIter,
 )]
 pub enum ClientOutcomeUncertainty {
-    /// The ingestor's execution stopped, or the producer's attachment ended, while the batch's
-    /// acknowledgement was unresolved.
-    #[strum(serialize = "interrupted")]
-    Interrupted,
     /// The node that owns the ingestor's execution, or the connection to it, was lost.
     #[strum(serialize = "owner_lost")]
     OwnerLost,

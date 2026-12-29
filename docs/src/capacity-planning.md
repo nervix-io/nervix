@@ -134,7 +134,7 @@ semaphore has its own permits, so work saturating one cannot take the permits of
 | Semaphore | Concurrent jobs | Work |
 | --- | --- | --- |
 | Data path | One for each CPU | Data-plane and interconnect work above 64 KiB that cannot yield, such as relay body and interconnect message encoding and decoding, client batch decoding, expressions over batches above 1,024 messages and ingest branch preparation; and operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's state |
-| Control | 1 | Heavy control-plane work that cannot yield: compiling UDFs, WASM modules and protobuf descriptors, inspecting ONNX models, licensing verification, restore parsing, planning and conversion, backup section captures and state-inspection captures |
+| Control | 1 | Heavy control-plane work that cannot yield: compiling UDFs, WASM modules and protobuf descriptors, inspecting ONNX models, licensing verification, restore parsing, planning and conversion, backup section captures, and the pages and counts of state inspections |
 | Password | 1 | Password hashing and verification for users being created or authenticated |
 
 A job behind a semaphore waits for a permit holding no thread and runs on a protected blocking
@@ -175,7 +175,8 @@ default) charged to the bulk budget, before it opens the library. Native calls c
 by dropping their awaiter; a running job retains its charge until it returns.
 
 What an inferencer's charges cover: loading a model's session behind the data-path semaphore is
-charged only an admission token of the bulk memory class, and each model run is charged its working set from the relay pool, the mapped
+charged only an admission token of the bulk memory class, and each model run reserves its working
+set in Data as accepted work, the mapped
 input, the native copy the model reads, its public outputs and any carried state. The session a
 node loads of a model stays outside every executor budget for as long as a branch runs it, once on
 the node however many branches run it, and so do the intermediate tensors a run computes.
@@ -203,9 +204,9 @@ capacity. Minimum working sets, representation caps, explicit overrides and unkn
 defaults are listed in [Execution Capabilities](node-settings.md#execution-capabilities).
 The 1 GiB example totals 427 MiB of executor ceilings. The pools cannot borrow from one another.
 
-A relay operation defaults to one sixth of the relay pool each for encoded body and decoded data,
-and one twelfth for scratch, capped at 32, 32 and 16 MiB respectively. The validated pools hold two
-complete operations so a blocked channel leaves room for another. Bulk streams retain their own
+A relay operation defaults to 1/96 of the node's memory each for encoded body and decoded data, and
+1/192 for scratch, capped at 32, 32 and 16 MiB respectively. Data holds two complete operations, and
+so do the state-read pools, so a blocked channel leaves room for another. Bulk streams retain their own
 1 MiB default receive window, drawn from the dedicated bulk-window pool; when that pool is full the
 stream waits until a stream holding a window returns it, or until a deadline its caller named
 passes.
@@ -214,16 +215,17 @@ time, so a commit whose staged batches exceed the budget reads them in groups, a
 larger than the budget waits until the whole budget is free and is charged all of it, and a commit
 whose group finds the budget full waits for room, holding nothing of it, while its emitter shows
 the wait.
-The relay budget also carries the acknowledgement watches a relay owner keeps for rows another node
+The node's total also carries the acknowledgement watches a relay owner keeps for rows another node
 delivered with acknowledgements: 1 KiB per row until the owner reports that row's outcome, and
 4 KiB per delivery. A delivery of 8 MiB of 164-byte rows therefore needs about 51 MiB of watches
-beside the 56 MiB for its body and decoding. Its grant reserves both as one charge, and once the
-body is decoded the delivery keeps only its body, its decoded columns and its watches. When rows
-arrive faster than the owner reports
-them, their watches fill the budget and the owner grants further deliveries only as reported
-rows return their share. A delivery that needs more than the whole budget arrives in parts that
-fit it. Sustained remote delivery with acknowledgements is then bounded by how
-fast acknowledgements return to the sending node, not by the budget's size, and an ingestor that sends
+beside the 56 MiB for its body and decoding. Its grant reserves both in Data as one charge, and
+once the body is decoded the delivery keeps only its body, its decoded columns and its watches.
+When rows arrive faster than the owner reports them, their watches fill Data and the owner grants
+further deliveries only as reported rows return their share. A delivery that needs more than all of
+Data arrives in parts that fit it, and so does one that needs more than the batches this node sends
+in parts itself leave of Data. Sustained remote delivery with acknowledgements is then bounded by
+how fast acknowledgements return to the sending node, not by Data's size, and an ingestor that
+sends
 there waits instead of failing. A grant reserves the largest decoded batch and the scratch room
 whatever the body's size, so the budget grants about three deliveries at once. A grant waits for
 that room for half its delivery's dispatch timeout and is then answered with a capacity refusal; a
@@ -232,10 +234,10 @@ rows it sends, hold their delivery back and wait as well; see
 [Held Deliveries](./interconnect.md#held-deliveries). The derived ceilings follow node memory; explicit settings retain the operator's exact bounds.
 Decoded materialized snapshots and the windows a node reopens use the independent `state_read` pool,
 which [holds at least the largest of them](sizing.md#what-memory-sizes), and so does the memory of
-every live WASM guest; optional source retention uses `state_read_cache`. Each defaults to the relay pool's capacity and has its own override. Retaining a complete generation
+every live WASM guest; optional source retention uses `state_read_cache`. Each defaults to 1/16 of the node's memory and has its own override. Retaining a complete generation
 transfers its admission to the cache before returning its active-read charges. A full cache
 leaves the current read uncached, without waiting for retention space. Both active and retained
-views leave live relay capacity available for evaluation, encoding and dispatch, and both pools
+views leave Data available for evaluation, encoding and dispatch, and both pools
 count in the startup memory total.
 The commands budget also holds the 16 MiB working reservation for one normalized consensus state
 write; half is the keyed payload ceiling and half covers database journal encoding and descriptors.
@@ -365,13 +367,13 @@ The claim does not itself resize executor pools or memory budgets.
   at boundaries that work per batch; see the [flush tuning guidance](plexus-overview.md) for which
   emitters those are. `FLUSH IMMEDIATE` minimizes configured wait but still micro-batches.
 - Cluster interconnect carries each relay batch as one Arrow IPC body of at most
-  `--execution-relay-encoded-bytes`, by default 32 MiB on a node with 3 GiB of memory or more, and a
-  longer batch in parts. It reserves one unadmitted batch and one terminal outcome per active
-  logical channel. Channels are branch local, so waiting work in one branch does not consume another
-  branch's ordering slot. A receiving node also keeps, for every peer, a watermark for each channel
-  that peer used within the channel's retention: twice the longest `REMOTE_RELAY_TOTAL_TIMEOUT` its
-  deliveries captured, ten minutes at the defaults. Each watermark is charged to the relay memory
-  class while it is retained, about 180 bytes plus the text of a rejection reason it keeps, and no
+  `--execution-relay-encoded-bytes`, 32 MiB at most by default, and a longer batch in parts. It
+  reserves one unadmitted batch and one terminal outcome per active logical channel. Channels are
+  branch local, so waiting work in one branch does not consume another branch's ordering slot. A
+  receiving node also keeps, for every peer, a watermark for each channel that peer used within the
+  channel's retention: twice the longest `REMOTE_RELAY_TOTAL_TIMEOUT` its deliveries captured, ten
+  minutes at the defaults. Each watermark is reserved in the node's total while it is retained,
+  about 180 bytes plus the text of a rejection reason it keeps, and no
   count limits them; the retired-channel floors that forgotten channels leave take 32 bytes for each
   budget they were kept for. Branches that end and return open new channels, so size the relay
   memory class for the channels two nodes use within that retention as well as for their batches: a
@@ -380,22 +382,27 @@ The claim does not itself resize executor pools or memory budgets.
   nothing forgets a watermark to make room, and the wait ends the delivery only once its own total
   admission budget has passed. Lowering `REMOTE_RELAY_TOTAL_TIMEOUT` shortens the retention of the
   channels opened afterwards, and `nervix_interconnect_relay_channel_watermarks` shows how many
-  watermarks a node keeps. Management subquotas independently reserve streams for discovery,
-  liveness, replaceable domain-clock progress, relay admission, cancellation, and terminal outcomes
-  even when ordinary management requests are full. Bulk subquotas independently reserve streams for
-  resource transfer and for runtime and Raft snapshot transfer. A runtime state snapshot is
+  watermarks a node keeps. Management lanes give dedicated joint or ordered streams (1 active plus 1
+  replacement each) to consensus, discovery, liveness, replaceable domain-clock and application
+  progress, drain exchanges, relay admission, cancellation, and the relay acknowledgement stream
+  even when shared management requests are busy. Bulk gives dedicated joint streams to small typed
+  bulk and snapshot requests while deriving concurrent bulk transfer stream capacity directly from
+  how many bulk receive windows fit the `bulk_window` memory budget. A runtime state snapshot is
   described before it is fetched, so a node that already holds the current revision causes no scan
   and no encoding on the node that owns it. Consensus replication uses one ordered append stream per
   follower, bounded at 16 outstanding batches and 16 MiB, and charges each batch against the shared
   command budget for as long as it is unacknowledged. That stream reserves its own replication
   stream slot, so the ownership handoff requests sharing the replication pool never wait behind it.
   A Raft snapshot is sealed and moved one bounded section at a time, so neither construction nor
-  transfer grows with the size of the replicated state. Each part of a batch costs one more request
-  and answer, so keep `MAX BATCH SIZE` below the encoded limit on any route whose consumer may be
-  scheduled on another node. Keep it well below 32 MiB on a route that feeds an Iceberg emitter,
-  whose commit reads a staged batch above the bulk budget only once the whole budget is free. Each
-  node publishes what its pools and budgets are actually holding; see the [interconnection
-  metrics](metrics-and-observability.md) for the series to size against.
+  transfer grows with the size of the replicated state. Keep `MAX BATCH SIZE` well below 32 MiB on a
+  route that feeds an Iceberg emitter, whose commit reads a staged batch above the bulk budget only
+  once the whole budget is free. On a route whose consumer may be scheduled on another node, a batch
+  whose encoded body is longer than the sending node's `--execution-relay-encoded-bytes`, 32 MiB at
+  most by default, arrives all the same, in smaller deliveries one right after another. The node
+  finds that out while it encodes the batch, so smaller batches spare it work it would do twice. A
+  single row longer than that fails. Each node publishes what its pools and budgets are actually
+  holding; see the [interconnection metrics](metrics-and-observability.md) for the series to size
+  against.
 - A batch of very many small rows goes to another cluster node in parts. Before a node sends a
   batch, it describes every row to the receiver in one message: when the row was ingested and where
   its acknowledgement goes. That takes at least 48 bytes a row, and each of the two nodes limits the
@@ -411,19 +418,26 @@ The claim does not itself resize executor pools or memory budgets.
   parameter.
 - The node that sends a batch keeps a record of about 100 bytes for each row until the receiver has
   reported the row's outcome. The rows of an ingestor in `MODE NO ACK` need a record too; rows
-  handed to a `DETACHED` consumer, and those it passes on, need none. The records share the node's
-  relay memory, one sixteenth of the node's memory by default, with the encoded batch and the
-  message that describes its rows. A batch that needs more than all of that memory goes in parts as
-  well, and each part keeps the records of its own rows only. With 1 GiB of memory such a part has
-  about 175,000 rows, and with 3 GiB or more about 520,000. The node sends the next part once the
-  receiver has reported every row of the one before, so the batch takes as long as its parts take
-  one after another. More relay memory, `--execution-relay-memory-bytes`, lets a node send larger
+  handed to a `DETACHED` consumer, and those it passes on, need none. A batch whose records do not
+  fit the node's transfer room (Data plus the Transfer Extra), also goes in parts. With 1 GiB of
+  memory a part has about 87,000 rows, and with 3 GiB or more about 260,000. Two parts are out at
+  once, and the node sends the next one once the receiver has reported every row of either. So such
+  a batch takes as long as its rows take to be processed, a part or two at a time, and what follows
+  it waits as long. The ingestors hear all that time that the batch's own rows are still under way,
+  but not about the rows that wait behind it on the same node. Where batches of this size follow
+  each other, set the ingestors' `ACK TIMEOUT` longer than that wait. When the receiver reports no
+  row of the two parts for a whole `REMOTE_RELAY_TOTAL_TIMEOUT`, five minutes by default, the rest
+  of the batch fails: an ingestor with acknowledgements reads it again, and one without loses it. An
+  emitter with a longer flush interval, or rows that wait that long for materialized state, can
+  cause that. Set the parameter longer than your graph holds rows, or give the sending node more
+  room in Data and the Transfer Extra (`--execution-graph-memory-bytes`,
+  `--execution-data-memory-bytes`, or `--execution-transfer-extra-bytes`), which lets it send larger
   batches whole.
-- A batch that fits the relay memory can still find it full of other work, such as rows from other
+- A batch that fits the transfer room can still find it full of other work, such as rows from other
   nodes that wait to be written out. A batch that takes much of that memory then goes in smaller
-  parts, one right after another, and never holds up the work that has to finish before the memory
-  comes back. This needs no setting. The parts share the batch's one `REMOTE_RELAY_TOTAL_TIMEOUT`,
-  and an idle node sends the batch whole.
+  deliveries, one right after another, and never holds up the work that has to finish before the
+  memory returns. This needs no setting. The deliveries share the batch's one
+  `REMOTE_RELAY_TOTAL_TIMEOUT`, and an idle node sends the batch whole.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not
@@ -450,13 +464,20 @@ defaults.
 - `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up,
-  and the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold.
+  the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold, and the
+  `branches` line shows what live parametrized branches retain across their runtime parts,
+  partition tables and per-branch metric series.
   The lines overlap where holders share a batch and need not add up to the total.
   The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
   bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP
   export request storage and the deliveries client consumers have not settled.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
   command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
+- `nervix_physical_memory_room_bytes` is how much more of its server's RAM a node can take, under the
+  limit that leaves the least: Data, the RAM available on the server, or a container's memory limit.
+  Its `bound` label names that limit, and `coverage="partial"` says that another one could not be
+  read. `DESCRIBE CLUSTER` and `SHOW NODES` name the control group and every missing figure.
+  [How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the figures.
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
   show which graph steps retain state on each server. Use these when the `state` line grows.
   Private bytes identify the state structures and allocations each step owns. Shared bytes

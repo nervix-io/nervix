@@ -40,7 +40,9 @@ use http::{Method, Request, StatusCode, Version};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::{LookupShare, OperationBudget};
-use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    BudgetedBuffer, ChargedBytes, DataKind, Executor, MemoryClass, Reservation,
+};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration,
 };
@@ -49,7 +51,7 @@ use nervix_primitives::{
     net::{TcpListener, TcpStream},
     publication::{ArcSwap, ArcSwapOption},
     sync::{
-        Arc, CancellationToken, Notify, OwnedSemaphorePermit, Semaphore, StdArc, StdWeak,
+        Arc, CancellationToken, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, StdArc, StdWeak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         watch,
     },
@@ -59,7 +61,7 @@ use nervix_primitives::{
 use strum::EnumCount as _;
 use tracing::{debug, warn};
 
-pub(crate) use self::control::PeerProcessFence;
+pub(crate) use self::joint::PeerProcessFence;
 use self::{
     announced::{PeerAddress, PeerAnnouncement},
     inbound_slots::{InboundConnectionRegistration, InboundSlot, InboundSlotKey},
@@ -68,11 +70,10 @@ use self::{
     stream_releases::StreamReleases,
 };
 use super::{
-    BootstrapExpectation, ControlEnvelope, CoordinationIdentityAllocationError, Envelope,
-    JoinProgress, JoinTerms, PeerTarget, PoolClass, ReceivedEnvelope, RelayAdmissionDecision,
-    RelayAdmissionStatus, RelayChannelRetention, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RemoteAckWatchCharge, RequestSubquota, TlsConfigBundle, TransportError, TransportIdentity,
-    TransportOptions, wire,
+    BootstrapExpectation, CoordinationIdentityAllocationError, Envelope, JoinProgress, JoinTerms,
+    PeerTarget, PoolClass, ReceivedEnvelope, RelayAdmissionDecision, RelayAdmissionStatus,
+    RelayChannelRetention, RelayDelivery, RelayGrantRefusal, RelayPayload, RemoteAckWatchCharge,
+    RequestSubquota, TlsConfigBundle, TransportError, TransportIdentity, TransportOptions, wire,
 };
 use crate::{
     identity::CertificateIdentity,
@@ -85,18 +86,16 @@ use crate::{
     retry::RetryBackoff,
     wire::{
         AnswerEncoding, ConnectionAccepted, ConnectionAnswer, ConnectionHello,
-        RelayAdmissionRequest, RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest,
-        RelayGrantResponse,
+        RelayGrantDisposition, RelayGrantRequest, RelayGrantResponse,
     },
 };
 
+mod acknowledgements;
 mod announced;
 mod body;
 mod client_requests;
-mod control;
 mod dial;
 mod duplex;
-mod inbound_control;
 mod inbound_slots;
 mod incoming;
 mod join;
@@ -110,7 +109,6 @@ mod relay;
 mod relay_admission_choice;
 mod relay_delivery_charge;
 mod relay_owner;
-mod relay_turns;
 mod relay_watermarks;
 use relay_admission_choice::{AdmissionChoice, ChosenAdmission};
 mod stream;
@@ -118,6 +116,8 @@ mod stream_releases;
 pub(crate) mod stream_slots;
 mod targets;
 
+pub use acknowledgements::AcknowledgementUnderWay;
+use acknowledgements::{ACKNOWLEDGEMENTS_PATH, AcknowledgementLane};
 use body::{
     ReceivedBody, declared_bytes, declared_length, exchange_reset, read_body, read_body_into,
     read_body_to_decode, read_error_response, send_body, send_decode_refusal, send_response,
@@ -137,12 +137,19 @@ pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
 use outbound_end::wait_for_outbound_connection_end;
-pub use relay::RelaySendProgress;
+pub use relay::{RelayQuestion, RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun};
 use relay_owner::{
-    PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
+    PeerRunStanding, PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication,
+    RelayPeerOwner,
 };
-pub use relay_turns::RelayTurn;
 pub(crate) use relay_watermarks::RelayChannelWatermarks;
+
+/// What the node's total holds for each relay channel watermark it retains: the watermarks
+/// `nervix_interconnect_relay_channel_watermarks` counts stay in the total until their retention
+/// passes or their peer ends.
+pub fn relay_channel_watermark_bytes() -> u64 {
+    RelayChannelWatermarks::watermark_charge()
+}
 pub use stream::IncomingByteStream;
 pub(crate) use stream::OutboundByteStreamRequest;
 use stream_slots::{StreamSlotQuotas, configure_client_builder, configure_server_builder};
@@ -162,23 +169,7 @@ const CONNECT_PATH: &str = "/v1/connect";
         reason = "this path selects a message of the current interconnect wire contract"
     )
 )]
-const CONTROL_PATH: &str = "/v1/control";
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "this path selects a message of the current interconnect wire contract"
-    )
-)]
 const STREAM_PATH: &str = "/v1/stream";
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "this path selects a bulk stream that waits for receiver admission"
-    )
-)]
-const WAITING_STREAM_PATH: &str = "/v1/stream/wait";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -202,14 +193,6 @@ const JOINT_PATH: &str = "/v1/joint";
         reason = "this path selects a message of the current interconnect wire contract"
     )
 )]
-const ACK_PATH: &str = "/v1/ack";
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "this path selects a message of the current interconnect wire contract"
-    )
-)]
 const RELAY_GRANT_PATH: &str = "/v1/relay-grants";
 /// How long, in nanoseconds, a grant's receiver may hold it back for room before it answers the
 /// capacity refusal its sender holds the delivery back on.
@@ -221,22 +204,6 @@ const RELAY_GRANT_PATH: &str = "/v1/relay-grants";
     )
 )]
 const GRANT_WAIT_HEADER: &str = "x-nervix-grant-wait-nanos";
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "this path selects a message of the current interconnect wire contract"
-    )
-)]
-const RELAY_CANCEL_PATH: &str = "/v1/relay-admissions/cancel";
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "this path selects a message of the current interconnect wire contract"
-    )
-)]
-const RELAY_STATUS_PATH: &str = "/v1/relay-admissions/status";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -272,19 +239,6 @@ const BODY_CHUNK_BYTES: usize = 16 * 1024;
     )
 )]
 const RESET_ROUNDS: usize = 2;
-/// The streams a peer may cancel before this node accepts them, and those this node may reset over
-/// its peer's errors, before the connection ends. h2 reads every frame that has arrived before it
-/// hands out a stream, so a live peer that cancels all its requests at once can reach as many
-/// cancelled streams as its connection carries.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "a peer that cancels everything it has open keeps its connection, as the \
-                  interconnect chapter's Declared Transport Policy states"
-    )
-)]
-const RESET_LIMIT: usize = RESET_ROUNDS * PoolClass::MOST_STREAM_SLOTS_PER_CONNECTION;
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct ConnectionSlotKey {
     node_id: ClusterNodeName,
@@ -465,7 +419,7 @@ impl OutboundTarget {
                 announcement,
                 slots,
                 releases: StreamReleases::new(),
-                relay_turns: relay_turns::RelayTurns::new(),
+                acknowledgements: OnceCell::new(),
             }),
         }
     }
@@ -541,7 +495,9 @@ struct OutboundPool {
     announcement: PeerAnnouncement,
     slots: [Box<[Arc<SlotControl>]>; PoolClass::COUNT],
     releases: StreamReleases,
-    relay_turns: relay_turns::RelayTurns,
+    /// The acknowledgements this node owes the peer, carried on one stream, started the first time
+    /// one is owed.
+    acknowledgements: OnceCell<Arc<AcknowledgementLane>>,
 }
 
 struct ClientConnection {
@@ -560,6 +516,9 @@ struct ClientConnection {
     /// The first request the peer took no stream for signals this. The peer still finishes the
     /// streams the connection carries.
     refused: CancellationToken,
+    /// Signalled as soon as this connection begins draining so long-lived streams (such as the
+    /// relay acknowledgement stream) end cleanly and drop their leases without stalling the drain.
+    draining: CancellationToken,
     retiring: CancellationToken,
     cancel: CancellationToken,
     closed: CancellationToken,
@@ -789,9 +748,9 @@ struct RelayAdmissionProtocol {
     phase: RelayBodyPhase,
     rejection: Option<RelayAdmissionRejection>,
     capacity: Option<RelayAdmissionCapacity>,
-    /// The relay memory charge of the channel watermark this attempt's outcome records, reserved
-    /// with its grant. Recording the outcome hands it to the channel's watermarks, and ending the
-    /// attempt any other way returns it.
+    /// The charge in the node's total of the channel watermark this attempt's outcome records,
+    /// reserved with its grant. Recording the outcome hands it to the channel's watermarks, and
+    /// ending the attempt any other way returns it.
     note: Option<Reservation>,
     last_progress: Instant,
 }
@@ -1196,6 +1155,9 @@ pub(crate) struct TransportStateInner {
     /// The node's line for deliveries between nodes, which a relay grant's charge shows in for as
     /// long as the delivery holds it.
     held_deliveries: nervix_execution::HeldLine,
+    /// What the batches this node sends in parts hold of its relay memory, which a relay grant
+    /// leaves out of what it can wait for.
+    relay_parts_memory: crate::RelayPartsMemory,
     options: TransportOptions,
     liveness: watch::Sender<crate::InterconnectLiveness>,
     cluster_id: String,
@@ -1310,6 +1272,7 @@ impl TransportState {
                 held_deliveries: executor
                     .held_memory()
                     .line(nervix_models::HeldMemoryHolder::Deliveries),
+                relay_parts_memory: crate::RelayPartsMemory::default(),
                 joint_streams: JointStreams::new(
                     executor.clone(),
                     tasks.clone(),
@@ -1417,12 +1380,28 @@ impl TransportState {
         &self.executor
     }
 
+    pub(crate) fn relay_parts_memory(&self) -> &crate::RelayPartsMemory {
+        &self.relay_parts_memory
+    }
+
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.admission_closed.is_cancelled()
     }
 
     pub(crate) fn shutdown_token(&self) -> CancellationToken {
         self.admission_closed.clone()
+    }
+
+    pub(crate) fn stream_slots_for_class(&self, class: PoolClass) -> usize {
+        stream_slots::stream_slots_for_class(class, self.bulk_transfer_streams())
+    }
+
+    pub(super) fn max_stream_slots(&self) -> usize {
+        PoolClass::ALL
+            .into_iter()
+            .map(|class| self.stream_slots_for_class(class))
+            .max()
+            .assured("PoolClass::ALL is nonempty")
     }
 
     pub(crate) fn active_outbound_connections(&self) -> usize {
@@ -1903,11 +1882,12 @@ impl TransportState {
                 peer_addr,
                 request_host: key.endpoint.url_host(),
                 sender,
-                stream_slots: StreamSlotQuotas::new(key.class),
+                stream_slots: StreamSlotQuotas::new(key.class, self.bulk_transfer_streams()),
                 peer_epoch: 0,
                 relay_owner: None,
                 relay_rebind: CancellationToken::new(),
                 refused: CancellationToken::new(),
+                draining: CancellationToken::new(),
                 retiring: slot_cancel.clone(),
                 cancel,
                 closed,
@@ -1924,7 +1904,7 @@ impl TransportState {
             };
             let body = wire::encode_rkyv(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.executor.limits().management_event_bytes.as_u64(),
                 hello,
             )
@@ -1962,7 +1942,10 @@ impl TransportState {
             .await?
             .into_value();
             let accepted = Self::accepted_answer(&key.node_id, &local_prerequisites, answer)?;
-            let peer_streams = connection.sender.current_max_send_streams();
+            let peer_streams = connection
+                .sender
+                .current_max_send_streams()
+                .min(usize::try_from(accepted.max_streams).unwrap_or(usize::MAX));
             StdArc::get_mut(&mut connection)
                 .verified("the binding connection has not been published or cloned")
                 .stream_slots
@@ -1981,6 +1964,7 @@ impl TransportState {
                 )?),
                 relay_rebind: connection.relay_rebind.clone(),
                 refused: connection.refused.clone(),
+                draining: connection.draining.clone(),
                 retiring: connection.retiring.clone(),
                 cancel: connection.cancel.clone(),
                 closed: connection.closed.clone(),
@@ -2118,8 +2102,13 @@ impl TransportState {
         let Some(target) = targets.get(node_id) else {
             return StreamLeaseAttempt::NoTarget;
         };
-        let requires_relay_owner =
-            class == PoolClass::Relay || subquota == RequestSubquota::Admission;
+        let requires_relay_owner = class == PoolClass::Relay
+            || matches!(
+                subquota,
+                RequestSubquota::Admission
+                    | RequestSubquota::Cancellation
+                    | RequestSubquota::Acknowledgements
+            );
         let slots = target.slots(class);
         let start = self.next_connection.fetch_add(1, Ordering::Relaxed) % slots.len();
         let (before_start, from_start) = slots.split_at(start);
@@ -2133,6 +2122,7 @@ impl TransportState {
             };
             if connection.closed.is_cancelled()
                 || connection.retiring.is_cancelled()
+                || connection.draining.is_cancelled()
                 || connection.refused.is_cancelled()
             {
                 continue;
@@ -2174,115 +2164,20 @@ impl TransportState {
         node_id: &ClusterNodeName,
         envelope: Envelope,
     ) -> Result<(), Report<TransportError>> {
-        if let Envelope::RelayPayload(payload) = envelope {
-            let ask = self.relay_ask(payload).await?;
-            return self
-                .send_relay(node_id, &ask, &RelaySendProgress::default())
-                .await;
-        }
-        let mut completed_admission = None;
-        let result = async {
-            let class = envelope.pool_class();
-            let subquota = match &envelope {
-                Envelope::Ack(ack) => {
-                    if ack.outcome.is_progress() {
-                        RequestSubquota::Progress
-                    } else {
-                        RequestSubquota::Terminal
-                    }
-                }
-                Envelope::Control(_) => RequestSubquota::Shared,
-                Envelope::RelayPayload(_) => RequestSubquota::Admission,
-            };
-            // An envelope waits for its stream, its encoding and its answer for as long as its peer
-            // and connection live: their liveness, or this transport's shutdown, ends it.
-            let lease = self.lease(node_id, class, subquota, None).await?;
-            match envelope {
-                Envelope::Ack(ack) => {
-                    #[cfg(feature = "testing")]
-                    self.break_armed_link_for_test(node_id, ACKNOWLEDGEMENT_LINK_BREAK, &lease)
-                        .await;
-                    {
-                        let owner = lease
-                            .connection
-                            .relay_owner
-                            .as_ref()
-                            .assured("a leased connection completed its authenticated binding");
-                        completed_admission = owner.completed_admission(
-                            &RelayAdmissionKey {
-                                peer_node_id: node_id.clone(),
-                                registration: ack.registration.clone(),
-                            },
-                            &ack.outcome,
-                        );
-                    }
-                    // An ack carries the outcome of a delivery this node already resolved, which
-                    // nothing presents again if it is lost. A full class therefore holds the
-                    // encoding back.
-                    let bytes = wire::encode_rkyv(
-                        &self.executor,
-                        class.memory_class(),
-                        class.control_body_limit(&self.executor),
-                        ack,
-                    )
-                    .await?;
-                    lease
-                        .request_raw(
-                            self,
-                            RawRequest {
-                                path: ACK_PATH,
-                                body: Some(bytes),
-                                response_class: class,
-                                response_limit: RESPONSE_LIMIT,
-                                deadline: None,
-                                headers: &[],
-                            },
-                        )
-                        .await?;
-                }
-                Envelope::Control(control) => {
-                    if let ControlEnvelope::Request(_) | ControlEnvelope::Response(_) = &control {
-                        return Err(Report::new(TransportError::Decode(
-                            "typed request envelopes cannot be sent as one-way controls"
-                                .to_string(),
-                        )));
-                    }
-                    let bytes = wire::encode_rkyv(
-                        &self.executor,
-                        class.memory_class(),
-                        class.control_body_limit(&self.executor),
-                        control,
-                    )
-                    .await?;
-                    lease
-                        .request_raw(
-                            self,
-                            RawRequest {
-                                path: CONTROL_PATH,
-                                body: Some(bytes),
-                                response_class: class,
-                                response_limit: class.control_body_limit(&self.executor),
-                                deadline: None,
-                                headers: &[],
-                            },
-                        )
-                        .await?;
-                }
-                Envelope::RelayPayload(_) => {
-                    return Err(Report::new(TransportError::RelayGrant(
-                        "relay payload escaped relay admission".to_string(),
-                    )));
-                }
+        let control = match envelope {
+            Envelope::RelayPayload(payload) => {
+                // A payload sent as an envelope has no delivery that took room for its question, so
+                // the question takes memory of its own and waits for it as every message does. The
+                // node's own deliveries ask with the question they wrote in the room they took.
+                let question = self.relay_question_charged(&payload).await?;
+                return self
+                    .send_relay(node_id, payload, &question, &RelaySendProgress::default())
+                    .await;
             }
-            Ok(())
-        }
-        .await;
-        if result.is_ok()
-            && let Some(record) = completed_admission
-        {
-            self.retire_relay_record(&record, record.status());
-        }
-        result
+            Envelope::Ack(ack) => return self.send_acknowledgement(node_id, ack).await,
+            Envelope::Control(control) => control,
+        };
+        self.send_control_jointly(node_id, control).await
     }
 
     #[cfg_attr(
@@ -2398,7 +2293,7 @@ impl TransportState {
         let peer_identity = session.peer;
         let certificate_expires_at = session.expires_at;
         let mut builder = server::Builder::new();
-        configure_server_builder(&mut builder, &self.options)?;
+        configure_server_builder(&mut builder, &self.options, self.max_stream_slots())?;
         let mut connection = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -2482,7 +2377,7 @@ impl TransportState {
             )?;
             let hello = read_body_to_decode(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 declared,
                 request.into_body(),
             )
@@ -2509,10 +2404,17 @@ impl TransportState {
             }
             let registration = self.register_inbound_slot(&hello)?;
             drop(handshake_permit);
+            let max_streams =
+                u32::try_from(self.stream_slots_for_class(hello.class)).map_err(|_| {
+                    TransportError::InvalidOptions {
+                        reason: "pool stream slots exceed the HTTP/2 setting width".to_string(),
+                    }
+                })?;
             let accepted = ConnectionAnswer::Accepted(ConnectionAccepted {
                 process_epoch: self.process_epoch,
                 node_id: self.node_id.clone(),
                 prerequisites: local_prerequisites,
+                max_streams,
             });
             // The answer carries the binding this node already validated and registered, and
             // losing it would make the dialing node set up its connection again from the TLS
@@ -2520,7 +2422,7 @@ impl TransportState {
             // the wait: at its setup deadline it closes the connection, which ends this binding.
             let accepted = wire::encode_answer(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.executor.limits().management_event_bytes.as_u64(),
                 accepted,
                 exchange_reset(&mut respond),
@@ -2585,7 +2487,7 @@ impl TransportState {
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let stream_slots = StdArc::new(Semaphore::new(peer.class.stream_slots_per_connection()));
+        let stream_slots = StdArc::new(Semaphore::new(self.stream_slots_for_class(peer.class)));
         let ping_pong = connection
             .ping_pong()
             .assured("a newly bound HTTP/2 connection has not lent out its ping handle");
@@ -2643,17 +2545,9 @@ impl TransportState {
                 break;
             };
             let (request, mut response) = accepted.map_err(TransportError::from)?;
-            let waits_for_stream_slot =
-                peer.class == PoolClass::Bulk && request.uri().path() == WAITING_STREAM_PATH;
-            let admission = match StdArc::clone(&stream_slots).try_acquire_owned() {
-                Ok(stream_slot) => Ok(stream_slot),
-                Err(_) if waits_for_stream_slot || control::wants_capacity_notice(&request) => {
-                    Err(StdArc::clone(&stream_slots))
-                }
-                Err(_) => {
-                    response.send_reset(Reason::REFUSED_STREAM);
-                    continue;
-                }
+            let Ok(stream_slot) = StdArc::clone(&stream_slots).try_acquire_owned() else {
+                response.send_reset(Reason::REFUSED_STREAM);
+                continue;
             };
             let state = self.clone();
             let peer = peer.clone();
@@ -2661,15 +2555,8 @@ impl TransportState {
             let transport_force_close = self.force_close.clone();
             self.tasks.spawn(async move {
                 let handled = async {
-                    match admission {
-                        Ok(_stream_slot) => {
-                            state.clone().handle_stream(peer.clone(), request, response).await
-                        }
-                        Err(slots) if waits_for_stream_slot => {
-                            state.clone().handle_waiting_byte_stream(peer.clone(), request, response, slots).await
-                        }
-                        Err(slots) => control::notify_capacity(&slots, request, response).await,
-                    }
+                    let _stream_slot = stream_slot;
+                    state.clone().handle_stream(peer.clone(), request, response).await
                 };
                 nervix_primitives::select! {
                     _ = stream_force_close.cancelled() => {}
@@ -2701,7 +2588,7 @@ impl TransportState {
             return Ok(());
         }
         let path = request.uri().path().to_string();
-        if path == STREAM_PATH || (path == WAITING_STREAM_PATH && peer.class == PoolClass::Bulk) {
+        if path == STREAM_PATH {
             self.handle_stream_request(
                 peer.node_id,
                 peer.advertised_host,
@@ -2730,100 +2617,17 @@ impl TransportState {
                 .handle_joint_requests(peer, request.into_body(), respond)
                 .await;
         }
-        if path == CONTROL_PATH {
-            self.handle_control(peer, request, respond).await?;
-            return Ok(());
-        }
-        if path == ACK_PATH {
+        if path == ACKNOWLEDGEMENTS_PATH {
             if peer.class != PoolClass::Management {
                 send_static_error(&mut respond, StatusCode::FORBIDDEN, "wrong pool class").await?;
                 return Ok(());
             }
-            let declared = declared_length(
-                request.headers(),
-                peer.class.control_body_limit(&self.executor),
-            )?;
-            // An ack carries the outcome of a delivery the peer already resolved, so a full class
-            // holds it back rather than losing that outcome, until the peer gives up on it.
-            let reading = read_body_to_decode(
-                &self.executor,
-                MemoryClass::Management,
-                declared,
-                request.into_body(),
-            );
-            let Some(received) = until_reset(&mut respond, reading).await? else {
-                return Ok(());
-            };
-            let Some(decoded) = until_reset(
-                &mut respond,
-                wire::decode_rkyv_within::<nervix_models::RemoteAckResolution>(
-                    &self.executor,
-                    received.bytes,
-                    received.decoding,
-                ),
-            )
-            .await?
-            else {
-                return Ok(());
-            };
-            let (ack, reservation) = decoded.into_parts();
-            let terminal_admission = if ack.outcome.is_progress() {
-                None
-            } else {
-                Some(RelayAdmissionKey {
-                    peer_node_id: peer.node_id.clone(),
-                    registration: ack.registration.clone(),
-                })
-            };
-            if ack.outcome.is_progress() {
-                // A progress report waits for room in the application's queue until its sender
-                // resets the stream.
-                let delivered = until_reset(
-                    &mut respond,
-                    self.deliver_incoming(
-                        peer.addr,
-                        peer.node_id,
-                        Envelope::Ack(ack),
-                        Some(reservation),
-                    ),
-                )
+            self.serve_acknowledgements(peer, request.into_body(), respond)
                 .await?;
-                if delivered.is_none() {
-                    return Ok(());
-                }
-            } else {
-                self.deliver_incoming(
-                    peer.addr,
-                    peer.node_id,
-                    Envelope::Ack(ack),
-                    Some(reservation),
-                )
-                .await?;
-            }
-            if let Some(admission_key) = terminal_admission {
-                peer.relay_owner.retire_outbound_admission(&admission_key);
-            }
-            send_response(respond, StatusCode::NO_CONTENT, None).await?;
             return Ok(());
-        }
-        if path == RELAY_CANCEL_PATH || path == RELAY_STATUS_PATH {
-            if peer.class != PoolClass::Management {
-                send_static_error(&mut respond, StatusCode::FORBIDDEN, "wrong pool class").await?;
-                return Ok(());
-            }
-            return self
-                .handle_relay_admission_control(
-                    peer.node_id,
-                    peer.process_epoch,
-                    peer.relay_owner,
-                    path == RELAY_CANCEL_PATH,
-                    request,
-                    respond,
-                )
-                .await;
         }
         if path == RELAY_GRANT_PATH {
-            if peer.class != PoolClass::Management {
+            if peer.class != PoolClass::Relay {
                 send_static_error(&mut respond, StatusCode::FORBIDDEN, "wrong pool class").await?;
                 return Ok(());
             }

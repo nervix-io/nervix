@@ -18,6 +18,7 @@ use nervix_models::{DiscardedWorkKind, HeldMemoryHolder};
 use super::{
     filter_map::{FilterMapSettlement, execute_filter_map_plan, settle_filter_map_plan},
     processor_output::PendingOutputKeys,
+    required_wait_queue::{RequiredWaitQueue, RequiredWaitResolution},
     *,
 };
 
@@ -51,6 +52,9 @@ pub(super) struct ReingestorTask {
     /// drains the input the task already received, a wait for required materialized state ends as
     /// a domain shutdown ends it, and the task flushes its output into its routes before it ends.
     stop: CancellationToken,
+    /// Set once a stop's teardown or a node's save is about to record what the domain holds, so
+    /// the task stops resuming parked `REQUIRED WAIT` batches before that list is read.
+    teardown_begun: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -59,9 +63,15 @@ impl ReingestorTask {
     /// the task drains the input it already received and flushes its output into its routes
     /// first.
     pub(super) async fn stop(self) {
-        let Self { stop, task } = self;
+        let Self { stop, task, .. } = self;
         stop.cancel();
         task.join_after_shutdown("reingestor").await;
+    }
+
+    /// Prevents the task from resuming any parked `REQUIRED WAIT` batch once a stop's teardown or
+    /// a node's save is about to list what it cuts.
+    pub(super) fn freeze_required_waits(&self) {
+        self.teardown_begun.store(true, Ordering::Release);
     }
 
     /// The task alone, for a stop that ends it through a signal of its own instead: a domain stop
@@ -75,6 +85,7 @@ impl ReingestorTask {
     pub(super) fn standing_for(task: JoinHandle<()>) -> Self {
         Self {
             stop: CancellationToken::new(),
+            teardown_begun: Arc::new(AtomicBool::new(false)),
             task,
         }
     }
@@ -93,9 +104,11 @@ pub(super) enum ReingestorWorkEnd {
 /// programs and routes, how its wait for required materialized state ends, and where its routes
 /// buffer what they build.
 struct ReingestorBatchRun<'a> {
+    /// The reingestor's executor, within its quiesce scope.
+    executor: &'a Executor,
     handles: MaterializedDomainHandles<'a>,
     input: &'a BoundReingestorInput,
-    wait: MaterializedBatchWaitContext<'a>,
+    wait_for_required_state: bool,
     reingestor: &'a ReingestorName,
     mode: AckMode,
     parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
@@ -302,8 +315,10 @@ impl ReingestorDrop {
         &mut self,
         interaction: &mut RelayInteraction<C>,
         output_buffers: &mut ReingestorOutputBuffers,
+        required_wait: &mut RequiredWaitQueue,
     ) {
         self.work.release_held_input(interaction);
+        required_wait.release_for_drop(&mut self.work);
         for key in output_buffers.keys() {
             let pending = output_buffers.take(&key);
             self.release_outputs(pending.batches, pending.positions);
@@ -344,6 +359,9 @@ impl ReingestorDrop {
 
 #[derive(Clone, Copy)]
 pub(super) struct ReingestorDispatchContext<'a> {
+    /// The executor the reingestor's programs run through: the node's, within the reingestor's
+    /// quiesce scope.
+    pub(super) executor: &'a Executor,
     pub(super) routing: &'a DomainRoutingSnapshot,
     pub(super) domain: &'a DomainName,
     pub(super) reingestor: &'a ReingestorName,
@@ -658,6 +676,7 @@ impl Runtime {
         PlannedGeneralFailure,
     > {
         let ReingestorDispatchContext {
+            executor,
             reingestor,
             remote_ack_timing,
             ..
@@ -673,7 +692,7 @@ impl Runtime {
         let execution_now = scope.execution_now;
         let executed = execute_filter_map_program_on_batch(
             ProgramRun {
-                executor: self.executor(),
+                executor,
                 now: execution_now,
                 ack_timing: remote_ack_timing,
             },
@@ -776,7 +795,7 @@ impl Runtime {
                             batch,
                             evaluate_parametrization_program(
                                 ProgramRun {
-                                    executor: self.executor(),
+                                    executor,
                                     now: execution_now,
                                     ack_timing: remote_ack_timing,
                                 },
@@ -1496,6 +1515,7 @@ impl Runtime {
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorFilter {
         let ReingestorDispatchContext {
+            executor,
             domain,
             reingestor,
             execution_now,
@@ -1504,7 +1524,7 @@ impl Runtime {
             ..
         } = context;
         let run = ProgramRun {
-            executor: self.executor(),
+            executor,
             now: execution_now,
             ack_timing: remote_ack_timing,
         };
@@ -1610,11 +1630,14 @@ impl Runtime {
         let shutdown_rx = shutdown_tx.subscribe();
         let stop = CancellationToken::new();
         let task_stop = stop.clone();
+        let teardown_begun = Arc::new(AtomicBool::new(false));
+        let task_teardown_begun = teardown_begun.clone();
         let mut reingestor_drop =
             ReingestorDrop::watching(self.reingestor_discard_receiver(domain, &input.reingestor));
         let accepted_input =
             DomainNodeRef::node_in(domain.clone(), ModelKind::Reingestor, &input.reingestor);
         let force_flush = self.force_flush_participant(domain, quiesce_counters.clone());
+        let unit_executor = self.unit_executor(&quiesce_counters);
         let dispatcher = self.inner.remote_dispatcher.load();
         let input_metrics = self.inner.metrics.resolve_node_input_metrics(
             domain,
@@ -1704,12 +1727,53 @@ impl Runtime {
                 "the registry validated this input, and a non-empty input list builds an \
                  interaction",
             );
+            let mut domain_stopping = domain_clock.follow_stopping();
+            let mut required_wait = RequiredWaitQueue::default();
             loop {
                 nervix_primitives::task::consume_budget().await;
+                let waiting_for_state = !required_wait.is_empty();
+                let accepts_input = !waiting_for_state
+                    || *domain_stopping.borrow_and_update() == DomainStopping::EveryNode;
                 let output_deadlines = task_output_buffers.deadlines();
                 let has_output_deadlines = !output_deadlines.is_empty();
                 let work = nervix_primitives::select! {
+                    biased;
                     () = reingestor_drop.work.requested().cancelled() => break,
+                    () = required_wait.until_ready(), if waiting_for_state => {
+                        let ended = runtime
+                            .drain_ready_reingestor_required_wait(
+                                ReingestorBatchRun {
+                                    executor: &unit_executor,
+                                    handles: MaterializedDomainHandles {
+                                        routing: &mut routing,
+                                        domain_clock: &domain_clock,
+                                        domain: &task_domain,
+                                    },
+                                    input: &input,
+                                    wait_for_required_state: true,
+                                    reingestor: &task_reingestor,
+                                    mode: task_mode,
+                                    parametrized_senders: &task_parametrized_senders,
+                                    remote_ack_timing: &remote_ack_timing,
+                                    output_buffers: &mut task_output_buffers,
+                                },
+                                &mut required_wait,
+                                &task_teardown_begun,
+                                &accepted_input,
+                                &mut reingestor_drop,
+                            )
+                            .await;
+                        if ended == ReingestorWorkEnd::Dropped {
+                            break;
+                        }
+                        continue;
+                    }
+                    changed = domain_stopping.changed(), if waiting_for_state => {
+                        changed.assured(
+                            "the reingestor's bound clock holds the sender that announces a stop",
+                        );
+                        continue;
+                    }
                     result = wait_for_branch_buffer_deadlines(&domain_clock, output_deadlines),
                         if has_output_deadlines =>
                     {
@@ -1736,7 +1800,7 @@ impl Runtime {
                         }
                         continue;
                     }
-                    work = interaction.next(RuntimeWake::never()) => work,
+                    work = interaction.next_with_input(RuntimeWake::never(), accepts_input) => work,
                 };
                 let work = match work {
                     Ok(work) => work,
@@ -1751,7 +1815,7 @@ impl Runtime {
                         continue;
                     }
                 };
-                let (event, mut work) = work.into_parts();
+                let (event, work) = work.into_parts();
                 let ended = match event {
                     RelayInteractionEvent::Stopped(reason) => {
                         debug!(
@@ -1774,6 +1838,37 @@ impl Runtime {
                             .await
                     }
                     RelayInteractionEvent::ForceFlush(completion) => {
+                        let drained = if required_wait.is_empty() {
+                            ReingestorWorkEnd::Finished
+                        } else {
+                            runtime
+                                .drain_ready_reingestor_required_wait(
+                                    ReingestorBatchRun {
+                                        executor: &unit_executor,
+                                        handles: MaterializedDomainHandles {
+                                            routing: &mut routing,
+                                            domain_clock: &domain_clock,
+                                            domain: &task_domain,
+                                        },
+                                        input: &input,
+                                        wait_for_required_state: true,
+                                        reingestor: &task_reingestor,
+                                        mode: task_mode,
+                                        parametrized_senders: &task_parametrized_senders,
+                                        remote_ack_timing: &remote_ack_timing,
+                                        output_buffers: &mut task_output_buffers,
+                                    },
+                                    &mut required_wait,
+                                    &task_teardown_begun,
+                                    &accepted_input,
+                                    &mut reingestor_drop,
+                                )
+                                .await
+                        };
+                        if drained == ReingestorWorkEnd::Dropped {
+                            completion.complete();
+                            break;
+                        }
                         let flushed = runtime
                             .flush_reingestor_outputs(
                                 output_flush_context,
@@ -1815,18 +1910,14 @@ impl Runtime {
                         let wait_for_required_state = !interaction.is_terminal_drain();
                         let batch_run = runtime.run_reingestor_batch(
                             ReingestorBatchRun {
+                                executor: &unit_executor,
                                 handles: MaterializedDomainHandles {
                                     routing: &mut routing,
                                     domain_clock: &domain_clock,
                                     domain: &task_domain,
                                 },
                                 input: &input,
-                                wait: MaterializedBatchWaitContext {
-                                    shutdown_rx: interaction.shutdown_receiver(),
-                                    stop: Some(&task_stop),
-                                    wait_for_required_state,
-                                    quiesce_work: work.as_mut(),
-                                },
+                                wait_for_required_state,
                                 reingestor: &task_reingestor,
                                 mode: task_mode,
                                 parametrized_senders: &task_parametrized_senders,
@@ -1834,6 +1925,8 @@ impl Runtime {
                                 output_buffers: &mut task_output_buffers,
                             },
                             batch,
+                            work,
+                            &mut required_wait,
                             &mut reingestor_drop,
                         );
                         runtime
@@ -1863,25 +1956,138 @@ impl Runtime {
             }
             // A drop destroys the reingestor at once: what it took in and has not handed on is
             // released as done, and nothing more is published.
-            reingestor_drop.release_held_work(&mut interaction, &mut task_output_buffers);
+            reingestor_drop.release_held_work(
+                &mut interaction,
+                &mut task_output_buffers,
+                &mut required_wait,
+            );
             reingestor_drop.answer().await;
         });
-        ReingestorTask { stop, task }
+        ReingestorTask {
+            stop,
+            teardown_begun,
+            task,
+        }
     }
 
-    /// Runs one batch the task's relay delivered: resolves the materialized state its routes read,
-    /// then dispatches it through every route. Every wait of the batch ends at the drop, which
-    /// releases as done what the batch still holds.
+    /// Drains ready batches from the front of `required_wait` in strict FIFO order until the queue
+    /// is empty, the front batch still lacks required state, a teardown begins, or the reingestor
+    /// is dropped.
+    async fn drain_ready_reingestor_required_wait(
+        &self,
+        run: ReingestorBatchRun<'_>,
+        required_wait: &mut RequiredWaitQueue,
+        teardown_begun: &AtomicBool,
+        accepted_input: &DomainNodeRef,
+        reingestor_drop: &mut ReingestorDrop,
+    ) -> ReingestorWorkEnd {
+        let ReingestorBatchRun {
+            executor,
+            handles,
+            input,
+            wait_for_required_state: _,
+            reingestor,
+            mode,
+            parametrized_senders,
+            remote_ack_timing,
+            output_buffers,
+        } = run;
+        let MaterializedDomainHandles {
+            routing,
+            domain_clock,
+            domain,
+        } = handles;
+        while !required_wait.is_empty() {
+            nervix_primitives::task::consume_budget().await;
+            if reingestor_drop.work.is_requested() {
+                return ReingestorWorkEnd::Dropped;
+            }
+            if teardown_begun.load(Ordering::Acquire) {
+                return ReingestorWorkEnd::Finished;
+            }
+            let resolution = {
+                let resolve = std::pin::pin!(required_wait.resolve_front(
+                    self,
+                    MaterializedDomainHandles {
+                        routing: &mut *routing,
+                        domain_clock,
+                        domain,
+                    },
+                    &input.materialized_state,
+                ));
+                reingestor_drop.work.cut(resolve).await
+            };
+            let Some(resolution) = resolution else {
+                return ReingestorWorkEnd::Dropped;
+            };
+            match resolution {
+                RequiredWaitResolution::Ready {
+                    input_relay: _,
+                    batch,
+                    values,
+                    execution_now,
+                    work: _work,
+                } => {
+                    let dispatch = self.dispatch_reingestor_outputs(
+                        ReingestorDispatchContext {
+                            executor,
+                            routing: routing.load(),
+                            domain,
+                            reingestor,
+                            mode,
+                            parametrized_senders,
+                            domain_clock,
+                            execution_now,
+                            remote_ack_timing,
+                        },
+                        input,
+                        output_buffers,
+                        batch,
+                        &values,
+                        reingestor_drop,
+                    );
+                    let ended = self
+                        .inner
+                        .fault_injection
+                        .run_accepted_processor_input(accepted_input, dispatch)
+                        .await;
+                    if ended == ReingestorWorkEnd::Dropped {
+                        return ReingestorWorkEnd::Dropped;
+                    }
+                }
+                RequiredWaitResolution::Failed { error, error_acks } => {
+                    self.handle_internal_processor_error_for_acks(
+                        domain,
+                        ModelKind::Reingestor,
+                        reingestor,
+                        error_acks.iter(),
+                        &error,
+                    );
+                }
+                RequiredWaitResolution::Finished => {}
+                RequiredWaitResolution::Waiting | RequiredWaitResolution::Empty => break,
+            }
+        }
+        ReingestorWorkEnd::Finished
+    }
+
+    /// Runs one batch the task's relay delivered: resolves the materialized state its routes read
+    /// (or parks the batch in `required_wait` in arrival order), then dispatches it through every
+    /// route. Every wait of the batch ends at the drop, which releases as done what the batch still
+    /// holds.
     async fn run_reingestor_batch(
         &self,
         run: ReingestorBatchRun<'_>,
         batch: RelayRecordBatch,
+        work: Option<NodeQuiesceWorkGuard>,
+        required_wait: &mut RequiredWaitQueue,
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorBatchRun {
+            executor,
             handles,
             input,
-            wait,
+            wait_for_required_state,
             reingestor,
             mode,
             parametrized_senders,
@@ -1896,41 +2102,51 @@ impl Runtime {
         // The resolution resolves the batch's shares only as it ends, so a drop that ends its wait
         // finds every one still held, as these copies of them.
         let dependency_error_acks = batch.acks.clone();
-        let resolved = {
-            let resolution = std::pin::pin!(self.resolve_materialized_dependencies_for_batch(
+        let resolution = {
+            let resolve = std::pin::pin!(required_wait.resolve_arrived(
+                self,
                 MaterializedDomainHandles {
                     routing: &mut *routing,
                     domain_clock,
                     domain,
                 },
-                &input.relay,
+                input.relay.clone(),
                 &input.materialized_state,
                 batch,
-                wait,
+                wait_for_required_state,
+                work,
             ));
-            reingestor_drop.work.cut(resolution).await
+            reingestor_drop.work.cut(resolve).await
         };
-        let resolved = match resolved {
-            Some(Ok(Some(resolved))) => resolved,
-            Some(Ok(None)) => return ReingestorWorkEnd::Finished,
-            Some(Err(error)) => {
+        let Some(resolution) = resolution else {
+            reingestor_drop.work.release_shares(&dependency_error_acks);
+            return ReingestorWorkEnd::Dropped;
+        };
+        let (batch, materialized_values, execution_now, _work) = match resolution {
+            RequiredWaitResolution::Ready {
+                input_relay: _,
+                batch,
+                values,
+                execution_now,
+                work,
+            } => (batch, values, execution_now, work),
+            RequiredWaitResolution::Failed { error, error_acks } => {
                 self.handle_internal_processor_error_for_acks(
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    dependency_error_acks.iter(),
+                    error_acks.iter(),
                     &error,
                 );
                 return ReingestorWorkEnd::Finished;
             }
-            None => {
-                reingestor_drop.work.release_shares(&dependency_error_acks);
-                return ReingestorWorkEnd::Dropped;
-            }
+            RequiredWaitResolution::Waiting
+            | RequiredWaitResolution::Finished
+            | RequiredWaitResolution::Empty => return ReingestorWorkEnd::Finished,
         };
-        let (batch, materialized_values, execution_now) = resolved;
         self.dispatch_reingestor_outputs(
             ReingestorDispatchContext {
+                executor,
                 routing: routing.load(),
                 domain,
                 reingestor,

@@ -936,12 +936,17 @@ impl Runtime {
                 &services.fanout,
             ));
         }
+        let endpoint_routes = match self.inner.executions.get(restore.domain) {
+            Some(execution) => execution.endpoint_routes.clone(),
+            None => Default::default(),
+        };
         let task = self
             .spawn_emitter_task(
                 EmitterTaskBuildDeps {
                     domain: restore.domain,
                     shutdown_tx: &restore.shutdown,
                     codecs: &restore.published.codecs,
+                    endpoint_routes: &endpoint_routes,
                     deps,
                 },
                 plan.as_ref().clone(),
@@ -1186,6 +1191,9 @@ impl Runtime {
             self.release_taken_relay_units(restore, &relay, &started_owner_units);
             Box::pin(self.restore_placement(restore, placement, failures)).await;
             self.own_previous_relay_units(restore, &relay, &stopped_owner_units, failures);
+            if let Some(services) = restore.published.relay_services.get(&relay) {
+                RelayBoundaryServices::adopt_deferred_owner_deliveries(services);
+            }
             return;
         }
         Box::pin(self.restore_placement(restore, placement, failures)).await;
@@ -1226,6 +1234,9 @@ impl Runtime {
             .await;
         }
         self.own_previous_relay_units(restore, &relay, &stopped_owner_units, failures);
+        if let Some(services) = restore.published.relay_services.get(&relay) {
+            RelayBoundaryServices::adopt_deferred_owner_deliveries(services);
+        }
     }
 
     /// Ends this node's ownership of the units of `relay` the swap took.

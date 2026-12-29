@@ -36,8 +36,8 @@ use super::{
 };
 use crate::{
     AckWindow, AcknowledgementConfirmation, AlterIngestorError, AlterIngestorOperation,
-    CanonicalPlexusError, ClientName, CreateIngestor, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterDeclaration, EmitterEntityBody,
+    CanonicalPlexusError, ClientIngestorEntity, ClientName, CreateIngestor, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, IngestDeliveryKind,
     IngestQuiesceMode, IngestorAlteration, IngestorDeclaration, IngestorDrive,
     IngestorEntityCapabilities, IngestorEntityModel, IngestorExecution, IngestorHostPolicy,
@@ -155,7 +155,9 @@ impl IngestorDeclaration for ClientProducerIngestor {
         delivery: &[DeclaredDelivery::ACK_SEQUENTIAL, CLIENT_ACK_PARALLEL],
         quiesce: &[DeclaredQuiesce::SUSPEND],
         // The producer already sent the batch to Nervix when the allowance decides on it.
-        rate_limit: crate::RateLimitDeclaration::Throttled,
+        rate_limit: crate::RateLimitDeclaration::SkipOnly {
+            pause_refusal: crate::RateLimitPauseRefusal::BatchesNotAnsweredPerRow,
+        },
         locator: None,
         options: &[],
         bounds: PRODUCER_BOUNDS,
@@ -308,7 +310,6 @@ impl EmitterDeclaration for ClientConsumerEmitter {
         locator: None,
         options: &[],
         envelope: &[],
-        properties: &[],
         external_code: None,
         bounds: CONSUMER_BOUNDS,
     };

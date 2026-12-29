@@ -232,6 +232,15 @@ impl ConfiguredFaultInjection {
         std::future::pending::<()>().await;
     }
 
+    pub(in crate::runtime) fn observe_state_replica_readiness(
+        &self,
+        _replica: &ClusterNodeName,
+        _node: &DomainNodeRef,
+        _state: nervix_interconnect::RuntimeStateKind,
+        _takes_offers: bool,
+    ) {
+    }
+
     pub(in crate::runtime) async fn wait_for_held_branch_state_writes(&self) {}
 
     pub(in crate::runtime) fn wasm_state_reset_fresh_initialization_fails(&self) -> bool {
@@ -243,6 +252,10 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) fn replicated_branch_lists_are_kept(&self) -> bool {
+        false
+    }
+
+    pub(in crate::runtime) fn branch_news_is_refused(&self) -> bool {
         false
     }
 
@@ -279,6 +292,7 @@ impl ConfiguredFaultInjection {
     pub(in crate::runtime) async fn pause_remote_relay_dispatch_if_armed(
         &self,
         _domain: &DomainName,
+        _routed: bool,
     ) {
     }
 
@@ -336,21 +350,21 @@ impl ConfiguredFaultInjection {
         None
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_decoding_if_armed(
+    pub(in crate::runtime) fn fill_transfer_room_before_decoding_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,
     ) {
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_record_storage_if_armed(
+    pub(in crate::runtime) fn fill_transfer_room_before_record_storage_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,
     ) {
     }
 
-    pub(in crate::runtime) fn register_relay_memory_owner(
+    pub(in crate::runtime) fn register_room_fill_executor(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,

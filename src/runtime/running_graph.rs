@@ -78,13 +78,14 @@ impl RunningGraph {
         let schedule = &self.scheduled.schedule;
         let held = crate::registry::entity_pause_relays_for_schedule(schedule, &parts);
         EntitySwapExecution {
-            stop_order: SwapStopOrder::plan(schedule, &parts, &held),
+            stop_order: crate::registry::SwapStopOrder::plan(schedule, &parts, &held),
             entities: parts,
             reassignments: Vec::new(),
             dynamic_updates: Vec::new(),
             state_purges: BTreeMap::new(),
             gate_relays: Vec::new(),
             forced_recovery_relays: Vec::new(),
+            state_left_behind: crate::registry::StateLeftBehind::default(),
         }
     }
 

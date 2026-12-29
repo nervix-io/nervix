@@ -100,7 +100,7 @@ fn every_declared_clause_and_property_is_read_in_written_order() {
         EVERY_CLAUSE,
         "KEY branch.tenant PARTITION FROM BRANCH PERSISTENT MANDATORY RETAIN TIMESTAMP \
          input.occurred_at DELIVER AFTER 5s DELAY 250ms REPLY TO 'replies' MESSAGE ID input.id \
-         DEDUPLICATION ID concat(input.id, '-1') PROPERTIES {'priority' = 9, 'content_type' = \
+         DEDUPLICATION ID concat(input.id, '-1') PROPERTIES {priority = 9, content_type = \
          'application/json'}",
     )
     .expect("every declared clause is read");
@@ -142,7 +142,7 @@ fn an_entity_that_declares_nothing_reads_no_token() {
             "{clause:?}"
         );
     }
-    assert!(read_declared(&[], &[], "PROPERTIES {'priority' = 1}").is_err());
+    assert!(read_declared(&[], &[], "PROPERTIES {priority = 1}").is_err());
     assert_eq!(offered_declared(&[], &[], ""), ["FLUSH"]);
 }
 
@@ -177,18 +177,18 @@ fn clauses_written_out_of_order_or_twice_are_refused() {
     assert!(read(EVERY_CLAUSE, "DELAY 5s DELIVER AFTER 5s").is_err());
     assert!(read(EVERY_CLAUSE, "PERSISTENT PERSISTENT").is_err());
     assert!(read(EVERY_CLAUSE, "MESSAGE ID a MESSAGE ID b").is_err());
-    assert!(read(EVERY_CLAUSE, "PROPERTIES {'priority' = 1} RETAIN").is_err());
+    assert!(read(EVERY_CLAUSE, "PROPERTIES {priority = 1} RETAIN").is_err());
 }
 
 #[test]
 fn a_property_outside_the_declared_set_or_set_twice_is_refused() {
-    let undeclared = read(EVERY_CLAUSE, "PROPERTIES {'expiration' = '60000'}")
+    let undeclared = read(EVERY_CLAUSE, "PROPERTIES {expiration = '60000'}")
         .expect_err("an undeclared property is refused");
     assert!(undeclared.contains("expiration"), "{undeclared}");
 
     for text in [
-        "PROPERTIES {'priority' = 1, 'priority' = 2}",
-        "PROPERTIES {'priority' = 1, 'content_type' = 'text/plain', 'priority' = 2}",
+        "PROPERTIES {priority = 1, priority = 2}",
+        "PROPERTIES {priority = 1, content_type = 'text/plain', priority = 2}",
     ] {
         let twice = read(EVERY_CLAUSE, text).expect_err("a property set twice is refused");
         assert!(
@@ -255,26 +255,26 @@ fn completion_offers_only_the_declared_clauses() {
 fn completion_inside_properties_offers_exactly_the_declared_keys() {
     assert_eq!(
         offered(EVERY_CLAUSE, "PROPERTIES {"),
-        ["\"content_type\"", "\"priority\""]
+        ["content_type", "priority"]
     );
 }
 
 #[test]
 fn completion_continues_with_each_unwritten_property_key() {
     assert_eq!(
-        offered(&[], "PROPERTIES {'content_type' = 'application/json', "),
-        ["\"priority\"", "}"]
+        offered(&[], "PROPERTIES {content_type = 'application/json', "),
+        ["priority", "}"]
     );
     assert_eq!(
         offered(
             &[],
-            "PROPERTIES {'content_type' = 'application/json', 'priority' = 1, "
+            "PROPERTIES {content_type = 'application/json', priority = 1, "
         ),
         ["}"]
     );
     let envelope = read(
         &[],
-        "PROPERTIES {'content_type' = 'application/json', 'priority' = 1, }",
+        "PROPERTIES {content_type = 'application/json', priority = 1, }",
     )
     .expect("every declared property and a trailing comma read together");
     assert_eq!(envelope.properties.len(), PROPERTIES.len());
@@ -284,7 +284,7 @@ fn completion_continues_with_each_unwritten_property_key() {
 fn the_canonical_section_reads_back_as_the_same_envelope() {
     let envelope = read(
         EVERY_CLAUSE,
-        "MANDATORY TIMESTAMP input.at DELAY 1m REPLY TO input.reply PROPERTIES {'content_type' = \
+        "MANDATORY TIMESTAMP input.at DELAY 1m REPLY TO input.reply PROPERTIES {content_type = \
          'text/plain'}",
     )
     .expect("the case reads");
@@ -296,13 +296,133 @@ fn the_canonical_section_reads_back_as_the_same_envelope() {
     assert_eq!(
         canonical,
         format!(
-            "MANDATORY TIMESTAMP {} DELAY 1m REPLY TO {} PROPERTIES {{'content_type' = \
+            "MANDATORY TIMESTAMP {} DELAY 1m REPLY TO {} PROPERTIES {{content_type = \
              'text/plain'}}",
             expression_to_plexus(&expression("input.at")).expect("renders"),
             expression_to_plexus(&expression("input.reply")).expect("renders"),
         )
     );
     assert_eq!(read(EVERY_CLAUSE, &canonical), Ok(envelope));
+}
+
+#[test]
+fn quoted_and_non_lowercase_property_keys_are_refused_at_the_key() {
+    for (text, offending, found) in [
+        (
+            "PROPERTIES {'content_type' = 'application/json'}",
+            "'content_type'",
+            "found \"content_type\"",
+        ),
+        (
+            "PROPERTIES {\"content_type\" = 'application/json'}",
+            "\"content_type\"",
+            "found \"content_type\"",
+        ),
+        (
+            "PROPERTIES {`content_type` = 'application/json'}",
+            "`content_type`",
+            "found `content_type`",
+        ),
+        (
+            "PROPERTIES {CONTENT_TYPE = 'application/json'}",
+            "CONTENT_TYPE",
+            "found CONTENT_TYPE",
+        ),
+        (
+            "PROPERTIES {Content_Type = 'application/json'}",
+            "Content_Type",
+            "found Content_Type",
+        ),
+        (
+            "PROPERTIES {content_type = 'application/json', PRIORITY = 5}",
+            "PRIORITY",
+            "found PRIORITY",
+        ),
+    ] {
+        let LexedInput {
+            source,
+            spanned_tokens,
+            tokens,
+        } = lex_input(text).expect("every case lexes");
+        let errors = envelope_section(EVERY_CLAUSE, PROPERTIES)
+            .then_ignore(end())
+            .parse(tokens.as_slice())
+            .into_result()
+            .expect_err("quoted or non-lowercase property keys must fail");
+        let refused = into_parse_error(source, &spanned_tokens, text.len(), errors);
+        let diagnostics = refused.current_context().diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(found)
+                    && &text[diagnostic.span.clone()] == offending),
+            "{text}: expected {found} at {offending:?}, got {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn every_connector_declared_property_name_is_a_declared_lexer_token() {
+    let mut declared = std::collections::BTreeSet::new();
+    for entity in EmitterEntityKind::all() {
+        for property in nervix_models::defined_names(entity.connector()).properties_for(entity) {
+            declared.insert(property.name);
+            let iden = property.name.parse::<Identifier>().unwrap_or_else(|_| {
+                panic!(
+                    "declared PROPERTIES key `{}` on {entity} is missing from lexer::Identifier",
+                    property.name
+                )
+            });
+            assert_eq!(
+                <&'static str>::from(iden).to_ascii_lowercase(),
+                property.name,
+                "declared PROPERTIES key `{}` on {entity} must be lower case",
+                property.name
+            );
+            assert!(
+                !iden.is_expression_keyword(),
+                "declared PROPERTIES key `{}` must remain usable as an expression field name",
+                property.name
+            );
+        }
+    }
+    assert!(
+        declared.len() >= 13,
+        "expected RabbitMQ and MQTT property declarations, found {declared:?}"
+    );
+}
+
+#[test]
+fn every_declared_property_word_remains_usable_as_entity_schema_field_and_expression_name() {
+    let mut words = std::collections::BTreeSet::new();
+    for entity in EmitterEntityKind::all() {
+        for property in nervix_models::defined_names(entity.connector()).properties_for(entity) {
+            words.insert(property.name);
+        }
+    }
+    for word in words {
+        for statement in [
+            format!("CREATE SCHEMA {word} ({word} STRING);"),
+            format!("CREATE RELAY {word} SCHEMA {word} UNPARAMETRIZED;"),
+            format!(
+                "CREATE RABBITMQ QUEUE EMITTER {word} FROM {word} TO broker QUEUE 'orders' MODE \
+                 NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING \
+                 codec PROPERTIES {{ content_type = input.{word}, message_id = {word} }} SET \
+                 {word} = input.{word} WHERE {word} != '' FLUSH IMMEDIATE;"
+            ),
+        ] {
+            let parsed = crate::statement::parse_statement(&statement)
+                .unwrap_or_else(|err| panic!("`{word}` must parse in `{statement}`: {err:#}"));
+            let canonical = parsed
+                .to_canonical_plexus()
+                .expect("parsed statement renders canonically");
+            assert_eq!(
+                crate::statement::parse_statement(&canonical)
+                    .unwrap_or_else(|err| panic!("canonical `{canonical}` must reparse: {err:#}")),
+                parsed
+            );
+        }
+    }
 }
 
 /// Every envelope an entity that declares every clause and property could write renders to

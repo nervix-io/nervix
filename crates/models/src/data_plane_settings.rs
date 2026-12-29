@@ -210,7 +210,7 @@ macro_rules! setting_name {
 }
 
 runtime_capabilities! {
-    /// Deliveries to other nodes that can wait at once in each of the two correlation lanes.
+    /// Maximum concurrent remote deliveries in each correlation lane.
     delivery_capacity: RuntimeDeliveryCapacity(u64) = 8192 => count,
     /// Decoded rows that close an ingest group.
     ingest_group_max_rows: RuntimeIngestGroupMaxRows(u64) = 1024 => count,
@@ -296,6 +296,13 @@ mod tests {
     fn runtime_cadences_refuse_zero_and_out_of_range_durations() {
         for value in [Duration::ZERO, Duration::from_secs(u64::from(u32::MAX) + 1)] {
             for (overrides, name) in [
+                (
+                    DataPlaneSettingOverrides {
+                        branch_expiration_scan: Some(value),
+                        ..Default::default()
+                    },
+                    RuntimeBranchExpirationScan::NAME,
+                ),
                 (
                     DataPlaneSettingOverrides {
                         state_publication_interval: Some(value),

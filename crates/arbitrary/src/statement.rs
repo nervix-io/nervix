@@ -19,23 +19,24 @@ use nervix_models::{
     DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource,
     DescribeTransaction, DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig,
     DomainPace, DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality,
-    EmitterBodyForm, EmitterEntityKind, EmitterEnvelopeAlteration, EmitterReferenceKind,
-    ExistingUserPolicy, Expression, FieldName, FieldReference, FieldScope, HttpIngestorEntity,
-    IngestorAlteration, IngestorEntityKind, IngestorEntityModel, IngestorReferenceKind,
-    InspectionFormat, KafkaIngestorEntity, Literal, LookupQuery, ModelKind, ModelName,
-    MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef,
-    NodeSelectorField, OperationResolution, PlacementPolicy, PrometheusIngestorEntity,
-    PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource, RebindResourceMembers,
-    RebindResourceSelection, RedisIngestorEntity, RelayName, RelayParametrization, Relocation,
-    RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
-    RelocationSelection, ResetWasmState, ResolveOperation, Restore, RestoreLifecycle, RestoreMode,
-    RestoreScope, RestoreState, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors,
-    ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState,
-    ShowTransactions, ShowUdfs, ShowWasmProcessorState, SqsIngestorEntity, StartDomain,
-    StateBranchField, StateBranchSelection, StateInspectedProcessor, Statement, StopDomain,
-    SubscriptionBinding, SubscriptionLiteral, SyslogIngestorEntity, TransactionInspectionRequest,
-    TransactionInspectionTarget, TransactionOperationNumber, UncordonNode, UploadResource,
-    WaitLimit, WasmStateInspectionFormat, WebsocketsIngestorEntity, ZeroMqIngestorEntity,
+    EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, EmitterEnvelopeAlteration,
+    EmitterReferenceKind, ExistingUserPolicy, Expression, FieldName, FieldReference, FieldScope,
+    HttpIngestorEntity, IngestorAlteration, IngestorEntityCapabilities, IngestorEntityKind,
+    IngestorEntityModel, IngestorReferenceKind, InspectionFormat, KafkaIngestorEntity, Literal,
+    LookupQuery, ModelKind, ModelName, MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity,
+    NodePolicy, NodeRef, NodeSelectorField, OperationResolution, PlacementPolicy,
+    PrometheusIngestorEntity, PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource,
+    RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
+    RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
+    RelocationPreferenceStrategy, RelocationSelection, ResetWasmState, ResolveOperation, Restore,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, ShowClusterStatus, ShowCreate,
+    ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState,
+    ShowRelayMaterializedState, ShowTransactions, ShowUdfs, ShowWasmProcessorState,
+    SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
+    StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
+    SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
+    TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WasmStateInspectionFormat,
+    WebsocketsIngestorEntity, ZeroMqIngestorEntity, defined_names,
 };
 use strum::IntoEnumIterator as _;
 
@@ -692,8 +693,19 @@ impl Arbitrary<'_> {
                 })
             }
             StatementVariant::AlterClient => {
+                let mut connectors = Vec::new();
+                for candidate in nervix_models::ConnectorKind::iter() {
+                    if let Some(declaration) = nervix_models::ClientDeclaration::of(candidate) {
+                        connectors.push((candidate, declaration));
+                    }
+                }
+                let chosen = self.entropy.index(
+                    NonZeroUsize::new(connectors.len())
+                        .assured("the connector vocabulary declares client connectors"),
+                );
+                let (connector, declaration) = connectors[chosen];
                 let client = self.name();
-                let operation = if self.entropy.flag() {
+                let operation = if declaration.supports_request_limit() && self.entropy.flag() {
                     AlterClientOperation::SetMaxRequests(self.client_request_count())
                 } else {
                     let mut config = self.config_entries();
@@ -703,18 +715,16 @@ impl Arbitrary<'_> {
                             value: self.string(),
                         });
                     }
-                    let block = if self.entropy.flag() {
-                        nervix_models::ClientConfigBlock::Ingestor
-                    } else if self.entropy.flag() {
-                        nervix_models::ClientConfigBlock::Emitter
-                    } else {
-                        nervix_models::ClientConfigBlock::Global
-                    };
+                    let block = self.entropy.pick(nervix_models::ClientConfigBlock::ALL);
                     let mut patch = nervix_models::ClientConfig::default();
                     *patch.block_mut(block) = config;
                     AlterClientOperation::SetConfig(patch)
                 };
-                Statement::AlterClient(AlterClient { client, operation })
+                Statement::AlterClient(AlterClient {
+                    connector,
+                    client,
+                    operation,
+                })
             }
             StatementVariant::AlterGenerator => {
                 let operations = self.operations(Self::alter_generator_operation);
@@ -1604,7 +1614,8 @@ impl Arbitrary<'_> {
             EmitterOperationForm::SetFlush,
             EmitterOperationForm::ErrorArms,
         ];
-        let capabilities = kind.capabilities();
+        let capabilities = EmitterEntityCapabilities::of(kind);
+        let properties = defined_names(kind.connector()).properties_for(kind);
         if let EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) =
             capabilities.reference
         {
@@ -1623,7 +1634,7 @@ impl Arbitrary<'_> {
             ]);
         }
         let plexus = self.domain == Domain::Plexus;
-        if !plexus || !capabilities.envelope.is_empty() || !capabilities.properties.is_empty() {
+        if !plexus || !capabilities.envelope.is_empty() || !properties.is_empty() {
             forms.push(EmitterOperationForm::Envelope);
         }
         if !plexus || capabilities.instancing.refusal(kind).is_none() {
@@ -1643,7 +1654,9 @@ impl Arbitrary<'_> {
     /// The construction an emitter of `kind` writes, as a statement can change it in place: a
     /// filter alone where its entity writes direct values, and every part otherwise.
     fn emitter_construction_shape(&self, kind: EmitterEntityKind) -> RouteShape {
-        if self.domain == Domain::Plexus && kind.capabilities().body == EmitterBodyForm::Values {
+        if self.domain == Domain::Plexus
+            && EmitterEntityCapabilities::of(kind).body == EmitterBodyForm::Values
+        {
             RouteShape::FilterOnly
         } else {
             RouteShape::Transforming
@@ -1719,7 +1732,8 @@ impl Arbitrary<'_> {
     /// entity declares in Plexus, and any clause or property in the vocabulary.
     fn envelope_alteration(&mut self, kind: EmitterEntityKind) -> EmitterEnvelopeAlteration {
         let plexus = self.domain == Domain::Plexus;
-        let capabilities = kind.capabilities();
+        let capabilities = EmitterEntityCapabilities::of(kind);
+        let properties = defined_names(kind.connector()).properties_for(kind);
         let mut forms = Vec::new();
         if !plexus || !capabilities.envelope.is_empty() {
             forms.extend([
@@ -1727,7 +1741,7 @@ impl Arbitrary<'_> {
                 EnvelopeOperationForm::DropClause,
             ]);
         }
-        if !plexus || !capabilities.properties.is_empty() {
+        if !plexus || !properties.is_empty() {
             forms.extend([
                 EnvelopeOperationForm::SetProperties,
                 EnvelopeOperationForm::DropProperties,
@@ -1873,11 +1887,10 @@ impl Arbitrary<'_> {
         change: impl Fn(&mut Self) -> Source::Change,
     ) -> AlterIngestorOperation<Source> {
         let reads_through_client = matches!(
-            Source::KIND.capabilities().reference,
+            IngestorEntityCapabilities::of(Source::KIND).reference,
             IngestorReferenceKind::Client(_)
         );
-        let accepts_rate_limit = Source::KIND
-            .capabilities()
+        let accepts_rate_limit = IngestorEntityCapabilities::of(Source::KIND)
             .rate_limit
             .accepts_in_some_mode();
         match self.entropy.byte() % 16 {
@@ -1927,8 +1940,11 @@ impl Arbitrary<'_> {
                 alteration: self.construction_alteration(RouteShape::Transforming),
             },
             12 if accepts_rate_limit || self.domain != Domain::Plexus => {
+                let allowed = nervix_models::IngestorEntityCapabilities::of(Source::KIND)
+                    .rate_limit
+                    .allowed_behaviors_in_any_mode();
                 AlterIngestorOperation::SetRateLimit {
-                    limits: self.written_rate_limits(),
+                    limits: self.written_rate_limits_for(allowed),
                 }
             }
             13 if accepts_rate_limit || self.domain != Domain::Plexus => {

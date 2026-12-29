@@ -42,11 +42,13 @@ use bytes::{BufMut as _, buf::Limit};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, HeldBytes, HeldLine, IngestMessageHeaders,
-    IngestMetadataRow, IngestRowHeaders, IngestTransportPosition, IngestorBatch,
-    IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost, IngestorMessage,
-    IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders,
+    BrokerIngestorConnector, ClientConfigReader, ConfiguredDeadline, ConnectorDeclarations,
+    ConnectorDefinedNames, HeldBytes, HeldLine, IngestMessageHeaders, IngestMetadataRow,
+    IngestRowHeaders, IngestTransportPosition, IngestorBatch, IngestorBatchRequest,
+    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
+    IngestorResult, IngestorResume, NoIngestHeaders,
 };
+use nervix_connector_syslog_declarations as syslog_decl;
 use nervix_models::{
     ClientConfigEntry, SYSLOG_FRAME_LIMITS, SyslogFraming, SyslogListenerClient,
     SyslogListenerTransport,
@@ -132,7 +134,8 @@ impl SyslogListenerIngestorPlan {
     ) -> error_stack::Result<Self, SyslogConfigError> {
         let client =
             SyslogListenerClient::read(&entries).change_context(SyslogConfigError::Client)?;
-        let connections = ConnectionDeadlines::read(&entries)?;
+        let reader = ClientConfigReader::for_connector::<syslog_decl::SyslogDeclarations>(&entries);
+        let connections = ConnectionDeadlines::read(reader)?;
         Ok(Self {
             settings,
             client,
@@ -165,11 +168,11 @@ struct ConnectionDeadlines {
 }
 
 impl ConnectionDeadlines {
-    fn read(entries: &[ClientConfigEntry]) -> error_stack::Result<Self, SyslogConfigError> {
-        let handshake = ConfiguredDeadline::connect(entries)
+    fn read(reader: ClientConfigReader<'_>) -> error_stack::Result<Self, SyslogConfigError> {
+        let handshake = ConfiguredDeadline::connect(reader)
             .change_context(SyslogConfigError::InvalidDeadline)?;
         let idle =
-            ConfiguredDeadline::idle(entries).change_context(SyslogConfigError::InvalidDeadline)?;
+            ConfiguredDeadline::idle(reader).change_context(SyslogConfigError::InvalidDeadline)?;
         Ok(Self { handshake, idle })
     }
 }
@@ -354,6 +357,10 @@ pub enum SyslogFrameError {
     OversizedBufferedFrame { maximum: NonZeroUsize },
     #[error("Syslog stream frame is not octet-counted")]
     NonOctetFrame,
+}
+
+impl ConnectorDeclarations for SyslogListenerIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames = syslog_decl::SyslogDeclarations::DEFINED_NAMES;
 }
 
 #[async_trait]

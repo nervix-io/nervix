@@ -41,7 +41,7 @@ const ROWS: u32 = ROWS_BEFORE_THE_CHANGE + 1;
 
 /// Hands `route` one row of `key` carrying `user_id`, and returns its acknowledgement completion.
 async fn send_keyed_row(
-    route: &mpsc::Sender<BranchHandOver>,
+    route: &mpsc::Sender<Box<BranchHandOver>>,
     key: &Option<BranchKey>,
     user_id: u32,
 ) -> AckCompletion {
@@ -54,7 +54,7 @@ async fn send_keyed_row(
     )
     .assured("a one-field row matches its one-field schema");
     route
-        .send(BranchHandOver::counted_apart(batch))
+        .send(Box::new(BranchHandOver::counted_apart(batch)))
         .await
         .assured("the route takes input while it runs");
     acks.ack_success();
@@ -170,6 +170,141 @@ fn shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no
                 delivered, expected,
                 "every row reaches the relay once, in order"
             );
+            route.stop(RouteStop::Finish).await;
+        });
+    });
+}
+
+/// Replacing a partition's owner service while the former owner publishes a removal for `acme`
+/// always wakes the entry-point route and ends `acme`'s retained branch in every interleaving.
+#[test]
+fn shuttle_a_route_drops_a_branch_when_owner_replacement_races_former_removal() {
+    check_spinning_interleavings(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            install_unpaced_test_domain(&runtime, &domain);
+            let relay = named::<RelayName>("notifications");
+            let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
+            let mut fan_in = fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+            let services = test_services_of(fanout);
+            let parametrizer = named::<ParametrizerName>("test_branch");
+            let acme = string_branch_key("tenant", "acme");
+            let acme_key = acme.clone().assured("one string field forms a key");
+            let former = runtime.install_test_branch_partition(
+                &domain,
+                &parametrizer,
+                Unit::SINGLE,
+                named("node-1"),
+                [(acme_key.clone(), 1)],
+            );
+            install_test_domain_execution(
+                &runtime,
+                &domain,
+                tenant_parametrizer_schedule(),
+                DomainRoutingSnapshot::default(),
+            );
+            crate::runtime::test_fixtures::publish_unit_state_identity(
+                &runtime,
+                DomainNodeUnitRef::new(
+                    DomainNodeRef::node_in(
+                        domain.clone(),
+                        ModelKind::Ingestor,
+                        named::<ModelName>("source"),
+                    ),
+                    Unit::SINGLE,
+                ),
+            );
+            let template = BranchTemplate {
+                revision: ProcessorPlanRevision::new(),
+                owner: NodeUnitRef::new(
+                    NodeRef::new(ModelKind::Ingestor, named::<ModelName>("source")),
+                    Unit::SINGLE,
+                ),
+                root_relay: relay.clone(),
+                parametrizer: Some(parametrizer.clone()),
+                branch_ttl: None,
+                branch_max_branches: None,
+                relays: [(relay, RelayProcessorRelayTemplate { services })]
+                    .into_iter()
+                    .collect(),
+                processors: Default::default(),
+                wasm_state_reset: None,
+                partition_transition: None,
+            };
+            let route = BranchExecutionRuntime::new(
+                runtime.clone(),
+                domain.clone(),
+                named("source"),
+                template,
+                Duration::from_secs(30),
+            );
+            let sender = route.sender();
+
+            let completion = send_keyed_row(&sender, &acme, 1).await;
+            let delivered = fan_in.recv().await.assured("the relay delivers acme's row");
+            delivered.ack_success();
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+            // Synchronize once before the race so acme's initial dispatch has completed and the
+            // route holds acme idle.
+            let initial = route
+                .checkpoint()
+                .await
+                .assured("the route answers its initial checkpoint");
+            assert_eq!(
+                crate::runtime::branch_lru_state::decode_branch_lru_snapshot(&initial.payload)
+                    .assured("valid checkpoint payload")
+                    .len(),
+                1
+            );
+
+            let former_remove = nervix_primitives::task::spawn({
+                let acme_key = acme_key.clone();
+                async move {
+                    former.publish(2, [(acme_key, 1, BranchDecisionKind::Remove)]);
+                }
+            });
+            let replace_owner = nervix_primitives::task::spawn({
+                let runtime = runtime.clone();
+                let domain = domain.clone();
+                let parametrizer = parametrizer.clone();
+                async move {
+                    let next = runtime.install_test_branch_partition_without_table(
+                        &domain,
+                        &parametrizer,
+                        Unit::SINGLE,
+                        named("node-2"),
+                    );
+                    next.replace(1, []);
+                }
+            });
+            former_remove.await.assured(MODEL_TASK_JOINS);
+            replace_owner.await.assured(MODEL_TASK_JOINS);
+
+            // Wait for the route to wake up autonomously from the parametrizer-wide change feed
+            // and release acme (without sending a checkpoint first, which could otherwise race
+            // ahead of the wakeup or mask a lost notification).
+            while !runtime
+                .inner
+                .metrics
+                .describe_global_target(&domain, "INGESTOR", named::<ModelName>("source"))
+                .iter()
+                .any(|line| line.contains("retained_branches=0"))
+            {
+                nervix_primitives::task::yield_now().await;
+            }
+            let after = route
+                .checkpoint()
+                .await
+                .assured("the route answers its post-race checkpoint");
+            assert_eq!(
+                crate::runtime::branch_lru_state::decode_branch_lru_snapshot(&after.payload)
+                    .assured("valid post-race checkpoint payload")
+                    .len(),
+                0,
+                "the route must end acme in every interleaving of owner replacement and removal"
+            );
+
             route.stop(RouteStop::Finish).await;
         });
     });

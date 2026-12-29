@@ -117,7 +117,7 @@ fn project_checkpoint(
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?
         }
         RuntimeStateKind::BranchLru if source_index % selection.count == index => snapshot.payload,
-        RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[])
+        RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[], None)
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?,
         _ => return Err(refuse(IngestorUnitLayoutError::Component)),
     };
@@ -390,11 +390,6 @@ impl Runtime {
                 || !self.runtime_state_placement_is_current(&placement)
             {
                 return Err(refuse(IngestorUnitLayoutError::Scope));
-            }
-            if placement.state.kind() == RuntimeStateKind::Correlator {
-                return Err(OwnershipHandoffError::state(
-                    "correlator buffers are not transferable runtime state",
-                ));
             }
             self.refuse_unrestorable_copy(&placement, checkpoint.snapshot.length)?;
             if placement.state.kind() == RuntimeStateKind::BranchLru
@@ -719,7 +714,7 @@ fn merge_checkpoints(
         ),
         (
             RuntimeState::BranchLru { schema },
-            encode_branch_lru_snapshot(&branches)
+            encode_branch_lru_snapshot(&branches, None)
                 .change_context(OwnershipHandoffError::IngestorUnitLayout)?,
         ),
     ];

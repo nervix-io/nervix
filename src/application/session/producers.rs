@@ -22,16 +22,16 @@
 //! A credit request holds one of the window's batches and its bytes from the moment the receive
 //! loop takes it until the pump returns them: when its credit is not granted, or when the batch
 //! that used it has its reply. The credit's memory is reserved by a task of its own, in this node's
-//! intake pool and, for a producer forwarded to another node, in that node's pool too, taking the
-//! two in the order of the nodes' names so that producers forwarded both ways between two nodes
-//! never wait for each other's memory. The pump grants the credit once the memory is held, and the
-//! batch that uses it keeps that memory until its reply is queued. This node's share shows in the
-//! node's held memory, in its `ingest` line and its total, for as long as it is held, through the
-//! line the producer resolved when it opened. A batch without granted credit, or larger than its
-//! credit, and a credit request beyond the window are refused, and the producer is closed and ended
-//! as a protocol violation; the batches it already submitted still receive their outcomes. A credit
-//! request within the window but above the largest batch is not granted and holds nothing, and the
-//! producer stays open.
+//! total as new work from a source and, for a producer forwarded to another node, in that node's
+//! total too, taking the two in the order of the nodes' names so that producers forwarded both ways
+//! between two nodes never wait for each other's memory. The pump grants the credit once the memory
+//! is held, and the batch that uses it keeps that memory until its reply is queued. This node's
+//! share shows in the node's held memory, in its `ingest` line and its total, for as long as it is
+//! held, through the line the producer resolved when it opened. A batch without granted credit, or
+//! larger than its credit, and a credit request beyond the window are refused, and the producer is
+//! closed and ended as a protocol violation; the batches it already submitted still receive their
+//! outcomes. A credit request within the window but above the largest batch is not granted and
+//! holds nothing, and the producer stays open.
 
 #![cfg_attr(
     nervix_lint,
@@ -49,18 +49,19 @@ use nervix_client_wire::{
     OpenIngestorOutcome, OpenIngestorRequest, ProducerAdmissionChanged, ProducerCreditDisposition,
     ProducerCreditId, ProducerCreditOutcome, ProducerCreditRefusal, ProducerCreditRequest,
     ProducerEnded, ProducerId, ProducerOpened, ProgressInterval, RefusedOpenAvailable,
-    RefusedOpenKind, ReplyBody, RequestId, SubmissionOutcome, SubmitBatchRequest,
+    RefusedOpenKind, Reply, ReplyBody, ReplyDelivery, RequestId, SubmissionOutcome,
+    SubmissionRowsParts, SubmitBatchRequest,
 };
-use nervix_execution::{Executor, HeldLine, MemoryClass, Reservation};
+use nervix_execution::{DataKind, Executor, HeldLine, Reservation};
 use nervix_interconnect::{ClientEndpoint, ClientEndpointEntity};
 use nervix_models::{
     ClientOutcomeUncertainty, ClientProducerEndReason, ClientProducerGrant, ClientProducerRefusal,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName, DomainStatus,
-    HeldMemoryHolder, IngestorInput, MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows, ClusterNodeName,
+    DomainStatus, HeldMemoryHolder, IngestorInput, MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, blocking::Mutex, mpsc, watch};
 use nervix_recovery::{Discarded as _, NoReceiver as _};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{
     InFlightKind, QueuedReply, SessionShared,
@@ -311,8 +312,8 @@ impl ReservingCredit {
     }
 }
 
-/// Holds one credit's memory on every node its batch will reach: this node's intake pool, and for
-/// a forwarded producer the owning node's too. The two nodes' shares are taken in the order of
+/// Holds one credit's memory on every node its batch will reach: this node's total, and for a
+/// forwarded producer the owning node's too. The two nodes' shares are taken in the order of
 /// their names, so that producers forwarded both ways between two nodes never each hold one node's
 /// memory while waiting for the other's. `None` when a share could not be held.
 async fn hold_credit(
@@ -324,31 +325,31 @@ async fn hold_credit(
     bytes: NonZeroU64,
 ) -> Option<Reservation> {
     let shares = match route {
-        CreditRoute::Local => return reserve_intake(executor, ingest, bytes).await,
+        CreditRoute::Local => return reserve_share(executor, ingest, bytes).await,
         CreditRoute::Forwarded(shares) => shares,
     };
     if local_node < shares.owner() {
-        let charge = reserve_intake(executor, ingest, bytes).await?;
+        let charge = reserve_share(executor, ingest, bytes).await?;
         match shares.hold(credit, bytes).await {
             OwnerShare::Held => Some(charge),
             OwnerShare::NotHeld => None,
         }
     } else {
         match shares.hold(credit, bytes).await {
-            OwnerShare::Held => reserve_intake(executor, ingest, bytes).await,
+            OwnerShare::Held => reserve_share(executor, ingest, bytes).await,
             OwnerShare::NotHeld => None,
         }
     }
 }
 
-/// This node's share of a credit, waiting for room in the intake pool while holding nothing, and
-/// shown in `ingest` from the moment it is held until it is given back.
-async fn reserve_intake(
+/// This node's share of a credit, waiting for room in Data, as new work from a source, while
+/// holding nothing, and shown in `ingest` from the moment it is held until it is given back.
+async fn reserve_share(
     executor: &Executor,
     ingest: &HeldLine,
     bytes: NonZeroU64,
 ) -> Option<Reservation> {
-    match executor.reserve(MemoryClass::Intake, bytes.get()).await {
+    match executor.reserve(DataKind::Source, bytes.get()).await {
         Ok(charge) => Some(charge.held_as(ingest)),
         Err(error) => {
             debug!(
@@ -819,17 +820,18 @@ impl SessionProducers {
         };
         let max_batch_bytes = shared.limits().max_submitted_batch_bytes();
         let max_batch_bytes: u64 = max_batch_bytes.arch_into();
-        // One credit carries one batch, and a credit larger than this node's whole intake pool
-        // could never be held.
-        let intake = service
+        // One credit carries one batch, and a credit larger than Data, all that new work from a
+        // source may take, could never be held.
+        let data = service
             .inner
             .runtime
             .executor()
-            .memory(MemoryClass::Intake)
-            .capacity_bytes;
-        let max_batch_bytes = NonZeroU64::new(max_batch_bytes.min(intake)).assured(
-            "a frame limit leaves room for a batch beside the submission envelope, and the intake \
-             pool is never empty",
+            .data_limits()
+            .ceiling(DataKind::Source)
+            .assured("a source may take Data alone, which is a byte count");
+        let max_batch_bytes = NonZeroU64::new(max_batch_bytes.min(data)).assured(
+            "a frame limit leaves room for a batch beside the submission envelope, and Data is \
+             never empty",
         );
         let request = ProducerOpen {
             user,
@@ -892,6 +894,41 @@ impl SessionProducers {
 }
 
 impl SessionShared {
+    async fn finish_submission_rows(&self, request_id: RequestId, rows: ClientSubmissionRows) {
+        if !self.finish(request_id) {
+            return;
+        }
+        let parts = match SubmissionRowsParts::new(rows, *self.limits()) {
+            Ok(parts) => parts,
+            Err(error) => {
+                warn!(
+                    %request_id,
+                    error = %format_args!("{error:#}"),
+                    "invalid producer row outcomes"
+                );
+                self.delivery.outbound.end(None);
+                return;
+            }
+        };
+        for part in parts {
+            nervix_primitives::task::consume_budget().await;
+            let reply = Reply {
+                request_id,
+                body: ReplyBody::SubmissionRowsPart(Box::new(part)),
+            };
+            let Ok(ReplyDelivery::Frame(frame)) = reply.encode(self.limits()) else {
+                warn!(%request_id, "a producer row outcome part did not fit one session frame");
+                self.delivery.outbound.end(None);
+                return;
+            };
+            if self.send_frame(frame).await.is_err() {
+                return;
+            }
+        }
+        self.traffic()
+            .reply(self.transport, super::ReplyEnding::Served);
+    }
+
     /// Takes one batch from the client. It never waits for the batch's outcome, which the
     /// producer's pump sends.
     pub(super) async fn submit_batch(
@@ -1196,6 +1233,10 @@ impl ProducerPump {
         };
         self.credit.release(granted.share);
         drop(granted);
+        if let ClientSubmissionOutcome::Rows(rows) = outcome {
+            self.shared.finish_submission_rows(submission, *rows).await;
+            return;
+        }
         let outcome = SubmissionOutcome {
             outcome,
             message: detail.unwrap_or_default(),
@@ -1269,27 +1310,15 @@ impl ProducerPump {
             self.not_granted(request).await;
         }
         self.credit.release_unused();
-        let (reason, cause) = match end {
-            PumpEnd::Ended(reason) => {
-                let cause = match reason {
-                    ClientProducerEndReason::OwnerLost => ClientOutcomeUncertainty::OwnerLost,
-                    _ => ClientOutcomeUncertainty::Interrupted,
-                };
-                (Some(reason), cause)
-            }
-            PumpEnd::Released if self.violated => (
-                Some(ClientProducerEndReason::ProtocolViolated),
-                ClientOutcomeUncertainty::Interrupted,
-            ),
+        let reason = match end {
+            PumpEnd::Ended(reason) => Some(reason),
+            PumpEnd::Released if self.violated => Some(ClientProducerEndReason::ProtocolViolated),
             PumpEnd::Released if self.closers.is_empty() => {
                 // The endpoint let the producer go without a close or an end, which only a lost
                 // owner does.
-                (
-                    Some(ClientProducerEndReason::OwnerLost),
-                    ClientOutcomeUncertainty::OwnerLost,
-                )
+                Some(ClientProducerEndReason::OwnerLost)
             }
-            PumpEnd::Released => (None, ClientOutcomeUncertainty::Interrupted),
+            PumpEnd::Released => None,
         };
         let outstanding = std::mem::take(&mut self.outstanding);
         for (submission, granted) in outstanding {
@@ -1297,7 +1326,9 @@ impl ProducerPump {
             self.credit.release(granted.share);
             drop(granted);
             let outcome = SubmissionOutcome {
-                outcome: ClientSubmissionOutcome::OutcomeUnknown(cause),
+                outcome: ClientSubmissionOutcome::OutcomeUnknown(
+                    ClientOutcomeUncertainty::OwnerLost,
+                ),
                 message: format!(
                     "producer {} ended before the batch's outcome was established",
                     self.producer

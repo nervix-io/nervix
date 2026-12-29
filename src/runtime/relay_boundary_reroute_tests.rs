@@ -614,7 +614,7 @@ async fn a_stopping_node_fails_a_batch_its_owner_gives_back_at_once() {
     assert!(
         matches!(
             unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
-            Some(RemoteDispatchError::NoRouteWhileStopping { .. })
+            Some(RemoteDispatchError::ReceiverLeftWhileStopping { .. })
         ),
         "{:#}",
         unadmitted.cause
@@ -918,7 +918,7 @@ async fn a_stopping_node_fails_a_delivery_whose_owner_left_at_once() {
     assert!(
         matches!(
             unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
-            Some(RemoteDispatchError::NoRouteWhileStopping { .. })
+            Some(RemoteDispatchError::ReceiverLeftWhileStopping { .. })
         ),
         "{:#}",
         unadmitted.cause
@@ -965,7 +965,7 @@ async fn a_delivery_waiting_for_its_departed_owner_fails_once_its_node_begins_st
     assert!(
         matches!(
             unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
-            Some(RemoteDispatchError::NoRouteWhileStopping { .. })
+            Some(RemoteDispatchError::ReceiverLeftWhileStopping { .. })
         ),
         "{:#}",
         unadmitted.cause
@@ -1037,16 +1037,13 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
     runtime
         .inner
         .fault_injection
-        .fill_relay_memory_before_next_record_storage_on(local.clone());
+        .fill_transfer_room_before_next_record_storage_on(local.clone());
     let (batch, acks, completion) = acknowledged_batch();
     let forward = spawn_forward(&runtime, &services, batch);
     // The delivery now waits for room to store its records.
     sleep(Duration::from_millis(100)).await;
     assert!(
-        runtime
-            .inner
-            .fault_injection
-            .relay_memory_fill_holds_on(&local),
+        runtime.inner.fault_injection.room_fill_holds_on(&local),
         "the delivery reached the storage of its records"
     );
     assert!(
@@ -1056,10 +1053,7 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
 
     let mut installation = FailoverInstallation::begin(&services);
     installation.wait_quiescent().await;
-    runtime
-        .inner
-        .fault_injection
-        .release_relay_memory_fill_on(&local);
+    runtime.inner.fault_injection.release_room_fill_on(&local);
     let mut new_owner = installation.complete(&services);
 
     timeout(Duration::from_secs(5), forward)

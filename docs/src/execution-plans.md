@@ -182,6 +182,19 @@ the broker topic's partition count without deriving a key from branch identity. 
 plans always hold an expression. The evaluated key, partition and group remain with the retained
 payload through packing and retries.
 
+A deduplicator's, reorderer's or correlator's processor specification binds its named key schema
+once during registry validation and lowers its `INHERIT` and ordered `SET` construction into a
+typed key plan: the resolved key schema in declaration order (with every field's exact type,
+nullability and sensitivity, including nested `ARRAY` and `VEC` combinations) and the compiled key
+program, or on a correlator one independent program per side (`left` and `right`, neither able to
+read the other side). Node-local binding compiles each key program against the installed input and
+key schemas once per revision; data-plane tasks evaluate the compiled key directly and never read
+the Model. The schema fingerprint for deduplicator state includes the key schema's field names and
+types in declaration order, so renaming a key field or changing its construction changes execution
+identity and takes the `ENTITY_PAUSE` or `SCHEMA_CHANGE` path that purges remembered keyspaces
+(or, for a reorderer, flushes held rows under their admitting key before installing the new plan),
+while label-only edits to the key schema preserve execution identity and retained state.
+
 An inferencer's specification carries its execution mode, one message at a time or batched, which
 registry validation derived from the tensor declarations, and its optional state specification.
 Every inferencer lowers to one processor template and one branch operation, with or without state.
@@ -232,12 +245,12 @@ acknowledgements, gathering batches and retry pacing. Composition receives those
 and the window count. RabbitMQ's count keeps its AMQP width through that conversion.
 
 An ingestor plan also carries its typed rate-limit plan: each `RATE LIMIT` clause converted once
-into the allowance's quota, within the engine's bounds, and the charge a payload pays in it, one
-unit, a payload fact read directly such as `payload.bytes`, or a measure lowered into the program
-the host compiles against the payload facts, metadata and headers the entity declares. The plan
-also states whether the ingestor's entity and delivery mode can use an empty allowance to hold
-the source before a read. Every payload the ingestor reads that exceeds its current allowance
-is consumed as a `THROTTLED` error. A clause
+into the allowance's quota, within the engine's bounds, its `PAUSE` or `SKIP` behavior, and the
+charge a payload pays in it, one unit, a payload fact read directly such as `payload.bytes`, or a
+measure lowered into the program the host compiles against the payload facts, metadata and headers
+the entity declares. The host reads each clause's behavior directly from the plan: `PAUSE` clauses
+size and pause reads before reading from the source, while `SKIP` clauses never size or delay reads
+and consume excess payloads as `THROTTLED` errors. A clause
 the conversion refuses fails the plan as `EntrypointPlanError::InvalidRateLimit`; `CREATE` and
 `ALTER` refuse it before through the same conversion. Binding compiles each measure once per node
 with the projection of what the measures read, and every execution unit's allowance starts from
@@ -625,6 +638,11 @@ order names only nodes the domain runs, since a node the change creates has deli
 ([Planned Ownership Handoffs And
 Failover](control-plane.md#planned-ownership-handoffs-and-failover)).
 
+While the partition count of an external topic changes, the moved units of one node can wait for
+each other. A relay that leads records to such units is then always held, and it empties in a phase
+of its own before one of them drains. A moved unit of a materialized relay can hold an ingestor's
+records then as well.
+
 The same answer also says what a node does with the acknowledgement of a row it reads. The relay
 answers for a row as it hands it to a `DETACHED` node, a terminal node answers for each row itself,
 and the rows a pass-through node writes carry the acknowledgement on, apart from a record an error
@@ -632,8 +650,8 @@ arm sends. From it the registry decides which cluster nodes can hold a record of
 alteration or a planned move suspends, and those nodes are asked to deliver them while the hold waits
 for their acknowledgements.
 
-An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it
-stops, with no limit of its own, and the swap holds the input relays of every part it replaces
+An entity swap stops the parts it replaces upstream first. Every part delivers what it holds before
+it ends, with no limit of its own, and the swap holds the input relays of every part it replaces
 until it ends, so a part that delivered into a relay the swap already holds would wait for the swap
 while the swap waited for it. The registry decides the order with the typed change, from the
 schedule the domain runs:
@@ -645,18 +663,51 @@ schedule the domain runs:
   it. Each finishes the work in its hands into relays nobody holds yet. An ingestor unit whose rows
   reach no relay the swap holds stops under the swap's hold, so its intake ends no sooner than the
   swap needs.
-- Then the swap stops every reader it replaces where it runs, a processor, a reingestor or an
-  emitter, in the order rows flow through them. It holds that reader's input relays and waits for
-  what entered them; the reader runs the input it already received and flushes its output into its
-  routes, and its routes finish their deliveries into relays the swap does not hold yet.
-- Then it engages its main hold over every relay it holds, force-flushes the domain, replaces the
-  rest of what it changes and installs the routes to the relays' owners.
+- Then the swap goes through its relays and the parts it replaces or moves in stages, in the order
+  rows flow. A stage holds its relays together and waits for what already entered them. After that
+  it stops its parts. A relay belongs to the stage after the last one in which something still
+  delivers into it. That is a part an earlier stage stops, and also a node the swap leaves in place,
+  which goes on handing on the rows it took from a relay of an earlier stage.
+- When the owner of a relay leaves the node with the swap, the stage holds the relay before any
+  part of that stage stops so what its parts hold is handed on, including what a part of an earlier
+  stage delivered last, while every reader of the relay here still runs. A relay whose partition
+  count changes drains its previous parts here in the same way.
+- A stage stops the reingestors the swap replaces or moves that read its relays, and the processors
+  and emitters among them whose rows can reach a relay the swap holds. Such a part takes the input
+  it already received and delivers what it holds, through its routes, through every error arm that
+  sends and through a correlator's timeouts, into relays of later stages. Where the error arms of a
+  stopped part batch records for a relay whose owner leaves the node, the swap also waits until
+  those records are in the relay.
+- A processor of a stage empties while it still serves, and ends once it holds nothing any more. It
+  then hands over its branches, with the rows that wait there for materialized state. A relay
+  further down can be full because a reader takes nothing from it. When the processors have made no
+  progress for as long as an entity gate may take (`ENTITY_GATE_DEADLINE`), and such a relay has let
+  nothing through for that long either, the swap fails. Every processor of the stage goes on with
+  all it holds, and the next try applies whatever has been committed by then, such as the change
+  that repairs that reader. An emitter has the time a domain's drain has to write what it holds to
+  its sink. One that needs longer keeps what it holds, and the swap fails.
+- Once every stage is done, the swap force-flushes the domain and replaces the rest of what it
+  changes. A processor or emitter whose rows reach no held relay ends only now, so its input is
+  without a reader no longer than its own replacement takes. The replacement of a processor starts
+  last, once nothing else of the swap can fail: it takes over branches that can hold rows, and would
+  write them into relays the swap still holds if it had to end again. Only a WASM processor whose
+  guest state the change resets starts in its turn, because its running units apply the reset.
 
-A domain's graph has no loops, so this order always exists, and no stop waits for a hold its own
-swap engaged. A part the swap replaces or moves stops under the state identity the new revision
-gives it, as it would under the main hold, so the last branch snapshot it writes is the one its
-replacement reads. An ingestor whose unit layout changes stops under the identity installed
-before the swap, since a unit the new layout removes has none afterwards.
+A domain's graph has no loops, so this order always exists, and no part the swap stops delivers into
+a relay the swap already holds. That matters most when nothing emptied the domain before the swap,
+as a planned move or an alteration does: when a node learns that failover took its work although it
+still runs, and when a node applies a change again after a try that failed. A row that a processor
+holds with `FLUSH EACH 1h` then leaves when the swap stops the processor, and arrives once.
+
+The stages come from the schedule the domain runs and from the change alone. Nodes that change from
+the same schedule therefore go through the same stages, also where nothing ends on them. [Data-Plane
+Concurrency](data-plane-concurrency.md#the-holds-of-a-schedule-swap) describes why no two nodes that
+swap at once wait for each other, what each hold keeps back and how long a swap waits for it.
+
+A part the swap replaces or moves stops under the state identity the new revision gives it, so the
+last branch snapshot it writes is the one its replacement reads. An ingestor whose unit layout
+changes stops under the identity installed before the swap, since a unit the new layout removes has
+none afterwards.
 
 Until the swap installs its routes, a part that stops still follows the graph before it. On a node
 that catches up on a change it had missed, a relay's former owner may already run the newer graph
@@ -688,7 +739,8 @@ source therefore binds the previous relay's services, not the replacement servic
 queues the rollback stops:
 
 - a processor unit's previous task starts again from the plan the domain last published, with the
-  branches it handed over; a replacement that already took them hands them back first;
+  branches it handed over; a replacement that already took them hands them back first. What the
+  task delivered as it stopped stays delivered;
 - an emitter, reingestor or generator unit starts again from the previous revision's plan, after
   any replacement that started is stopped; a failed emitter stop keeps its task, with the
   emitter's held records, as it always has;
@@ -702,6 +754,34 @@ queues the rollback stops:
   materialized node its previous placement and state tasks;
 - every consumer registration a previous task had is restored, and the state identities and relay
   capacities the swap staged are discarded, so the domain keeps what it last published.
+
+When a forced-recovery swap moves a relay unit off a remote owner that is gone, or a planned move's
+pre-commit `OwnershipHandoff` hold closed a relay that a stopping part can write into, the swap
+arms deferred handoff on that relay before stopping any graph node or engaging stage holds
+(`Runtime::begin_swap_handoffs`). Any unadmitted delivery destined for the departed owner or closed
+by the planned move's `Producers` gate — whether from a graph node the swap replaces (junction,
+reorderer, correlator, other processor, reingestor, or error arm) or from a staying graph node
+whose upstream relay would otherwise fill up behind it — is handed over to the relay's services on
+this node (`DeferredOwnerDeliveries`) with its acknowledgement share, transit admission, and
+held-memory accounting intact, so the producer unblocks immediately and the swap finishes on the
+first try without stalling on the move's own hold or waiting for `ENTITY_GATE_DEADLINE` or
+`REMOTE_RELAY_TOTAL_TIMEOUT`.
+
+Once the swap publishes the replacement owner routes and releases its holds (and, for a planned
+move, once the coordinated `OwnershipHandoff` hold ends across all participants), the relay's
+drainer delivers the deferred batches in per-branch FIFO order to the replacement owner (whether
+local on this server or remote on a third server), while post-swap producer batches for the same
+branch wait outside the relay's gates until the earlier deferred batches have been admitted. Each
+deferred batch counts in the relay's transit totals (`RelayTransit`) until admitted by the
+replacement owner (or settled on relay drop or teardown), so `STOP` and domain drains wait for it
+without the swap's own downstream-progress check mistaking it for a stuck relay.
+
+If a forced-recovery swap fails and rolls back after some deliveries were deferred or some stage
+routes were fenced, rollback keeps every deferred batch safely held (never refusing it), parks the
+drainer without any timer on route publication, peer return, drop/retirement, or node stop, and
+reopens fresh routing generations for any fenced units (`RelayBoundaryServices::reopen_fenced_routes`)
+before releasing its holds. The next swap try publishes the replacement owner and drains the held
+rows once ([Data-Plane Concurrency](data-plane-concurrency.md#the-holds-of-a-schedule-swap)).
 
 State that only the previous execution reads, a deduplicator keyspace whose key changed or the
 state of a relay that is no longer materialized, is deleted only once nothing else of the swap can
@@ -767,8 +847,12 @@ installs the next owner and remote-consumer routes of these relays under the clo
 other route, and ends each route it replaces as one whose node was given up. A delivery along such a
 route does not need that node's answer: it settles once this node cannot reach the node either, and
 its cancellation goes on in the background. After a planned handoff the former owner still answers,
-and the delivery waits for that answer. A route that does not change keeps its channels, and no
-sender can open a delivery along a replaced route, because the gates open only after the swap.
+and the delivery waits for that answer. The routes of an owner that leaves this node with the swap
+stay open until its parts have handed on along them what they hold; before the swap stops or holds
+anything, it tells each such owner that it leaves, and deliveries then wait for a reader's node this
+node has yet to hear from ([Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes)).
+A route that does not change keeps its channels, and no sender can open a delivery along a replaced
+route, because the gates open only after the swap.
 
 The decision requires an actual execution-owner change: retained recovery metadata on a later
 replica-only assignment change ends no route.

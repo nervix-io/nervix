@@ -47,7 +47,6 @@ use nervix_relay_channel::{Place, Places, PlacesClosed, PlacesUsage, Reserved, T
 
 use super::{
     parametrizer_partition::BranchStanding,
-    relay_ask::SharedRelayBody,
     relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
     relay_branch_readers::{BranchInbox, BranchReaders},
     relay_held_messages::RelayMessageHold,
@@ -100,9 +99,31 @@ struct PartContents {
     sessions: VecDeque<Vec<SessionShare>>,
     /// What each other node that reads this branch or subscribes to the relay has yet to take.
     forwarding: BTreeMap<ForwardTarget, Forwarding>,
+    /// Batches parked here while an active consumer has no assigned cluster node, replayed in FIFO
+    /// order once the consumer is placed or settled on stop/drop.
+    held_unplaced: VecDeque<HeldUnplacedBatch>,
     /// The branch's channel to the owner of the relay's unit elsewhere.
     ingress: Option<IngressChannel>,
     metrics: Option<PartMetrics>,
+}
+
+/// A batch parked in this part while one or more of its consumers has no assigned cluster node.
+#[derive(Debug)]
+struct HeldUnplacedBatch {
+    stored: Arc<StoredBatch>,
+    /// `None` means the whole batch was parked during domain stop before fan-out; `Some(readers)`
+    /// names specific unplaced readers reassigned from a withdrawn route.
+    readers: Option<BTreeMap<NodeRef, AckMode>>,
+    place: Option<Place>,
+}
+
+impl HeldUnplacedBatch {
+    fn is_attached(&self) -> bool {
+        match &self.readers {
+            None => true,
+            Some(readers) => readers.values().any(|mode| *mode == AckMode::Attached),
+        }
+    }
 }
 
 /// How long a part stays in its branch.
@@ -202,7 +223,6 @@ struct ReadersChannel {
 pub(super) struct ForwardedBatch {
     pub(super) stored: Arc<StoredBatch>,
     pub(super) recipients: Recipients,
-    pub(super) body: Arc<SharedRelayBody>,
     /// The place in this node's part, until the run takes the batch.
     place: Option<Place>,
 }
@@ -258,7 +278,6 @@ impl ForwardedBatch {
         Some(Self {
             stored,
             recipients: self.recipients,
-            body: Arc::new(SharedRelayBody::default()),
             place: None,
         })
     }
@@ -549,7 +568,11 @@ impl Forwarding {
     }
 
     /// The channel `batch` goes on. A route that only gained readers keeps its channel.
-    fn channel_for(&mut self, batch: &ForwardedBatch) -> StdArc<RelayOutboundSlot> {
+    fn channel_for(
+        &mut self,
+        batch: &ForwardedBatch,
+        unit: &RelayUnit,
+    ) -> StdArc<RelayOutboundSlot> {
         match &batch.recipients {
             Recipients::Readers { route, .. } => {
                 if let Some(channel) = &self.to_readers
@@ -570,8 +593,9 @@ impl Forwarding {
                 {
                     return slot.clone();
                 }
-                let slot = StdArc::new(RelayOutboundSlot::with_cancellation(
+                let slot = StdArc::new(RelayOutboundSlot::with_route_withdrawal(
                     CancellationToken::new(),
+                    unit.subscription_withdrawn(),
                 ));
                 self.to_sessions = Some(slot.clone());
                 slot
@@ -648,6 +672,7 @@ impl RelayPart {
                 branch_readers: BranchReaders::default(),
                 sessions: VecDeque::new(),
                 forwarding: BTreeMap::new(),
+                held_unplaced: VecDeque::new(),
                 ingress: None,
                 metrics: None,
             }),
@@ -837,7 +862,6 @@ impl RelayPart {
                 RoutedSessions::Served => {}
             }
             if let (Audience::Everyone { subscribers }, Some(remote)) = (audience, &remote) {
-                let body = Arc::new(SharedRelayBody::default());
                 for route in remote.routes() {
                     // Sessions on a remote node always receive their own delivery without transit,
                     // so a `BLOCKING` subscription waiting on a slow client never stalls runtime
@@ -852,7 +876,6 @@ impl RelayPart {
                                 sessions: RoutedSessions::Served,
                                 transit: transit.clone(),
                             },
-                            body: body.clone(),
                             place: Some(place.clone()),
                         },
                         &mut runs,
@@ -864,7 +887,6 @@ impl RelayPart {
                         ForwardedBatch {
                             stored: stored.clone(),
                             recipients: Recipients::Sessions(hand_over),
-                            body: body.clone(),
                             place: Some(place.clone()),
                         },
                         &mut runs,
@@ -874,6 +896,42 @@ impl RelayPart {
             }
         }
         Ok(runs)
+    }
+
+    /// Parks `batch` in this part's unplaced-consumer queue while the domain is stopping on this
+    /// node. The batch holds one attached share (never falsely acknowledging its source) and
+    /// counts toward [`StopWaitKind::RelayBatchesHeld`] without counting in transit, so upstream
+    /// routes can drain cleanly during `STOP` and teardown refuses it with
+    /// [`RelayRefusal::ConsumerUnplaced`] unless placement returns first.
+    pub(super) fn hold_unplaced_while_stopping(
+        &self,
+        place: Reserved,
+        batch: &RelayRecordBatch,
+        hold: Arc<RelayMessageHold>,
+        sender: Sender<'_>,
+    ) -> Result<(), NotEntered> {
+        let relay = self.0.unit.relay();
+        {
+            let mut contents = self.0.contents.lock();
+            if let Some(end) = contents.ending.for_senders() {
+                return Err(NotEntered::RelayEnded(end));
+            }
+            if !sender.admit() {
+                return Err(NotEntered::SenderGone);
+            }
+            let mut shared = batch.attached_for_receivers(1);
+            shared.relay_hold = Some(hold);
+            shared.claimed = true;
+            let stored = StoredBatch::new(shared, Some(contents.begin_use(self)));
+            contents.held_unplaced.push_back(HeldUnplacedBatch {
+                stored,
+                readers: None,
+                place: None,
+            });
+            relay.add_held_unplaced(1);
+        }
+        drop(place);
+        Ok(())
     }
 
     /// Gives `reader`, the registration of the graph node `node`, its share of `stored`.
@@ -1115,7 +1173,7 @@ impl RelayPart {
                 .pop_front()
                 .verified("the queue's head was read above under the same lock");
             queue.under_way = batch.stored.batch().key.clone();
-            let slot = queue.channel_for(&batch);
+            let slot = queue.channel_for(&batch, &self.0.unit);
             let place = batch.place.take();
             let forward = Forward {
                 batch,
@@ -1238,6 +1296,7 @@ impl RelayPart {
                 };
                 let mut elsewhere = BTreeMap::<&ClusterNodeName, ReassignedReaders<'_>>::new();
                 let mut here = Vec::new();
+                let mut unplaced_readers = BTreeMap::new();
                 let mut lost_a_reader = false;
                 for (reader, mode) in readers.iter() {
                     if let Some(local) = of_unit.get(reader).or_else(|| of_relay.get(reader)) {
@@ -1251,15 +1310,22 @@ impl RelayPart {
                             })
                             .readers
                             .insert(reader.clone(), *mode);
+                    } else if remote.is_live_unplaced(reader)
+                        && contents.ending == PartEnding::Running
+                    {
+                        unplaced_readers.insert(reader.clone(), *mode);
                     } else if *mode == AckMode::Attached && remote.is_unplaced(reader) {
                         lost_a_reader = true;
                     }
                 }
+                let holds_unplaced_attached = unplaced_readers
+                    .values()
+                    .any(|mode| *mode == AckMode::Attached);
                 // The batch held one share for its one delivery. Each place it goes to now takes
-                // one, and so does refusing it for a reader that runs nowhere, so the shares are
-                // matched before any of them can be answered.
+                // one, and so does parking it for unplaced readers or refusing it for a retired
+                // unit, so the shares are matched before any of them can be answered.
                 let had = usize::from(batch.recipients.mode() == AckMode::Attached);
-                let mut needs = usize::from(lost_a_reader);
+                let mut needs = usize::from(lost_a_reader) + usize::from(holds_unplaced_attached);
                 for (_, local) in &here {
                     if local.mode == AckMode::Attached {
                         needs = needs
@@ -1277,6 +1343,14 @@ impl RelayPart {
                 batch.stored.match_shares(had, needs);
                 if lost_a_reader {
                     batch.stored.refuse_share(&RelayRefusal::ReaderEnded);
+                }
+                if !unplaced_readers.is_empty() {
+                    contents.held_unplaced.push_back(HeldUnplacedBatch {
+                        stored: batch.stored.clone(),
+                        readers: Some(unplaced_readers),
+                        place: place.clone(),
+                    });
+                    unit.relay().add_held_unplaced(1);
                 }
                 let waiting_sessions = *sessions == RoutedSessions::ReadAlong
                     && subscribers.contains(&from)
@@ -1309,7 +1383,6 @@ impl RelayPart {
                                 sessions,
                                 transit: transit.clone(),
                             },
-                            body: batch.body.clone(),
                             place: place.clone(),
                         });
                 }
@@ -1320,7 +1393,6 @@ impl RelayPart {
                         .push_back(ForwardedBatch {
                             stored: batch.stored.clone(),
                             recipients: Recipients::Sessions(hand_over),
-                            body: batch.body.clone(),
                             place: place.clone(),
                         });
                 }
@@ -1333,6 +1405,200 @@ impl RelayPart {
             }
         }
         drop(settled);
+    }
+
+    /// Replays batches parked while an active consumer had no assigned cluster node once every
+    /// consumer each batch waits for is placed or dropped, preserving FIFO order.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "installing a placement or consumer drop replays batches held while unplaced"
+        )
+    )]
+    pub(super) fn replay_held_unplaced(
+        &self,
+        remote: &RemoteReaders,
+        subscribers: &[ClusterNodeName],
+    ) -> RunsToStart {
+        let unit = &self.0.unit;
+        let relay = unit.relay();
+        let by_reader = remote.by_reader();
+        let mut runs = RunsToStart::default();
+        // Outlives the lock below: dropping a stored batch may end a use of this part.
+        let mut settled = Vec::new();
+        {
+            let mut contents = self.0.contents.lock();
+            if contents.held_unplaced.is_empty() || matches!(contents.ending, PartEnding::Ended(_))
+            {
+                return runs;
+            }
+            let of_relay = relay.readers().load();
+            let of_unit = unit.readers().load();
+            let hand_over = contents.session_hand_over();
+            while let Some(front) = contents.held_unplaced.front() {
+                let blocked = match &front.readers {
+                    None => unit.has_unplaced_readers(),
+                    Some(readers) => readers.keys().any(|reader| remote.is_live_unplaced(reader)),
+                };
+                if blocked {
+                    break;
+                }
+                let held = contents
+                    .held_unplaced
+                    .pop_front()
+                    .verified("front existed above under the same lock");
+                relay.remove_held_unplaced(1);
+                let had = usize::from(held.is_attached());
+                match held.readers {
+                    None => {
+                        let mut readers = Vec::new();
+                        readers.extend(of_relay.readers());
+                        readers.extend(of_unit.readers());
+                        let mut needs = 0_usize;
+                        for (_, reader) in &readers {
+                            if reader.mode == AckMode::Attached {
+                                needs = needs
+                                    .checked_add(1)
+                                    .assured("each registered reader is a value in memory");
+                            }
+                        }
+                        for route in remote.routes() {
+                            if route.mode() == AckMode::Attached {
+                                needs = needs
+                                    .checked_add(1)
+                                    .assured("each route to another node is a value in memory");
+                            }
+                        }
+                        held.stored.match_shares(had, needs);
+                        for (node, reader) in readers {
+                            self.hand_to_reader(
+                                &mut contents,
+                                node,
+                                reader,
+                                held.stored.clone(),
+                                held.place.clone(),
+                            );
+                        }
+                        if let Some(place) = &held.place {
+                            contents.hand_to_sessions(
+                                relay.subscriptions(),
+                                hand_over,
+                                &held.stored,
+                                place,
+                                &self.0.places,
+                            );
+                        } else {
+                            for session in relay.subscriptions().sessions().values() {
+                                session.offer(held.stored.batch().clone());
+                            }
+                        }
+                        let transit = Arc::new(RelayTransitStay::begin(unit.transit().clone()));
+                        for route in remote.routes() {
+                            contents.forward(
+                                ForwardTarget::readers(route.target().clone()),
+                                ForwardedBatch {
+                                    stored: held.stored.clone(),
+                                    recipients: Recipients::Readers {
+                                        route: route.clone(),
+                                        readers: route.readers().clone(),
+                                        sessions: RoutedSessions::Served,
+                                        transit: transit.clone(),
+                                    },
+                                    place: held.place.clone(),
+                                },
+                                &mut runs,
+                            );
+                        }
+                        for subscriber in subscribers {
+                            contents.forward(
+                                ForwardTarget::sessions(subscriber.clone()),
+                                ForwardedBatch {
+                                    stored: held.stored.clone(),
+                                    recipients: Recipients::Sessions(hand_over),
+                                    place: held.place.clone(),
+                                },
+                                &mut runs,
+                            );
+                        }
+                    }
+                    Some(waiting_readers) => {
+                        let mut elsewhere =
+                            BTreeMap::<&ClusterNodeName, ReassignedReaders<'_>>::new();
+                        let mut here = Vec::new();
+                        let mut lost_a_reader = false;
+                        for (reader, mode) in &waiting_readers {
+                            if let Some(local) =
+                                of_unit.get(reader).or_else(|| of_relay.get(reader))
+                            {
+                                here.push((reader, local));
+                            } else if let Some(route) = by_reader.get(reader) {
+                                elsewhere
+                                    .entry(route.target())
+                                    .or_insert_with(|| ReassignedReaders {
+                                        route,
+                                        readers: BTreeMap::new(),
+                                    })
+                                    .readers
+                                    .insert(reader.clone(), *mode);
+                            } else if *mode == AckMode::Attached && remote.is_unplaced(reader) {
+                                lost_a_reader = true;
+                            }
+                        }
+                        let mut needs = usize::from(lost_a_reader);
+                        for (_, local) in &here {
+                            if local.mode == AckMode::Attached {
+                                needs = needs
+                                    .checked_add(1)
+                                    .assured("each registered reader is a value in memory");
+                            }
+                        }
+                        for reassigned in elsewhere.values() {
+                            if reassigned.is_attached() {
+                                needs = needs
+                                    .checked_add(1)
+                                    .assured("each route to another node is a value in memory");
+                            }
+                        }
+                        held.stored.match_shares(had, needs);
+                        if lost_a_reader {
+                            held.stored.refuse_share(&RelayRefusal::ReaderEnded);
+                        }
+                        for (reader, local) in here {
+                            self.hand_to_reader(
+                                &mut contents,
+                                reader,
+                                local,
+                                held.stored.clone(),
+                                held.place.clone(),
+                            );
+                        }
+                        if !elsewhere.is_empty() {
+                            let transit = Arc::new(RelayTransitStay::begin(unit.transit().clone()));
+                            for (target, reassigned) in elsewhere {
+                                contents.forward(
+                                    ForwardTarget::readers(target.clone()),
+                                    ForwardedBatch {
+                                        stored: held.stored.clone(),
+                                        recipients: Recipients::Readers {
+                                            route: reassigned.route.clone(),
+                                            readers: Arc::new(reassigned.readers),
+                                            sessions: RoutedSessions::Served,
+                                            transit: transit.clone(),
+                                        },
+                                        place: held.place.clone(),
+                                    },
+                                    &mut runs,
+                                );
+                            }
+                        }
+                    }
+                }
+                settled.push(held.stored);
+            }
+        }
+        drop(settled);
+        runs
     }
 
     /// The other nodes for which batches wait here without a run, because the one before ended at a
@@ -1383,6 +1649,21 @@ impl RelayPart {
         )
     )]
     pub(in crate::runtime) fn follow_at(&self, standing: BranchStanding, sequence: u64) {
+        self.follow_at_inner(standing, sequence, true);
+    }
+
+    /// Tells this earlier incarnation's part that it ended at decision `sequence`, without
+    /// withdrawing the branch key's metric series (which a newer incarnation may already use).
+    pub(in crate::runtime) fn end_earlier_at(&self, sequence: u64) {
+        self.follow_at_inner(BranchStanding::Ended, sequence, false);
+    }
+
+    fn follow_at_inner(
+        &self,
+        standing: BranchStanding,
+        sequence: u64,
+        remove_branch_metrics: bool,
+    ) {
         // Keeps the part until everything below is done with it, and retires it when nothing else
         // uses it. Dropped last, after the lock and every share below.
         let _following;
@@ -1421,7 +1702,21 @@ impl RelayPart {
         for slot in waiting {
             slot.cancellation().cancel();
         }
-        drop(metrics);
+        if remove_branch_metrics && let (Some(branch), Some(metrics)) = (&self.0.branch, metrics) {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "retires a branch's relay metric series once when a partition table decision ends \
+                 the branch",
+                metrics.owned.metrics.remove_relay_branch(
+                    &metrics.owned.domain,
+                    &metrics.owned.relay,
+                    self.0.unit.unit(),
+                    metrics.owned.node.as_ref(),
+                    RELAY_BUFFER_DIRECTION_CONCRETE,
+                    branch.fingerprint,
+                )
+            );
+        }
         drop::<Vec<UnreadBatch>>(let_go);
     }
 
@@ -1480,19 +1775,34 @@ impl RelayPart {
     )]
     pub(super) fn end(&self, end: RelayEnd) {
         let forwarding;
+        let held_unplaced;
         let sessions;
         let branch_readers;
         {
             let mut contents = self.0.contents.lock();
             contents.ending = PartEnding::Ended(end);
             forwarding = std::mem::take(&mut contents.forwarding);
+            held_unplaced = std::mem::take(&mut contents.held_unplaced);
             sessions = std::mem::take(&mut contents.sessions);
             branch_readers = std::mem::take(&mut contents.branch_readers);
         }
+        self.0
+            .unit
+            .relay()
+            .remove_held_unplaced(held_unplaced.len());
         // A sender the closed line sends away reads how the relay ended, so that is set before.
         self.0.places.close();
         drop(sessions);
         branch_readers.end(end);
+        for held in held_unplaced {
+            if !held.is_attached() {
+                continue;
+            }
+            match end {
+                RelayEnd::Dropped => held.stored.batch().ack_success(),
+                RelayEnd::Stopped => held.stored.refuse_share(&RelayRefusal::ConsumerUnplaced),
+            }
+        }
         for (_, mut queue) in forwarding {
             if let Some(slot) = queue.to_sessions.take() {
                 slot.cancellation().cancel();

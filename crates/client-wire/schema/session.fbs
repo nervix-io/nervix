@@ -207,6 +207,7 @@ enum ChoiceTarget : ubyte {
   EmitterMySqlTableReference,
   EmitterMongoDbCollectionReference,
   EmitterIcebergTableReference,
+  EmitterPrometheusExpositionReference,
   EmitterIcebergCatalog,
   EmitterCodec,
   EmitterCompatibleInputRelay,
@@ -1917,11 +1918,42 @@ enum NodeCudaRegistration : ubyte { Registered, NotInLibrary, RegistrationFailed
 table NodeUndetected { reason: NodeUndetectedReason = null; }
 table NodeDetectedText { value: string (required); }
 table NodeDetectedBytes { bytes: ulong = null; }
+table NodeDetectedGpuInstance { number: uint = null; }
 table NodeDetectedProviders { values: [string] (required); }
 union NodeTextDetection { NodeDetectedText, NodeUndetected }
 union NodeBytesDetection { NodeDetectedBytes, NodeUndetected }
+union NodeGpuInstanceDetection { NodeDetectedGpuInstance, NodeUndetected }
 union NodeProvidersDetection { NodeDetectedProviders, NodeUndetected }
-table NodeGpuDevice { model: NodeTextDetection (required); memory: NodeBytesDetection (required); }
+/// One hardware partition of a divided GPU.
+table NodeGpuPartition {
+  /// The permanent identifier the driver gives the partition: `MIG-` and a UUID.
+  uuid: NodeTextDetection (required);
+  /// The GPU instance whose memory the partition works in. Partitions of one GPU instance share
+  /// its memory, which therefore counts once.
+  instance: NodeGpuInstanceDetection (required);
+  /// All the memory of that GPU instance, in bytes.
+  memory: NodeBytesDetection (required);
+}
+table NodeGpuPartitions { partitions: [NodeGpuPartition] (required); }
+union NodeGpuPartitionsDetection { NodeGpuPartitions, NodeUndetected }
+/// The GPU works in memory of its own, as a whole.
+table NodeDedicatedGpuMemory { bytes: NodeBytesDetection (required); }
+/// The GPU has memory of its own and is divided, so work runs in its partitions alone.
+table NodePartitionedGpuMemory {
+  /// All the memory of the GPU, in bytes.
+  bytes: NodeBytesDetection (required);
+  partitions: NodeGpuPartitionsDetection (required);
+}
+/// The GPU has no memory of its own. It works in the server's RAM, which counts once.
+table NodeHostRamGpuMemory {}
+union NodeGpuMemory { NodeDedicatedGpuMemory, NodePartitionedGpuMemory, NodeHostRamGpuMemory }
+table NodeGpuDevice {
+  model: NodeTextDetection (required);
+  /// The permanent identifier the driver gives the GPU: `GPU-` and a UUID. It stays the same
+  /// whatever order the driver lists its GPUs in.
+  uuid: NodeTextDetection (required);
+  memory: NodeGpuMemory (required);
+}
 table NodeGpuDevices { devices: [NodeGpuDevice] (required); driver: NodeTextDetection (required); }
 table NodeNoGpuDevice {}
 union NodeGpuInventory { NodeGpuDevices, NodeNoGpuDevice, NodeUndetected }
@@ -1936,8 +1968,13 @@ table NodeDetectedProperties {
 table NodeTagEntry { key: string (required); value: string (required); }
 table NodeInspectionRecord {
   revision: ulong = null;
+  /// The run of the node that the record describes.
+  incarnation: ulong = null;
   cpu_count: ulong = null;
+  /// The memory the node may use, in bytes.
   memory_limit: ulong = null;
+  /// All the RAM of the node's server, in bytes. Absent when its operating system reports none.
+  host_memory: ulong = null;
   properties: NodeDetectedProperties (required);
   tags: [NodeTagEntry] (required);
 }
@@ -1952,19 +1989,61 @@ table NodeLoss {
 }
 /// A kind of holder of the batches a node's graphs hold. Each has one line of the node's held
 /// memory.
-enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators, State, Sessions, Runs, Guests }
+enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators, State, Sessions, Runs, Guests, Branches }
 /// What holders of one kind hold on a node now, in bytes.
 table NodeHeldMemoryLine { holder: NodeHeldMemoryHolder = null; bytes: ulong = null; }
 /// What a node's graphs held when the node that answered asked it: the total, every buffer that
 /// batches share counted once, and one line for each kind of holder. A batch that two kinds hold
 /// counts in both lines, so the lines need not add up to the total.
 table NodeHeldMemoryReport { total: ulong = null; lines: [NodeHeldMemoryLine] (required); }
-/// The node that answered asked a live node for its figures and obtained none.
-table NodeHeldMemoryUnavailable {
+/// Why a reading has no value for one figure: the operating system does not report it, refused the
+/// read or answered in an unknown form, or the node did not run the work that reads it.
+enum NodeUnmeasuredReason : ubyte { NotReported, Unreadable, NotUnderstood, NotTaken }
+table NodeUnmeasured { reason: NodeUnmeasuredReason = null; }
+table NodeMeasuredBytes { bytes: ulong = null; }
+union NodeBytesMeasurement { NodeMeasuredBytes, NodeUnmeasured }
+/// The kernel's control-group hierarchy a group belongs to: the unified one of version 2, or the
+/// memory controller's own of version 1.
+enum NodeControlGroupHierarchy : ubyte { Unified, MemoryController }
+/// One control group around a node's process. Every figure is that group's own, in bytes.
+table NodeControlGroupMemory {
+  hierarchy: NodeControlGroupHierarchy = null;
+  /// The group as the node's process sees it. In a container with a control-group namespace of its
+  /// own, the container's group is `/`.
+  path: string (required);
+  limit: NodeBytesMeasurement (required);
+  /// Everything the kernel counts against the limit, file cache included.
+  used: NodeBytesMeasurement (required);
+  /// The part of `used` that is file cache, which the kernel gives back to a process that needs the
+  /// memory.
+  file_cache: NodeBytesMeasurement (required);
+}
+/// The groups that limit the node's memory, or whose limit the node could not read, from the
+/// node's own group outwards.
+table NodeControlGroups { groups: [NodeControlGroupMemory] (required); }
+union NodeControlGroupsMeasurement { NodeControlGroups, NodeUnmeasured }
+/// What one run of a node read of its memory when the node that answered asked it.
+///
+/// The room for more is the smallest of these: `data_limit` less the held total, `available_ram`,
+/// and each group's limit less what it uses beside file cache. A difference below zero is no room.
+table NodeMemoryReading {
+  /// The run that took the reading. It is always the one the node that answered knew as current.
+  incarnation: ulong = null;
+  /// When the run began to read, in nanoseconds since the Unix epoch.
+  observed_at: long = null;
+  held: NodeHeldMemoryReport (required);
+  /// Data: the most the node's graphs may hold, without the extras for work that is finishing.
+  data_limit: ulong = null;
+  /// The RAM the operating system reports as available on the whole server.
+  available_ram: NodeBytesMeasurement (required);
+  control_groups: NodeControlGroupsMeasurement (required);
+}
+/// The node that answered has no reading of a live node's current run.
+table NodeMemoryUnavailable {
   /// Why, as the node that answered describes it. Display text only.
   reason: string (required);
 }
-union NodeHeldMemory { NodeHeldMemoryReport, NodeHeldMemoryUnavailable }
+union NodeMemory { NodeMemoryReading, NodeMemoryUnavailable }
 table NodeInspectionRow {
   name: string (required);
   live: bool = null;
@@ -1974,9 +2053,9 @@ table NodeInspectionRow {
   /// Present while the node's recorded run is recorded lost.
   lost: NodeLoss;
   record: NodeInspectionRecord;
-  /// What the node's graphs held when the node that answered asked it, or why it has no figures.
-  /// Absent for a node that was not live, which nobody asks.
-  held_memory: NodeHeldMemory;
+  /// What the node read of its memory when the node that answered asked it, or why there is no
+  /// reading. Absent for a node that was not live, which nobody asks.
+  memory: NodeMemory;
 }
 table NodeInspection { nodes: [NodeInspectionRow] (required); }
 
@@ -1997,8 +2076,21 @@ table NodeGraphs {
   /// that revision or of a later one.
   refused: RefusedGraphs;
 }
-/// What a cluster status says of the node that answered it.
-table ClusterStatus { node: string (required); graphs: NodeGraphs (required); }
+/// One scheduled unit that keeps replicated state and currently has fewer assigned replicas than
+/// the cluster asks for.
+table UnderReplicatedUnit {
+  domain: string (required);
+  node: NodeRef (required);
+  unit: PlacementUnit (required);
+  replicas: uint;
+  requested_replicas: uint;
+}
+/// What a cluster status says of the node that answered it and the cluster schedule.
+table ClusterStatus {
+  node: string (required);
+  graphs: NodeGraphs (required);
+  under_replicated_units: [UnderReplicatedUnit] (required);
+}
 
 // An exact metadata read under its captured committed acceptance policy.
 table LabelEntry { key: string (required); value: string (required); }
@@ -2825,30 +2917,35 @@ table SubmissionNotAdmitted {
   refusal: SubmissionRefusal = null;
 }
 
-/// The batch's source acknowledgement resolved successfully under the graph's policies.
+/// Every row completed under the graph's acknowledgement rules.
 table SubmissionCompleted {}
 
-enum ProcessingFailure : ubyte {
-  /// The acknowledgement made no progress within the ACK TIMEOUT. Admitted work may still
-  /// complete.
+enum SubmissionRowResult : ubyte {
   AckTimedOut,
-  /// A route, a policy or a downstream node negatively acknowledged the batch.
-  Rejected
+  Rejected,
+  Interrupted
 }
 
-/// The batch was admitted and its source acknowledgement failed. Some of its effects may have
-/// happened.
-table SubmissionFailed {
-  /// Required.
-  failure: ProcessingFailure = null;
+table SubmissionRowOutcome {
+  /// Zero-based position in the submitted batch.
+  row: uint;
+  result: SubmissionRowResult = null;
+  /// Bounded and non-sensitive. Empty for Interrupted.
+  message: string (required);
+}
+
+/// Consecutive entries of one admitted batch's noncompleted rows, ordered by row index. All
+/// parts use the submission request's ID. Only the complete sequence establishes an outcome.
+table SubmissionRowsPart {
+  row_count: uint;
+  total_results: uint;
+  offset: uint;
+  incomplete: [SubmissionRowOutcome] (required);
 }
 
 enum OutcomeUncertainty : ubyte {
-  /// The ingestor's execution stopped, or the producer ended, while the acknowledgement was
-  /// unresolved.
-  Interrupted,
   /// The node executing the ingestor, or the connection to it, was lost.
-  OwnerLost
+  OwnerLost = 1
 }
 
 /// The batch may have been admitted and processed, and no terminal result can be established.
@@ -2860,8 +2957,7 @@ table SubmissionOutcomeUnknown {
 union SubmissionDisposition {
   SubmissionNotAdmitted,
   SubmissionCompleted,
-  SubmissionFailed,
-  SubmissionOutcomeUnknown
+  SubmissionOutcomeUnknown = 4
 }
 
 /// The terminal reply to a SubmitBatchRequest.
@@ -3029,7 +3125,8 @@ union ReplyBody {
   RequestProgress,
   WasmStateRecord,
   DescribeRecord,
-  ProducerCreditOutcome
+  ProducerCreditOutcome,
+  SubmissionRowsPart
 }
 
 table Reply {

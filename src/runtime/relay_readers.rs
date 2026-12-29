@@ -376,6 +376,33 @@ impl UnreadBatches {
         self.0.take_matching(|unread| unread.is_of(branch))
     }
 
+    /// Takes every unread batch whose branch key `matches` selects, keeping quiesce accounting
+    /// continuous across each take without holding the inbox lock while `matches` runs.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller's predicate only checks whether a waiting batch's key should be \
+                      refused"
+        )
+    )]
+    pub(super) fn take_matching_with_quiesce(
+        &self,
+        matches: impl Fn(&Option<BranchKey>) -> bool,
+        counters: &Arc<NodeQuiesceCounters>,
+    ) -> Vec<(RelayRecordBatch, NodeQuiesceWorkGuard)> {
+        let mut result = Vec::new();
+        let mut seen = None;
+        while let Some((ticket, key)) = self.0.peek_after(seen, UnreadBatch::key) {
+            seen = Some(ticket);
+            if matches(&key)
+                && let Some(taken) = self.take_with_quiesce(ticket, counters)
+            {
+                result.push(taken);
+            }
+        }
+        result
+    }
+
     /// Takes the batch `ticket` names while keeping quiesce accounting continuous across the take,
     /// unless the batch is not unread here any more.
     pub(super) fn take_with_quiesce(
@@ -446,6 +473,7 @@ impl UnreadBatches {
     }
 
     /// Ends the hand-over. The reader still takes what is unread, and sees the end after it.
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) fn end(&self) {
         self.0.end();
     }

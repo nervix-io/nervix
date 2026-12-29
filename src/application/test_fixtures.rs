@@ -209,19 +209,28 @@ impl TestCertificateAuthority {
         cluster_id: &str,
         node_id: &ClusterNodeName,
     ) -> Transport {
+        let (transport, _incoming) = self.receiving_interconnect(cluster_id, node_id).await;
+        transport
+    }
+
+    /// A loopback interconnect as [`Self::interconnect`] binds one, with what it receives for its
+    /// application.
+    pub(crate) async fn receiving_interconnect(
+        &self,
+        cluster_id: &str,
+        node_id: &ClusterNodeName,
+    ) -> (Transport, IncomingEnvelopes) {
         let addr = "127.0.0.1:0"
             .parse()
             .expect("ephemeral interconnect address must parse");
-        let (transport, _incoming) = self
-            .interconnect_at(
-                cluster_id,
-                node_id,
-                addr,
-                TransportOptions::default(),
-                Executor::default(),
-            )
-            .await;
-        transport
+        self.interconnect_at(
+            cluster_id,
+            node_id,
+            addr,
+            TransportOptions::default(),
+            Executor::default(),
+        )
+        .await
     }
 
     /// A loopback interconnect as [`Self::interconnect`] binds one, listening on `addr` under
@@ -407,6 +416,16 @@ fn test_session_service(
         );
     let traffic = super::client_traffic::ClientTraffic::new(runtime.metrics().client_traffic());
     let licensing = crate::licensing::PolicyHandle::new(&consensus.observer());
+    let run = nervix_models::ClusterNodeIdentity::new(
+        consensus.proposer().local_node_id().clone(),
+        cluster.local_incarnation(),
+    );
+    let node_memory = super::node_memory::NodeMemoryReader::new(
+        run.clone(),
+        Vec::new(),
+        crate::capacity::HostMemorySource::default(),
+        runtime.clone(),
+    );
     SessionServiceImpl {
         inner: Arc::new(SessionServiceInner {
             licensing,
@@ -424,11 +443,9 @@ fn test_session_service(
             resource_store,
             https_certificates,
             runtime,
+            node_memory,
             runtime_admission: Arc::new(super::runtime_admission::RuntimeAdmission::new(
-                nervix_models::ClusterNodeIdentity::new(
-                    consensus.proposer().local_node_id().clone(),
-                    cluster.local_incarnation(),
-                ),
+                run,
                 nervix_models::NodeOperationalCapabilities::default()
                     .control_plane
                     .runtime_state_retry_interval(),
@@ -969,10 +986,18 @@ pub(in crate::application) async fn build_test_service_inner(
                         password: std::num::NonZeroU64::MIN,
                         control: std::num::NonZeroU64::MIN,
                     },
+                    data_memory: nervix_models::DataMemoryCapabilities {
+                        data: std::num::NonZeroU64::MIN,
+                        completion_extra: std::num::NonZeroU64::MIN,
+                        transfer_extra: std::num::NonZeroU64::MIN,
+                        emitting_extra: std::num::NonZeroU64::MIN,
+                        quiesce_extra: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::listener_settings::ListenerSettings::default()
                         .bounds(),
                     cpu_count: Some(std::num::NonZeroU64::MIN),
                     memory_bytes: Some(std::num::NonZeroU64::MIN),
+                    host_memory_bytes: None,
                     database_volume_bytes: 1 << 40,
                     receive: interconnect.local_receive_bounds(),
                 },

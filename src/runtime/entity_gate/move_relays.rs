@@ -18,8 +18,9 @@
 //! in the relay's admission sequence, which the reading compares at its end.
 //!
 //! Another reader of one of these relays stays where it is, and the move takes nothing from it. So
-//! its backlog does not count, however long it takes. Only a closed relay that moves itself has to be
-//! empty for every reader.
+//! its backlog does not count, however long it takes. That holds for a relay that moves itself too:
+//! the reader's queue stays on the reader's node, and what the relay's next owner sends there joins
+//! it behind the backlog.
 
 #![cfg_attr(
     nervix_lint,
@@ -160,18 +161,17 @@ impl Runtime {
         targets: &EntityGateTargets,
         revision: Option<&ExecutionRevision>,
     ) -> MoveRelays {
-        let moved = targets.entities().into_iter().collect::<BTreeSet<_>>();
+        // The relays the moved units read, and those that move themselves.
         let read = self.entity_pause_relays(domain, targets);
         let read = read.into_iter().collect::<BTreeSet<_>>();
         let mut closed = MoveRelays::default();
         for relay in held {
-            // A relay that moves itself has to be empty for every reader, and so does one no unit of
-            // the move reads by this node's revision: nobody here would show what is left in it.
-            let moves = moved.contains(&NodeRef::new(ModelKind::Relay, relay));
-            let awaited = if moves || !read.contains(relay) {
-                AwaitedReaders::Every
-            } else {
+            // A relay that this node's revision connects with no unit of the move has to be empty for
+            // every reader: nobody here would show what is left in it.
+            let awaited = if read.contains(relay) {
                 AwaitedReaders::Moved
+            } else {
+                AwaitedReaders::Every
             };
             let state = self.move_relay(domain, relay, targets, revision, awaited);
             let state = state.map(|state| (relay.clone(), state));
@@ -323,6 +323,18 @@ impl NodeQuiesceCounters {
                 if relays.queues_for_moved_units(&queue.relay) {
                     queued.push(queue.backlog.len());
                 }
+            }
+        }
+        queued.iter().sum()
+    }
+
+    /// The batches every relay this unit reads has queued for it and it has not taken. A reading of
+    /// this count and then of the unit's work misses none, as with a planned move's.
+    pub(in crate::runtime) fn queued(&self) -> usize {
+        let mut queued = Vec::new();
+        for reader in self.inputs.readers.load().iter() {
+            for queue in &reader.queues {
+                queued.push(queue.backlog.len());
             }
         }
         queued.iter().sum()

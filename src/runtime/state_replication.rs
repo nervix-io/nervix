@@ -108,12 +108,25 @@ impl RestorableBranchLifecycle {
         }
     }
 
+    /// Whether the unit stored exactly `payload`.
+    pub(in crate::runtime) fn is_stored_as(&self, payload: &[u8]) -> bool {
+        self.snapshot.payload == payload
+    }
+
     /// The branches the lifecycle names, least recently active first.
     pub(in crate::runtime) fn branches(
         &self,
     ) -> error_stack::Result<Vec<BranchSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError>
     {
         decode_branch_lru_snapshot(&self.snapshot.payload)
+    }
+
+    /// What the unit stored: the branches the lifecycle names, and the partition transition it
+    /// was stored in.
+    pub(in crate::runtime) fn stored(
+        &self,
+    ) -> error_stack::Result<StoredLifecycle, BranchLruSnapshotError> {
+        StoredLifecycle::decode(&self.snapshot.payload)
     }
 }
 
@@ -142,9 +155,12 @@ pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
+use renewed_offers::{NamedReplicas, RenewedOffers};
+pub(in crate::runtime) use replica_acknowledgement::ReplicaAcknowledgementGates;
 use replica_acknowledgement::replica_told_to_stop;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
-use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
+use replica_catch_up::{CatalogRead, CatchUpRound, RemoteStateOwner, StateOwner};
+pub(in crate::runtime) use replica_confirmation::{HeldBy, TakenOver, WhileMissing};
 pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
@@ -153,14 +169,14 @@ use unit_lineages::UnitHistory;
 pub(in crate::runtime) use unit_lineages::UnitLineages;
 
 impl Runtime {
-    /// One process-local lifetime per constructed state, without changing record publication.
-    fn next_materialized_inspection_instance(&self) -> u64 {
-        let instances = &self.inner.inspection_instances;
+    /// The instance of the next materialized state this run constructs.
+    fn next_materialized_state_instance(&self) -> u64 {
+        let instances = &self.inner.materialized_state_instances;
         let mut current = instances.load(Ordering::Relaxed);
         loop {
             let next = current
                 .checked_add(1)
-                .assured("one node process cannot construct 2^64 materialized state lifetimes");
+                .assured("one node process cannot construct 2^64 materialized states");
             match instances.compare_exchange_weak(
                 current,
                 next,
@@ -473,11 +489,6 @@ impl Runtime {
                 "runtime state replica installation failed",
             ));
         }
-        if placement.state.kind() == RuntimeStateKind::Correlator {
-            return Err(RuntimeStateOperationError::replication(
-                "correlator buffers are not transferable runtime state",
-            ));
-        }
         Ok(())
     }
 
@@ -724,6 +735,8 @@ impl Runtime {
             return true;
         }
         nervix_primitives::select! {
+            // A stop never waits for one more round, whatever else would start one.
+            biased;
             changed = shutdown_rx.changed() => {
                 changed.is_ok() && !*shutdown_rx.borrow()
             }
@@ -754,10 +767,15 @@ impl Runtime {
             }
             RuntimeStateKind::MaterializedRelay => empty_sealed_container()
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?,
-            RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[])
+            RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[], None)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
-            RuntimeStateKind::Correlator
-            | RuntimeStateKind::Deduplicator
+            // A correlator branch saves its first copy once a record has waited in it, so a branch
+            // without one has nothing waiting.
+            RuntimeStateKind::Correlator => {
+                ReplicatedCorrelatorState::empty_copy(0, &self.inner.executor)
+                    .change_context(OwnershipHandoffError::Persistence)?
+            }
+            RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
             | RuntimeStateKind::Inferencer
@@ -931,7 +949,7 @@ impl Runtime {
             lsm: lsm.checked_add(1).ok_or_else(|| {
                 OwnershipHandoffError::checkpoint("branch lifecycle checkpoint revision overflowed")
             })?,
-            payload: encode_branch_lru_snapshot(&entries)
+            payload: encode_branch_lru_snapshot(&entries, None)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
         }))
     }
@@ -1021,6 +1039,33 @@ impl Runtime {
         Ok(())
     }
 
+    /// Confirms that the local schedule still holds `unit` — or every unit of its ingestor — with
+    /// the same node definition, parametrization, partition transition, placement, move history and
+    /// guest-state lifetime as the coordinator read. Changes to unrelated graph nodes leave it
+    /// valid.
+    fn verify_local_forced_recovery_schedule(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        expected: [u8; 32],
+    ) -> OwnershipHandoffResult<()> {
+        let execution = self.inner.executions.get(domain).ok_or_else(|| {
+            OwnershipHandoffError::schedule(format!(
+                "domain '{}' has no local schedule for forced ownership recovery",
+                domain.as_str()
+            ))
+        })?;
+        if execution.revision.forced_recovery_base(unit) != expected {
+            return Err(OwnershipHandoffError::schedule(format!(
+                "domain '{}' unit '{}::{}' changed during forced ownership recovery",
+                domain.as_str(),
+                unit.node.kind.as_str(),
+                unit.node.identifier.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     fn expected_ownership_handoff_placements(
         &self,
         domain: &DomainName,
@@ -1079,14 +1124,7 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {
                 let placement = self
-                    .owner_state_placement_for_unit(
-                        domain,
-                        state_kind,
-                        node.kind(),
-                        node.identifier.clone(),
-                        unit,
-                        entry.key,
-                    )
+                    .owner_branch_state_placement_for_entry(domain, state_kind, node, unit, &entry)
                     .change_context_lazy(unplaceable)?;
                 expected.insert(placement);
             }
@@ -1267,11 +1305,6 @@ impl Runtime {
                 decode_branch_aggregated_snapshot(&snapshot.payload)
                     .map_err(|error| OwnershipHandoffError::state(format!("{error:#}")))?;
             }
-            RuntimeStateKind::Correlator => {
-                return Err(OwnershipHandoffError::state(
-                    "correlator buffers are not transferable runtime state",
-                ));
-            }
             RuntimeStateKind::Deduplicator => {
                 ReplicatedDeduplicatorState::new(placement.clone(), Some(snapshot.clone()))
                     .map_err(|error| OwnershipHandoffError::state(format!("{error:#}")))?;
@@ -1294,6 +1327,8 @@ impl Runtime {
             // Native frames travel opaquely after transport length/digest verification. Their
             // bounded decoder and exact tensor-plan check run when the branch restores.
             RuntimeStateKind::Inferencer => {}
+            // A correlator's copy is decoded and checked whole when its branch restores it.
+            RuntimeStateKind::Correlator => {}
             RuntimeStateKind::BranchLru => {
                 decode_branch_lru_snapshot(&snapshot.payload)
                     .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
@@ -1520,6 +1555,9 @@ impl Runtime {
                 self.inner
                     .prepared_forced_runtime_state_recoveries
                     .remove_if(&key, |_, current| current.recovery.matches(&recovery));
+                self.inner
+                    .replica_acknowledgement_gates
+                    .installed(&recovery);
                 return Ok(());
             };
             checkpoints
@@ -1552,6 +1590,9 @@ impl Runtime {
                 }
             }
         };
+        self.inner
+            .replica_acknowledgement_gates
+            .installed(&recovery);
         self.remove_runtime_state_for_unit(&key);
         // The activation selected every recovered copy as this node's checkpoint of the
         // placement it is published under; what follows records them for the unit starting here.
@@ -2051,8 +2092,8 @@ impl Runtime {
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
     /// stream, a guest's save is copied as the bytes the guest returned, a lifecycle is already held,
-    /// an inferencer's tensors are encoded as they are stored, and a reorderer's held rows are read
-    /// from the store, so none of them has one.
+    /// an inferencer's tensors are encoded as they are stored, and a reorderer's held rows and a
+    /// correlator's waiting records are read from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2086,9 +2127,10 @@ impl Runtime {
                 .change_context_lazy(capture)?;
                 Ok(snapshot.after(after_lsm))
             }
-            // Held rows can exceed what one memory class holds, so they are stored in pieces and
-            // never encoded here.
+            // Held rows and waiting records can exceed what one memory class holds, so they are
+            // stored in pieces and never encoded here.
             ReplicatedState::WasmProcessor(_)
+            | ReplicatedState::Correlator(_)
             | ReplicatedState::Inferencer(_)
             | ReplicatedState::MaterializedRelay(_)
             | ReplicatedState::Reorderer(_)
@@ -2546,10 +2588,7 @@ impl Runtime {
             return Ok(());
         };
         let lineage = selected.metadata.lineage;
-        let source = RelayContainerSource::Sealed(SealedSource::stored(
-            self.inner.executor.clone(),
-            selected.reader,
-        ));
+        let source = SealedSource::stored(self.inner.executor.clone(), selected.reader);
         self.install_materialized_stream_restore(placement, schema, lineage, source)
             .await
     }
@@ -2562,7 +2601,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         schema: &StdArc<arrow_schema::Schema>,
         lineage: nervix_models::CheckpointLineage,
-        source: RelayContainerSource<'_>,
+        source: SealedSource<'_>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let opened =
             RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
@@ -2586,7 +2625,7 @@ impl Runtime {
             }
         };
         let state = ReplicatedMaterializedRelayState::restored_counted(
-            self.next_materialized_inspection_instance(),
+            self.next_materialized_state_instance(),
             placement.clone(),
             schema.clone(),
             restored,
@@ -2630,7 +2669,7 @@ impl Runtime {
             let state = match prepared {
                 Some((_, prepared)) => prepared,
                 None => Arc::new(ReplicatedMaterializedRelayState::counted(
-                    self.next_materialized_inspection_instance(),
+                    self.next_materialized_state_instance(),
                     placement.clone(),
                     schema,
                     self,
@@ -2849,15 +2888,18 @@ mod assignment_watch;
 #[cfg(feature = "benchmarks")]
 pub mod benchmark;
 mod branch_offers;
+pub(super) use branch_offers::BranchOfferLedger;
 mod checkpoint_announcement;
 mod checkpoint_listing;
 mod lifecycle;
 mod lifecycle_saves;
 mod owner_requests;
 mod rehearsal;
+mod renewed_offers;
 mod replica_acknowledgement;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
+mod replica_confirmation;
 mod replica_readiness;
 pub(in crate::runtime) mod routing;
 mod schedule_installation;
@@ -2867,7 +2909,13 @@ mod unit_lineages;
 mod wasm_processor_state;
 
 #[cfg(test)]
+mod forced_recovery_moving_branches_tests;
+
+#[cfg(test)]
 mod forced_recovery_store_tests;
+
+#[cfg(test)]
+mod continuing_owner_history_tests;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -2896,6 +2944,9 @@ mod held_rows_handoff_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod relay_writer_tests;
+
+#[cfg(test)]
+mod replica_and_owner_fixtures;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

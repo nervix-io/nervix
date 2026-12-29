@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** The single-resolution invariants the production registry of forwarded
 //!   acknowledgements is held to while its sweep, which gives up the shares of receiver runs that
-//!   membership ended, races reports and terminal outcomes, while a delivery waits for its records
-//!   to return, and reporting to a newly admitted registrar before its live view catches up.
+//!   membership ended, races reports and terminal outcomes, reporting to a newly admitted
+//!   registrar before its live view catches up, and telling a delivery that its records returned.
 //! - **Depends on.** The remote dispatch registry, acknowledgement roots, and the server Shuttle
 //!   runner.
 //! - **Must not know.** Relays, deliveries, the interconnect, or what the acknowledged records are.
@@ -16,7 +16,7 @@
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{DataKind, Executor};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{ClusterNodeName, RemoteAckTiming};
 use nervix_primitives::{sync::Arc, thread, time::Instant};
@@ -102,10 +102,11 @@ struct OneSweepFromFailing {
 impl OneSweepFromFailing {
     fn new() -> Self {
         let registry = Arc::new(RemoteDispatchRegistry::new(2));
+        let executor = Executor::default();
         let membership = Arc::new(TestMembership::default());
         let (acks, completion) = AckSet::root();
         let ack_id = registry
-            .register_ack(receiver(), acks)
+            .register_ack(&executor, receiver(), acks)
             .assured("the fixture has free correlation capacity");
         registry.admit_ack(ack_id, RECEIVER_RUN);
         assert!(
@@ -202,13 +203,15 @@ fn shuttle_a_report_racing_the_sweep_of_an_ended_run_never_keeps_its_share() {
 fn shuttle_a_first_claim_racing_a_sweep_is_counted_by_that_sweep_or_the_next() {
     check_interleavings(|| {
         let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
         let membership = Arc::new(TestMembership::default());
         membership.replace_run(&receiver(), RECEIVER_RUN);
         let (acks, completion) = AckSet::root();
         let registering = registry.clone();
+        let registering_executor = executor.clone();
         let registration = thread::spawn(move || {
             let ack_id = registering
-                .register_ack(receiver(), acks)
+                .register_ack(&registering_executor, receiver(), acks)
                 .assured("the fixture has free correlation capacity");
             registering.admit_ack(ack_id, RECEIVER_RUN);
             ack_id
@@ -245,9 +248,10 @@ fn shuttle_a_first_claim_racing_a_sweep_is_counted_by_that_sweep_or_the_next() {
 fn shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed() {
     check_interleavings(|| {
         let registry = Arc::new(RemoteDispatchRegistry::new(2));
+        let executor = Executor::default();
         let (acks, completion) = AckSet::root();
         let ack_id = registry
-            .register_ack(receiver(), acks)
+            .register_ack(&executor, receiver(), acks)
             .assured("the fixture has free correlation capacity");
         registry.admit_ack(ack_id, RECEIVER_RUN);
         // The registration claimed the first delivery position. The second delivery position is
@@ -280,14 +284,15 @@ fn shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed() {
 fn shuttle_delayed_events_cannot_resolve_a_reused_delivery_position() {
     check_interleavings(|| {
         let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
         let (first, first_completion) = AckSet::root();
         let first = registry
-            .register_ack(receiver(), first)
+            .register_ack(&executor, receiver(), first)
             .assured("the first delivery fits");
         assert!(registry.resolve_ack(first, AckOutcome::Ack));
         let (current, current_completion) = AckSet::root();
         let current = registry
-            .register_ack(receiver(), current)
+            .register_ack(&executor, receiver(), current)
             .assured("the completed delivery returned its position");
         assert_ne!(first, current);
         let delayed = registry.clone();
@@ -319,10 +324,15 @@ fn shuttle_delayed_events_cannot_resolve_a_reused_delivery_position() {
 fn shuttle_registration_racing_shutdown_leaves_no_unresolved_accepted_share() {
     check_interleavings(|| {
         let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
         let (acks, completion) = AckSet::root();
         let registering = registry.clone();
+        let registering_executor = executor.clone();
         let registration = thread::spawn(move || {
-            if registering.register_ack(receiver(), acks.clone()).is_err() {
+            if registering
+                .register_ack(&registering_executor, receiver(), acks.clone())
+                .is_err()
+            {
                 acks.no_ack("registration was refused");
             }
         });
@@ -370,6 +380,7 @@ fn shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_tic
     check_interleavings(|| {
         crate::runtime::remote_ack_owner::policy_tests::policy_epochs();
         let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
         let short = nervix_models::RemoteAckTiming {
             remote_ack_alive_interval: std::time::Duration::from_millis(1),
             remote_ack_sweep_interval: std::time::Duration::from_millis(10),
@@ -381,7 +392,7 @@ fn shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_tic
         // The delivery never reports its admission, so it is given up at its captured bound.
         let (acks, completion) = AckSet::root();
         let id = registry
-            .register_ack(receiver(), acks)
+            .register_ack(&executor, receiver(), acks)
             .assured("the position is free");
         let changing = registry.clone();
         let update = thread::spawn(move || {
@@ -411,10 +422,11 @@ fn shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_tic
 fn shuttle_registration_deadlines_survive_a_racing_sweep() {
     check_interleavings(|| {
         let registry = Arc::new(RemoteDispatchRegistry::new(2));
+        let executor = Executor::default();
         let start = Instant::now();
         let (prior, _prior_completion) = AckSet::root();
         let prior = registry
-            .register_ack_with_clock(receiver(), prior, || start)
+            .register_ack_with_clock(&executor, receiver(), prior, || start)
             .assured("first free position");
         let mut faster = registry.timing();
         faster.remote_ack_sweep_interval = std::time::Duration::from_millis(1);
@@ -422,9 +434,10 @@ fn shuttle_registration_deadlines_survive_a_racing_sweep() {
         registry.install_timing(faster);
         let (arriving, _arriving_completion) = AckSet::root();
         let registering = registry.clone();
+        let registering_executor = executor.clone();
         let registration = thread::spawn(move || {
             registering
-                .register_ack_with_clock(receiver(), arriving, move || start)
+                .register_ack_with_clock(&registering_executor, receiver(), arriving, move || start)
                 .assured("second free position")
         });
         let sweeping = registry.clone();
@@ -440,11 +453,9 @@ fn shuttle_registration_deadlines_survive_a_racing_sweep() {
     });
 }
 
-/// The records of two rows that one delivery took to a receiver, which admitted them, and what can
-/// end these records.
+/// A registry holding one delivery of two admitted records, and what may end them.
 struct TwoRecords {
     registry: Arc<RemoteDispatchRegistry>,
-    /// Whose relay memory the records take.
     executor: Executor,
     membership: Arc<TestMembership>,
     ids: [u64; 2],
@@ -454,52 +465,46 @@ impl TwoRecords {
     fn new() -> Self {
         let registry = Arc::new(RemoteDispatchRegistry::new(1));
         let executor = Executor::default();
-        let shares = [AckSet::root().0, AckSet::root().0];
-        let bytes = RemoteDispatchRegistry::record_storage_bytes(&receiver(), &shares)
+        let acks: Vec<_> = (0..2).map(|_| AckSet::root().0).collect();
+        let bytes = RemoteDispatchRegistry::record_storage_bytes(&receiver(), &acks)
             .assured("one delivery numbers two rows")
-            .assured("both rows wait for their answer");
+            .assured("both rows wait for their acknowledgement");
         let memory = executor
-            .try_reserve(MemoryClass::Relay, bytes)
-            .assured("the relay memory of an idle node holds two records");
-        let position = shuttle::future::block_on(registry.reserve_records())
-            .assured("the registry goes on and has a free position");
-        let ids = [position.row_id(0), position.row_id(1)];
-        position
-            .store_records(
-                &receiver(),
-                shares.into_iter(),
-                memory,
-                RemoteAckTiming::default(),
-                Instant::now,
-            )
-            .assured("the registry goes on");
-        for id in ids {
-            registry.admit_ack(id, RECEIVER_RUN);
+            .try_reserve(DataKind::Transfer, bytes)
+            .assured("an idle transfer budget holds two records");
+        let ids: Vec<_> = registry
+            .store_charged_acks(receiver(), acks, memory, None, RemoteAckTiming::default())
+            .assured("the fixture has a free delivery position")
+            .into_iter()
+            .flatten()
+            .collect();
+        for id in &ids {
+            registry.admit_ack(*id, RECEIVER_RUN);
         }
         Self {
             registry,
             executor,
             membership: Arc::new(TestMembership::default()),
-            ids,
+            ids: ids.try_into().assured("both rows have a record"),
         }
     }
 }
 
-/// What ends the last record of a delivery.
+/// How the last of a delivery's records ends.
 #[derive(Clone, Copy)]
 enum LastRecordEnd {
-    /// The receiver answers the row.
+    /// The receiver answers its row.
     Answer,
-    /// The sweep gives the row up, because the receiver's run ended.
+    /// The sweep gives it up, because the receiver's run ended.
     Sweep,
-    /// The registry ends.
+    /// The registry shuts down.
     Shutdown,
 }
 
-/// A delivery asks for the return of its two records while they end, one by its receiver's answer and
-/// the other in each way a record can. The delivery always learns that they returned, never before
-/// both have ended, and by then their memory is free for its next part. A wait that nothing ends
-/// would leave its thread blocked, which fails the exploration.
+/// A delivery asks for the return of its records while the last two of them end, one by its
+/// receiver's answer and the other in every way a record can. The delivery always learns that they
+/// returned, and never before both have ended. A wait nobody ends would leave its thread blocked,
+/// which fails the exploration.
 #[test]
 fn shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends() {
     for last in [
@@ -508,15 +513,12 @@ fn shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends
         LastRecordEnd::Shutdown,
     ] {
         check_interleavings(move || {
-            let TwoRecords {
-                registry,
-                executor,
-                membership,
-                ids: [first, second],
-            } = TwoRecords::new();
-            let answering = registry.clone();
+            let records = TwoRecords::new();
+            let [first, second] = records.ids;
+            let answering = records.registry.clone();
             let answer = thread::spawn(move || answering.resolve_ack(first, AckOutcome::Ack));
-            let ending = registry.clone();
+            let ending = records.registry.clone();
+            let membership = records.membership.clone();
             let end = thread::spawn(move || match last {
                 LastRecordEnd::Answer => {
                     assert!(ending.resolve_ack(second, AckOutcome::Ack));
@@ -527,23 +529,19 @@ fn shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends
                 }
                 LastRecordEnd::Shutdown => ending.shutdown(),
             });
-            let relay_memory = executor.clone();
+            let asking = records.registry.clone();
             let delivery = thread::spawn(move || {
-                if let Some(records) = registry.records_return(first) {
-                    shuttle::future::block_on(records.returned());
-                    assert_eq!(
-                        relay_memory.memory(MemoryClass::Relay).reserved_bytes,
-                        0,
-                        "the memory of the records is free once their return is known"
-                    );
+                if let Some(mut returning) = asking.records_return(first) {
+                    shuttle::future::block_on(returning.returned());
                 }
-                assert!(!registry.holds_ack(first), "the first record has ended");
-                assert!(!registry.holds_ack(second), "the second record has ended");
+                assert!(!asking.holds_ack(first), "the first record has ended");
+                assert!(!asking.holds_ack(second), "the second record has ended");
             });
             answer.join().assured(JOINED);
             end.join().assured(JOINED);
             delivery.join().assured(JOINED);
-            assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+            let memory = records.executor.data_memory();
+            assert_eq!(memory.total_bytes, 0, "the records gave back their room");
         });
     }
 }

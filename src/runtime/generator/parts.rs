@@ -68,10 +68,10 @@ impl GeneratorBranches {
             decided: true,
         });
         let branches = view.into_iter().flat_map(|view| {
-            view.branches.iter().map(|(key, entry)| GeneratorBranch {
-                key: Some(key.key().clone()),
-                parts: entry.parts().clone(),
-                decided: entry.decision().is_some(),
+            view.branches.held().map(|branch| GeneratorBranch {
+                key: Some(branch.key().clone()),
+                parts: branch.parts().clone(),
+                decided: branch.is_decided(),
             })
         });
         single.chain(branches)
@@ -91,7 +91,7 @@ impl GeneratorParts {
             Some(parametrizer) => HeldGeneratorParts::Parametrized {
                 parametrizer: parametrizer.clone(),
                 partition: FollowedPartition::new(runtime, domain, parametrizer, unit),
-                followed: StdArc::new(BranchTableView::default()),
+                followed: StdArc::new(BranchTableView::unfollowed()),
             },
             None => HeldGeneratorParts::Unparametrized(BranchParts::new(0, None)),
         };
@@ -146,13 +146,13 @@ impl GeneratorParts {
         for change in previous.branches.diff(&view.branches) {
             nervix_primitives::task::consume_budget().await;
             let (key, entry) = match change {
-                DiffItem::Add(key, entry)
+                DiffItem::Add(_, entry)
                 | DiffItem::Update {
-                    new: (key, entry), ..
-                } => (key.key(), entry),
+                    new: (_, entry), ..
+                } => (entry.key(), entry),
                 DiffItem::Remove(..) => continue,
             };
-            if entry.decision().is_some() {
+            if entry.is_decided() {
                 if end_earlier_parts(&self.node, entry.parts()) {
                     partition.release_removed(key);
                 }
@@ -161,7 +161,9 @@ impl GeneratorParts {
                     || NodePart::Generator(GeneratorBranchTaskState::new(self.routes)),
                     |_| (),
                 );
-            } else if !held_by_another_partition(&self.runtime, &self.domain, parametrizer, key) {
+            } else if !holds_rows(&self.node, entry.parts())
+                && !held_by_another_partition(&self.runtime, &self.domain, parametrizer, key)
+            {
                 end_parts(&self.node, entry.parts());
                 partition.release_removed(key);
             }
@@ -280,10 +282,10 @@ impl Drop for GeneratorParts {
         let Some(view) = partition.view() else {
             return;
         };
-        for (key, entry) in view.branches.iter() {
-            end_parts(&self.node, entry.parts());
-            if entry.decision().is_none() {
-                partition.release_removed(key.key());
+        for branch in view.branches.held() {
+            end_parts(&self.node, branch.parts());
+            if !branch.is_decided() {
+                partition.release_removed(branch.key());
             }
         }
     }
@@ -348,6 +350,16 @@ fn held_by_another_partition(
         runtime.entrypoint_branch_incarnation(domain, parametrizer, key),
         Ok(None)
     )
+}
+
+/// Whether `node` still holds buffered route rows for this branch, so `follow` keeps its part
+/// until the generator loop flushes those rows and ends it.
+fn holds_rows(node: &NodeRef, parts: &BranchParts) -> bool {
+    parts.holding(node).is_some_and(|holding| {
+        holding.with_part(node, |part| {
+            part.is_some_and(|part| part.generator().holds_rows())
+        })
+    })
 }
 
 /// End every part `node` holds of one key, in this incarnation and earlier ones.

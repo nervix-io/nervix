@@ -185,6 +185,11 @@ impl<T> Inbox<T> {
     }
 
     /// An inbox that starts with `items` already unread, in order, without locking.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies initial items synchronously to build a \
+                                   new inbox before any lock is shared")
+    )]
     pub fn with_items(items: impl IntoIterator<Item = T>) -> Self {
         let mut unread = Unread {
             slots: VecDeque::new(),
@@ -299,6 +304,25 @@ impl<T> Inbox<T> {
         }
         unread.wake_later(cx);
         Poll::Pending
+    }
+
+    /// Lets `look` inspect the oldest unread item handed over after `seen`, or the oldest of all,
+    /// without registering a waker or removing the item.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous look at an unread item; local callback \
+                      bodies remain checked"
+        )
+    )]
+    pub fn peek_after<R>(
+        &self,
+        seen: Option<Ticket>,
+        look: impl FnOnce(&T) -> R,
+    ) -> Option<(Ticket, R)> {
+        let unread = self.unread.lock();
+        let (ticket, item) = unread.first_after(seen)?;
+        Some((ticket, look(item)))
     }
 
     /// The item handed over last among those unread.

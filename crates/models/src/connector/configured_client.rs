@@ -15,7 +15,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZeroU32};
+use std::{collections::BTreeMap, fmt, num::NonZeroU32};
 
 use error_stack::Report;
 use meticulous::OptionExt as _;
@@ -24,122 +24,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    ClientConfigSchema, ClientConfigSchemaError, ClientName, ConnectorKind, Model,
+    ClientConfig, ClientConfigSchema, ClientConfigSchemaError, ClientName, ConnectorKind, Model,
     OptionDeclaration, OptionForm, OptionPresence, OptionValue, ResourceName,
 };
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct ClientConfigEntry {
-    pub key: String,
-    pub value: String,
-}
-
-/// The clause in which an operator writes a client setting.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum ClientConfigBlock {
-    #[default]
-    Global,
-    Ingestor,
-    Emitter,
-    Query,
-}
-
-impl ClientConfigBlock {
-    pub const ALL: [Self; 4] = [Self::Global, Self::Ingestor, Self::Emitter, Self::Query];
-
-    pub const fn keyword(self) -> &'static str {
-        match self {
-            Self::Global => "CONFIG",
-            Self::Ingestor => "INGESTOR",
-            Self::Emitter => "EMITTER",
-            Self::Query => "QUERY",
-        }
-    }
-}
-
-impl fmt::Display for ClientConfigBlock {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.keyword())
-    }
-}
-
-/// A connector client's authored configuration, including which optional clauses were written.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-)]
-pub struct ClientConfig {
-    pub global: Vec<ClientConfigEntry>,
-    pub ingestor: Option<Vec<ClientConfigEntry>>,
-    pub emitter: Option<Vec<ClientConfigEntry>>,
-    pub query: Option<Vec<ClientConfigEntry>>,
-}
-
-impl From<Vec<ClientConfigEntry>> for ClientConfig {
-    fn from(global: Vec<ClientConfigEntry>) -> Self {
-        Self {
-            global,
-            ..Self::default()
-        }
-    }
-}
-
-impl ClientConfig {
-    /// The written entries of a clause, in their authored order.
-    pub fn block(&self, block: ClientConfigBlock) -> Option<&[ClientConfigEntry]> {
-        match block {
-            ClientConfigBlock::Global => Some(&self.global),
-            ClientConfigBlock::Ingestor => self.ingestor.as_deref(),
-            ClientConfigBlock::Emitter => self.emitter.as_deref(),
-            ClientConfigBlock::Query => self.query.as_deref(),
-        }
-    }
-
-    pub fn block_mut(&mut self, block: ClientConfigBlock) -> &mut Vec<ClientConfigEntry> {
-        match block {
-            ClientConfigBlock::Global => &mut self.global,
-            ClientConfigBlock::Ingestor => self.ingestor.get_or_insert_with(Vec::new),
-            ClientConfigBlock::Emitter => self.emitter.get_or_insert_with(Vec::new),
-            ClientConfigBlock::Query => self.query.get_or_insert_with(Vec::new),
-        }
-    }
-
-    pub fn blocks(&self) -> impl Iterator<Item = (ClientConfigBlock, &[ClientConfigEntry])> {
-        ClientConfigBlock::ALL.into_iter().filter_map(|block| {
-            let entries = self.block(block)?;
-            Some((block, entries))
-        })
-    }
-
-    /// The explicit settings a use receives, shared entries first.
-    pub fn entries_for(&self, block: ClientConfigBlock) -> Cow<'_, [ClientConfigEntry]> {
-        if block == ClientConfigBlock::Global {
-            return Cow::Borrowed(&self.global);
-        }
-        let Some(entries) = self.block(block).filter(|entries| !entries.is_empty()) else {
-            return Cow::Borrowed(&self.global);
-        };
-        if self.global.is_empty() {
-            return Cow::Borrowed(entries);
-        }
-        let combined = self.global.iter().chain(entries).cloned().collect();
-        Cow::Owned(combined)
-    }
-}
 
 /// Changes the named client in the current domain.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct AlterClient {
+    pub connector: ConnectorKind,
     pub client: ClientName,
     pub operation: AlterClientOperation,
 }
@@ -153,6 +45,7 @@ pub enum AlterClientOperation {
 impl fmt::Debug for AlterClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("AlterClient");
+        debug.field("connector", &self.connector);
         debug.field("client", &self.client);
         match &self.operation {
             AlterClientOperation::SetConfig(config) => {
@@ -178,16 +71,36 @@ impl fmt::Debug for AlterClient {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "applying a client config patch can refuse its target or duplicate keys"
+        reason = "applying a client config patch can refuse its target, connector kind or \
+                  duplicate keys"
     )
 )]
 pub enum AlterClientError {
-    #[error("ALTER CLIENT '{client}' requires the configured client of that name")]
-    WrongClient { client: ClientName },
-    #[error("ALTER CLIENT '{client}' requires at least one configuration entry")]
-    EmptyPatch { client: ClientName },
-    #[error("duplicate client config key '{key}' in ALTER CLIENT '{client}'")]
-    DuplicateKey { client: ClientName, key: String },
+    #[error("ALTER {connector} CLIENT '{client}' requires the configured client of that name")]
+    WrongClient {
+        client: ClientName,
+        connector: ConnectorKind,
+    },
+    #[error(
+        "ALTER {requested} CLIENT '{client}' cannot alter '{client}' because it is a {stored} \
+         client"
+    )]
+    WrongConnector {
+        client: ClientName,
+        requested: ConnectorKind,
+        stored: ConnectorKind,
+    },
+    #[error("ALTER {connector} CLIENT '{client}' requires at least one configuration entry")]
+    EmptyPatch {
+        client: ClientName,
+        connector: ConnectorKind,
+    },
+    #[error("duplicate client config key '{key}' in ALTER {connector} CLIENT '{client}'")]
+    DuplicateKey {
+        client: ClientName,
+        connector: ConnectorKind,
+        key: String,
+    },
     #[error(
         "MAX REQUESTS is only available on HTTP and ClickHouse clients, but '{client}' is \
          {connector}"
@@ -208,17 +121,26 @@ impl<Version> Model<Version> {
         let Some(client) = self.configured_client() else {
             return Err(Report::new(AlterClientError::WrongClient {
                 client: alter.client.clone(),
+                connector: alter.connector,
             }));
         };
         if client.name != &alter.client {
             return Err(Report::new(AlterClientError::WrongClient {
                 client: alter.client.clone(),
+                connector: alter.connector,
             }));
         }
         let connector = client.connector;
+        if connector != alter.connector {
+            return Err(Report::new(AlterClientError::WrongConnector {
+                client: alter.client.clone(),
+                requested: alter.connector,
+                stored: connector,
+            }));
+        }
         match &alter.operation {
             AlterClientOperation::SetConfig(config) => {
-                self.patch_client_config(&alter.client, config)
+                self.patch_client_config(&alter.client, alter.connector, config)
             }
             AlterClientOperation::SetMaxRequests(maximum) => {
                 match self {
@@ -248,6 +170,7 @@ impl<Version> Model<Version> {
     fn patch_client_config(
         &mut self,
         client: &ClientName,
+        connector: ConnectorKind,
         patch: &ClientConfig,
     ) -> error_stack::Result<(), AlterClientError> {
         let mut changes = Vec::new();
@@ -260,6 +183,7 @@ impl<Version> Model<Version> {
                     })
                     .change_context(AlterClientError::DuplicateKey {
                         client: client.clone(),
+                        connector,
                         key: entry.key.clone(),
                     }));
                 }
@@ -269,6 +193,7 @@ impl<Version> Model<Version> {
         if changes.is_empty() {
             return Err(Report::new(AlterClientError::EmptyPatch {
                 client: client.clone(),
+                connector,
             }));
         }
 
@@ -419,6 +344,37 @@ pub struct ClientDeclaration {
 }
 
 impl ClientDeclaration {
+    /// What every client of `connector` declares. Application sessions reach the `CLIENT`
+    /// connector without a client Model, and an Iceberg emitter writes through an object-store
+    /// client and commits through a catalog client, so neither has a client of its own.
+    pub const fn of(connector: ConnectorKind) -> Option<Self> {
+        match connector {
+            ConnectorKind::Client | ConnectorKind::Iceberg => None,
+            ConnectorKind::Http => Some(<crate::CreateClientHttp>::DECLARATION),
+            ConnectorKind::Websockets => Some(<crate::CreateClientWebsockets>::DECLARATION),
+            ConnectorKind::Kafka => Some(<crate::CreateClientKafka>::DECLARATION),
+            ConnectorKind::Pulsar => Some(<crate::CreateClientPulsar>::DECLARATION),
+            ConnectorKind::RabbitMq => Some(<crate::CreateClientRabbitMq>::DECLARATION),
+            ConnectorKind::Redis => Some(<crate::CreateClientRedis>::DECLARATION),
+            ConnectorKind::Mqtt => Some(<crate::CreateClientMqtt>::DECLARATION),
+            ConnectorKind::Nats => Some(<crate::CreateClientNats>::DECLARATION),
+            ConnectorKind::ZeroMq => Some(<crate::CreateClientZeroMq>::DECLARATION),
+            ConnectorKind::Sqs => Some(<crate::CreateClientSqs>::DECLARATION),
+            ConnectorKind::Syslog => Some(<crate::CreateClientSyslog>::DECLARATION),
+            ConnectorKind::Prometheus => Some(<crate::CreateClientPrometheus>::DECLARATION),
+            ConnectorKind::Sentry => Some(<crate::CreateClientSentry>::DECLARATION),
+            ConnectorKind::Otel => Some(<crate::CreateClientOtel>::DECLARATION),
+            ConnectorKind::ClickHouse => Some(<crate::CreateClientClickHouse>::DECLARATION),
+            ConnectorKind::Postgres => Some(<crate::CreateClientPostgres>::DECLARATION),
+            ConnectorKind::MySql => Some(<crate::CreateClientMySql>::DECLARATION),
+            ConnectorKind::MongoDb => Some(<crate::CreateClientMongoDb>::DECLARATION),
+            ConnectorKind::S3 => Some(<crate::CreateClientS3>::DECLARATION),
+            ConnectorKind::Gcs => Some(<crate::CreateClientGcs>::DECLARATION),
+            ConnectorKind::AzureBlob => Some(<crate::CreateClientAzureBlob>::DECLARATION),
+            ConnectorKind::IcebergRest => Some(<crate::CreateClientIcebergRest>::DECLARATION),
+        }
+    }
+
     pub fn supports_request_limit(self) -> bool {
         self.options.contains(&MAX_REQUESTS_OPTION)
     }
@@ -443,8 +399,7 @@ pub struct ConfiguredClientRef<'a, Version> {
 
 impl<Version> ConfiguredClientRef<'_, Version> {
     pub fn schema(&self) -> ClientConfigSchema {
-        self.connector
-            .client()
+        ClientDeclaration::of(self.connector)
             .assured("a configured client has a connector declaration")
             .config
     }
@@ -456,29 +411,30 @@ impl<Version> ConfiguredClientRef<'_, Version> {
 /// belongs to the client itself rather than to the connector's string configuration. Every client
 /// states the connector it configures as `CONNECTOR`, which is the one declaration the Model
 /// union and canonical rendering read, and what it declares as `DECLARATION`: whether it is
-/// pooled, which the Model's shape decides, and who reads its configuration keys.
+/// pooled, which the Model's shape decides, and the `CONFIG` schema read through
+/// [`crate::defined_names`].
 macro_rules! configured_client {
     (
         $(#[$meta:meta])*
-        $Connector:ident: unpooled, config $Owner:ident, $Client:ident => $Config:ident
+        $Connector:ident: unpooled, $Client:ident => $Config:ident
     ) => {
         $crate::connector::configured_client::configured_client!(
-            @unpooled $(#[$meta])* $Connector, $Owner, $Client => $Config,
+            @unpooled $(#[$meta])* $Connector, $Client => $Config,
             [], &[]
         );
     };
     (
         $(#[$meta:meta])*
-        $Connector:ident: request_limit, config $Owner:ident, $Client:ident => $Config:ident
+        $Connector:ident: request_limit, $Client:ident => $Config:ident
     ) => {
         $crate::connector::configured_client::configured_client!(
-            @unpooled $(#[$meta])* $Connector, $Owner, $Client => $Config,
+            @unpooled $(#[$meta])* $Connector, $Client => $Config,
             [max_requests: Option<::std::num::NonZeroU32>],
             &[$crate::connector::configured_client::MAX_REQUESTS_OPTION]
         );
     };
     (
-        @unpooled $(#[$meta:meta])* $Connector:ident, $Owner:ident, $Client:ident => $Config:ident,
+        @unpooled $(#[$meta:meta])* $Connector:ident, $Client:ident => $Config:ident,
         [$($extra:ident: $ty:ty),*], $options:expr
     ) => {
         $(#[$meta])*
@@ -502,12 +458,12 @@ macro_rules! configured_client {
         }
 
         $crate::connector::configured_client::configured_client!(
-            @connector $Connector: Unpooled, $Owner, $Client => $Config, $options
+            @connector $Connector: Unpooled, $Client => $Config, $options
         );
     };
     (
         $(#[$meta:meta])*
-        $Connector:ident: pooled, config $Owner:ident, $Client:ident => $Config:ident
+        $Connector:ident: pooled, $Client:ident => $Config:ident
     ) => {
         $(#[$meta])*
         #[derive(
@@ -530,10 +486,10 @@ macro_rules! configured_client {
         }
 
         $crate::connector::configured_client::configured_client!(
-            @connector $Connector: Pooled, $Owner, $Client => $Config, &[]
+            @connector $Connector: Pooled, $Client => $Config, &[]
         );
     };
-    (@connector $Connector:ident: $Pooling:ident, $Owner:ident, $Client:ident => $Config:ident, $options:expr) => {
+    (@connector $Connector:ident: $Pooling:ident, $Client:ident => $Config:ident, $options:expr) => {
         pub type $Config = $crate::ClientConfigEntry;
 
         impl<Version> $Client<Version> {
@@ -543,7 +499,12 @@ macro_rules! configured_client {
             /// What every client of this connector declares.
             pub const DECLARATION: $crate::ClientDeclaration = $crate::ClientDeclaration {
                 pooling: $crate::ClientPooling::$Pooling,
-                config: $Owner,
+                config: match $crate::defined_names($crate::ConnectorKind::$Connector)
+                    .client_schema($crate::ConnectorKind::$Connector)
+                {
+                    Some(schema) => schema,
+                    None => panic!("configured client connector must declare a client schema"),
+                },
                 options: $options,
             };
         }
@@ -596,5 +557,75 @@ mod tests {
                 maximum: nonzero!(3u32),
             }
         );
+    }
+
+    #[test]
+    fn apply_client_alter_checks_connector_and_preserves_stored_model_on_mismatch() {
+        use super::{AlterClient, AlterClientError, AlterClientOperation, ClientConfig};
+        use crate::{
+            ClientConfigEntry, ClientName, ConnectorKind, CreateClientHttp, CreateClientKafka,
+            Model,
+        };
+
+        let name = ClientName::try_from("orders_api").assured("valid client name");
+        let original: Model<u64> = Model::ClientHttp(CreateClientHttp {
+            labels: Default::default(),
+            name: name.clone(),
+            max_requests: None,
+            mount: None,
+            config: ClientConfig::from(vec![ClientConfigEntry {
+                key: "timeout_ms".to_owned(),
+                value: "5000".to_owned(),
+            }]),
+        });
+        let mut model = original.clone();
+        let mismatch = AlterClient {
+            connector: ConnectorKind::Kafka,
+            client: name.clone(),
+            operation: AlterClientOperation::SetConfig(ClientConfig::from(vec![
+                ClientConfigEntry {
+                    key: "client.id".to_owned(),
+                    value: "wrong".to_owned(),
+                },
+            ])),
+        };
+        let error = model
+            .apply_client_alter(&mismatch)
+            .expect_err("mismatched connector must be refused");
+        assert!(matches!(
+            error.current_context(),
+            AlterClientError::WrongConnector {
+                requested: ConnectorKind::Kafka,
+                stored: ConnectorKind::Http,
+                ..
+            }
+        ));
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("orders_api"), "{rendered}");
+        assert!(rendered.contains("KAFKA"), "{rendered}");
+        assert!(rendered.contains("HTTP"), "{rendered}");
+        assert_eq!(model, original);
+
+        let mut kafka: Model<u64> = Model::ClientKafka(CreateClientKafka {
+            labels: Default::default(),
+            name: name.clone(),
+            mount: None,
+            config: ClientConfig::default(),
+        });
+        let unsupported_limit = AlterClient {
+            connector: ConnectorKind::Kafka,
+            client: name,
+            operation: AlterClientOperation::SetMaxRequests(nonzero!(2u32)),
+        };
+        let limit_error = kafka
+            .apply_client_alter(&unsupported_limit)
+            .expect_err("direct Model construction with SetMaxRequests on Kafka must be refused");
+        assert!(matches!(
+            limit_error.current_context(),
+            AlterClientError::RequestLimitUnsupported {
+                connector: ConnectorKind::Kafka,
+                ..
+            }
+        ));
     }
 }

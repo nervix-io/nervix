@@ -278,7 +278,9 @@ impl ChunkRefusal {
             Some(AdmissionError::ExceedsBudget { .. }) => Self::TooLarge,
             Some(AdmissionError::BudgetClosed { .. }) => Self::Closed,
             Some(
-                AdmissionError::BudgetExhausted { .. } | AdmissionError::DifferentBudget { .. },
+                AdmissionError::BudgetExhausted { .. }
+                | AdmissionError::DifferentBudget { .. }
+                | AdmissionError::NoAllowance { .. },
             )
             | None => Self::Failed,
         }

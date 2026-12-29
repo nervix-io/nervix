@@ -61,9 +61,28 @@ impl CheckpointAnnouncementTasks {
     }
 }
 
+/// Resolves once `route` no longer has `local` offer copies to `replica` (because a new schedule
+/// dropped `replica` or moved ownership away, or the route retired).
+pub(super) async fn wait_until_unassigned(
+    route: &routing::StateReplicationRoute,
+    local: &ClusterNodeName,
+    replica: &ClusterNodeName,
+    assignments: &mut assignment_watch::AssignmentWatch,
+) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        assignments.look();
+        if !route.offers_to(local, replica) {
+            return;
+        }
+        assignments.replaced().await;
+    }
+}
+
 impl Runtime {
     /// Offer revision `lsm` of `placement` to its replicas through `replication`, the replication of
-    /// the state that holds it, and start the placement's announcer when none is offering.
+    /// the state that holds it, and start one announcer per lagging ready replica that does not
+    /// already have one.
     pub(in crate::runtime) fn announce_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -73,13 +92,28 @@ impl Runtime {
         let Some(route) = self.inner.state_replication_routing.resolve(placement) else {
             return;
         };
-        let Some(announcer) = route.offer(replication, lsm) else {
-            return;
-        };
-        let runtime = self.clone();
-        self.inner.state_replication_tasks.spawn(async move {
-            runtime.offer_to_lagging_replicas(route, announcer).await;
+        let dispatcher = self.inner.remote_dispatcher.load_full();
+        let taking_entity_offers = dispatcher.as_deref().and_then(|dispatcher| {
+            self.replicas_taking_entity_offers(&route, dispatcher.local_node_id())
         });
+        let announcers = route.offer(replication, lsm, || {
+            let Some(dispatcher) = dispatcher.as_deref() else {
+                return BTreeSet::new();
+            };
+            match taking_entity_offers {
+                Some(replicas) => replicas,
+                None => route
+                    .owned_replicas(dispatcher.local_node_id())
+                    .unwrap_or_default(),
+            }
+        });
+        for announcer in announcers {
+            let runtime = self.clone();
+            let route = route.clone();
+            drop(self.inner.state_replication_tasks.spawn(async move {
+                runtime.offer_to_replica(route, announcer).await;
+            }));
+        }
     }
 
     /// Announce a checkpoint of `placement` this node has just written, through the replication of
@@ -91,118 +125,152 @@ impl Runtime {
         });
     }
 
-    /// Offer the announcer's revision once to each replica that can take offers and does not hold
-    /// it yet, until nobody is left to offer it to, this node stops being the placement's primary,
-    /// the replicated state goes away, or the runtime stops.
+    /// Offer the announcer's newest revision to its one replica until the replica holds or was
+    /// offered the newest revision, refuses offers, leaves the schedule, a later history begins,
+    /// the state goes away, or the runtime stops.
     ///
-    /// Nothing offers a revision again on a timer. The dispatcher sends an offer until it is
-    /// delivered, and a replica that cannot take it answers that it is not ready and says when it is
-    /// ready again, which offers it the newest revision then.
-    pub(super) async fn offer_to_lagging_replicas(
+    /// Each replica runs on its own task, so an unreachable replica never holds up offers to
+    /// another. Nothing offers a revision again on a timer: `dispatch` waits while membership lists
+    /// the replica, and when membership drops it (`TargetLeft`) this same task waits once for
+    /// `target_returned`, ending early if the schedule stops naming the replica or the state goes
+    /// away.
+    pub(super) async fn offer_to_replica(
         &self,
         route: Arc<routing::StateReplicationRoute>,
         mut announcer: Announcer,
     ) {
+        let announcer_ended = announcer.end_signal();
+        let mut assignments = assignment_watch::AssignmentWatch::new(
+            route.assignment(),
+            self.state_assignment_publications(),
+        );
         loop {
             nervix_primitives::task::consume_budget().await;
             // A stopping runtime closes the tracker this task runs under and waits for it, so an
-            // announcer ends there. Dropping it hands its announcement back.
-            if self.inner.state_replication_tasks.is_closed() {
+            // announcer ends there. Dropping it hands its replica's slot back.
+            if self.inner.state_replication_tasks.is_closed()
+                || announcer_ended.is_ended()
+                || route.is_ended()
+            {
                 return;
             }
             // A runtime that has not joined a cluster has no replicas to offer anything to.
             let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
                 return;
             };
-            let Some(replicas) = route.owned_replicas(dispatcher.local_node_id()) else {
-                return;
-            };
-            let replicas = self.replicas_taking_entity_offers(route.placement(), replicas);
-            let AnnouncerStep::Offer { revision, lagging } = announcer.next(&replicas) else {
+            let local = dispatcher.local_node_id();
+            let replica = announcer.replica().clone();
+            let entity_ready = self.replica_is_ready_for_entity(&route, &replica);
+            let step = announcer.next(|| entity_ready && route.offers_to(local, &replica));
+            let AnnouncerStep::Offer { revision } = step else {
                 return;
             };
             let Some(lineage) = announcer.lineage() else {
                 return;
             };
             if route.checkpoint_lineage() != Some(lineage) {
+                announcer.undelivered();
                 return;
             }
             let checkpoint = nervix_interconnect::StateCheckpointAvailable {
                 placement: route.placement().to_remote(),
                 checkpoint: self.offered_checkpoint(route.placement(), lineage, revision),
             };
-            for replica in lagging {
-                nervix_primitives::task::consume_budget().await;
-                if let Err(error) = dispatcher
-                    .dispatch(
-                        &replica,
-                        Envelope::Control(
-                            nervix_interconnect::ControlEnvelope::StateCheckpointAvailable(
-                                checkpoint.clone(),
-                            ),
-                        ),
-                    )
-                    .await
-                {
+            let outcome = nervix_primitives::select! {
+                biased;
+                () = announcer_ended.until_ended() => return,
+                () = route.until_ended() => return,
+                () = wait_until_unassigned(&route, local, &replica, &mut assignments) => {
+                    announcer.undelivered();
+                    continue;
+                }
+                result = dispatcher.dispatch(
+                    &replica,
+                    Envelope::Control(
+                        nervix_interconnect::ControlEnvelope::StateCheckpointAvailable(checkpoint),
+                    ),
+                ) => result,
+            };
+            match outcome {
+                Ok(()) => {
+                    announcer.delivered();
+                }
+                Err(error) => {
+                    announcer.undelivered();
                     warn!(
                         destination = %replica,
                         error = %format_args!("{error:#}"),
                         "failed to announce runtime state checkpoint"
                     );
-                    if matches!(
+                    if !matches!(
                         error.current_context(),
                         crate::runtime::remote_dispatch::RemoteDispatchError::TargetLeft { .. }
                     ) {
-                        self.offer_again_when_replica_returns(route.clone(), replica);
+                        return;
+                    }
+                    // Membership dropped the replica. This single task waits for its return,
+                    // coalescing every newer revision that arrives meanwhile, and exits at once if
+                    // the schedule stops naming the replica or the state goes away.
+                    nervix_primitives::select! {
+                        biased;
+                        () = announcer_ended.until_ended() => return,
+                        () = route.until_ended() => return,
+                        () = wait_until_unassigned(&route, local, &replica, &mut assignments) => continue,
+                        () = dispatcher.target_returned(&replica) => {
+                            if let Some(state) = route.state()
+                                && let ReplicatedState::BranchLru(lifecycle) = state.as_ref()
+                            {
+                                self.offer_changed_branches_to(
+                                    &replica,
+                                    route.placement(),
+                                    lifecycle,
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Offer `replica` the placement's newest checkpoint again once membership lists it as live
-    /// again, as an offer to it ended when it left: a replica cut off long enough for membership to
-    /// drop it comes back to what it missed. No timer is armed: membership wakes the wait, and a
-    /// replica that never returns ends it with the runtime.
-    fn offer_again_when_replica_returns(
+    /// Whether `replica` takes offers of the branch lifecycle owning `route`'s state, when `route`
+    /// places one branch's state. Always true for any other state, whose own replication tracks
+    /// replica readiness directly.
+    ///
+    /// The lifecycle's replication is read before the branch's own is locked, so no two
+    /// replications are ever held at once.
+    fn replica_is_ready_for_entity(
         &self,
-        route: Arc<routing::StateReplicationRoute>,
-        replica: ClusterNodeName,
-    ) {
-        let runtime = self.clone();
-        drop(self.inner.state_replication_tasks.spawn(async move {
-            let Some(dispatcher) = runtime.inner.remote_dispatcher.load_full() else {
-                return;
-            };
-            dispatcher.target_returned(&replica).await;
-            let Some(state) = route.state() else {
-                return;
-            };
-            if let ReplicatedState::BranchLru(lifecycle) = state.as_ref() {
-                runtime.offer_changed_branches_to(&replica, route.placement(), lifecycle);
-            }
-            let Some(announcer) = state.replication().offer_again(&replica) else {
-                return;
-            };
-            runtime.offer_to_lagging_replicas(route, announcer).await;
-        }));
-    }
-
-    /// The replicas among `replicas` that take the offers of `placement`. A branch state of a
-    /// branch-keyed entity is offered only to the replicas that take the offers of the entity's
-    /// branch lifecycle, the placement a replica of the entity says it is ready or not for.
-    fn replicas_taking_entity_offers(
-        &self,
-        placement: &RuntimeStatePlacement,
-        replicas: BTreeSet<ClusterNodeName>,
-    ) -> BTreeSet<ClusterNodeName> {
-        let Some(entity) = placement.branch_lifecycle() else {
-            return replicas;
+        route: &routing::StateReplicationRoute,
+        replica: &ClusterNodeName,
+    ) -> bool {
+        let Some(entity) = route.placement().branch_lifecycle() else {
+            return true;
         };
         let Some(lifecycle) = self.branch_lifecycle(&entity) else {
-            return replicas;
+            return false;
         };
-        lifecycle.replication().ready_replicas(&replicas)
+        lifecycle.replication().is_replica_ready(replica)
+    }
+
+    /// The replicas that take the offers of the state `route` installs, when that is the state of
+    /// one branch: those that take the offers of the entity's branch lifecycle, the placement a
+    /// replica of the entity says it is ready or not for. Nothing for any other state, whose own
+    /// replication knows which replicas take its offers.
+    ///
+    /// The lifecycle's replication is asked before the branch's own is held, so no two are held at
+    /// once. A replica that takes the entity's offers again in between hears of this branch all the
+    /// same. The offer it gets then names everything the entity's catalog lists, and a change of a
+    /// branch is listed there before a checkpoint that has it is offered.
+    fn replicas_taking_entity_offers(
+        &self,
+        route: &routing::StateReplicationRoute,
+        local: &ClusterNodeName,
+    ) -> Option<BTreeSet<ClusterNodeName>> {
+        let entity = route.placement().branch_lifecycle()?;
+        let lifecycle = self.branch_lifecycle(&entity)?;
+        let replicas = route.owned_replicas(local)?;
+        Some(lifecycle.replication().ready_replicas(&replicas))
     }
 
     /// What an offer of revision `lsm` of `placement` says of the checkpoint: the stored checkpoint
@@ -274,7 +342,8 @@ impl Runtime {
     /// or acknowledges the offered checkpoint in its next round. Any other state wakes the task that
     /// keeps this node's copy of it current. A replica that cannot take the offer, because it has
     /// not installed the schedule that names `source` its owner yet or keeps no copy of the state
-    /// yet, answers that it is not ready, and says it is ready again once the cause clears.
+    /// yet, lets it go and answers that it is not ready, and says it is ready again once the cause
+    /// clears.
     pub(crate) fn handle_state_checkpoint_available(
         &self,
         source: &ClusterNodeName,
@@ -298,8 +367,9 @@ impl Runtime {
             lsm = offered.lsm(),
             "runtime state checkpoint is available"
         );
+        let history = offered.revision().lineage;
         if !self.takes_offers_of(&placement, source) {
-            self.say_not_ready(source, &placement);
+            self.answer_offer_let_go(source, &placement, history);
             return;
         }
         let taken = match placement.state.kind() {
@@ -310,7 +380,8 @@ impl Runtime {
                 }
                 None => false,
             },
-            RuntimeStateKind::Deduplicator
+            RuntimeStateKind::Correlator
+            | RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
             | RuntimeStateKind::Inferencer
@@ -335,9 +406,7 @@ impl Runtime {
             RuntimeStateKind::BranchAggregated => {
                 self.take_branch_aggregated_offer(&placement, offered)
             }
-            RuntimeStateKind::Correlator
-            | RuntimeStateKind::KafkaOffset
-            | RuntimeStateKind::MaterializedRelay => {
+            RuntimeStateKind::KafkaOffset | RuntimeStateKind::MaterializedRelay => {
                 let mut taken = false;
                 self.with_placement_replication(&placement, |replication| {
                     replication.announced();
@@ -355,7 +424,7 @@ impl Runtime {
         if placement.state.kind() == RuntimeStateKind::MaterializedRelay {
             return;
         }
-        self.say_not_ready(source, &placement);
+        self.answer_offer_let_go(source, &placement, history);
     }
 
     /// Act on `source`'s offer of what changed among the branches of a branch-keyed entity this
@@ -384,18 +453,19 @@ impl Runtime {
             catalog = changed.catalog.sequence,
             "the owner offers what changed among an entity's branches"
         );
+        let history = changed.lifecycle_lineage;
         if !self.takes_offers_of(&lifecycle_placement, source) {
-            self.say_not_ready(source, &lifecycle_placement);
+            self.answer_offer_let_go(source, &lifecycle_placement, history);
             return;
         }
         let Some(lifecycle) = self.branch_lifecycle(&lifecycle_placement) else {
-            self.say_not_ready(source, &lifecycle_placement);
+            self.answer_offer_let_go(source, &lifecycle_placement, history);
             return;
         };
         lifecycle.announce_branches_changed(
             changed
                 .lifecycle_lsm
-                .map(|lsm| nervix_models::CheckpointRevision::new(changed.lifecycle_lineage, lsm)),
+                .map(|lsm| nervix_models::CheckpointRevision::new(history, lsm)),
             changed.catalog,
         );
     }
@@ -421,16 +491,39 @@ impl Runtime {
             incarnation: said.incarnation,
             counter: said.counter,
         };
+        let ready = matches!(said.readiness, nervix_interconnect::ReplicaReadiness::Ready);
         debug!(
             replica = %source,
             domain = placement.domain.as_str(),
             kind = placement.kind.as_str(),
             name = placement.identifier.as_str(),
-            ready = matches!(said.readiness, nervix_interconnect::ReplicaReadiness::Ready),
+            ready,
             "a replica switched whether it takes the offers of a runtime state"
         );
+        self.switch_replica_readiness(source, said.readiness, switch, &placement);
+        self.inner.fault_injection.observe_state_replica_readiness(
+            source,
+            &placement.unit_ref().entity,
+            placement.state.kind(),
+            ready,
+        );
+    }
+
+    /// Apply one replica's readiness switch to the replication of every state it answers for.
+    fn switch_replica_readiness(
+        &self,
+        source: &ClusterNodeName,
+        readiness: nervix_interconnect::ReplicaReadiness,
+        switch: ReadinessSwitch,
+        placement: &RuntimeStatePlacement,
+    ) {
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return;
+        };
         // A materialized relay's replica answers for the relay unit, so the switch applies to the
-        // replication of each of the unit's branch states.
+        // replication of each of the unit's branch states. The relay's rows begin anew with
+        // another schema or start of the domain. An answer about the former ones can arrive after
+        // that, and says nothing of the present ones.
         if placement.state.kind() == RuntimeStateKind::MaterializedRelay {
             let Some(published) = self
                 .inner
@@ -439,52 +532,50 @@ impl Runtime {
             else {
                 return;
             };
+            let mut renewed = RenewedOffers::default();
             published.visit_routes(|route| {
-                self.apply_replica_readiness(source, said.readiness, switch, &placement, route);
+                if route.placement().state == placement.state
+                    && Self::apply_replica_readiness(&dispatcher, source, readiness, switch, route)
+                {
+                    renewed.note(route, source);
+                }
             });
+            self.spawn_renewed_offers(renewed);
             return;
         }
-        let Some(route) = self.inner.state_replication_routing.resolve(&placement) else {
+        let Some(route) = self.inner.state_replication_routing.resolve(placement) else {
             return;
         };
-        self.apply_replica_readiness(source, said.readiness, switch, &placement, &route);
+        if Self::apply_replica_readiness(&dispatcher, source, readiness, switch, &route) {
+            self.offer_newest_to(source, &route);
+        }
     }
 
-    /// Apply one replica's readiness switch to the replication of the state `route` installs, and
-    /// offer the replica the newest revision when it is ready again.
+    /// Apply one replica's readiness switch to the replication of the state `route` installs.
+    /// Whether the replica is ready again, so that it has to be offered the newest revision.
+    ///
+    /// The run that said it is not ready counts only while the member list `dispatcher` reads names
+    /// it. A run that ended takes nothing back, and [`Self::follow_replica_runs`] has made or will
+    /// make this owner forget what it said.
     fn apply_replica_readiness(
-        &self,
+        dispatcher: &RemoteDispatcher,
         source: &ClusterNodeName,
         readiness: nervix_interconnect::ReplicaReadiness,
         switch: ReadinessSwitch,
-        placement: &RuntimeStatePlacement,
-        route: &Arc<routing::StateReplicationRoute>,
-    ) {
+        route: &routing::StateReplicationRoute,
+    ) -> bool {
         let Some(state) = route.state() else {
-            return;
+            return false;
         };
-        let replication = state.replication();
         match readiness {
             nervix_interconnect::ReplicaReadiness::NotReady => {
-                replication.replica_not_ready(source, switch);
+                state
+                    .replication()
+                    .replica_not_ready(source, switch, || dispatcher.live_node_incarnation(source));
+                false
             }
             nervix_interconnect::ReplicaReadiness::Ready => {
-                let announcer = replication.replica_ready(source, switch);
-                if let ReplicatedState::BranchLru(lifecycle) = state.as_ref() {
-                    // The entity's offer makes the replica's next round catch up its lifecycle and
-                    // every branch, so the lifecycle's own announcer is not needed for it.
-                    drop(announcer);
-                    self.offer_changed_branches_to(source, placement, lifecycle);
-                    return;
-                }
-                let Some(announcer) = announcer else {
-                    return;
-                };
-                let runtime = self.clone();
-                let route = route.clone();
-                self.inner.state_replication_tasks.spawn(async move {
-                    runtime.offer_to_lagging_replicas(route, announcer).await;
-                });
+                state.replication().replica_ready(source, switch)
             }
         }
     }

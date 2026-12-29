@@ -401,14 +401,14 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_36a5afc2511c8c23_` keyspaces and `ClusterState`
-metadata encoding 113 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_4ec3eb2ff2a1c891_` keyspaces and `ClusterState`
+metadata encoding 121 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
-inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, the `list_range` call that selects consecutive list items in their expressions, each node's control-plane cadences, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
+inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, the `list_range` call that selects consecutive list items in their expressions, each node's control-plane cadences, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size and the server's RAM each node record's capacity claim carries, the permanent identifier of each GPU and hardware partition a node record lists with the memory it works in, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
-carry separate relay memory, checkpoint announcement and replica confirmation cadences and the
+carry the state publication interval, Data and the four extras in each node's capability claim and the
 threshold at which a stop still under way is reported, and omit
 state-snapshot and WASM checkpoint deadlines, a fixed ingestor error retry, a checkpoint transfer bound and a per-snapshot staging bound, remote acknowledgement timing that carries only
 the alive interval, the sweep interval and the total relay timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send buffer and reset limits,
@@ -416,13 +416,14 @@ the HTTP/1 header count and the WebSocket write buffer, and the partition
 count of every resolved
 parametrizer in the committed schedule, the partition epoch the schedule records for each
 parametrizer whose count changed, and the statements a transaction keeps, including per-entity
-`ALTER INGESTOR` and `ALTER EMITTER` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
+`ALTER INGESTOR`, `ALTER EMITTER` and connector-kinded `ALTER <CONNECTOR> CLIENT` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
 its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
-`lineaged-checkpoint-pieces` format identifies the checkpoints it keeps, including the
+`transition-marked-lifecycles` format identifies the checkpoints it keeps, including the
 unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk
 sets named by their local revision and digest, the committed owner history that orders checkpoint
-revisions, and handoff and forced-recovery preparations that
+revisions, the partition transition during which a unit stored its list of branches and the copies
+it claimed them with, and handoff and forced-recovery preparations that
 reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through

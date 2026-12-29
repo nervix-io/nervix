@@ -578,3 +578,52 @@ async fn partition_drains_count_their_own_batches_while_the_domain_keeps_the_agg
     assert!(matches!(common.try_recv(), RelayTryRecv::Batch(_)));
     assert_eq!(services.fanout.outstanding_work_len(), 0);
 }
+
+/// Withdrawing receivers for a leaving unit cancels route-withdrawal tokens without ending the
+/// unit's routes until the replacement routes are installed.
+#[test]
+fn withdrawing_receivers_marks_active_routes_withdrawn_without_ending_them() {
+    use futures_util::FutureExt as _;
+
+    let mut initial = RemoteRuntimeConsumers::default();
+    initial.add(
+        Some(&named::<ClusterNodeName>("node-2")),
+        &NodeRef::new(ModelKind::Emitter, named::<ModelName>("sink-a")),
+        AckMode::Attached,
+        ReadUnits::Every,
+    );
+    initial.add(
+        Some(&named::<ClusterNodeName>("node-3")),
+        &NodeRef::new(ModelKind::Emitter, named::<ModelName>("sink-b")),
+        AckMode::Attached,
+        ReadUnits::Every,
+    );
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::unparametrized(NonZeroUsize::MIN, &test_held_memory()),
+        &initial,
+        None,
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named("node-1")),
+        RouteChange::Planned,
+    );
+    let unit = services
+        .unit(Unit::SINGLE)
+        .expect("whole relay declares its single unit");
+    let receivers: Vec<_> = unit
+        .remote_readers()
+        .routes()
+        .map(|route| route.slot())
+        .collect();
+    assert_eq!(receivers.len(), 2);
+
+    let leaving = BTreeSet::from([Unit::SINGLE]);
+    services.withdraw_receivers_of(&leaving);
+
+    for receiver in &receivers {
+        assert!(!receiver.cancellation().is_cancelled());
+        assert!(receiver.route_withdrawn().now_or_never().is_some());
+    }
+}

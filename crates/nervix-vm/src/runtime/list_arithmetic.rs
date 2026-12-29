@@ -11,12 +11,15 @@
     nervix::layer(engine, reason = "owns list arithmetic execution")
 )]
 
+mod decimal;
+
 use super::*;
 
 /// A list's active child span, with only fixed ARRAY levels between it and its numeric leaves.
 struct Shape<'a> {
     list: ListColumn<'a>,
     field: &'a arrow_schema::FieldRef,
+    inner_widths: Vec<i32>,
     leaf: ArrayRef,
     item_start: usize,
     item_count: usize,
@@ -47,6 +50,7 @@ impl<'a> Shape<'a> {
         };
         let mut leaf = list.values().slice(items.start, items.len());
         let mut lanes_per_item = if items.is_empty() { 0_usize } else { 1 };
+        let mut inner_widths = Vec::new();
         while let DataType::FixedSizeList(_, _) = leaf.data_type() {
             let array = leaf
                 .as_any()
@@ -54,6 +58,7 @@ impl<'a> Shape<'a> {
                 .verified("Arrow's fixed-list type has fixed-list backing");
             let width =
                 usize::try_from(array.value_length()).assured("Arrow widths are nonnegative");
+            inner_widths.push(array.value_length());
             lanes_per_item = lanes_per_item.checked_mul(width).ok_or_else(|| {
                 collection_too_large("list arithmetic", CollectionLimit::AddressableLength)
             })?;
@@ -62,6 +67,7 @@ impl<'a> Shape<'a> {
         Ok(Self {
             list,
             field,
+            inner_widths,
             leaf,
             item_start: items.start,
             item_count: items.len(),
@@ -102,12 +108,45 @@ impl<'a> Shape<'a> {
     fn wrap(
         &self,
         leaf: ArrayRef,
-        mut nulls: Option<NullBuffer>,
+        nulls: Option<NullBuffer>,
         variable: bool,
     ) -> error_stack::Result<TypedArray, RuntimeError> {
         let element = self.list.element_data_type();
         let child = Self::fixed_children(element, leaf, self.item_count)?;
-        let field = self.field.clone();
+        self.finish_wrap(self.field.clone(), child, nulls, variable)
+    }
+
+    /// Wrap a computed `leaf` whose type may differ from `self.leaf` (for example decimal
+    /// arithmetic), keeping every fixed `ARRAY` dimension of `self`.
+    fn wrap_with_leaf(
+        &self,
+        leaf: ArrayRef,
+        nulls: Option<NullBuffer>,
+        variable: bool,
+    ) -> error_stack::Result<TypedArray, RuntimeError> {
+        let mut element_type = leaf.data_type().clone();
+        for &width in self.inner_widths.iter().rev() {
+            element_type = DataType::FixedSizeList(
+                StdArc::new(Field::new("item", element_type, false)),
+                width,
+            );
+        }
+        let child = Self::fixed_children(&element_type, leaf, self.item_count)?;
+        let field = StdArc::new(Field::new(
+            self.field.name(),
+            element_type,
+            self.field.is_nullable(),
+        ));
+        self.finish_wrap(field, child, nulls, variable)
+    }
+
+    fn finish_wrap(
+        &self,
+        field: arrow_schema::FieldRef,
+        child: ArrayRef,
+        mut nulls: Option<NullBuffer>,
+        variable: bool,
+    ) -> error_stack::Result<TypedArray, RuntimeError> {
         if !variable && let ListColumn::Fixed(array) = self.list {
             // Width zero has no child value from which Arrow could infer the parent length.
             if array.value_length() == 0 && nulls.is_none() {
@@ -527,6 +566,9 @@ pub(super) fn pair(
 ) -> error_stack::Result<TypedArray, RuntimeError> {
     let left = Shape::new(left)?;
     let right = Shape::new(right)?;
+    if decimal::is_decimal(left.leaf.data_type()) || decimal::is_decimal(right.leaf.data_type()) {
+        return decimal::pair(operation, &left, &right, errors, span);
+    }
     left.list
         .require_compatible(right.list, "list arithmetic")?;
     Arguments::Pair {
@@ -545,6 +587,10 @@ pub(super) fn scalar(
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
     let left = Shape::new(left)?;
+    if decimal::is_decimal(left.leaf.data_type()) || decimal::is_decimal(right.array().data_type())
+    {
+        return decimal::scalar(operation, &left, right, errors, span);
+    }
     if right.array().data_type() != left.leaf.data_type() {
         return Err(Report::new(RuntimeError::CollectionTypeMismatch {
             operation: "list arithmetic scalar",
@@ -566,6 +612,9 @@ pub(super) fn absolute(
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
     let shape = Shape::new(input)?;
+    if decimal::is_decimal(shape.leaf.data_type()) {
+        return decimal::absolute(&shape);
+    }
     if matches!(
         shape.leaf.data_type(),
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64

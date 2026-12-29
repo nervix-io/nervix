@@ -15,10 +15,7 @@
     )
 )]
 
-use std::{
-    collections::BTreeSet, future::Future, marker::PhantomData, num::NonZeroUsize, pin::Pin,
-    time::Duration,
-};
+use std::{collections::BTreeSet, future::Future, marker::PhantomData, pin::Pin, time::Duration};
 
 use ahash::HashMap;
 use arch_into::ArchInto as _;
@@ -47,7 +44,7 @@ use thiserror::Error;
 
 use super::{
     ActivateOwnershipHandoffStateRequest, CaptureOwnershipHandoffStateRequest,
-    ConfirmOwnershipHandoffStateRequest, ControlEnvelope, DescribeIngestorRequest,
+    ConfirmOwnershipHandoffStateRequest, DescribeIngestorRequest,
     DiscardForcedOwnershipRecoveryRequest, DiscardOwnershipHandoffStateRequest,
     DomainClockProgressRequest, ForcedOwnershipRecoveryPreparation, IngestorDescribeEnvelope,
     OwnershipHandoffCheckpoint, OwnershipHandoffResponse, PoolClass,
@@ -62,7 +59,7 @@ use crate::{
         StreamLease,
     },
     observation::{ConnectionDirection, RequestAnswer, RequestOutcome, TransportObservations},
-    settings::within,
+    settings::{StreamRequestWait, within},
 };
 
 #[doc(hidden)]
@@ -79,14 +76,6 @@ pub struct RequestEnvelope {
 pub struct StreamRequestEnvelope {
     pub(crate) request: RequestEnvelope,
     pub(crate) receive: nervix_models::PeerReceiveBounds,
-}
-
-#[doc(hidden)]
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResponseEnvelope {
-    pub(crate) class: PoolClass,
-    pub(crate) request: String,
-    pub(crate) result: Result<Vec<u8>, RemoteRequestFailure>,
 }
 
 #[doc(hidden)]
@@ -133,8 +122,9 @@ impl RemoteRequestFailure {
     /// Project a decoder report at the fixed remote boundary. Admission judged no input, so it
     /// retains its class and dimensions instead of claiming malformed bytes. A full class is not
     /// among the outcomes: every decoder waits for its room, holding nothing of the class, so none
-    /// reports `BudgetExhausted`, and a charge drawn from the wrong budget is a decoder defect. Both
-    /// render as an invalid payload with their whole cause.
+    /// reports `BudgetExhausted`, and a charge drawn from the wrong budget or made an allowance of
+    /// the wrong budget is a decoder defect. Each renders as an invalid payload with its whole
+    /// cause.
     pub(crate) fn decode(error: Report<TransportError>, class: PoolClass) -> Self {
         use nervix_execution::{AdmissionError, ExecutionError};
 
@@ -154,7 +144,9 @@ impl RemoteRequestFailure {
                 return Self::MemoryBudgetClosed { class };
             }
             Some(
-                AdmissionError::BudgetExhausted { .. } | AdmissionError::DifferentBudget { .. },
+                AdmissionError::BudgetExhausted { .. }
+                | AdmissionError::DifferentBudget { .. }
+                | AdmissionError::NoAllowance { .. },
             )
             | None => {}
         }
@@ -186,6 +178,7 @@ pub struct RequestContext {
     peer_node_id: ClusterNodeName,
     peer_advertised_host: String,
     peer_process_epoch: u64,
+    wait: Option<StreamRequestWait>,
 }
 
 impl RequestContext {
@@ -201,6 +194,13 @@ impl RequestContext {
     /// The certificate-validated host named by the peer's connection hello.
     pub fn peer_advertised_host(&self) -> &str {
         &self.peer_advertised_host
+    }
+
+    /// How long the peer lets this request wait for others here, when it named a time. Only a
+    /// stream request names one. Its handler keeps to it, and answers
+    /// [`StreamHandlerError::WaitOver`] when it has nothing to answer with by then.
+    pub fn wait(&self) -> Option<StreamRequestWait> {
+        self.wait
     }
 
     /// Whether this connection's authenticated process owns the coordination identity.
@@ -282,7 +282,7 @@ where
         class: PoolClass,
         limit: u64,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload(&executor, class.memory_class(), limit, self)
+        wire::encode_rkyv_payload(&executor, class.charge(), limit, self)
             .await
             .map(wire::EncodedPayload::into_parts)
     }
@@ -315,7 +315,7 @@ where
         class: PoolClass,
         payload: Vec<u8>,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_payload::<Self>(&executor, class.memory_class(), payload)
+        wire::decode_rkyv_payload::<Self>(&executor, class.charge(), payload)
             .await
             .map(wire::Decoded::into_parts)
     }
@@ -340,6 +340,7 @@ where
     Deserialize,
     PartialEq,
     Eq,
+    Hash,
     AsRefStr,
     EnumCount,
     EnumIter,
@@ -349,14 +350,22 @@ pub enum RequestSubquota {
     Shared,
     /// The one ordered append stream a leader keeps open to each follower.
     Append,
-    Resource,
+    /// Bulk byte streams and streaming state inspections, bounded by receive-window memory.
+    Transfer,
+    /// Raft snapshot and restore RPCs on the bulk pool.
     Snapshot,
+    /// Raft heartbeats, votes, pre-votes and leadership transfers on the management pool.
+    Consensus,
     Discovery,
     Liveness,
     Progress,
+    /// The one ordered drain exchange stream kept open per peer on the management pool.
+    Drain,
     Admission,
     Cancellation,
-    Terminal,
+    /// The one ordered stream that carries this node's relay acknowledgements to a peer, and its
+    /// replacement while the previous one closes.
+    Acknowledgements,
     /// A branch-table page needed to answer a placement that holds a command stream.
     BranchTable,
     /// What a partition's owner tells its followers while placements and activity reports that
@@ -367,6 +376,8 @@ pub enum RequestSubquota {
     BranchClaim,
     /// What a processor's or a materialized relay's unit asks another unit about a moved key.
     StateClaim,
+    /// What a processor unit asks another unit to forget once it stored a moved key.
+    StateForget,
 }
 
 impl RequestSubquota {
@@ -375,18 +386,21 @@ impl RequestSubquota {
         match self {
             Self::Shared => 0,
             Self::Append => 1,
-            Self::Resource => 2,
+            Self::Transfer => 2,
             Self::Snapshot => 3,
-            Self::Discovery => 4,
-            Self::Liveness => 5,
-            Self::Progress => 6,
-            Self::Admission => 7,
-            Self::Cancellation => 8,
-            Self::Terminal => 9,
-            Self::BranchTable => 10,
-            Self::BranchPublication => 11,
-            Self::BranchClaim => 12,
-            Self::StateClaim => 13,
+            Self::Consensus => 4,
+            Self::Discovery => 5,
+            Self::Liveness => 6,
+            Self::Progress => 7,
+            Self::Drain => 8,
+            Self::Admission => 9,
+            Self::Cancellation => 10,
+            Self::Acknowledgements => 11,
+            Self::BranchTable => 12,
+            Self::BranchPublication => 13,
+            Self::BranchClaim => 14,
+            Self::StateClaim => 15,
+            Self::StateForget => 16,
         }
     }
 }
@@ -422,31 +436,6 @@ impl RequestFitError {
     }
 }
 
-/// Which stream of its peer's connection carries a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestStream {
-    /// One of its own, which the request keeps until it is answered. As many requests of a kind wait
-    /// for an answer as its subquota has streams, and the next one waits for a stream.
-    Own,
-    /// The one that all of this node's requests of the kind to the peer share. It is for a kind whose
-    /// answers wait for something that needs a stream too: on streams of their own, the waiting
-    /// requests could hold every one of them. One task answers the requests of a stream, so a handler
-    /// of such a kind waits for its work rather than doing it.
-    Joint(UnansweredRequests),
-}
-
-/// How many requests of a kind may wait for their answers on the stream they share.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnansweredRequests {
-    /// As many as callers ask. It is for a kind whose answer can wait for the answer to another
-    /// request of the kind, which must then reach the peer whatever waits there before it. The peer
-    /// holds a handler for each, so the kind says what bounds its callers.
-    AsManyAsAsked,
-    /// At most this many, and the next caller waits on its own node until one of them is answered.
-    /// It is for a kind for whose answer no other request waits.
-    AtMost(NonZeroUsize),
-}
-
 /// One typed request message and the response type its handler produces.
 pub trait InterconnectRequest: RkyvMessage {
     type Response: RkyvMessage;
@@ -458,15 +447,9 @@ pub trait InterconnectRequest: RkyvMessage {
     /// Discovery requests are permitted before the first live-membership view exists.
     const REQUIRES_LIVE_TARGET: bool = true;
 
-    /// Asks the receiving connection to hold a capacity refusal open until it has a free slot.
-    const CAPACITY_NOTICE: bool = false;
-
     /// When the receiving node answers: at once, or once what it would answer changes. A request
     /// whose answer may be held counts apart from the latency of the requests answered at once.
     const ANSWER: RequestAnswer = RequestAnswer::Immediate;
-
-    /// Whether a request has a stream of its own or shares one with the others of its kind.
-    const STREAM: RequestStream = RequestStream::Own;
 
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
@@ -555,6 +538,12 @@ pub trait InterconnectDuplexRequest: RkyvMessage {
     const SETUP_DEADLINE: crate::DuplexSetupDeadline;
     /// Whether membership must list the target live. Its opening ends when the target leaves.
     const REQUIRES_LIVE_TARGET: bool = true;
+
+    /// The largest encoded frame this duplex stream carries. Defaults to the pool class's payload
+    /// limit.
+    fn frame_limit(executor: &Executor) -> u64 {
+        Self::CLASS.payload_limit(executor)
+    }
 }
 
 /// A typed request whose response is an incrementally flow-controlled byte stream.
@@ -566,11 +555,9 @@ pub trait InterconnectDuplexRequest: RkyvMessage {
 pub trait InterconnectStreamRequest: RkyvMessage {
     const NAME: &'static str;
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
     /// Whether membership must list the target live. Its opening ends when the target leaves.
     const REQUIRES_LIVE_TARGET: bool = true;
-    /// A bulk request whose opening waits for a receiver slot before the producer is called.
-    const WAIT_FOR_INBOUND_SLOT: bool = false;
 
     /// Bind a coordinated stream to the authenticated peer process before its handler runs.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
@@ -584,6 +571,9 @@ pub enum StreamHandlerError {
     Failed { message: String },
     #[error("the producer's described state changed before the transfer opened")]
     PreconditionChanged,
+    /// The time the request's sender lets it wait is over, and there is nothing to answer it with.
+    #[error("the request has waited as long as its sender allows, and nothing answers it")]
+    WaitOver,
 }
 
 impl StreamHandlerError {
@@ -639,13 +629,6 @@ impl StreamingResponse {
         }
     }
 }
-
-/// The peer refused an exchange and its response completed once it had a free slot. The
-/// capacity error carries this frame so the opted-in sender can distinguish the notice from an
-/// ordinary local refusal.
-#[derive(Debug, Error)]
-#[error("a peer request slot became available after the refusal")]
-pub(crate) struct RemoteCapacityReady;
 
 #[derive(Debug, Error)]
 pub enum RequestError {
@@ -791,6 +774,16 @@ impl RequestError {
         if cause.downcast_ref::<StreamPreconditionRefusal>().is_some() {
             return cause.change_context(Self::StreamPreconditionChanged { node, request });
         }
+        if let Some(super::TransportError::DeadlinePassed { deadline, .. }) =
+            cause.downcast_ref::<super::TransportError>()
+        {
+            let deadline = *deadline;
+            return cause.change_context(Self::DeadlinePassed {
+                node,
+                request,
+                deadline,
+            });
+        }
         let reason = cause.to_string();
         cause.change_context(Self::Stream {
             node,
@@ -854,13 +847,13 @@ pub enum HandlerRegistrationError {
 }
 
 pub(crate) struct HandledResponse {
-    envelope: ResponseEnvelope,
+    result: Result<Vec<u8>, RemoteRequestFailure>,
     payload_reservation: Option<Reservation>,
 }
 
 impl HandledResponse {
-    pub(crate) fn into_parts(self) -> (ResponseEnvelope, Option<Reservation>) {
-        (self.envelope, self.payload_reservation)
+    pub(crate) fn into_parts(self) -> (Result<Vec<u8>, RemoteRequestFailure>, Option<Reservation>) {
+        (self.result, self.payload_reservation)
     }
 }
 
@@ -943,17 +936,20 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
     match subquota {
         RequestSubquota::Shared => true,
         RequestSubquota::Append => class == PoolClass::Replication,
-        RequestSubquota::Resource | RequestSubquota::Snapshot => class == PoolClass::Bulk,
+        RequestSubquota::Transfer | RequestSubquota::Snapshot => class == PoolClass::Bulk,
         RequestSubquota::BranchTable
         | RequestSubquota::BranchPublication
         | RequestSubquota::BranchClaim
-        | RequestSubquota::StateClaim => class == PoolClass::Commands,
-        RequestSubquota::Discovery
+        | RequestSubquota::StateClaim
+        | RequestSubquota::StateForget => class == PoolClass::Commands,
+        RequestSubquota::Consensus
+        | RequestSubquota::Discovery
         | RequestSubquota::Liveness
         | RequestSubquota::Progress
+        | RequestSubquota::Drain
         | RequestSubquota::Admission
         | RequestSubquota::Cancellation
-        | RequestSubquota::Terminal => class == PoolClass::Management,
+        | RequestSubquota::Acknowledgements => class == PoolClass::Management,
     }
 }
 
@@ -1023,15 +1019,19 @@ pub(crate) enum StreamOpeningFailure {
         kind: RemoteOperationFailureKind,
         report: Report<StreamHandlerError>,
     },
+    /// The time the request's sender lets it wait is over, and there is nothing to answer it with.
+    #[error("the request has waited as long as its sender allows, and nothing answers it")]
+    WaitOver,
 }
 
 impl StreamOpeningFailure {
     fn handler(error: Report<StreamHandlerError>) -> Self {
-        if matches!(
-            error.current_context(),
-            StreamHandlerError::PreconditionChanged
-        ) {
-            return Self::Request(RemoteRequestFailure::PreconditionChanged);
+        match error.current_context() {
+            StreamHandlerError::PreconditionChanged => {
+                return Self::Request(RemoteRequestFailure::PreconditionChanged);
+            }
+            StreamHandlerError::WaitOver => return Self::WaitOver,
+            StreamHandlerError::Failed { .. } => {}
         }
         match error.downcast_ref::<RemoteOperationFailure>() {
             Some(failure) => Self::Operation {
@@ -1181,9 +1181,14 @@ where
     ) -> StreamHandlerFuture {
         let handler = self.handler.clone();
         Box::pin(async move {
-            let (request, request_reservation) = M::decode_rkyv(executor, M::CLASS, payload)
-                .await
-                .map_err(|error| RemoteRequestFailure::decode(error, M::CLASS))?;
+            let waits_until = context.wait().map(StreamRequestWait::deadline);
+            let decoding = M::decode_rkyv(executor, M::CLASS, payload);
+            let (request, request_reservation) = match within(waits_until, decoding).await {
+                Ok(decoded) => {
+                    decoded.map_err(|error| RemoteRequestFailure::decode(error, M::CLASS))?
+                }
+                Err(_) => return Err(StreamOpeningFailure::WaitOver),
+            };
             // The handler owns the request from here, and its own work takes charges of this
             // class, so the request's charge is given back before it runs: no handler waits for
             // room behind the request it serves. The connection's stream places bound it meanwhile.
@@ -1409,6 +1414,7 @@ impl RequestState {
                     peer_node_id,
                     peer_advertised_host,
                     peer_process_epoch,
+                    wait: None,
                 },
                 request.payload,
                 frames,
@@ -1426,6 +1432,7 @@ impl RequestState {
         peer_node_id: ClusterNodeName,
         peer_advertised_host: String,
         peer_process_epoch: u64,
+        wait: Option<StreamRequestWait>,
         request: RequestEnvelope,
     ) -> Result<HandledByteStream, StreamOpeningFailure> {
         let handler = self
@@ -1464,6 +1471,7 @@ impl RequestState {
                     peer_node_id,
                     peer_advertised_host,
                     peer_process_epoch,
+                    wait,
                 },
                 request.payload,
             )
@@ -1509,6 +1517,7 @@ impl RequestState {
                             peer_node_id,
                             peer_advertised_host,
                             peer_process_epoch,
+                            wait: None,
                         },
                         request.payload,
                     )
@@ -1525,11 +1534,7 @@ impl RequestState {
             Err(error) => (Err(error), None),
         };
         HandledResponse {
-            envelope: ResponseEnvelope {
-                class: request.class,
-                request: request.request,
-                result,
-            },
+            result,
             payload_reservation,
         }
     }
@@ -1779,7 +1784,7 @@ impl Transport {
         };
         let body = wire::encode_rkyv(
             self.inner.executor(),
-            M::CLASS.memory_class(),
+            M::CLASS.charge(),
             M::CLASS.control_body_limit(self.inner.executor()),
             opening,
         )
@@ -1858,41 +1863,16 @@ impl Transport {
         self.request_with_fence(node, message, None, ()).await
     }
 
-    /// Send a control request again only when the peer that refused admission signals that a
-    /// stream slot opened. A lost connection is still reported to the caller.
-    pub async fn request_with_capacity_notice<M>(
-        &self,
-        node: &ClusterNodeName,
-        message: M,
-    ) -> Result<M::Response, Report<RequestError>>
-    where
-        M: InterconnectRequest + Clone,
-    {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            match self.request(node, message.clone()).await {
-                Err(error) if error.contains::<RemoteCapacityReady>() => {}
-                result => return result,
-            }
-        }
-    }
-
     /// Refuses `message` when one typed request of its kind could not carry it on this node: its
-    /// archive above the class's payload limit, or that archive inside the request envelope a send
-    /// writes above the class's control body limit. It measures both encodings without sending
-    /// anything or charging a budget, so an owner that holds its largest request to a bound checks
-    /// that bound with it before it sends anything.
+    /// archive above the class's payload limit, or that archive inside the joint request frame a
+    /// send writes above the class's control body limit. It measures both encodings without
+    /// sending anything or charging a budget, so an owner that holds its largest request to a
+    /// bound checks that bound with it before it sends anything.
     pub fn check_request_fits<M>(&self, message: &M) -> Result<(), Report<RequestFitError>>
     where
         M: InterconnectRequest
             + for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RkyvError>>,
     {
-        const {
-            assert!(
-                matches!(M::STREAM, RequestStream::Own),
-                "this measures the body of a stream that carries one request"
-            );
-        }
         let executor = self.inner.executor();
         let payload = rkyv::to_bytes::<RkyvError>(message)
             .map_err(|error| RequestFitError::archive(error, M::NAME))?
@@ -1906,12 +1886,15 @@ impl Transport {
                 limit: payload_limit,
             }));
         }
-        let control = ControlEnvelope::Request(RequestEnvelope {
-            class: M::CLASS,
-            request: M::NAME.to_string(),
-            payload,
-        });
-        let body_bytes: u64 = rkyv::to_bytes::<RkyvError>(&control)
+        let ask = wire::JointAsk::Request {
+            number: wire::JointRequestNumber::FIRST,
+            request: RequestEnvelope {
+                class: M::CLASS,
+                request: M::NAME.to_string(),
+                payload,
+            },
+        };
+        let body_bytes: u64 = rkyv::to_bytes::<RkyvError>(&ask)
             .map_err(|error| RequestFitError::archive(error, M::NAME))?
             .len()
             .arch_into();
@@ -1924,24 +1907,6 @@ impl Transport {
             }));
         }
         Ok(())
-    }
-
-    /// Leases the stream a control request `M` exchanges on, waiting while liveness keeps its peer
-    /// and until `deadline` when the caller names one.
-    async fn lease_control_stream<M, F>(
-        &self,
-        node: &ClusterNodeName,
-        deadline: Option<crate::ExchangeDeadline>,
-        fence: F,
-    ) -> Result<StreamLease, Report<RequestError>>
-    where
-        M: InterconnectRequest,
-        F: PeerProcessFence,
-    {
-        self.inner
-            .lease_control(node, M::CLASS, M::SUBQUOTA, deadline, fence)
-            .await
-            .map_err(|error| RequestError::control_with_cause(error, node, M::NAME))
     }
 
     /// Leases the stream a byte-stream request `M` opens on, waiting while liveness keeps its peer
@@ -1970,31 +1935,41 @@ impl Transport {
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, message, None).await
+        self.open_request_stream(node, None, || message).await
     }
 
-    /// Open the same admitted stream, ending the opening at `deadline`, the deadline its caller
-    /// names and says the kind of.
-    pub async fn request_stream_by<M>(
+    /// Open the response stream of a request that waits for others no longer than `waits_until`,
+    /// the deadline its caller names and says the kind of.
+    ///
+    /// Until then the request may wait on this node, for a stream, its receive window and room to
+    /// encode it, and on its receiver, for room to read it and for whatever its handler waits for.
+    /// The request carries what is left of that time, and the opening ends as past its deadline once
+    /// it is over and nothing answers the request. `message` is built when the stream is leased, so
+    /// it can name what is left of other times too.
+    ///
+    /// A receiver that works on the request, or has something to answer it with, is not cut off.
+    /// Its answer is waited for as long as the peer and its connection live, like that of
+    /// [`Self::request_stream`].
+    pub async fn request_stream_waiting_until<M>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: crate::ExchangeDeadline,
+        waits_until: crate::ExchangeDeadline,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>>
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, message, Some(deadline))
+        self.open_request_stream(node, Some(waits_until), message)
             .await
     }
 
     async fn open_request_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: Option<crate::ExchangeDeadline>,
+        waits_until: Option<crate::ExchangeDeadline>,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>> {
-        let opening = self.open_admitted_byte_stream(node, message, deadline);
+        let opening = self.open_admitted_byte_stream(node, waits_until, message);
         self.open_while_target_lives(node, M::NAME, M::REQUIRES_LIVE_TARGET, opening)
             .await
     }
@@ -2002,37 +1977,46 @@ impl Transport {
     async fn open_admitted_byte_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: Option<crate::ExchangeDeadline>,
+        waits_until: Option<crate::ExchangeDeadline>,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         // The payload's copy goes uncharged while the envelope's encoding waits for room, so the
         // request leases its stream before it encodes its payload: the streams of its class and
         // kind on the peer's connection bound that copy, and a request finding them all held waits
         // for one until its deadline.
-        let lease = self.lease_byte_stream::<M>(node, deadline).await?;
-        let (payload, payload_reservation) = message
-            .encode_rkyv(
-                self.inner.executor().clone(),
-                M::CLASS,
-                M::CLASS.payload_limit(self.inner.executor()),
-            )
-            .await
-            .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
-        let request = StreamRequestEnvelope {
-            receive: self.inner.local_receive_bounds(),
-            request: RequestEnvelope {
-                class: M::CLASS,
-                request: M::NAME.to_string(),
-                payload,
-            },
+        let lease = self.lease_byte_stream::<M>(node, waits_until).await?;
+        let executor = self.inner.executor();
+        let encoding = async {
+            let (payload, payload_reservation) = message()
+                .encode_rkyv(executor.clone(), M::CLASS, M::CLASS.payload_limit(executor))
+                .await?;
+            let request = StreamRequestEnvelope {
+                receive: self.inner.local_receive_bounds(),
+                request: RequestEnvelope {
+                    class: M::CLASS,
+                    request: M::NAME.to_string(),
+                    payload,
+                },
+            };
+            // The envelope's encoding copies the payload, whose charge is given back first so the
+            // encoding never waits for room while holding it.
+            drop(payload_reservation);
+            wire::encode_stream_request(executor, request).await
         };
-        // The envelope's encoding copies the payload, whose charge is given back first so the
-        // encoding never waits for room while holding it.
-        drop(payload_reservation);
-        let body = wire::encode_stream_request(self.inner.executor(), request)
-            .await
-            .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
+        // Nothing has been sent yet, so the request gives up its wait for room as it gives up its
+        // wait for a stream.
+        let body = match within(waits_until, encoding).await {
+            Ok(encoded) => encoded
+                .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?,
+            Err(deadline) => {
+                return Err(Report::new(RequestError::DeadlinePassed {
+                    node: node.clone(),
+                    request: M::NAME,
+                    deadline,
+                }));
+            }
+        };
         self.inner
             .open_byte_stream(
                 node,
@@ -2040,10 +2024,9 @@ impl Transport {
                     class: M::CLASS,
                     name: M::NAME,
                     body,
-                    deadline,
                     admission,
                     lease,
-                    wait_for_inbound_slot: M::WAIT_FOR_INBOUND_SLOT,
+                    waits_until,
                 },
             )
             .await
@@ -2089,14 +2072,6 @@ impl Transport {
         M: InterconnectRequest,
         F: PeerProcessFence,
     {
-        const {
-            assert!(
-                matches!(M::STREAM, RequestStream::Own)
-                    || !(M::CAPACITY_NOTICE || F::NAMES_PROCESS),
-                "a joint stream holds no capacity refusal open and outlives any one request, so \
-                 it is not bound to the process a single request names"
-            );
-        }
         if self.inner.is_shutting_down() {
             return Err(Report::new(RequestError::ShuttingDown {
                 node: node.clone(),
@@ -2112,84 +2087,7 @@ impl Transport {
         let operation = async {
             // Counted in flight until the request resolves.
             let _admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
-            if let RequestStream::Joint(unanswered) = M::STREAM {
-                return self.inner.request_jointly(node, message, unanswered).await;
-            }
-            // The payload's copy goes uncharged while the envelope's encoding waits for room, and so
-            // does the answer's payload while its typed decoding waits. The request therefore
-            // leases its stream before it encodes its payload and keeps it until its answer is
-            // decoded: the streams of its class and kind on the peer's connection bound its copies,
-            // and a request finding them all held waits for one until its deadline.
-            let lease = self
-                .lease_control_stream::<M, F>(node, deadline, fence)
-                .await?;
-            #[cfg(feature = "testing")]
-            self.inner
-                .break_armed_link_for_test(node, M::NAME, &lease)
-                .await;
-            let (payload, payload_reservation) = message
-                .encode_rkyv(
-                    self.inner.executor().clone(),
-                    M::CLASS,
-                    M::CLASS.payload_limit(self.inner.executor()),
-                )
-                .await
-                .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
-            // The envelope's encoding copies the payload, whose charge is given back first so the
-            // encoding and the answer never wait for room while holding it.
-            drop(payload_reservation);
-            let request = ControlEnvelope::Request(RequestEnvelope {
-                class: M::CLASS,
-                request: M::NAME.to_string(),
-                payload,
-            });
-            let response = self
-                .inner
-                .exchange_control(&lease, request, deadline, M::CAPACITY_NOTICE)
-                .await
-                .map_err(|error| RequestError::control_with_cause(error, node, M::NAME))?;
-            // The stream bounds the answer's copy, so it is kept while that answer decodes.
-            let held_lease = lease;
-            // The typed answer's decoding copies the payload this envelope carries, so the envelope's
-            // charge is given back before that decoding waits for its own.
-            let (response, response_reservation) = response.into_parts();
-            drop(response_reservation);
-            let ControlEnvelope::Response(response) = response else {
-                return Err(Report::new(RequestError::ResponseMismatch {
-                    node: node.clone(),
-                    request: M::NAME,
-                }));
-            };
-            if response.class != M::CLASS || response.request != M::NAME {
-                return Err(Report::new(RequestError::ResponseMismatch {
-                    node: node.clone(),
-                    request: M::NAME,
-                }));
-            }
-            let answer = match response.result {
-                Ok(payload) => {
-                    // The peer already did the work, so a full class holds the answer back rather
-                    // than discarding it.
-                    let mapping_input =
-                        M::Response::decode_rkyv(self.inner.executor().clone(), M::CLASS, payload)
-                            .await
-                            .map(|(response, _response_payload_reservation)| response);
-                    match mapping_input {
-                        Ok(mapped_value) => Ok(mapped_value),
-                        Err(error) => {
-                            Err(error.change_context(RequestError::Decode { request: M::NAME }))
-                        }
-                    }
-                }
-                Err(failure) => Err(Report::new(RequestError::RemoteRejected {
-                    node: node.clone(),
-                    request: M::NAME,
-                    failure,
-                })),
-            };
-            // The answer is decoded, so a stream held for its copy goes back now.
-            drop(held_lease);
-            answer
+            self.inner.request_jointly(node, message, fence).await
         };
         let shutdown = self.inner.shutdown_token();
         let submitted_at = Instant::now();
@@ -2283,6 +2181,8 @@ impl InterconnectRequest for DiscardForcedOwnershipRecoveryRequest {
 
     const NAME: &'static str = "discard_forced_ownership_recovery";
     const CLASS: PoolClass = PoolClass::Replication;
+    // The destination holds the request until it observed the leadership term that sent it.
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
         Some(&self.preparation.round.coordination)
@@ -2328,138 +2228,12 @@ mod clock_attachment_properties;
 mod progress_properties;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_checks;
+#[cfg(test)]
+mod stream_request_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stream_precondition_refusals_are_marked_and_retain_their_transport_cause() {
-        let node = ClusterNodeName::parse("owner").assured("the fixture node name is valid");
-        let refused = Report::new(TransportError::RemoteRejected {
-            status: http::StatusCode::PRECONDITION_FAILED.as_u16(),
-            message: "the producer's precondition changed".to_owned(),
-        });
-        let refused = StreamPreconditionRefusal::attach(refused);
-        let error = RequestError::stream_with_cause(refused, node.clone(), "fetch_state_snapshot");
-        assert!(error.current_context().is_stream_precondition_change());
-        assert!(error.contains::<TransportError>());
-        assert!(!error.current_context().is_capacity_exhaustion());
-
-        for status in [
-            http::StatusCode::BAD_REQUEST,
-            http::StatusCode::SERVICE_UNAVAILABLE,
-        ] {
-            let refused = Report::new(TransportError::RemoteRejected {
-                status: status.as_u16(),
-                message: "the producer's precondition changed".to_owned(),
-            });
-            let refused = StreamPreconditionRefusal::attach(refused);
-            let error =
-                RequestError::stream_with_cause(refused, node.clone(), "fetch_state_snapshot");
-            assert!(matches!(
-                error.current_context(),
-                RequestError::Stream { .. }
-            ));
-            assert!(!error.current_context().is_stream_precondition_change());
-        }
-    }
-
-    #[derive(Debug, Archive, Serialize, Deserialize)]
-    struct BulkDecodeRequest {
-        payload: Vec<u8>,
-    }
-
-    impl InterconnectStreamRequest for BulkDecodeRequest {
-        const NAME: &'static str = "test_bulk_decode";
-        const CLASS: PoolClass = PoolClass::Bulk;
-        const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
-    }
-
-    /// A stream request whose class has no room to decode it now waits for room instead of being
-    /// refused, reaches its handler once room frees, and has given its own charge back by then.
-    #[nervix_primitives::test]
-    async fn a_stream_request_a_full_class_cannot_decode_now_waits_and_reaches_its_handler() {
-        use futures_util::FutureExt as _;
-        use nervix_primitives::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        let executor = Executor::default();
-        let payload = rkyv::to_bytes::<RkyvError>(&BulkDecodeRequest {
-            payload: vec![7; 1024],
-        })
-        .assured("the current request serializes")
-        .to_vec();
-        let held = executor
-            .try_reserve(
-                nervix_execution::MemoryClass::Bulk,
-                executor
-                    .memory(nervix_execution::MemoryClass::Bulk)
-                    .capacity_bytes,
-            )
-            .assured("the fixture occupies the untouched bulk class");
-        let reached = Arc::new(AtomicBool::new(false));
-        let reserved_in_handler = Arc::new(AtomicU64::new(u64::MAX));
-        let handler = TypedStreamHandler::<BulkDecodeRequest, _> {
-            handler: Arc::new({
-                let reached = Arc::clone(&reached);
-                let reserved_in_handler = Arc::clone(&reserved_in_handler);
-                let executor = executor.clone();
-                move |_context, _request| {
-                    reached.store(true, Ordering::Release);
-                    reserved_in_handler.store(
-                        executor
-                            .memory(nervix_execution::MemoryClass::Bulk)
-                            .reserved_bytes,
-                        Ordering::Release,
-                    );
-                    async {
-                        Err(Report::new(StreamHandlerError::new(
-                            "the test's handler ran",
-                        )))
-                    }
-                }
-            }),
-            request: PhantomData,
-        };
-        let node = ClusterNodeName::parse("node-b").assured("the fixture node name is valid");
-        let mut handling = Box::pin(handler.handle(
-            executor.clone(),
-            RequestContext {
-                peer_node_id: node,
-                peer_advertised_host: "node-b".to_owned(),
-                peer_process_epoch: 1,
-            },
-            payload,
-        ));
-        assert!(
-            handling.as_mut().now_or_never().is_none(),
-            "a full class holds the request's decoding back instead of refusing it"
-        );
-        assert!(!reached.load(Ordering::Acquire));
-        drop(held);
-        let outcome = nervix_primitives::time::timeout(Duration::from_secs(30), handling)
-            .await
-            .assured("the request is decoded once its class has room");
-        assert!(
-            outcome.is_err(),
-            "the test's handler answers with its own error"
-        );
-        assert!(
-            reached.load(Ordering::Acquire),
-            "the request reaches its handler once its class has room"
-        );
-        assert_eq!(
-            reserved_in_handler.load(Ordering::Acquire),
-            0,
-            "the request's charge is given back before its handler runs"
-        );
-        assert_eq!(
-            executor
-                .memory(nervix_execution::MemoryClass::Bulk)
-                .reserved_bytes,
-            0
-        );
-    }
 
     #[test]
     fn application_health_probe_uses_reserved_management_capacity_and_returns_identity() {

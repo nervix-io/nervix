@@ -31,8 +31,8 @@ use super::{
 use crate::emitter_execution_plan::EmitterInputPlan;
 
 impl Runtime {
-    /// Stops the task of each of `units` of the emitter `entity`, which all run on this node, and
-    /// records each stop in `journal`, so a swap that fails afterwards starts the task again. An
+    /// Stops the task of each unit of the emitter `entity` to swap where it runs on this node,
+    /// recording each stop in `journal`, so a swap that fails afterwards starts the task again. An
     /// emitter `revision` does not plan, or the installed execution lacks, fails the swap before
     /// anything of it stops.
     ///
@@ -40,12 +40,13 @@ impl Runtime {
     /// publishes what it already received, and what its error arms send goes into relays the swap
     /// does not hold yet. A task that cannot end keeps running, and its stop fails the swap. The
     /// registrations of a stopped unit stay, for its replacement to read on through.
-    pub(super) async fn stop_swapped_emitter_units(
+    pub(super) async fn stop_swapped_emitter(
         &self,
         domain: &DomainName,
         entity: &NodeRef,
         revision: &ExecutionRevision,
-        units: &[Unit],
+        replace_all: bool,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
@@ -73,9 +74,10 @@ impl Runtime {
                 .change_context(build()));
             }
         }
-        for unit in units {
+        for unit in self.running_units_to_swap(domain, entity, revision, replace_all, local_node_id)
+        {
             nervix_primitives::task::consume_budget().await;
-            let owner = NodeUnitRef::new(entity.clone(), *unit);
+            let owner = NodeUnitRef::new(entity.clone(), unit);
             let task = {
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(unavailable());
@@ -99,6 +101,9 @@ impl Runtime {
                     .change_context(build()));
             }
             journal.record_emitter_stopped(owner);
+            #[cfg(feature = "testing")]
+            self.hold_or_fail_entity_swap(domain, entity, local_node_id)
+                .await?;
         }
         Ok(())
     }
@@ -121,6 +126,15 @@ impl Runtime {
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
+        self.stop_swapped_emitter(
+            domain,
+            entity,
+            revision,
+            replace_all,
+            local_node_id,
+            journal,
+        )
+        .await?;
         let emitter_name = EmitterName::from(&entity.identifier);
         let Some(desired_emitter) = revision.emitters.emitter(&emitter_name).cloned() else {
             return Err(Report::new(ExecutionBuildError::MissingDesiredNode {
@@ -144,8 +158,10 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let owner = NodeUnitRef::new(entity.clone(), unit);
             #[cfg(feature = "testing")]
-            self.hold_or_fail_entity_swap(domain, entity, local_node_id)
-                .await?;
+            if !journal.stopped_reader(&owner) {
+                self.hold_or_fail_entity_swap(domain, entity, local_node_id)
+                    .await?;
+            }
 
             let executes_locally =
                 Self::scheduled_unit_executes_locally(desired_node, unit, local_node_id)
@@ -155,6 +171,7 @@ impl Runtime {
             struct EmitterReplacement<'plan> {
                 shutdown: watch::Sender<bool>,
                 codecs: HashMap<CodecName, Arc<CompiledCodec>>,
+                endpoint_routes: HashMap<EndpointName, EndpointRoute>,
                 deps: EmitterTaskDeps,
                 relays: Vec<(&'plan EmitterInputPlan, RelayBoundaryFanout)>,
             }
@@ -189,6 +206,7 @@ impl Runtime {
                 Some(EmitterReplacement {
                     shutdown: execution.shutdown.clone(),
                     codecs: execution.codecs.clone(),
+                    endpoint_routes: execution.endpoint_routes.clone(),
                     deps,
                     relays,
                 })
@@ -227,6 +245,7 @@ impl Runtime {
                         domain,
                         shutdown_tx: &replacement.shutdown,
                         codecs: &replacement.codecs,
+                        endpoint_routes: &replacement.endpoint_routes,
                         deps: replacement.deps,
                     },
                     desired_emitter.as_ref().clone(),

@@ -29,7 +29,10 @@
 
 use std::{future::Future, pin::Pin};
 
-use super::*;
+use super::{
+    reset_backlog::{InputFate, RESET_STOPPED, ResetBacklog, ResetCover},
+    *,
+};
 use crate::runtime::processor_parts::BranchEntry;
 
 /// What a unit decides with about the batches that wait with it.
@@ -132,18 +135,33 @@ impl WaitingInput<'_> {
         &self,
         parts: &ProcessorParts,
         steps: &UnitSteps,
-        reset_fence: Option<&WasmStateResetFence>,
+        reset_cover: ResetCover,
+        reset_backlog: &ResetBacklog,
         moves: Option<&mut ProcessorPartitionMoves>,
         found: &FoundInput,
     ) -> Attention {
         let key = &found.key;
-        let fenced = match reset_fence {
-            Some(fence) => fence.contains(key.as_ref().map(BranchKey::fingerprint).as_ref()),
-            None => false,
-        };
-        // A reset that owns the branch, or a step that holds its input back, ends before the batch
-        // runs.
-        if fenced || steps.holds_back(key) {
+        if self.template.owner.node.kind != ModelKind::WasmProcessor
+            && UnitTenure::loses_state(&self.context.tenure)
+        {
+            self.refuse(
+                found,
+                &Report::new(ProcessorBranchTaskError::StateLeftBehind {
+                    branch: BranchScope::from(key),
+                }),
+            );
+            return Attention::Settled;
+        }
+        match reset_backlog.fate_of(reset_cover, key) {
+            InputFate::Runs => {}
+            InputFate::Waits => return Attention::Settled,
+            InputFate::Refused => {
+                self.turn_away(found, RESET_STOPPED);
+                return Attention::Settled;
+            }
+        }
+        // A step that holds the unit's input back ends before the batch runs.
+        if steps.pauses_input() {
             return Attention::Settled;
         }
         if let Some(moves) = moves {
@@ -165,7 +183,7 @@ impl WaitingInput<'_> {
         };
         let task = match part.slot.as_ref() {
             ProcessorBranchSlot::Live(task) => task,
-            ProcessorBranchSlot::Changing => return Attention::Settled,
+            ProcessorBranchSlot::Changing { .. } => return Attention::Settled,
             // The key's state moved to another unit, unless the owner names a newer lifetime of the
             // key here.
             ProcessorBranchSlot::Released(_) => return Attention::Unopened,
@@ -280,7 +298,7 @@ impl WaitingInput<'_> {
         };
         match part.slot.as_ref() {
             // The end of the step makes the unit look again.
-            ProcessorBranchSlot::Changing => {}
+            ProcessorBranchSlot::Changing { .. } => {}
             ProcessorBranchSlot::Live(_) | ProcessorBranchSlot::Released(_)
                 if part.incarnation != incarnation =>
             {

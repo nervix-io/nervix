@@ -60,7 +60,7 @@ mod fields;
 mod inspection;
 mod node_inspection;
 mod notice;
-pub use cluster_status::ClusterStatus;
+pub use cluster_status::{ClusterStatus, UnderReplicatedUnit};
 pub use command_reports::{
     DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, StopCut, StopCutKind,
     StopCutReason, StopEnding, StopNode, StopReport,
@@ -103,8 +103,8 @@ pub use state_change::{
     StateChangeFailure, StateChangeOperation, StateChangeReport,
 };
 pub use submission::{
-    BatchDefect, ProcessingFailure, SubmissionOutcome, SubmissionRefusal, SubmissionResult,
-    Uncertainty,
+    BatchDefect, SubmissionOutcome, SubmissionRefusal, SubmissionResult, SubmissionRow,
+    SubmissionRowResult, Uncertainty,
 };
 pub use suggestions::{CompletionKind, CompletionStatus, Suggestions};
 

@@ -79,7 +79,7 @@ impl Observer {
             self.inner.connectivity.wait_until_restored().await;
             self.inner
                 .interconnect
-                .request_with_capacity_notice(leader, wire::RuntimeAdmissionRead)
+                .request(leader, wire::RuntimeAdmissionRead)
                 .await
                 .change_context(RuntimeAdmissionReadError::LeaderUnreachable)
         };

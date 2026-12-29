@@ -56,7 +56,7 @@ impl StoredRevisions {
     }
 
     /// Whether every wait ends once `revision` is stored.
-    fn are_covered_by(&self, revision: u64) -> bool {
+    pub(super) fn are_covered_by(&self, revision: u64) -> bool {
         match self.awaited {
             Some(awaited) => awaited <= revision,
             None => true,

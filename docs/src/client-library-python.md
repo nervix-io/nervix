@@ -161,7 +161,9 @@ describe the committed acceptance policy captured with that view. `domain` is `N
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `None` when the outcome has no node inspection. The report outlives the outcome
 and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
-each live node's held memory and committed records.
+committed records with the memories of each server, and how much memory each live node's graphs hold
+and how much room is left, as the node read it when it was asked. [Node
+Inspection](client-session-protocol.md#node-inspection) describes the projection.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
@@ -170,10 +172,14 @@ each live node's held memory and committed records.
 ### Read The Cluster Status
 
 `outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `None`
-otherwise. It describes the `node` that answered. `loaded_revision` is `None` while that node has
-loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
-newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
-`json` is one lossless document of the same facts. The status outlives the outcome.
+otherwise. It describes the `node` that answered and any scheduled stateful units that currently
+have fewer assigned replicas than the cluster asks for. `loaded_revision` is `None` while that node
+has loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs`
+while a newer revision does not build on the node, with its `revision`, the `domain` and the
+`reason`. `under_replicated_units` lists each `UnderReplicatedUnit` in domain, entity and unit
+order, with its `domain`, `entity_kind`, `entity`, `unit_kind`, `unit_index`, `replicas` and
+`requested_replicas`. `json` is one lossless document of the same facts. The status outlives the
+outcome.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:cluster_status}}
@@ -263,7 +269,8 @@ For page results, `counts` cover the selected cut, units carry their own counts,
 replicas, captured origin, `InspectionUnitKind` and `index`, `InspectionStage` distinguishes live
 and stored state, and sections expose schemas, omitted rows and positional watermark columns.
 Resume an opaque `continuation` with `AFTER` and the same table and `WHERE` condition (or selector
-for WASM); `STALE_CONTINUATION` requires a new read.
+for WASM), and go on until it is `None`: a reply can hold few rows, or none, and still carry one. A
+change of the state does not end a read; `STALE_CONTINUATION` requires a new one.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Its `frame` memoryview and `memoryview(frame)` are read-only. They and their derived slices keep the native frame alive after parent objects are collected.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
@@ -571,9 +578,11 @@ A program that writes canonical Arrow IPC itself submits the bytes; the server c
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:submit_ipc}}
 ```
 
-Every outcome has a `result`, and the cause its class carries: why a batch was `NOT_ADMITTED`, and
-the defect of an invalid one; why an admitted batch's processing failed; and why no outcome could be
-established. Reading a cause the class does not carry raises `TypeMismatchError` (N-4).
+Every outcome has a `result`. `NOT_ADMITTED` gives its refusal and the defect of an invalid batch.
+`ROW_OUTCOMES` gives the `row_count` and `incomplete` rows, each with a zero-based index, typed
+result and message. Rows absent from the list completed. `OUTCOME_UNKNOWN` gives the uncertainty
+for the whole batch. Reading a batch-wide cause the class does not carry raises
+`TypeMismatchError` (N-4).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:outcome_classes}}

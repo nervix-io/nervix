@@ -3,7 +3,9 @@
 //! Layer: test harness.
 //! - **Owns.** Which question's answer is enough for a caller, what else than an answer makes a
 //!   table good enough, what a node that missed changes holds once its table is confirmed, which
-//!   partitions a unit asks about, and what ends a question whose owner is away or refuses.
+//!   partitions a unit asks about, what ends a question whose owner is away or refuses, when
+//!   whoever lists a partition's branches may go by the table of the node, and the owner's complete
+//!   table as the tests of other modules have it reach a node.
 //! - **Depends on.** The production questions, a partition's owner and follower on two nodes over
 //!   loopback transports, and a node that applies the schedules of a partition transition.
 //! - **Must not know.** What a unit does with the branches it compares with a table.
@@ -15,7 +17,8 @@
 
 use std::pin::{Pin, pin};
 
-use futures_util::FutureExt as _;
+use futures_util::{FutureExt as _, future::join};
+use nervix_interconnect::BranchTableEntryWire;
 use nervix_models::{ParametrizerPartitionEpoch, ResolvedParametrizerPartitions, ScheduledDomain};
 use nervix_primitives::{
     sync::{
@@ -28,6 +31,7 @@ use nervix_primitives::{
 use super::{
     super::{
         follower_tests::{HANG_GUARD, NO_MAINTENANCE_TICK, OwnerAndFollower, by_tenant},
+        tenant_order, test_table_view,
         transition_tests::{
             TestNode, changed_epoch, direct, elsewhere, first_epoch, local, scheduled,
             with_partition_on,
@@ -36,6 +40,88 @@ use super::{
     *,
 };
 use crate::runtime::test_fixtures::{domain, named};
+
+impl TableConfirmation {
+    /// Waits until this node asked the owner something that is yet to be answered, and returns its
+    /// last question.
+    pub(in crate::runtime::parametrizer_partition) async fn until_unanswered(&self) -> u64 {
+        let answered = *self.confirmed.borrow();
+        let mut asked = self.asked.subscribe();
+        *asked
+            .wait_for(|asked| *asked > answered)
+            .await
+            .verified("this confirmation keeps its sender for as long as it is borrowed")
+    }
+}
+
+impl TestBranchPartition {
+    /// The owner brings this node its complete table, which holds `branches` at `version`, as it
+    /// does when this node missed something. It answers whatever was asked before that.
+    pub(in crate::runtime) async fn receive_complete_table(
+        &self,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let table = test_table_view(self.service.scheduled_owner.clone(), version, branches);
+        self.receive_table(&table).await;
+    }
+
+    /// The same while the branch that `key` has in `incarnation` is leaving the partition, which has
+    /// no other one.
+    pub(in crate::runtime) async fn receive_table_of_a_leaving_branch(
+        &self,
+        version: u64,
+        key: &BranchKey,
+        incarnation: u64,
+    ) {
+        let leaving = BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+            incarnation,
+            draining: true,
+            wasm: BranchWasmStates::none(),
+        };
+        let table = BranchTableView::replace_from_wire(
+            tenant_order(),
+            self.service.scheduled_owner.clone(),
+            version,
+            vec![leaving],
+        )
+        .assured("the key of a test branch is valid");
+        self.receive_table(&table).await;
+    }
+
+    async fn receive_table(&self, table: &BranchTableView) {
+        let owner = self.service.scheduled_owner.clone();
+        let news = BranchPublicationRequest::ReplaceTable {
+            subject: self.service.subject.clone(),
+            version: table.version,
+        };
+        let held = self
+            .service
+            .take_news(&owner, &news, |_version| async { Ok(table.clone()) })
+            .await
+            .assured("a follower takes the table of the partition's scheduled owner");
+        assert_eq!(held.version, Some(table.version));
+    }
+
+    /// Waits until this node asked the owner about its table and has yet to get the answer.
+    #[cfg(feature = "shuttle")]
+    pub(in crate::runtime) async fn until_asked(&self) {
+        self.service.confirmation.until_unanswered().await;
+    }
+
+    /// Waits until the owner answered every question this node has asked about its table.
+    pub(in crate::runtime) async fn until_answered(&self) {
+        let confirmation = &self.service.confirmation;
+        let last = confirmation
+            .next_question()
+            .checked_sub(1)
+            .assured("questions are numbered from one");
+        timeout(HANG_GUARD, confirmation.until_confirmed(last))
+            .await
+            .expect("the partition's owner answers");
+    }
+}
 
 /// An owner that answers a question once the test lets it.
 struct AskedOwner {
@@ -166,6 +252,31 @@ async fn the_owners_complete_table_answers_what_was_asked_before_its_read_began(
     assert!(has_returned(&mut after));
 }
 
+/// Units restore branches one after another, and each needs the answer to a question that was asked
+/// after it had. Whoever lists the branches waits for the last of them. The complete table that the
+/// node reads by itself is as good as an answer.
+#[nervix_primitives::test]
+async fn a_table_stays_unanswered_until_every_unit_has_the_answer_it_needs() {
+    let table = TableConfirmation::new();
+    assert_eq!(table.unanswered(), None, "no unit restored a branch");
+    let first = table.need_answer();
+    assert_eq!(table.unanswered(), Some(first));
+
+    let asked = table.begin_question();
+    let second = table.need_answer();
+    table.owner_answered(asked);
+    assert!(table.is_current(first));
+    assert_eq!(
+        table.unanswered(),
+        Some(second),
+        "the second unit restored its branches after the question was asked"
+    );
+
+    let read_began = table.begin_question();
+    table.table_read(read_began);
+    assert_eq!(table.unanswered(), None);
+}
+
 /// The tables of the follower of `nodes` that the branches of its unit are in.
 fn tables_of(nodes: &OwnerAndFollower) -> FollowedTables {
     let UnitTables { own, others } = nodes.follower.runtime.followed_partition_tables(
@@ -213,6 +324,77 @@ async fn a_follower_holds_what_was_decided_once_its_table_is_confirmed() {
 
     confirm(&nodes).await;
     nodes.assert_follower_knows_what_was_decided().await;
+}
+
+/// The follower missed that `gamma` began, and a unit there restores its branches, of which `gamma`
+/// can be one. Nobody lists the branches by the follower's table from then on. Whoever has to has
+/// the owner asked, and so goes on although the unit has ended before it asked.
+#[nervix_primitives::test]
+async fn whoever_lists_the_branches_waits_for_the_answer_a_unit_needs() {
+    let nodes = OwnerAndFollower::start_looking_every(NO_MAINTENANCE_TICK).await;
+    nodes.place("acme", 1).await;
+    nodes.follower_goes_out_of_reach();
+    nodes.place("gamma", 3).await;
+    nodes.follower_comes_back();
+    let runtime = &nodes.follower.runtime;
+    let domain = domain("default");
+    let parametrizer = by_tenant();
+    let listed = || runtime.settled_branch_table(&domain, &parametrizer, Unit::SINGLE);
+    let outdated = listed().assured("no unit there restored a branch");
+
+    drop(tables_of(&nodes));
+    let refused = listed().err().assured("nobody has confirmed the table yet");
+    assert!(matches!(
+        refused.current_context(),
+        BranchOwnershipError::TablePending
+    ));
+    let settled = runtime.until_branch_table_settles(&domain, &parametrizer, Unit::SINGLE);
+    let settled = timeout(HANG_GUARD, settled)
+        .await
+        .expect("the owner answers whoever asks it")
+        .assured("the follower has the partition");
+    nodes.assert_follower_knows_what_was_decided().await;
+    assert_eq!(outdated.branches.len(), 1);
+    assert_eq!(settled.branches.len(), 2);
+}
+
+/// Branches of a busy partition come and go all the time, and each of these changes wakes whoever
+/// waits for the table. One that settles nothing leaves the question on its way to the owner. If it
+/// called the question off, the next change could call off the next question too, and so on.
+#[nervix_primitives::test]
+async fn a_branch_that_begins_meanwhile_calls_no_question_off() {
+    let nodes = OwnerAndFollower::start_looking_every(NO_MAINTENANCE_TICK).await;
+    nodes.place("acme", 1).await;
+    let follower = nodes.follower.service();
+    drop(tables_of(&nodes));
+
+    // The owner decides about `beta` before it takes the question, so the follower hears of `beta`
+    // before it has the answer.
+    let owner = nodes.owner.service();
+    let busy = owner.owner.lock().await;
+    let mut begun = pin!(nodes.place("beta", 2));
+    assert!(!has_returned(&mut begun), "the owner is busy");
+    let domain = domain("default");
+    let parametrizer = by_tenant();
+    let mut settled = pin!(nodes.follower.runtime.until_branch_table_settles(
+        &domain,
+        &parametrizer,
+        Unit::SINGLE
+    ));
+    assert!(settled.as_mut().now_or_never().is_none());
+    let after_this_question = follower.confirmation.next_question();
+    drop(busy);
+
+    let ((), settled) = timeout(HANG_GUARD, join(begun, settled))
+        .await
+        .expect("the owner answers once `beta` has begun");
+    let settled = settled.assured("the follower has the partition");
+    assert_eq!(settled.branches.len(), 2);
+    assert_eq!(
+        follower.confirmation.next_question(),
+        after_this_question,
+        "one question was enough"
+    );
 }
 
 /// A follower that missed nothing gets nothing.
@@ -315,6 +497,7 @@ fn transition(
         epoch: epoch.number,
         current: RelayPartitioning::of_partitions(epoch.partitions),
         previous: RelayPartitioning::of_partitions(from),
+        holding: Default::default(),
         unit,
     }
 }
@@ -436,6 +619,37 @@ async fn a_plan_with_another_owner_ends_the_question() {
     timeout(HANG_GUARD, asking)
         .await
         .expect("this node owns the partition now");
+}
+
+/// Whoever lists the branches of a partition may wait for the word of an owner that never comes
+/// back. The next plan gives the partition another owner, whose table takes the place of the one
+/// that nobody confirmed. Here the new owner is this node itself, so nothing is left to wait for.
+#[nervix_primitives::test]
+async fn a_plan_with_another_owner_settles_the_table() {
+    let node = TestNode::start().await;
+    let epoch = first_epoch(direct(2));
+    node.apply(&with_partitions_away(&epoch, &[1])).await;
+    let domain = domain("default");
+    let parametrizer = by_tenant();
+    let unit = Unit::partition(1);
+    drop(
+        node.runtime
+            .followed_partition_tables(&domain, &parametrizer, unit, None),
+    );
+    let settled = node
+        .runtime
+        .until_branch_table_settles(&domain, &parametrizer, unit);
+    let mut settled = pin!(settled);
+    assert!(
+        settled.as_mut().now_or_never().is_none(),
+        "the owner of the partition is away"
+    );
+
+    node.apply(&with_partitions_away(&epoch, &[])).await;
+    timeout(HANG_GUARD, settled)
+        .await
+        .expect("this node owns the partition now")
+        .assured("this node has the partition");
 }
 
 /// The end of a change of the partition count takes partitions out of the plan. Their services stay

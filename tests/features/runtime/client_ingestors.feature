@@ -242,13 +242,13 @@ Feature: Client ingestors
     When producer "orders" submits batch "doubled" that is "two record batches"
     Then batch "doubled" is not admitted because "invalid batch: not one batch"
     # The second row's amount overflows its route assignment. The route writes no error arm, so the
-    # error is uncaught exactly as it is for any ingestor: the row is negatively acknowledged, so the
-    # batch fails processing, while the other row is still published.
+    # error is uncaught. The producer is told that the second row was rejected, and the first
+    # row is still published.
     When producer "orders" submits batch "overflowing" with rows
       | region | order_id | amount              | card   |
       | eu     | o-1      | 3                   | 4111-1 |
       | eu     | o-2      | 9223372036854775807 | 4111-2 |
-    Then batch "overflowing" fails processing because "rejected"
+    Then batch "overflowing" reports only row 2 rejected
     And HTTP receiver "emitter" eventually receives at least 1 request
     And HTTP receiver "emitter" request 1 is
       """
@@ -377,19 +377,17 @@ Feature: Client ingestors
       | WebSocket session "app" | 1            |
 
   # A node limited to 1 GiB of memory once allowed its producers 32 MiB of windows in total, and
-  # refused every producer beyond that. A window reserves nothing
-  # now: each batch is granted credit once the node has reserved memory for it in its intake pool,
-  # here the 128 MiB pool of a 1 GiB node. The scenario sets that pool rather than the node's
-  # memory, whose memory-pressure watermark in-process nodes would compare with the whole test
-  # process, and would then suspend the ingestor.
+  # refused every producer beyond that. A window reserves nothing now: each batch is granted
+  # credit once the node has reserved memory for it in Data, as new work from a source, here a
+  # small Data of 192 MiB, just above the two largest relay operations Data must hold. The scenario
+  # sets Data rather than the node's memory, whose memory-pressure watermark in-process nodes would
+  # compare with the whole test process, and would then suspend the ingestor.
   @client_ingestor
   Scenario Outline: Producers whose windows together exceed what a small node once allowed all open and deliver
     Given HTTP receiver "emitter" is running
     And HTTP receiver "emitter" answers unscripted requests with "respond 200"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And node-1 starts with execution-intake-memory-bytes = 128MiB
-    And node-2 starts with execution-intake-memory-bytes = 128MiB
-    And node-3 starts with execution-intake-memory-bytes = 128MiB
+    And every node starts with execution-data-memory-bytes = 192MiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -1082,7 +1080,7 @@ Feature: Client ingestors
     Then HTTP receiver "emitter" eventually receives at least 1 request
     When node "{{owner}}" is stopped
     Then producer "orders" is interrupted because "shutting down"
-    And batch "in flight" has an unknown outcome because "interrupted"
+    And batch "in flight" reports only row 1 interrupted
     When HTTP receiver "emitter" releases its held responses with "respond 200"
     And within "60s" client "app" opens producer "failed over" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE"
     And producer "failed over" submits batch "after failover" with rows

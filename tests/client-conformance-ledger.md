@@ -374,7 +374,10 @@ deletes the rest and reads every partition applied with the one row the failed b
 relay before the deduplicator keeps the four readings as its records, so the test then sets each
 reading to a hundred divided by itself: it reads `UPDATE`, the relay and its table, the one failed
 branch with `ASSIGNMENT_FAILED` and the three rows changed, and a `SHOW` finds the zero reading as it
-was and the other three corrected. `SHOW NODES` has no report. The tests are
+was and the other three corrected. Each host suite then opens a dedicated domain with a stateful
+inferencer, runs `UPDATE INFERENCER ... STATE state SET ...` and `DELETE INFERENCER ... STATE state
+WHERE ...`, and checks the typed `INFERENCER` / `state` / `UPDATE` and `DELETE` reports and `SHOW`
+row counts. `SHOW NODES` has no report. The tests are
 `test_a_state_change_report_says_what_each_partition_changed` (pytest and minitest),
 `aStateChangeReportSaysWhatEachPartitionChanged` (JUnit) and
 `test_state_change_report_says_what_each_partition_changed` (C and C++); the host guides include their
@@ -429,8 +432,11 @@ parameters, runtime, control plane and licensing) across the three levels, whose
 level and the kind beside the text. The two runtime frames also carry the error of a graph node, an
 ingestor's decode rejection and a record too large for an emitter's destination, and their reports
 print its class and the node's kind and name. The node inspection a `SHOW NODES` returns is covered
-by a node that reports its held memory, a node that gave no figures and a node that is lost; the
-report prints a line for every kind of holder, state included, by the holder's name.
+by nodes that gave a memory reading, a node without one and a node that is lost; the report prints a
+line for every kind of holder, state included, by the holder's name, and one for every control group,
+each figure as its bytes or the reason it is missing. The records there describe GPUs with memory of
+their own, a GPU divided into partitions and one that uses the server's RAM, each by its permanent
+identifier.
 The cluster status is covered by a node that runs the graphs of one revision and refused a newer
 one, and by a node that has loaded no graph; the report prints an absent revision as `none`, so a
 reader that takes it for zero fails.

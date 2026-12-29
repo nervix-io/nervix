@@ -38,8 +38,10 @@ use flatbuffers::{Allocator, FlatBufferBuilder};
 use guest_proposals::{GUEST_WASM_FEATURES, RELAXED_SIMD_DETERMINISTIC};
 pub use guest_proposals::{RefusedWasmProposal, RefusedWasmProposals};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
-use nervix_models::{HeldMemoryHolder, ParseAsType, Timestamp, WasmProcessorLimits};
+use nervix_execution::{
+    Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, MemoryClass, Reservation,
+};
+use nervix_models::{DecimalType, HeldMemoryHolder, ParseAsType, Timestamp, WasmProcessorLimits};
 #[cfg(test)]
 use nervix_primitives::sync::Arc;
 use nervix_primitives::sync::{
@@ -684,6 +686,17 @@ const _: () = assert!(GUEST_MEMORIES == 1);
 const _: () = assert!(GUEST_TABLES == 1);
 
 impl GuestResourceLimiter {
+    /// Counts `bytes` of a copy the host makes of a guest buffer in the node's total, under
+    /// `holder`, until the returned bytes drop. A copy is work the guest has already done: it
+    /// cannot wait for room without holding the guest's call, so it counts against Data at once,
+    /// which holds back new work from sources while it lives, and is never refused.
+    fn hold_copy(&self, holder: HeldMemoryHolder, bytes: usize) -> HeldBytes {
+        self.executor
+            .held_memory()
+            .line(holder)
+            .hold(u64::try_from(bytes).assured("a guest buffer's length fits u64"))
+    }
+
     fn new(limits: WasmProcessorLimits, executor: &Executor) -> Self {
         // Every byte a guest is charged for is memory a graph holds on the node, so both charges
         // show on the node's line for guests, at whatever size they grow or narrow to.
@@ -1189,6 +1202,7 @@ pub enum WasmProcessorType {
     Bytes,
     Datetime,
     Duration,
+    Decimal(DecimalType),
     F32,
     F64,
     Array {
@@ -1280,6 +1294,7 @@ impl WasmProcessorType {
             protocol::ProcessorType::Bytes => Self::Bytes,
             protocol::ProcessorType::Datetime => Self::Datetime,
             protocol::ProcessorType::Duration => Self::Duration,
+            protocol::ProcessorType::Decimal(digits) => Self::Decimal(digits.into()),
             protocol::ProcessorType::F32 => Self::F32,
             protocol::ProcessorType::F64 => Self::F64,
             protocol::ProcessorType::Array { element, len } => Self::Array {
@@ -1311,6 +1326,7 @@ impl TryFrom<&WasmProcessorType> for ParseAsType {
             WasmProcessorType::Bytes => Self::Bytes,
             WasmProcessorType::Datetime => Self::Datetime,
             WasmProcessorType::Duration => Self::Duration,
+            WasmProcessorType::Decimal(decimal) => Self::Decimal(*decimal),
             WasmProcessorType::F32 => Self::F32,
             WasmProcessorType::F64 => Self::F64,
             WasmProcessorType::Array { element, len } => {
@@ -1330,54 +1346,28 @@ impl TryFrom<&WasmProcessorType> for ParseAsType {
     }
 }
 
-impl TryFrom<&nervix_models::CreateSchema> for WasmProcessorSchema {
-    type Error = WasmTypeRefusal;
-
-    fn try_from(schema: &nervix_models::CreateSchema) -> Result<Self, Self::Error> {
-        let mut fields = Vec::with_capacity(schema.fields.len());
-        for field in &schema.fields {
-            fields.push(WasmProcessorField::try_from(field)?);
-        }
-        Ok(Self {
+impl From<&nervix_models::CreateSchema> for WasmProcessorSchema {
+    fn from(schema: &nervix_models::CreateSchema) -> Self {
+        Self {
             name: schema.name.as_str().to_string(),
-            fields,
-        })
+            fields: schema.fields.iter().map(WasmProcessorField::from).collect(),
+        }
     }
 }
 
-/// Why a schema type has no type in the guest protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[cfg_attr(
-    nervix_lint,
-    nervix::error_boundary(
-        outcome,
-        reason = "a schema type the guest protocol cannot carry is a pure conversion refusal"
-    )
-)]
-pub enum WasmTypeRefusal {
-    /// A `DECIMAL`, alone or as a list element, which the guest protocol carries no type for; the
-    /// registry refuses a WASM processor whose schemas hold one before any of its plans exists.
-    #[error("a WASM guest does not read or write a DECIMAL")]
-    Decimal,
-}
-
-impl TryFrom<&nervix_models::SchemaField> for WasmProcessorField {
-    type Error = WasmTypeRefusal;
-
-    fn try_from(field: &nervix_models::SchemaField) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<&nervix_models::SchemaField> for WasmProcessorField {
+    fn from(field: &nervix_models::SchemaField) -> Self {
+        Self {
             name: field.name.as_str().to_string(),
-            ty: WasmProcessorType::try_from(&field.ty)?,
+            ty: WasmProcessorType::from(&field.ty),
             optional: field.optional,
-        })
+        }
     }
 }
 
-impl TryFrom<&ParseAsType> for WasmProcessorType {
-    type Error = WasmTypeRefusal;
-
-    fn try_from(ty: &ParseAsType) -> Result<Self, Self::Error> {
-        let projected = match ty {
+impl From<&ParseAsType> for WasmProcessorType {
+    fn from(ty: &ParseAsType) -> Self {
+        match ty {
             ParseAsType::U8 => Self::U8,
             ParseAsType::I8 => Self::I8,
             ParseAsType::U16 => Self::U16,
@@ -1391,18 +1381,17 @@ impl TryFrom<&ParseAsType> for WasmProcessorType {
             ParseAsType::Bytes => Self::Bytes,
             ParseAsType::Datetime => Self::Datetime,
             ParseAsType::Duration => Self::Duration,
-            ParseAsType::Decimal(_) => return Err(WasmTypeRefusal::Decimal),
+            ParseAsType::Decimal(decimal) => Self::Decimal(*decimal),
             ParseAsType::F32 => Self::F32,
             ParseAsType::F64 => Self::F64,
             ParseAsType::Array { element, len } => Self::Array {
-                element: Box::new(Self::try_from(element.as_ref())?),
+                element: Box::new(Self::from(element.as_ref())),
                 len: len.get(),
             },
             ParseAsType::Vec { element } => Self::Vec {
-                element: Box::new(Self::try_from(element.as_ref())?),
+                element: Box::new(Self::from(element.as_ref())),
             },
-        };
-        Ok(projected)
+        }
     }
 }
 
@@ -1589,6 +1578,7 @@ impl WasmProcessorType {
             Self::Bytes => protocol::ProcessorType::Bytes,
             Self::Datetime => protocol::ProcessorType::Datetime,
             Self::Duration => protocol::ProcessorType::Duration,
+            Self::Decimal(decimal) => protocol::ProcessorType::Decimal(decimal.digits()),
             Self::F32 => protocol::ProcessorType::F32,
             Self::F64 => protocol::ProcessorType::F64,
             Self::Array { element, len } => protocol::ProcessorType::Array {
@@ -1669,6 +1659,20 @@ pub struct WasmAckSidecar {
     pub acked: Vec<WasmAckTokenSet>,
     pub nacked: Vec<WasmNackSet>,
     pub message_errors: Vec<WasmMessageErrorSet>,
+}
+
+/// A copy the host made of a guest buffer, counted in the node's total for as long as its bytes
+/// live: shared through [`Bytes`], it is counted until the last slice of it, such as an emitted
+/// envelope's generated Arrow batch, is dropped.
+struct HeldGuestCopy {
+    bytes: Vec<u8>,
+    _held: HeldBytes,
+}
+
+impl AsRef<[u8]> for HeldGuestCopy {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1893,7 +1897,7 @@ impl WasmEnvelope {
     }
 
     pub fn decode(bytes: &[u8]) -> StackResult<Self, protocol::ProtocolError> {
-        Self::decode_owned(bytes.to_vec())
+        Self::decode_owned(Bytes::copy_from_slice(bytes))
     }
 
     pub fn decode_borrowed(
@@ -1902,8 +1906,7 @@ impl WasmEnvelope {
         protocol::EnvelopeRef::decode(bytes)
     }
 
-    fn decode_owned(bytes: Vec<u8>) -> StackResult<Self, protocol::ProtocolError> {
-        let bytes = Bytes::from(bytes);
+    fn decode_owned(bytes: Bytes) -> StackResult<Self, protocol::ProtocolError> {
         let envelope = protocol::EnvelopeRef::decode(&bytes)?;
         match envelope {
             protocol::EnvelopeRef::Input(input) => Ok(Self::Input {
@@ -2709,8 +2712,12 @@ impl BranchWasmGuest {
                         code: size,
                     }));
                 }
-                self.read_guest_buffer_with_spare_capacity(size, spare_capacity)
-                    .await
+                self.read_guest_buffer_vec_with_spare_capacity(
+                    size,
+                    spare_capacity,
+                    HeldMemoryHolder::State,
+                )
+                .await
             })
             .await;
         snapshot.map_err(|cause| WasmGuestError::failed(WasmGuestOperation::StateSnapshot, cause))
@@ -2846,7 +2853,9 @@ impl BranchWasmGuest {
                         sections: Vec::new(),
                     });
                 }
-                let message = self.read_guest_buffer(size).await?;
+                let message = self
+                    .read_guest_buffer(size, HeldMemoryHolder::State)
+                    .await?;
                 let decoded = protocol::StateDescription::decode(&message)
                     .change_context(WasmGuestCallError::InvalidStateDescription)?;
                 Ok(WasmStateDescription::from_protocol(decoded))
@@ -2922,6 +2931,13 @@ impl BranchWasmGuest {
             })?;
         let ptr = usize::try_from(ptr)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidOffset(ptr)))?;
+        // Counted while the host reads and checks it. Once it is the failure's reason, the report
+        // carries it, within the guest buffer limit.
+        let _held = self
+            .store
+            .data()
+            .resource_limiter
+            .hold_copy(HeldMemoryHolder::State, size);
         let mut bytes = vec![0; size];
         self.memory
             .read(&mut self.store, ptr, &mut bytes)
@@ -3013,6 +3029,12 @@ impl BranchWasmGuest {
                 Ok((ptr, size))
             }
             GuestBufferBuild::Spill { buffer, start } => {
+                // The spill is a second copy of the message until it is written into the guest.
+                let _held = self
+                    .store
+                    .data()
+                    .resource_limiter
+                    .hold_copy(HeldMemoryHolder::Buffers, buffer.len());
                 let bytes = &buffer[start..];
                 if bytes.len() > self.max_guest_buffer_bytes {
                     return Err(Report::new(WasmGuestCallError::GuestBufferTooLarge {
@@ -3088,17 +3110,40 @@ impl BranchWasmGuest {
         Ok((ptr, size))
     }
 
-    async fn read_guest_buffer(&mut self, size: i32) -> StackResult<Vec<u8>, WasmGuestCallError> {
-        self.read_guest_buffer_with_spare_capacity(size, 0).await
+    /// Reads the guest's buffer of `size` bytes into a copy the node's total counts, under
+    /// `holder`, for as long as the copy lives.
+    async fn read_guest_buffer(
+        &mut self,
+        size: i32,
+        holder: HeldMemoryHolder,
+    ) -> StackResult<Bytes, WasmGuestCallError> {
+        let (out, held) = self.read_guest_buffer_held(size, 0, holder).await?;
+        Ok(Bytes::from_owner(HeldGuestCopy {
+            bytes: out,
+            _held: held,
+        }))
     }
 
-    /// [`Self::read_guest_buffer`], into a buffer with `spare_capacity` bytes of capacity free
-    /// after the bytes it reads.
-    async fn read_guest_buffer_with_spare_capacity(
+    /// Reads the guest's buffer of `size` bytes into a `Vec<u8>` with `spare_capacity` bytes of
+    /// capacity free after the bytes it reads, counting the copy under `holder` while it is read.
+    async fn read_guest_buffer_vec_with_spare_capacity(
         &mut self,
         size: i32,
         spare_capacity: usize,
+        holder: HeldMemoryHolder,
     ) -> StackResult<Vec<u8>, WasmGuestCallError> {
+        let (out, _held) = self
+            .read_guest_buffer_held(size, spare_capacity, holder)
+            .await?;
+        Ok(out)
+    }
+
+    async fn read_guest_buffer_held(
+        &mut self,
+        size: i32,
+        spare_capacity: usize,
+        holder: HeldMemoryHolder,
+    ) -> StackResult<(Vec<u8>, HeldBytes), WasmGuestCallError> {
         let size = usize::try_from(size)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidSize(size)))?;
         if size > self.max_guest_buffer_bytes {
@@ -3120,12 +3165,13 @@ impl BranchWasmGuest {
                 spare: spare_capacity,
             })
         })?;
+        let held = self.store.data().resource_limiter.hold_copy(holder, size);
         let mut out = Vec::with_capacity(capacity);
         out.resize(size, 0);
         self.memory
             .read(&mut self.store, ptr, &mut out)
             .map_err(|source| Report::new(WasmGuestCallError::MemoryRead(source)))?;
-        Ok(out)
+        Ok((out, held))
     }
 
     async fn read_pending_emit(&mut self) -> StackResult<Vec<WasmEnvelope>, WasmGuestCallError> {
@@ -3151,7 +3197,10 @@ impl BranchWasmGuest {
                     code: size,
                 }));
             }
-            let emitted = self.read_guest_buffer(size).await?;
+            // An emitted envelope becomes the batches of the processor's routes.
+            let emitted = self
+                .read_guest_buffer(size, HeldMemoryHolder::Buffers)
+                .await?;
             let batch = WasmEnvelope::decode_owned(emitted)
                 .change_context(WasmGuestCallError::InvalidEmission)?;
             if let Some(sender) = self.store.data().emitted_batch_sender.as_ref() {
@@ -3291,7 +3340,7 @@ mod tests {
 
     use std::path::{Path, PathBuf};
 
-    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_array::{Decimal128Array, Decimal256Array, Int32Array, RecordBatch, StringArray};
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::{DataType, Field, Schema};
     use nervix_models::{CreateSchema, FieldName, ParseAsType, SchemaField, SchemaName};
@@ -3300,34 +3349,8 @@ mod tests {
 
     use super::*;
 
-    /// The guest protocol schema of a test schema, which holds no `DECIMAL`.
     fn guest_schema(schema: &nervix_models::CreateSchema) -> WasmProcessorSchema {
-        WasmProcessorSchema::try_from(schema).assured("a test schema holds no DECIMAL")
-    }
-
-    #[test]
-    fn a_decimal_has_no_guest_protocol_type() {
-        let decimal = ParseAsType::Decimal(
-            nervix_models::DecimalType::new(10, 2).assured("ten digits, two after the point"),
-        );
-        for ty in [
-            decimal.clone(),
-            ParseAsType::Vec {
-                element: Box::new(decimal.clone()),
-            },
-            ParseAsType::Array {
-                element: Box::new(ParseAsType::Vec {
-                    element: Box::new(decimal),
-                }),
-                len: std::num::NonZeroU32::MIN,
-            },
-        ] {
-            assert_eq!(
-                WasmProcessorType::try_from(&ty),
-                Err(WasmTypeRefusal::Decimal),
-                "{ty}"
-            );
-        }
+        WasmProcessorSchema::from(schema)
     }
 
     /// A `DURATION`, alone and as a nested list element, reaches the guest as the protocol's
@@ -3352,8 +3375,7 @@ mod tests {
                 },
             ),
         ] {
-            let ty = WasmProcessorType::try_from(&schema_type)
-                .assured("the guest protocol carries a DURATION");
+            let ty = WasmProcessorType::from(&schema_type);
             assert_eq!(ty.to_protocol(), protocol_type);
             let declared = WasmProcessorType::from_protocol(protocol_type);
             assert_eq!(
@@ -3365,10 +3387,9 @@ mod tests {
 
     #[test]
     fn bytes_schema_type_reaches_wasm_protocol_without_text_conversion() {
-        let ty = WasmProcessorType::try_from(&ParseAsType::Vec {
+        let ty = WasmProcessorType::from(&ParseAsType::Vec {
             element: Box::new(ParseAsType::Bytes),
-        })
-        .assured("the guest protocol carries BYTES");
+        });
         assert_eq!(
             ty.to_protocol(),
             protocol::ProcessorType::Vec {
@@ -3872,7 +3893,7 @@ mod tests {
         let WasmEnvelope::Output {
             generated_arrow_ipc_batch,
             ..
-        } = WasmEnvelope::decode_owned(encoded).expect("owned output must decode")
+        } = WasmEnvelope::decode_owned(Bytes::from(encoded)).expect("owned output must decode")
         else {
             panic!("expected owned output envelope");
         };
@@ -5030,18 +5051,59 @@ mod tests {
             "{} must export the Nervix guest functions",
             path.display()
         );
+        let mut branch_init = init();
+        for (name, precision, scale, optional) in
+            [("price", 5, 2, true), ("notional", 40, 4, false)]
+        {
+            let field = WasmProcessorField {
+                name: name.to_string(),
+                ty: WasmProcessorType::Decimal(
+                    DecimalType::new(precision, scale).assured("the test declares valid digits"),
+                ),
+                optional,
+            };
+            branch_init.input_schema.fields.push(field.clone());
+            branch_init.output_schemas[0].fields.push(field);
+        }
+        let schema = StdArc::new(Schema::new(vec![
+            Field::new("value", DataType::Int32, false),
+            Field::new("price", DataType::Decimal128(5, 2), true),
+            Field::new("notional", DataType::Decimal256(40, 4), false),
+        ]));
+        let prices = Decimal128Array::from(vec![Some(5), Some(1_999), Some(0), None])
+            .with_data_type(DataType::Decimal128(5, 2));
+        let notional = nervix_models::i256::from_i128(10)
+            .checked_pow(39)
+            .assured("10 to the 39th fits Decimal256(40, 4)");
+        let notionals =
+            Decimal256Array::from(vec![notional; 4]).with_data_type(DataType::Decimal256(40, 4));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                StdArc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                StdArc::new(prices),
+                StdArc::new(notionals),
+            ],
+        )
+        .assured("the test IPC batch agrees with the branch's input schema");
+        let mut writer =
+            StreamWriter::try_new(Vec::new(), &schema).assured("the guest's input stream opens");
+        writer
+            .write(&batch)
+            .assured("the guest's input batch encodes");
+        let ipc = writer.into_inner().assured("the input stream closes");
         let mut branch = compiled
             .instantiate_branch(
                 &Executor::default(),
                 limits(),
-                init(),
+                branch_init,
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
                 None,
             )
             .await
             .expect("guest branch must instantiate");
         let input = WasmEnvelope::input(
-            sample_arrow_ipc(&[1, 2, 3, 4]),
+            ipc,
             WasmAckSidecar {
                 rows: vec![
                     output_row(10),
@@ -5081,7 +5143,14 @@ mod tests {
         assert!(generated_arrow_ipc_batch.is_empty());
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].output_relay, "output_events");
-        assert_eq!(outputs[0].columns, &[WasmOutputColumnRef::input(0)]);
+        assert_eq!(
+            outputs[0].columns,
+            &[
+                WasmOutputColumnRef::input(0),
+                WasmOutputColumnRef::input(1),
+                WasmOutputColumnRef::input(2),
+            ]
+        );
         assert_eq!(outputs[0].acks.rows, vec![output_row(20), output_row(40)]);
         assert_eq!(outputs[0].acks.acked, vec![token_set(10), token_set(30)]);
     }
@@ -5446,11 +5515,13 @@ mod tests {
             .compile_processor(&Executor::default(), read_guest(&go_guest_path()))
             .await
             .expect("guest module must compile");
+        let mut branch_init = init();
+        branch_init.output_schemas[0].fields[0].name = "kept_value".to_string();
         let mut branch = compiled
             .instantiate_branch(
                 &Executor::default(),
                 limits(),
-                init(),
+                branch_init,
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
                 None,
             )
@@ -5474,15 +5545,15 @@ mod tests {
                 .is_empty(),
             "the Go guest buffers this batch instead of emitting it"
         );
-        assert_eq!(
-            branch
-                .flush(test_execution_context())
-                .await
-                .expect("quiesce flush must reach the Go guest")
-                .len(),
-            1,
-            "every guest language implements the same quiesce contract"
-        );
+        let output = branch
+            .flush(test_execution_context())
+            .await
+            .expect("quiesce flush must reach the Go guest");
+        let [WasmEnvelope::Output { outputs, .. }] = output.as_slice() else {
+            panic!("the Go guest must emit one envelope when it flushes");
+        };
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].columns, [WasmOutputColumnRef::input(0)]);
         assert!(
             branch
                 .flush(test_execution_context())
@@ -5992,6 +6063,67 @@ mod tests {
         assert_eq!(fresh_due.len(), 1);
         assert_eq!(fresh_due[0].requested_at, fresh_context.now());
         assert!(right.timeout_requests().is_empty());
+    }
+
+    /// A copy the host reads out of a guest counts in the node's total for as long as any of its
+    /// bytes live: an emitted envelope's generated batch is a slice of the copy, so the copy stays
+    /// counted, under buffers, until that slice drops, and nothing of it is left once it does.
+    #[nervix_primitives::test]
+    async fn an_emitted_envelope_counts_in_the_total_until_its_last_slice_drops() {
+        let executor = Executor::default();
+        let compiled = runtime()
+            .compile_processor(&executor, TEST_WASM)
+            .await
+            .expect("module must compile");
+        let mut branch = compiled
+            .instantiate_branch(&executor, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("branch must instantiate");
+        // The echo guest emits the bytes it was given, so an output envelope comes back as one.
+        let sent = WasmEnvelope::output(vec![7; 512], Vec::new());
+        let copy_bytes = u64::try_from(sent.encode().expect("envelope must encode").len())
+            .expect("an envelope's length fits u64");
+        let total_before = executor.data_memory().total_bytes;
+
+        let mut emitted = branch
+            .process_envelope(&sent, test_execution_context())
+            .await
+            .expect("the guest must process the envelope");
+
+        assert_eq!(emitted, vec![sent]);
+        assert_eq!(held_buffers(&executor), copy_bytes);
+        assert_eq!(
+            executor.data_memory().total_bytes,
+            total_before
+                .checked_add(copy_bytes)
+                .expect("a test envelope fits the total")
+        );
+        let Some(WasmEnvelope::Output {
+            generated_arrow_ipc_batch,
+            ..
+        }) = emitted.pop()
+        else {
+            panic!("the guest must emit the output envelope it was given");
+        };
+        assert!(emitted.is_empty());
+        assert_eq!(
+            held_buffers(&executor),
+            copy_bytes,
+            "the generated batch keeps the whole copy counted"
+        );
+
+        drop(generated_arrow_ipc_batch);
+        assert_eq!(held_buffers(&executor), 0);
+        assert_eq!(executor.data_memory().total_bytes, total_before);
+    }
+
+    /// What `executor`'s held memory counts under buffers now.
+    fn held_buffers(executor: &Executor) -> u64 {
+        executor
+            .held_memory()
+            .report()
+            .bytes_of(HeldMemoryHolder::Buffers)
+            .expect("the report has a line for every holder")
     }
 
     #[nervix_primitives::test]

@@ -38,8 +38,8 @@ use crate::{
     semantics::{
         ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass, IntegerBits as _,
         NullPropagation, binary_descriptor, binary_output_type, builtin_descriptor,
-        builtin_semantics_for_lowering, builtin_signature, cast_descriptor, expr_semantics,
-        holds_decimal, is_temporal_arithmetic, unary_descriptor,
+        builtin_semantics_for_lowering, builtin_signature, cast_descriptor, decimal_operator_type,
+        expr_semantics, is_temporal_arithmetic, unary_descriptor,
     },
     text_search::ContainsAnyCall,
     total::{TotalFunction, require_total_result},
@@ -612,9 +612,7 @@ impl Compiler {
     }
 
     /// The type of a window aggregate call's first argument, which each aggregate's own typing
-    /// reads, once the call passes the checks every aggregate shares: the arity its function
-    /// expects, and no DECIMAL in any argument, a list element included, since no aggregate takes
-    /// one yet.
+    /// reads, once the call passes the arity check every aggregate shares.
     fn window_aggregate_first_argument_type(
         &self,
         function: WindowAggregateFunction,
@@ -633,25 +631,7 @@ impl Compiler {
                 span,
             }));
         }
-        let first_type = self.infer_expr_type(&args[0])?;
-        for (index, argument) in args.iter().enumerate() {
-            let argument_type = if index == 0 {
-                first_type.clone()
-            } else {
-                self.infer_expr_type(argument)?
-            };
-            if holds_decimal(&argument_type) {
-                return Err(Report::new(CompileError {
-                    code: CompileErrorCode::TypeMismatch,
-                    message: format!(
-                        "function '{}' takes no DECIMAL argument, found {argument_type:?}",
-                        function.plexus_name()
-                    ),
-                    span: argument.span,
-                }));
-            }
-        }
-        Ok(first_type)
+        self.infer_expr_type(&args[0])
     }
 
     fn injected_window_aggregate_call_type(
@@ -822,7 +802,7 @@ impl Compiler {
         argument_type: &DataType,
         span: Span,
     ) -> Option<Report<CompileError>> {
-        if argument_type.is_numeric() {
+        if argument_type.is_numeric() || DecimalType::of_arrow(argument_type).is_some() {
             return None;
         }
         Some(Report::new(CompileError {
@@ -858,6 +838,7 @@ impl Compiler {
     /// durations.
     fn is_window_orderable(data_type: &DataType) -> bool {
         data_type.is_numeric()
+            || DecimalType::of_arrow(data_type).is_some()
             || matches!(
                 data_type,
                 DataType::Boolean
@@ -1493,6 +1474,39 @@ impl Compiler {
         Ok(None)
     }
 
+    fn first_constrained_arg_type(
+        &self,
+        args: &[SpannedExpr],
+        skip_numeric: bool,
+        skip_numeric_list: bool,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        for arg in args {
+            let is_null = matches!(arg.inner, Expr::Literal(Literal::Null));
+            let is_free_scalar = skip_numeric && unconstrained_numeric(arg).is_some();
+            let is_free_list = skip_numeric_list && is_unconstrained_numeric_list(arg);
+            if !is_null && !is_free_scalar && !is_free_list {
+                return Ok(Some(self.infer_expr_type_expected(arg, None)?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn list_scalar_arg_expected_types(
+        &self,
+        list_arg: &SpannedExpr,
+        outer_expected: Option<&DataType>,
+    ) -> error_stack::Result<(Option<DataType>, Option<DataType>), CompileError> {
+        let list_type = if !matches!(list_arg.inner, Expr::Literal(Literal::Null))
+            && !is_unconstrained_numeric_list(list_arg)
+        {
+            Some(self.infer_expr_type_expected(list_arg, None)?)
+        } else {
+            outer_expected.cloned()
+        };
+        let scalar_type = list_type.as_ref().and_then(list_leaf_element_type);
+        Ok((list_type, scalar_type))
+    }
+
     fn builtin_arg_expected_types(
         &self,
         function: &FunctionName,
@@ -1509,19 +1523,10 @@ impl Compiler {
             | FunctionName::BitwiseAnd
             | FunctionName::BitwiseOr
             | FunctionName::BitwiseXor => {
-                let mut common = None;
-                for arg in args {
-                    if !matches!(arg.inner, Expr::Literal(Literal::Null))
-                        && unconstrained_numeric(arg).is_none()
-                    {
-                        common = Some(self.infer_expr_type_expected(arg, None)?);
-                        break;
-                    }
-                }
-                let common = common.or_else(|| outer_expected.cloned());
-                for slot in &mut expected {
-                    *slot = common.clone();
-                }
+                let common = self
+                    .first_constrained_arg_type(args, true, false)?
+                    .or_else(|| outer_expected.cloned());
+                expected.fill(common);
             }
             FunctionName::BitwiseNot
             | FunctionName::Abs
@@ -1530,31 +1535,44 @@ impl Compiler {
             | FunctionName::Sign
             | FunctionName::Trunc
             | FunctionName::Round
+            | FunctionName::RoundHalfEven
             | FunctionName::ShiftLeft
-            | FunctionName::ShiftRight => {
+            | FunctionName::ShiftRight
+            | FunctionName::ListAbs => {
                 if let Some(first) = expected.first_mut() {
                     *first = outer_expected.cloned();
                 }
             }
             FunctionName::Array | FunctionName::Vec => {
-                let mut element = None;
-                for arg in args {
-                    if !matches!(arg.inner, Expr::Literal(Literal::Null))
-                        && unconstrained_numeric(arg).is_none()
-                    {
-                        element = Some(self.infer_expr_type_expected(arg, None)?);
-                        break;
-                    }
-                }
-                let element = element.or_else(|| match outer_expected {
-                    Some(DataType::List(field) | DataType::FixedSizeList(field, _)) => {
-                        Some(field.data_type().clone())
-                    }
-                    _ => None,
-                });
-                for slot in &mut expected {
-                    *slot = element.clone();
-                }
+                let element = self
+                    .first_constrained_arg_type(args, true, true)?
+                    .or_else(|| match outer_expected {
+                        Some(DataType::List(field) | DataType::FixedSizeList(field, _)) => {
+                            Some(field.data_type().clone())
+                        }
+                        _ => None,
+                    });
+                expected.fill(element);
+            }
+            FunctionName::ListAdd
+            | FunctionName::ListSub
+            | FunctionName::ListMul
+            | FunctionName::ListDiv => {
+                let common = self
+                    .first_constrained_arg_type(args, false, true)?
+                    .or_else(|| outer_expected.cloned());
+                expected.fill(common);
+            }
+            FunctionName::ListAddScalar
+            | FunctionName::ListSubScalar
+            | FunctionName::ListMulScalar
+            | FunctionName::ListDivScalar
+                if args.len() == 2 =>
+            {
+                let (list_type, scalar_type) =
+                    self.list_scalar_arg_expected_types(&args[0], outer_expected)?;
+                expected[0] = list_type;
+                expected[1] = scalar_type;
             }
             FunctionName::Contains if args.len() == 2 => {
                 if unconstrained_numeric(&args[0]).is_none()
@@ -1721,20 +1739,23 @@ impl Compiler {
                 };
 
                 let Some(output_type) = binary_output_type(*op, &left_type, &right_type) else {
-                    let decimal_operand = DecimalType::of_arrow(&left_type).is_some()
-                        || DecimalType::of_arrow(&right_type).is_some();
-                    let (code, message) = if decimal_operand && !op.is_comparison() {
-                        (
-                            CompileErrorCode::UnsupportedBinary,
-                            format!(
-                                "operator {op:?} is not valid for {:?} and {:?}: a DECIMAL takes \
-                                 comparisons only",
-                                left_type, right_type
-                            ),
-                        )
-                    } else if let Some(decimal) =
+                    let decimal_constant = if op.is_comparison() {
                         decimal_comparison_literal(left, right, &left_type, &right_type)
+                    } else {
+                        None
+                    };
+                    if decimal_constant.is_none()
+                        && let Some(Err(refusal)) =
+                            decimal_operator_type(*op, &left_type, &right_type)
                     {
+                        return Err(Report::new(refusal.into_compile_error(
+                            *op,
+                            &left_type,
+                            &right_type,
+                            expr.span,
+                        )));
+                    }
+                    let (code, message) = if let Some(decimal) = decimal_constant {
                         (
                             CompileErrorCode::TypeMismatch,
                             format!(
@@ -3743,6 +3764,46 @@ enum UnconstrainedNumeric {
     Float,
 }
 
+/// Whether `expr` is an array/vec literal whose elements are all unconstrained numeric literals
+/// (or nested unconstrained numeric lists), so its leaf element type should be inferred from a
+/// sibling list operand or outer assignment target.
+fn is_unconstrained_numeric_list(expr: &SpannedExpr) -> bool {
+    let Expr::Call {
+        function: FunctionName::Array | FunctionName::Vec,
+        args,
+    } = &expr.inner
+    else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    let mut has_numeric = false;
+    for arg in args {
+        if matches!(arg.inner, Expr::Literal(Literal::Null)) {
+            continue;
+        }
+        if unconstrained_numeric(arg).is_some() || is_unconstrained_numeric_list(arg) {
+            has_numeric = true;
+            continue;
+        }
+        return false;
+    }
+    has_numeric
+}
+
+/// The leaf element type of a (possibly nested) `List` or `FixedSizeList` Arrow type.
+fn list_leaf_element_type(data_type: &DataType) -> Option<DataType> {
+    let mut current = match data_type {
+        DataType::List(field) | DataType::FixedSizeList(field, _) => field.data_type(),
+        _ => return None,
+    };
+    while let DataType::List(field) | DataType::FixedSizeList(field, _) = current {
+        current = field.data_type();
+    }
+    Some(current.clone())
+}
+
 fn unconstrained_numeric(expr: &SpannedExpr) -> Option<UnconstrainedNumeric> {
     if let Some(literal) = NumericLiteralKind::of_expr(expr) {
         return Some(match literal {
@@ -3807,7 +3868,8 @@ fn unconstrained_numeric(expr: &SpannedExpr) -> Option<UnconstrainedNumeric> {
                 | FunctionName::Floor
                 | FunctionName::Sign
                 | FunctionName::Trunc
-                | FunctionName::Round,
+                | FunctionName::Round
+                | FunctionName::RoundHalfEven,
             args,
         } if !args.is_empty() => unconstrained_numeric(&args[0]),
         Expr::Case {
@@ -4482,6 +4544,7 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::Reverse
         | FunctionName::Right
         | FunctionName::Round
+        | FunctionName::RoundHalfEven
         | FunctionName::Rpad
         | FunctionName::SplitPart
         | FunctionName::Sqrt

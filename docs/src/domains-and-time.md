@@ -174,12 +174,14 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    stop gets its real answer. The domain shows `status: stopping`.
 2. **Messages in motion finish.** The domain's graph keeps running, and so does its clock. Every
    collector, route buffer and emitter buffer is flushed whatever its cadence, and a publish attempt
-   already on the wire runs to its outcome. An emitter that retries a record leaves its further
-   input in its relays while the domain runs. While the domain stops it takes that input too, so a
-   destination that is down holds nothing back: the records behind the retried one, in the relay, in
-   a route before it or in a request that waits for room, all move on, and every other consumer of
-   the relay gets its share of them. Only an emitter with a `REQUIRED WAIT` dependency still leaves
-   its input there, and the stop waits for its destination.
+   already on the wire runs to its outcome. While the domain runs, an emitter retrying a record or
+   an emitter or reingestor waiting on `REQUIRED WAIT` leaves its further input in its relays so
+   later batches stay in arrival order behind the blocked one. While the domain stops on every node,
+   it takes that queued input too, so neither a destination that is down nor missing required state
+   holds the stop open: the records behind the retried or waiting one, in the relay, in a route
+   before it or in a request that waits for room, all move on into the emitter or reingestor in
+   arrival order, and every other consumer of those relays gets its share of them. If missing state
+   arrives while the stop drains, the waiting records resume in arrival order before the stop rests.
 
    The stop waits, with no limit, until nothing is in motion: no ingestor still finishing a read, no
    admitted request or client batch still on its way to a relay, no step in hand, no batch in a
@@ -190,13 +192,23 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    acknowledgements was told of every record whose delivery the stop waited for, and `START` brings
    none of them again. A confirmation the transport refuses, or does not answer by its deadline,
    ends there, and the transport delivers that record again after `START`.
+
+   Once every node has finished releasing work in motion and the stop begins confirming that nothing
+   still moves, processors that start results on a timer — windows and WASM guests — come to rest
+   and branch expiration pauses on every node. A result that falls due from that point on stays in
+   the branch's saved state instead of entering a graph that is about to end: `START` restores that
+   state and sends the result once. If `STOP CANCEL AFTER` or `CANCEL` calls the stop off instead,
+   the resting units wake up with the domain and send what fell due meanwhile, once.
 3. **Held work is cut and reported.** Work that cannot move on does not hold the stop open: messages
    a `REQUIRED WAIT` retains, records an emitter holds for a retry with those that waited behind
    them, and rows a reorderer or correlator holds until their time or their partner. Until each kind
    has a saved form, the stop cuts it as stopping always has: its sources hear "not processed", so
    an acknowledged source delivers it again after `START` and a `MODE NO ACK` source loses it. The
    rows a window retains are not held work: the window confirmed each as it admitted it, so they
-   stay in its saved state, nothing about them is cut and no source sends them again. A reorderer
+   stay in its saved state, nothing about them is cut and no source sends them again. Because
+   windows and WASM guests rest once confirmation begins, a result that falls due between
+   confirmation and teardown stays in that saved state too, so the stop cuts nothing for it and
+   `START` sends it once. A reorderer
    saves the rows it holds only so that a crash does not lose them: the stop cuts them, and its last
    copy is an empty one, so no row returns beside the one its source sends again. What an
    ingestor's pause buffer still retains at the stop is discarded.
@@ -305,17 +317,21 @@ waited in. `STOP` of a domain with one order that a web service refuses and two 
 answers `cut because it cannot be saved yet: node-1: emitter 'published': an emitter's undelivered
 records (3)`.
 
-A destination can come back while the domain stops. A retry that comes due then publishes as usual,
-and its records are delivered. This goes on until each node ends the domain's tasks. An emitter then
-lets an attempt it has on the wire run to its outcome, begins no other, and only then counts what it
-still holds. A record that fails in an emitter once its node has listed what the rest of the graph
-holds counts there too, and reaches no `ON … ERROR` arm. A completed stop therefore never lists a
-record its connector confirmed. The ingestors of a node end before its emitters do, so a source with
-acknowledgements may hear nothing about a record delivered that late, and then sends it once more
-after `START`. Only an attempt whose destination gives no answer within `DOMAIN_DRAIN_TIMEOUT` ends
-with its outcome open: its records are listed as undelivered, and `publishes on the wire (1)` beside
-them says that the destination may have taken them all the same. An enforced stop waits for no
-answer, so a destination may have taken a record which that stop lists, too.
+A destination can come back while the domain stops. While the stop is still draining other work in
+motion, a retry that comes due publishes as usual, and its records are delivered and confirmed to
+their source. Once the stop enters its confirmation step to verify that nothing is in motion, each retrying
+emitter rests and begins no further retry attempts until the stop ends or is called off; if the
+stop is called off, retrying emitters resume immediately. Any publish that was
+already on the wire before the emitter rested finishes and confirms its source before the stop
+concludes that the domain is at rest, and if teardown begins with an attempt still on the wire, the
+emitter lets that attempt run to its outcome before counting what it still holds. A record that
+fails in an emitter once its node has listed what the rest of the graph holds counts there too, and
+reaches no `ON … ERROR` arm. A completed stop therefore never delivers a record without telling its
+source and never lists a record its connector confirmed. Only an attempt whose destination gives no
+answer within `DOMAIN_DRAIN_TIMEOUT` ends with its outcome open: its records are listed as
+undelivered, and `publishes on the wire (1)` beside them says that the destination may have taken
+them all the same. An enforced stop waits for no answer, so a destination may have taken a record
+which that stop lists, too.
 
 The command's outcome carries the same facts as a typed [stop
 report](client-session-protocol.md#drop-and-stop-reports): the ending, the request that enforced it

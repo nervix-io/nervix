@@ -55,7 +55,15 @@ pub(in crate::runtime) struct RelayUnit {
     transit: Arc<RelayTransit>,
     readers: LocalReaders,
     remote: ArcSwap<RemoteReaders>,
+    unplaced_changed: watch::Sender<u64>,
     owner: ArcSwap<OwnerRoute>,
+    /// Cancelled when a forced schedule swap moves this unit away from its owner on this node, so
+    /// deliveries to subscriber nodes give up on unreachable peers while the owner finishes what it
+    /// holds. Replaced with a fresh token whenever the owner route changes.
+    subscriptions_withdrawn: ArcSwap<CancellationToken>,
+    /// Whether another node has gone on from an earlier copy of state that this unit's rows end in.
+    tenure: watch::Sender<UnitTenure>,
+    tenure_rx: watch::Receiver<UnitTenure>,
     /// The metric series the unit records into while this node owns it.
     owned: ArcSwapOption<OwnedUnitMetrics>,
 }
@@ -63,6 +71,7 @@ pub(in crate::runtime) struct RelayUnit {
 /// The metric series of a relay unit this node owns, for as long as it owns the unit.
 #[derive(Debug)]
 pub(super) struct OwnedUnitMetrics {
+    pub(super) metrics: RuntimeMetrics,
     pub(super) domain: DomainName,
     pub(super) relay: RelayName,
     pub(super) node: Option<ClusterNodeName>,
@@ -72,13 +81,18 @@ pub(super) struct OwnedUnitMetrics {
 /// What a hold keeps back while it has a relay closed on this node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RelayHold {
-    /// Batches that are not in the relay yet. What the relay took goes on to its readers, also from
-    /// the relay's owner on another node to a reader here, so the relay can empty while it is
-    /// closed.
+    /// Batches that are not in the relay yet, and reads of materialized state. What the relay took
+    /// goes on to its readers, also from the relay's owner on another node to a reader here, so
+    /// the relay can empty while it is closed.
     Entries,
     /// Those, and the batches the relay's owner on another node sends to readers here, because this
-    /// node is replacing those readers.
+    /// node is replacing those readers. Reads of materialized state stay open until a state-read
+    /// hold closes them.
     EntriesAndArrivals,
+    /// Only batches the relay's owner on another node sends to readers here.
+    Arrivals,
+    /// Only reads of materialized state.
+    StateReads,
 }
 
 /// The gates before a relay, or before one of its units, on this node.
@@ -114,14 +128,28 @@ impl RelayGates {
         deadline: nervix_primitives::time::Instant,
         reason: &str,
     ) -> Vec<RelayDispatchGateLease> {
-        let entries = RelayDispatchGateLease::engage(self.entries.clone(), deadline, reason);
         match hold {
-            RelayHold::Entries => vec![entries],
+            RelayHold::Entries => vec![RelayDispatchGateLease::engage_producers(
+                self.entries.clone(),
+                deadline,
+                reason,
+            )],
             RelayHold::EntriesAndArrivals => {
+                let entries =
+                    RelayDispatchGateLease::engage(self.entries.clone(), deadline, reason);
                 let arrivals =
                     RelayDispatchGateLease::engage(self.arrivals.clone(), deadline, reason);
                 vec![entries, arrivals]
             }
+            RelayHold::Arrivals => vec![RelayDispatchGateLease::engage_producers(
+                self.arrivals.clone(),
+                deadline,
+                reason,
+            )],
+            RelayHold::StateReads => vec![RelayDispatchGateLease::engage_state_reads(
+                self.entries.clone(),
+                reason,
+            )],
         }
     }
 }
@@ -148,6 +176,8 @@ impl RelayUnit {
                 Arc::new(RelayTransit::within(relay.transit().clone())),
             )
         };
+        let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
+        let (unplaced_changed, _) = watch::channel(0u64);
         Arc::new(Self {
             relay,
             unit,
@@ -156,7 +186,11 @@ impl RelayUnit {
             transit,
             readers: LocalReaders::default(),
             remote: ArcSwap::from_pointee(RemoteReaders::default()),
+            unplaced_changed,
             owner: ArcSwap::from_pointee(OwnerRoute::to(None, None)),
+            subscriptions_withdrawn: ArcSwap::from_pointee(CancellationToken::new()),
+            tenure,
+            tenure_rx,
             owned: ArcSwapOption::empty(),
         })
     }
@@ -175,6 +209,70 @@ impl RelayUnit {
 
     pub(super) fn gates(&self) -> Option<&RelayGates> {
         self.gates.as_ref()
+    }
+
+    /// The tenure handle for this relay unit, updated when a swap leaves behind state that this
+    /// unit's rows end in.
+    pub(super) fn tenure(&self) -> &watch::Sender<UnitTenure> {
+        &self.tenure
+    }
+
+    /// Whether another node has gone on from an earlier copy of the state this unit's rows end in.
+    pub(super) fn loses_state(&self) -> bool {
+        UnitTenure::loses_state(&self.tenure_rx)
+    }
+
+    /// Whether any active consumer of this unit is currently assigned to no cluster node.
+    pub(super) fn has_unplaced_readers(&self) -> bool {
+        matches!(
+            &self.remote.load().unplaced,
+            UnplacedReaders::Only(unplaced) if !unplaced.is_empty()
+        )
+    }
+
+    /// Subscribes to updates of this unit's remote/unplaced reader set.
+    pub(super) fn subscribe_unplaced_changed(&self) -> watch::Receiver<u64> {
+        self.unplaced_changed.subscribe()
+    }
+
+    /// Whether an engagement currently holds back reads of this unit's materialized state.
+    pub(super) fn holds_state_reads(&self) -> bool {
+        self.relay.gates().entries().holds_state_reads()
+            || self
+                .gates
+                .as_ref()
+                .is_some_and(|gates| gates.entries().holds_state_reads())
+    }
+
+    /// The gates currently holding back reads of this unit's materialized state.
+    pub(super) fn gates_holding_state_reads(&self) -> Vec<Arc<RelayDispatchGate>> {
+        let mut gates = Vec::new();
+        let relay_gate = self.relay.gates().entries();
+        if relay_gate.holds_state_reads() {
+            gates.push(relay_gate.clone());
+        }
+        if let Some(unit_gate) = self.gates.as_ref().map(RelayGates::entries)
+            && unit_gate.holds_state_reads()
+        {
+            gates.push(unit_gate.clone());
+        }
+        gates
+    }
+
+    /// Token cancelled when a forced swap withdraws this unit's receivers before its owner leaves.
+    pub(super) fn subscription_withdrawn(&self) -> CancellationToken {
+        (**self.subscriptions_withdrawn.load()).clone()
+    }
+
+    /// Withdraws every consumer and subscriber node of this unit without ending its routes, so
+    /// in-flight deliveries give up on unreachable peers while the leaving owner finishes what it
+    /// holds.
+    pub(super) fn withdraw_receivers(&self) {
+        self.owner.load().end.abandoned.cancel();
+        self.subscriptions_withdrawn.load().cancel();
+        for route in self.remote.load().routes.values() {
+            route.way.end.abandoned.cancel();
+        }
     }
 
     pub(super) fn transit(&self) -> &Arc<RelayTransit> {
@@ -307,6 +405,8 @@ impl RelayUnit {
         // finds it still installed knows that the relay ended here.
         let next = StdArc::new(OwnerRoute::to(owner, installed_by));
         let former = self.owner.rcu(|_| next.clone());
+        self.subscriptions_withdrawn
+            .store(StdArc::new(CancellationToken::new()));
         former.end.end(change);
         former.replaced.cancel();
     }
@@ -417,11 +517,16 @@ impl RelayUnit {
         }
         self.remote
             .store(StdArc::new(RemoteReaders { routes, unplaced }));
+        self.unplaced_changed.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("a relay unit cannot update remote readers 2^64 times");
+        });
         lost
     }
 
-    /// Takes the readers a drop destroyed out of the routes, and leaves every delivery under way
-    /// alone: the node it reaches counts the share of a dropped reader as done.
+    /// Takes the readers a drop destroyed out of the routes and unplaced set, and leaves every
+    /// delivery under way alone: the node it reaches counts the share of a dropped reader as done.
     pub(super) fn withdraw_dropped_remote_readers(&self, dropped: &HashSet<NodeRef>) {
         self.remote.rcu(|current| {
             let mut routes = BTreeMap::new();
@@ -442,10 +547,22 @@ impl RelayUnit {
                 };
                 routes.insert(target.clone(), route);
             }
-            RemoteReaders {
-                routes,
-                unplaced: current.unplaced.clone(),
-            }
+            let unplaced = match &current.unplaced {
+                UnplacedReaders::Only(unplaced) => UnplacedReaders::Only(
+                    unplaced
+                        .iter()
+                        .filter(|reader| !dropped.contains(*reader))
+                        .cloned()
+                        .collect(),
+                ),
+                UnplacedReaders::All => UnplacedReaders::All,
+            };
+            RemoteReaders { routes, unplaced }
+        });
+        self.unplaced_changed.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("a relay unit cannot update remote readers 2^64 times");
         });
     }
 }
@@ -879,6 +996,12 @@ impl RemoteReaders {
             UnplacedReaders::Only(unplaced) => unplaced.contains(reader),
             UnplacedReaders::All => true,
         }
+    }
+
+    /// Whether the graph node `reader` is an active consumer of this live unit currently assigned
+    /// to no cluster node (as opposed to a retired unit from a prior partition count).
+    pub(super) fn is_live_unplaced(&self, reader: &NodeRef) -> bool {
+        matches!(&self.unplaced, UnplacedReaders::Only(unplaced) if unplaced.contains(reader))
     }
 
     /// The route of each graph node that reads the unit elsewhere.

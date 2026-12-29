@@ -22,13 +22,14 @@ use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,
     ClientBatchDefect, ClientConsumerLimits, ClientOutcomeUncertainty, ClientProcessingFailure,
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
-    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterStatus,
-    CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
-    DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind, ModelName, NodeRef,
-    NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy, ReportedError,
-    RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport,
-    RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField,
-    StateChangeReport, StopEnding, StopReport, StopRequestId, Timestamp,
+    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
+    ClientSubmissionRefusal, ClusterStatus, CommandExecutionReference, DomainClockObservation,
+    DomainClockObservedState, DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind,
+    ModelName, NodeRef, NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy,
+    ReportedError, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode,
+    RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
+    RestoredUsers, SchemaField, StateChangeReport, StopEnding, StopReport, StopRequestId,
+    Timestamp,
 };
 
 use super::{
@@ -1301,11 +1302,28 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             submission(20, ClientSubmissionOutcome::Completed, ""),
         ),
         (
-            "server_submission_failed.nxsm",
-            submission(
+            "server_submission_rows.nxsm",
+            reply(
                 20,
-                ClientSubmissionOutcome::ProcessingFailed(ClientProcessingFailure::AckTimedOut),
-                "no acknowledgement progress within 30s",
+                ReplyBody::SubmissionRowsPart(Box::new(crate::SubmissionRowsPart {
+                    row_count: std::num::NonZeroU32::new(5).unwrap(),
+                    total_results: std::num::NonZeroU32::new(3).unwrap(),
+                    offset: 0,
+                    incomplete: vec![
+                        ClientRowOutcome {
+                            row: 0,
+                            result: ClientRowResult::failed(ClientProcessingFailure::Rejected),
+                        },
+                        ClientRowOutcome {
+                            row: 2,
+                            result: ClientRowResult::failed(ClientProcessingFailure::AckTimedOut),
+                        },
+                        ClientRowOutcome {
+                            row: 4,
+                            result: ClientRowResult::Interrupted,
+                        },
+                    ],
+                })),
             ),
         ),
         (
@@ -2088,21 +2106,18 @@ fn producer_lines(id: u64, opened: &ProducerOpened, message: &str, lines: &mut V
 
 fn submission_line(id: u64, outcome: &SubmissionOutcome) -> String {
     let message = text(&outcome.message);
-    match outcome.outcome {
+    match &outcome.outcome {
         ClientSubmissionOutcome::Completed => {
             format!("REPLY {id} SUBMISSION completed message={message}")
         }
         ClientSubmissionOutcome::NotAdmitted(refusal) => format!(
             "REPLY {id} SUBMISSION not_admitted refusal={} message={message}",
-            schema_name(wire_refusal(refusal).variant_name())
+            schema_name(wire_refusal(*refusal).variant_name())
         ),
-        ClientSubmissionOutcome::ProcessingFailed(failure) => format!(
-            "REPLY {id} SUBMISSION failed failure={} message={message}",
-            schema_name(wire::ProcessingFailure::from(failure).variant_name())
-        ),
+        ClientSubmissionOutcome::Rows(_) => unreachable!("the corpus decodes each row result part"),
         ClientSubmissionOutcome::OutcomeUnknown(cause) => format!(
             "REPLY {id} SUBMISSION unknown cause={} message={message}",
-            schema_name(wire::OutcomeUncertainty::from(cause).variant_name())
+            schema_name(wire::OutcomeUncertainty::from(*cause).variant_name())
         ),
     }
 }
@@ -2301,6 +2316,26 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                     )),
                 },
                 ReplyBody::Submission(outcome) => lines.push(submission_line(id.get(), outcome)),
+                ReplyBody::SubmissionRowsPart(part) => {
+                    lines.push(format!(
+                        "REPLY {id} SUBMISSION_ROWS rows={} total={} offset={}",
+                        part.row_count, part.total_results, part.offset
+                    ));
+                    for row in &part.incomplete {
+                        let (cause, message) = match &row.result {
+                            ClientRowResult::Failed {
+                                failure: ClientProcessingFailure::AckTimedOut,
+                                message,
+                            } => ("ack_timed_out", message.as_str()),
+                            ClientRowResult::Failed {
+                                failure: ClientProcessingFailure::Rejected,
+                                message,
+                            } => ("rejected", message.as_str()),
+                            ClientRowResult::Interrupted => ("interrupted", ""),
+                        };
+                        lines.push(format!("ROW {} {cause} message={}", row.row, text(message)));
+                    }
+                }
                 ReplyBody::CloseIngestor(outcome) => {
                     let disposition = match outcome.disposition {
                         CloseIngestorDisposition::Closed => "closed",
@@ -2777,21 +2812,12 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                     loss.term
                 ));
             }
-            match &row.held_memory {
-                Some(nervix_models::NodeHeldMemory::Reported(report)) => {
-                    lines.push(format!("NODE_HELD_MEMORY total={}", report.total_bytes));
-                    for line in &report.lines {
-                        lines.push(format!(
-                            "NODE_HELD_LINE holder={} bytes={}",
-                            schema_name(
-                                wire::NodeHeldMemoryHolder::from(line.holder).variant_name()
-                            ),
-                            line.bytes
-                        ));
-                    }
+            match &row.memory {
+                Some(nervix_models::InspectedNodeMemory::Reported(reading)) => {
+                    render_node_memory(reading, lines);
                 }
-                Some(nervix_models::NodeHeldMemory::Unavailable { reason }) => {
-                    lines.push(format!("NODE_HELD_MEMORY unavailable={}", text(reason)));
+                Some(nervix_models::InspectedNodeMemory::Unavailable { reason }) => {
+                    lines.push(format!("NODE_MEMORY unavailable={}", text(reason)));
                 }
                 None => {}
             }
@@ -2803,12 +2829,18 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                 value.map_or_else(|| "none".to_string(), |value| value.to_string())
             };
             lines.push(format!(
-                "NODE_RECORD revision={} cpu_count={} memory_limit={} architecture={}",
+                "NODE_RECORD revision={} incarnation={} cpu_count={} memory_limit={} \
+                 host_memory={} architecture={}",
                 record.revision,
+                record.incarnation,
                 number(record.cpu_count),
                 number(record.memory_limit),
+                number(record.host_memory),
                 text(record.properties.architecture.as_str())
             ));
+            for device in record.properties.gpus.devices() {
+                render_node_gpu(device, lines);
+            }
             for (key, value) in record.tags.iter() {
                 lines.push(format!(
                     "NODE_TAG key={} value={}",
@@ -2816,6 +2848,98 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                     text(value.as_str())
                 ));
             }
+        }
+    }
+}
+
+fn render_node_memory(reading: &nervix_models::NodeMemoryReading, lines: &mut Vec<String>) {
+    let missing = |reason| schema_name(wire::NodeUnmeasuredReason::from(reason).variant_name());
+    let bytes = |figure| match figure {
+        nervix_models::Measured::Value(bytes) => format!("{bytes}"),
+        nervix_models::Measured::Unmeasured(reason) => missing(reason).to_string(),
+    };
+    lines.push(format!(
+        "NODE_MEMORY incarnation={} observed_at={} data_limit={} available_ram={}",
+        reading.incarnation,
+        reading.observed_at.unix_nanos(),
+        reading.data_limit_bytes,
+        bytes(reading.available_ram_bytes)
+    ));
+    lines.push(format!(
+        "NODE_HELD_MEMORY total={}",
+        reading.held.total_bytes
+    ));
+    for line in &reading.held.lines {
+        lines.push(format!(
+            "NODE_HELD_LINE holder={} bytes={}",
+            schema_name(wire::NodeHeldMemoryHolder::from(line.holder).variant_name()),
+            line.bytes
+        ));
+    }
+    let groups = match &reading.control_groups {
+        nervix_models::Measured::Value(groups) => groups,
+        nervix_models::Measured::Unmeasured(reason) => {
+            lines.push(format!("NODE_CONTROL_GROUPS {}", missing(*reason)));
+            return;
+        }
+    };
+    lines.push(format!("NODE_CONTROL_GROUPS {}", groups.len()));
+    for memory in groups {
+        lines.push(format!(
+            "NODE_CONTROL_GROUP hierarchy={} path={} limit={} used={} file_cache={}",
+            schema_name(
+                wire::NodeControlGroupHierarchy::from(memory.group.hierarchy).variant_name()
+            ),
+            text(&memory.group.path),
+            bytes(memory.limit_bytes),
+            bytes(memory.used_bytes),
+            bytes(memory.file_cache_bytes)
+        ));
+    }
+}
+
+fn render_node_gpu(device: &nervix_models::GpuDevice, lines: &mut Vec<String>) {
+    /// What the driver reported, or the schema's name of the reason it reported nothing.
+    fn detected<T>(
+        value: &nervix_models::Detected<T>,
+        render: impl FnOnce(&T) -> String,
+    ) -> String {
+        match value {
+            nervix_models::Detected::Value(value) => render(value),
+            nervix_models::Detected::Undetected(reason) => {
+                schema_name(wire::NodeUndetectedReason::from(*reason).variant_name()).to_string()
+            }
+        }
+    }
+    let uuid = detected(&device.uuid, |uuid| text(&uuid.to_string()));
+    match &device.memory {
+        nervix_models::GpuMemory::Dedicated { bytes } => lines.push(format!(
+            "NODE_GPU uuid={uuid} dedicated={}",
+            detected(bytes, ToString::to_string)
+        )),
+        nervix_models::GpuMemory::Partitioned { bytes, partitions } => {
+            lines.push(format!(
+                "NODE_GPU uuid={uuid} partitioned={} partitions={}",
+                detected(bytes, ToString::to_string),
+                detected(partitions, |partitions| partitions
+                    .as_slice()
+                    .len()
+                    .to_string())
+            ));
+            let nervix_models::Detected::Value(partitions) = partitions else {
+                return;
+            };
+            for partition in partitions.as_slice() {
+                lines.push(format!(
+                    "NODE_GPU_PARTITION uuid={} instance={} memory={}",
+                    detected(&partition.uuid, |uuid| text(&uuid.to_string())),
+                    detected(&partition.instance, ToString::to_string),
+                    detected(&partition.memory_bytes, ToString::to_string)
+                ));
+            }
+        }
+        nervix_models::GpuMemory::HostRam => {
+            lines.push(format!("NODE_GPU uuid={uuid} host_ram"));
         }
     }
 }
@@ -2878,6 +3002,18 @@ fn render_cluster_status(status: &ClusterStatus, lines: &mut Vec<String>) {
             refused.revision,
             refused.domain,
             text(&refused.reason)
+        ));
+    }
+    for entry in &status.under_replicated_units {
+        lines.push(format!(
+            "UNDER_REPLICATED domain={} entity={:?}/{} placement={} replicas={} \
+             requested_replicas={}",
+            entry.domain,
+            entry.node.kind,
+            entry.node.identifier,
+            state_placement(entry.unit),
+            entry.replicas,
+            entry.requested_replicas,
         ));
     }
 }

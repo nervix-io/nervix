@@ -375,6 +375,201 @@ fn drain_require_group_prefers_policy_target_over_common_replica() {
     }));
 }
 
+/// What the first `steps` steps of draining `node-2` move, in order, while `node-1` and `node-3` can
+/// take its work. A drain repeats such a step until one finds nothing to move, so a step beyond the
+/// expected moves shows whether the drain ends.
+fn first_moves_off_node_2(
+    schedule: &mut ScheduledDomain,
+    desired: &ScheduledDomain,
+    steps: usize,
+) -> Vec<String> {
+    let live_nodes = BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ]);
+    let targets = super::UnitTargets::unconstrained(BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-3"),
+    ]));
+    let mut moved = Vec::new();
+    for _ in 0..steps {
+        let step = SessionServiceImpl::move_next_scheduled_node_for_drain(
+            schedule,
+            desired,
+            &node_named("node-2"),
+            &live_nodes,
+            &targets,
+        );
+        if let Some(drain_move) = step {
+            moved.push(drain_move.label);
+        }
+    }
+    moved
+}
+
+#[test]
+fn drain_moves_a_replicated_require_group_once_and_goes_on_to_the_next_unit() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let members = vec![
+        placement_member("corridor_source", ModelKind::Junction),
+        placement_member("corridor_emitter", ModelKind::Junction),
+    ];
+    let replicated_junction = |name: &str, primary: &str| {
+        scheduled_node(name, ModelKind::Junction).placed_on(
+            Some(node_named(primary)),
+            vec![node_named(primary), node_named("node-3")],
+        )
+    };
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            replicated_junction("corridor_source", "node-2"),
+            replicated_junction("corridor_emitter", "node-2"),
+            replicated_junction("side_route", "node-2"),
+        ],
+        vec![placement_group(members.clone())],
+    );
+    let desired = ScheduledDomain::new(
+        domain,
+        vec![
+            replicated_junction("corridor_source", "node-1"),
+            replicated_junction("corridor_emitter", "node-1"),
+            replicated_junction("side_route", "node-1"),
+        ],
+        vec![placement_group(members)],
+    );
+
+    let moved = first_moves_off_node_2(&mut schedule, &desired, 3);
+
+    assert_eq!(
+        moved,
+        vec![
+            "placement group [corridor_source, corridor_emitter]".to_string(),
+            "junction side_route".to_string(),
+        ]
+    );
+    for (identity, placement) in schedule.placement.nodes() {
+        let unit = placement.single_unit();
+        assert_eq!(
+            unit.primary_node.as_ref(),
+            Some(&node_named("node-1")),
+            "{identity:?}"
+        );
+        assert_eq!(
+            unit.assigned_nodes,
+            vec![node_named("node-1"), node_named("node-2")],
+            "the drained node keeps the replica of {identity:?}"
+        );
+    }
+}
+
+#[test]
+fn drain_leaves_a_require_group_the_node_only_replicates() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let members = vec![
+        placement_member("corridor_source", ModelKind::Junction),
+        placement_member("corridor_emitter", ModelKind::Junction),
+    ];
+    let junction_replicated_on = |name: &str, replica: &str| {
+        scheduled_node(name, ModelKind::Junction).placed_on(
+            Some(node_named("node-1")),
+            vec![node_named("node-1"), node_named(replica)],
+        )
+    };
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            junction_replicated_on("corridor_source", "node-2"),
+            junction_replicated_on("corridor_emitter", "node-2"),
+        ],
+        vec![placement_group(members.clone())],
+    );
+    let desired = ScheduledDomain::new(
+        domain,
+        vec![
+            junction_replicated_on("corridor_source", "node-3"),
+            junction_replicated_on("corridor_emitter", "node-3"),
+        ],
+        vec![placement_group(members)],
+    );
+    let before = schedule.clone();
+
+    let moved = first_moves_off_node_2(&mut schedule, &desired, 1);
+
+    assert_eq!(moved, Vec::<String>::new());
+    assert_eq!(schedule, before);
+}
+
+#[test]
+fn drain_moves_the_partition_groups_the_node_runs_and_leaves_those_it_replicates() {
+    use nervix_models::{NodeUnitRef, PlacementGroup, Unit};
+
+    // A partitioned parametrizer has one hard group per partition over the same graph nodes. The
+    // drained node replicates partition 0 and runs partition 1.
+    let partitions = [Unit::partition(0), Unit::partition(1)];
+    let mut groups = Vec::new();
+    for partition in partitions {
+        groups.push(PlacementGroup {
+            members: vec![
+                NodeUnitRef::new(
+                    placement_member("corridor_source", ModelKind::Junction),
+                    partition,
+                ),
+                NodeUnitRef::new(
+                    placement_member("corridor_emitter", ModelKind::Junction),
+                    partition,
+                ),
+            ],
+        });
+    }
+    let partitioned_corridor = |hosts: [[&str; 2]; 2]| {
+        let mut junctions = Vec::new();
+        for name in ["corridor_source", "corridor_emitter"] {
+            let mut junction = scheduled_node(name, ModelKind::Junction).with_units(&partitions);
+            for (partition, [primary, replica]) in partitions.into_iter().zip(hosts) {
+                assert!(junction.placement.place_unit(
+                    partition,
+                    Some(node_named(primary)),
+                    vec![node_named(primary), node_named(replica)],
+                ));
+            }
+            junctions.push(junction);
+        }
+        ScheduledDomain::new(named("payments"), junctions, groups.clone())
+    };
+    let mut schedule = partitioned_corridor([["node-1", "node-2"], ["node-2", "node-3"]]);
+    let desired = partitioned_corridor([["node-1", "node-3"], ["node-3", "node-1"]]);
+
+    let moved = first_moves_off_node_2(&mut schedule, &desired, 2);
+
+    assert_eq!(
+        moved,
+        vec![
+            "placement group [corridor_source partition 1, corridor_emitter partition 1]"
+                .to_string()
+        ]
+    );
+    let hosts = [["node-1", "node-2"], ["node-3", "node-2"]];
+    for (identity, placement) in schedule.placement.nodes() {
+        for (partition, [primary, replica]) in partitions.into_iter().zip(hosts) {
+            let unit = &placement.units[&partition];
+            assert_eq!(
+                unit.primary_node.as_ref(),
+                Some(&node_named(primary)),
+                "{identity:?}{}",
+                partition.label_suffix()
+            );
+            assert_eq!(
+                unit.assigned_nodes,
+                vec![node_named(primary), node_named(replica)],
+                "{identity:?}{}",
+                partition.label_suffix()
+            );
+        }
+    }
+}
+
 #[test]
 fn planned_drain_replaces_an_unavailable_replica_with_the_former_owner() {
     let domain = DomainName::parse("payments").expect("valid domain");

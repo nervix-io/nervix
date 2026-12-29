@@ -92,21 +92,28 @@ Each layer may name only layers inside it, from innermost outward.
 
 1. **Primitives.** Self-contained structures and conversions that name nothing in Nervix,
    including `nervix-primitives` for all [execution-sensitive primitives](#execution-sensitive-primitives).
-2. **Vocabulary.** Models, names, timestamps, branch keys and node references.
-3. **Language.** Plexus lexing, parsing, completion and lowering to Models. Only the language
+2. **Connector declarations.** The driver-free declaration contract
+   (`nervix-connector-declarations`) and each connector's driver-free declaration crate under
+   `crates/connectors/<name>/declarations`, which declare client `CONFIG` keys, driver
+   pass-through, emitter `PROPERTIES` names and closed `VALUES` names through one
+   `ConnectorDeclarations` interface. Vocabulary, language, engines, decisions, data plane,
+   control plane and edges may name connector declarations; connector driver implementations stay
+   in engines and infrastructure and are named only by the server.
+3. **Vocabulary.** Models, names, timestamps, branch keys and node references.
+4. **Language.** Plexus lexing, parsing, completion and lowering to Models. Only the language
    crate, formatter, client tools and session adapter name the parser. Other layers consume Models
    where their boundary permits them.
-4. **Engines and infrastructure.** The expression VM and frontend, UDF and WASM hosts, wire
-   codecs, connector contract and crates, consensus, interconnect, gossip, state and resource stores.
-   Callers drive engines, which make no graph decisions.
-5. **Decisions.** Registry validation, placement, scheduling and planning. Use synchronous pure
+5. **Engines and infrastructure.** The expression VM and frontend, UDF and WASM hosts, wire
+   codecs, connector contract and driver crates, consensus, interconnect, gossip, state and resource
+   stores. Callers drive engines, which make no graph decisions.
+6. **Decisions.** Registry validation, placement, scheduling and planning. Use synchronous pure
    functions with typed inputs and outcomes, no Tokio types, locks or shared maps in signatures,
    and unit tests directly over those inputs.
-6. **Data plane.** Per-node execution of relays, branch-local processor tasks, the connector host,
+7. **Data plane.** Per-node execution of relays, branch-local processor tasks, the connector host,
    materialized state and acknowledgement tracking. Apply decisions and execute plans.
-7. **Control plane.** Transactions, domain lifecycle, schedule application, observation,
+8. **Control plane.** Transactions, domain lifecycle, schedule application, observation,
    subscriptions, resources and cluster coordination.
-8. **Edges.** Session service, HTTP endpoints, cluster API, metric exposition, web console and
+9. **Edges.** Session service, HTTP endpoints, cluster API, metric exposition, web console and
    client tools.
 
 Test and benchmark harnesses may name any layer. Product code never names them.
@@ -132,7 +139,10 @@ ownership. State the target contract and name any contradiction and the layer it
   Prohibit ad hoc word parsers and duplicate statement-local grammar.
 - Define keywords and type literals as shared case-insensitive tokens. Original spelling may
   survive for diagnostics. Prohibit undeclared words and grammar-local string matches.
-  Compose multi-word logical keywords as single parsing and completion units.
+  Compose multi-word logical keywords as single parsing and completion units. Exception: names
+  Nervix defines inside option blocks (`CONFIG`, `PROPERTIES`, closed `VALUES`) are still
+  declared tokens, but match and complete in lower case only, in their exact declared spelling;
+  other letter cases are syntax errors at the word.
 - Use underscore grammar labels (`field_name`, `string_literal`) and space-separated,
   human-readable completion labels for composed keyword phrases.
 - Compose each `CREATE` head from shared tokens and vocabulary as one kind phrase that selects
@@ -225,8 +235,8 @@ ownership. State the target contract and name any contradiction and the layer it
 - Every public listener enforces its declared
   [listener bounds](docs/src/node-settings.md#listener-bounds), node capabilities logged at startup
   and shown in `DESCRIBE CLUSTER`: a connection ceiling, request-head, TLS-handshake and idle
-  deadlines, keepalive, and body and message caps charged to an executor memory class before the
-  bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
+  deadlines, keepalive, and body and message caps reserved in Data, as new work from a source,
+  before the bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
   interconnect's included, and a node-local one waits the declared pause. The replacement for
   class-based buffer charges is specified in [Node memory and CPU](#node-memory-and-cpu).
 - A consensus append-stream adapter consumes the caller's first request before attempting peer
@@ -292,10 +302,12 @@ checklists.
   branch routing, acknowledgement tracking, quiesce, retry and flush cadence, buffering, metrics and
   events; the connector owns its driver, configuration interpretation, header semantics and
   per-record outcomes and decides nothing about the graph. It reads no Model, only its typed plan:
-  the decision layer decides the plan in vocabulary types and names no connector crate, which the
-  compiler refuses through `nervix::connector(implementation)`, and the server, the composition
-  root and the only crate that names every connector, converts it once into the connector's own
-  plan. [Plans and the composition root](docs/src/connector-contract.md#plans-and-the-composition-root)
+  connector declarations (`nervix::connector(declaration)`) stay driver-free so vocabulary,
+  language, decisions, console and CLI read them directly, while the decision layer, vocabulary,
+  language and connector declarations name no connector implementation crate, which the compiler
+  refuses through `nervix::connector(implementation)`. The server, the composition root and the
+  only crate that names every connector implementation, converts each vocabulary plan once into the
+  connector's own plan. [Plans and the composition root](docs/src/connector-contract.md#plans-and-the-composition-root)
 - Ingestors and emitters share one lifecycle. `open(plan, host)` is the only constructor of a
   connector crate's entity, and the host opens each instance once and keeps it across failures:
   `resume` acquires or repairs its transport, `suspend` stops using it, `verify_entity` checks a
@@ -330,23 +342,34 @@ checklists.
 - Models, plans and runtime composition nest connector, then entity. Every entity, a second one
   included, has its own plan variant and concrete connector type; no mode flag or shared private
   mechanism replaces an entity boundary. The type declares its vocabulary kind
-  (`IngestorConnector::KIND`, or the emitter's `KIND` and object-safe `EmitterLifecycle::kind()`),
-  and the composition root asserts plan-to-implementation kinds at compile time.
-- Every connector and entity fact a statement can name lives in its vocabulary declaration:
-  reference kind, external locator and name rule, ordered options and required choices, delivery
-  and publishing modes, quiesce, header model, typed metadata, envelope clauses, batching, transfers
-  that can break partway, bounds and waits. Grammar, registry, planning, completion, console and
-  documentation consume that declaration; the host executes its typed projection in the plan. No
-  reader keeps a second case table or default, and the registry names no connector crate
+  (`IngestorConnector::KIND`, or the emitter's `KIND` and object-safe `EmitterLifecycle::kind()`)
+  and exposes its connector's `ConnectorDeclarations::DEFINED_NAMES` alongside pooled clients and
+  partition inspectors; the composition root asserts plan-to-implementation kinds and declaration
+  identity at compile time.
+- Every connector declares the names it defines — client `CONFIG` keys, driver pass-through,
+  emitter `PROPERTIES` names and closed `VALUES` names — once in its driver-free declaration crate
+  through `ConnectorDeclarations` (`ConnectorDefinedNames`), stating empty kinds explicitly (`&[]`).
+  Every remaining connector and entity fact a statement can name lives in its vocabulary
+  declaration: reference kind, external locator and name rule, ordered options and required
+  choices, delivery and publishing modes, quiesce, header model, typed metadata, envelope clauses,
+  batching, transfers that can break partway, bounds and waits. Grammar, Models, registry,
+  planning, completion, console, CLI and documentation consume those declarations; the host
+  executes their typed projection in the plan. No reader keeps a second case table or default, and
+  the registry names no connector driver crate
   ([Entity declarations](docs/src/connector-contract.md#entity-declarations) owns the checklist).
 - Plexus writes only the modes each entity declares, with `MODE NO ACK`, `MODE ACK SEQUENTIAL`,
   `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. Transport levers
   are entity options, not mode variants. External locators are string literals validated by the
   entity and sent with their spelling intact; Nervix references stay typed identifiers.
-- Every client declares its `CONFIG` keys, types, required/default and confidential values, and
-  whether Nervix or a named driver namespace reads them. `CREATE` and `ALTER` validate
-  Nervix-owned keys and run available network-free driver checks before storage; only declared
-  driver pass-through remains raw.
+- Every connector client declares its `CONFIG` keys, types, presence/defaults, confidentiality,
+  file roles, readers and Nervix or driver ownership in its connector's `ConnectorDefinedNames`.
+  `CREATE` and `ALTER` validate Nervix-owned keys and run available network-free driver checks
+  before storage; only declared driver pass-through remains raw. Connector implementations read
+  client settings only through `ClientConfigReader` and their declared `ClientConfigKey` constants
+  (which apply declared defaults in one place and are enforced by
+  `nervix::undeclared_client_config_read`), never by literal key name or raw
+  `ClientConfigEntry::key` inspection, and map emitter `PROPERTIES` and closed `VALUES` directly
+  from their declared names without local name tables.
 - Connector names come from `ConnectorKind`'s display and entity names from their declarations, and
   every label and prefix (configuration errors, transports, metrics, logs, dataflow identifiers,
   `DESCRIBE`) derives from them, with no other spelling or case table; external protocol and
@@ -485,8 +508,9 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   Only a cluster disruption may lose work.
   [Planned operations cost backpressure, never data](#planned-operations-cost-backpressure-never-data)
 - **Memory admission.** Admit the full working set before spending and while holding none of
-  that class. A queued charge takes each freed byte, so holding a partial charge while waiting
-  can deadlock. Wait for room until the owner's limit, such as the caller's deadline, and refuse
+  that budget. Work in motion reserves in the node's total by its kind (`DataKind`); other memory
+  is charged to a class. A queued charge of a class takes each freed byte, and a request of the
+  total waits for its whole size, so holding a partial charge while waiting can deadlock. Wait for room until the owner's limit, such as the caller's deadline, and refuse
   only an impossible size immediately (`AdmissionError::ExceedsBudget`). Use one charge or
   `Executor::within_allowance` for that class, with all steps drawing from it without waiting or
   failing for memory. `try_reserve` and `Reservation::try_grow_to` serve optional extras only,
@@ -833,6 +857,12 @@ own contract.
   Expressions share one declared-type grammar.
 - Nullability is part of the type contract: required uninitialized fields are errors, and optional
   uninitialized fields finalize as typed nulls.
+- Equality (`=`, `!=`, `IS [NOT] DISTINCT FROM`, `IN`/`NOT IN`, simple `CASE`, `nullif`, and
+  constructed processor keys) returns a required `BOOL` where two missing values compare equal
+  (`NULL = NULL` is `TRUE`) and a missing value differs from any present value. Ordering
+  comparisons (`<`, `<=`, `>`, `>=`) and three-valued Boolean operators (`AND`, `OR`, `NOT`) keep
+  their own null contracts. [Comparison And
+  Equality](docs/src/filter-map-functions.md#comparison-and-equality)
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
   written headers.
@@ -881,6 +911,19 @@ own contract.
 - An aggregate argument that becomes a list element must be required. Every list element is
   non-null.
 - Correlators use explicit `left` and `right` scopes and never expose an ambiguous default input.
+- Deduplicators (`DEDUPLICATE ON SCHEMA`), reorderers (`BY SCHEMA`) and correlators (`CORRELATE BY
+  SCHEMA` with independent `LEFT` and `RIGHT` constructions) build typed keys against one existing
+  internal domain schema using shared `INHERIT` and ordered `SET` rules: required fields must be
+  initialized at exact type and sensitivity, and omitted optional fields finalize as typed nulls.
+  Processor key fields follow standard internal schema rules, including nested `ARRAY` and `VEC`
+  combinations: equality compares sequences recursively by length and element order, reorderers
+  compare keys lexicographically in schema declaration order regardless of `SET` order (with typed
+  nulls before present values and proper prefixes first), and a missing optional list is distinct
+  from a present empty list. Renaming a deduplicator key field changes execution identity and clears
+  remembered keyspaces even when it reads the same value; label-only schema edits preserve execution
+  identity. In `SHOW ... STATE`, deduplicator `seen_at` takes the first free `_<n>` suffix on
+  collision, while reorderer and correlator key fields stay separate under the `ordering_key.<field>`
+  and `correlation_key.<field>` scopes.
 - Relay names are graph references, never top-level field qualifiers; materialized state is the
   explicit exception, through the `relay_state.<relay>.<field>` namespace.
 
@@ -1084,8 +1127,9 @@ precedent.
   class holds back what feeds it rather than dropping or refusing what it was handed.
 - Backpressure is the one control of data-plane resources, and the data plane has no magic limits.
   What a data-plane path holds, the bookkeeping that keeps its processing correct included (channel
-  watermarks, acknowledgement and admission state, outcomes kept for reconciliation), is charged to
-  an executor memory class or to a bound declared with its capacity and overflow. A full bound holds
+  watermarks, acknowledgement and admission state, outcomes kept for reconciliation), is reserved
+  in the node's total, charged to an executor memory class or held within a bound declared with its
+  capacity and overflow. A full bound holds
   back the work that would fill it, as a capacity refusal its sender retries, a held delivery or a
   wait for a place, until room returns. No count, cap, budget, quota or eviction of its own drops,
   forgets, refuses or invalidates work or that bookkeeping when it fills, and work fails only when
@@ -1144,9 +1188,11 @@ in the same change.
   external systems. The Quiesce Extra supports draining behind a closed gate when Data and the
   Data Completion Extra are full, and capturing and saving state and unprocessed input locally.
   Work can reserve above Data within the unused allowance of its kind. Every reservation counts
-  in the same total, and using one extra leaves the others' allowance available. As memory frees,
-  the use of the extra taken first shrinks first. An extra admits no work of its own and never
-  sets the size of a batch or buffer.
+  in the same total, and using one extra leaves the others' allowance available. A reservation
+  keeps how many of its bytes its extra let it take above Data and gives exactly those back to that
+  extra when it ends. Whenever memory frees and the extras' use adds up to more than the total
+  holds above Data, the use leaks back into Data, the extra taken first first. An extra admits no
+  work of its own and never sets the size of a batch or buffer.
 - **Admission order.** Work this node has accepted comes first, then a batch arriving from another
   node, then what a source brings in, including an ingestor's read or a generator's output. While
   the total is above Data, freed memory goes to no request without an extra. A query's input
@@ -1209,7 +1255,6 @@ apply throughout the transition.
 
 | Current mechanism | Removed by |
 | --- | --- |
-| The `relay` and `intake` memory pools | [Node Memory 05](https://app.clickup.com/t/86bd821rz) |
 | The `state_read` and `state_read_cache` pools | [Node Memory 06](https://app.clickup.com/t/86bd821t8) |
 | The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
@@ -1223,8 +1268,9 @@ apply throughout the transition.
   branch task publishes immutable generations there, and the shared writer persists, announces and
   replicates them. The change that adds the kind also ships its fingerprinted placement identity,
   its archive section, its typed inspection, its external chaos coverage and its qualification
-  ledger. The rows a reorderer holds are the one exception: they have no archive section until
-  [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) adds it together with their
+  ledger. The rows a reorderer holds and the records a correlator holds are the two exceptions: they
+  have no archive section until [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) and
+  [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) add it together with their
   acknowledgements, because a source sends a row it was never answered for again after a restore,
   and an archived copy would come out beside it. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
@@ -1251,9 +1297,13 @@ apply throughout the transition.
 
 - Every inferencer runs through one implementation: the model runs once for each admitted batch,
   before any route, batched or one message at a time, and a route's `FLUSH` governs dispatch only.
-  `STATE` is a variation of one message at a time that carries its tensors from message to message,
-  never a second execution path, and an inferencer behaves differently with and without `STATE`
-  only where [Carried state](docs/src/processors.md#carried-state) declares it.
+  `STATE SCHEMA <schema> INITIALIZE { ... } SAVE { ... }` is a variation of one message at a time
+  that carries named fields of an internal schema from message to message, never a second execution
+  path, and an inferencer behaves differently with and without carried state only where [Carried
+  state](docs/src/processors.md#carried-state) declares it: `INITIALIZE` sets every field once with
+  `ZEROS` or a deterministic constant of its exact non-null type, `INPUTS` reads each field whole
+  via `state.<field>`, `SAVE` binds each field directly to one model output port (never declared in
+  `OUTPUT SCHEMA`), and all state fields advance atomically only for accepted calls.
 - An inferencer form the grammar accepts is honoured by the runtime in the same change; no accepted
   clause, declaration or mode is stored and ignored. [Inferencer State And
   Recovery](docs/src/inferencer-state.md) owns the carried state's contract.
@@ -1314,11 +1364,19 @@ apply throughout the transition.
   to resend, count as delivered or fail its messages. Report and count each outcome. Never guess
   what the receiver kept or let a host, connector or fixed rule override the declared policy.
 - Keep all accepted records through planned and routine operations (alteration, move, drain,
-  rebalance, handoff, pause, quiesce, repartition, reconciliation retry, orderly restart) and
-  healthy-cluster conditions (closed gate, full queue or buffer, held CPU permits, owner or
-  channel replacement, slow consumer or peer). Wait, hold or apply backpressure. Never negatively
-  acknowledge, drop, fail, return for resending or divert accepted work to an error route to make
-  progress. Hold only as much and as long as the change needs.
+  cordon, rebalance, handoff, pause, quiesce, repartition, reconciliation retry, orderly restart)
+  and healthy-cluster or internal-reconfiguration conditions (closed gate, full queue or buffer,
+  held CPU permits, owner or channel replacement, slow consumer or peer, temporarily unplaced
+  downstream consumer). Wait, hold or apply backpressure until placement or readiness is restored.
+  Never negatively acknowledge, drop, fail, falsely confirm, return for resending or divert
+  accepted work to an error route to make progress. Hold only as much and as long as the change
+  needs.
+- Internal planned behavior and internal reconfiguration never cause data loss. The only
+  acceptable cause of data loss is a failure outside Nervix's scope, such as a physical server
+  crash. Whenever internal reconfiguration leaves a required downstream part unplaced or
+  temporarily unavailable, pause the data path through backpressure and resume automatically once
+  everything is placed; never propose or implement refusing or dropping records as a substitute for
+  pausing.
 - Repair apparent deadlocks by reordering closes, drains and handoffs. Resending duplicates
   work for consumers that already took it, and a `MODE NO ACK` source loses it.
 - Transient refusal or loss of accepted work is a defect regardless of its comments, docs, tests
@@ -1862,14 +1920,24 @@ under `cfg_attr(nervix_lint, ...)`, move with their module, and state the actual
 lifecycle, observer, outside or bounded execution with reasons and bounded identities; no owner
 catalog, count allowance or filename exception substitutes for one.
 
-- `nervix::layer` marks each documented layer boundary. Connector engines and their contract also
-  declare `nervix::input(plans, reason = "...")`, because their layer grants no permission to
-  consume configuration Models. `nervix::value(model, ...)` marks the public configuration union,
-  `nervix::value(name, ...)` shared name types and `nervix::value(cluster_access, ...)` the cluster
-  observation capability, as reviewed semantic roles rather than spellings. Resolved references and
-  normalized interface and body types enforce the Model and language boundaries, recurring
-  data-plane call edges diagnose awaited cluster access, and language dependency and inactive import
-  provenance stay a separate source and manifest check.
+- `nervix::layer` marks each documented layer boundary, including `connector_declarations` for the
+  driver-free declaration contract and per-connector declaration crates. Connector declaration
+  crates declare `nervix::connector(declaration, reason = "...")` so vocabulary, language,
+  decisions and edges may consume them; connector driver crates declare
+  `nervix::connector(implementation, reason = "...")` and `nervix::input(plans, reason = "...")`
+  and are refused in primitives, connector declarations, vocabulary, language and decisions by
+  `nervix::connector_dependency`. Connector engines and their contract declare
+  `nervix::input(plans, reason = "...")`, because their layer grants no permission to consume
+  configuration Models. `nervix::value(model, ...)` marks the public configuration union,
+  `nervix::value(name, ...)` shared name types, `nervix::value(cluster_access, ...)` the cluster
+  observation capability, and `nervix::value(client_config_entry|client_config_key, ...)` the
+  client-configuration entry and declared-key types, as reviewed semantic roles rather than
+  spellings. `nervix::undeclared_client_config_read` refuses direct `ClientConfigEntry::key`
+  inspection or destructuring and ad-hoc `ClientConfigKey` construction inside non-harness
+  connector implementations. Resolved references and normalized interface and body types enforce
+  the Model and language boundaries, recurring data-plane call edges diagnose awaited cluster
+  access, and language dependency and inactive import provenance stay a separate source and
+  manifest check.
 - `nervix::value(host_handle, ...)` marks a handle a host gives the connector it drives, and each
   public method of one names the service it hands over with `nervix::host_service(<service>, ...)`.
   `nervix::host_services(<service>, ..., reason = "...")` on a crate, module, type, trait,

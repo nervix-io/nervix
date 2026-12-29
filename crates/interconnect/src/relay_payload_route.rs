@@ -56,6 +56,14 @@ impl RelayPayloadBranch {
     }
 }
 
+/// The coarse delivery kind of a [`RelayPayloadRoute`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPayloadKind {
+    Routed,
+    SubscriptionFanout,
+    Ingress,
+}
+
 /// What the receiver of a relay payload does with it.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RelayPayloadRoute {
@@ -78,6 +86,14 @@ pub enum RelayPayloadRoute {
 }
 
 impl RelayPayloadRoute {
+    pub fn kind(&self) -> RelayPayloadKind {
+        match self {
+            Self::Ingress { .. } => RelayPayloadKind::Ingress,
+            Self::Routed(_) => RelayPayloadKind::Routed,
+            Self::SubscriptionFanout(_) => RelayPayloadKind::SubscriptionFanout,
+        }
+    }
+
     /// The route of the part that starts `rows` records into this payload. A part keeps the
     /// positions its records have in the whole batch. `None` when a position leaves its range.
     pub fn at_offset(&self, rows: u64) -> Option<Self> {

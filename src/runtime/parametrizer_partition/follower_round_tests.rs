@@ -21,13 +21,16 @@ use meticulous::ResultExt as _;
 use nonzero_ext::nonzero;
 
 use super::{
-    super::tests::{at, subject, tenant},
+    super::{
+        linked_branches::LinkedBranches,
+        tests::{at, ordered, subject, tenant},
+    },
     *,
 };
 
 /// The tenants whose branches these tests place. The partition keeps two branches, so there is
 /// always a tenant without one.
-const TENANTS: [&str; 4] = ["acme", "beta", "delta", "gamma"];
+pub(super) const TENANTS: [&str; 4] = ["acme", "beta", "delta", "gamma"];
 
 /// The nodes that follow the partition. The first two are in its schedule. The last one runs an
 /// entry point, and follows once it asked the owner for a branch.
@@ -58,38 +61,35 @@ pub(super) struct Table {
 
 impl Table {
     pub(super) fn of_owner(owner: &ParametrizerPartition) -> Self {
-        let branches = owner.table.branches.iter();
-        Self::of(
-            owner.table.version,
-            branches.map(|(key, entry)| (key, entry.clone())),
-        )
+        Self::of(owner.table.version, &owner.table.branches)
     }
 
     /// The owner's table `service` holds, if it holds one.
     pub(super) fn held_by(service: &ParametrizerPartitionService) -> Option<Self> {
-        let view = service.view.load_full();
-        view.owner.as_ref()?;
-        Some(Self::of(
-            view.version,
-            view.decided().map(|(key, entry)| (key, entry.clone())),
-        ))
+        Self::shown_by(&service.view.load_full())
     }
 
-    fn of<'table>(
-        version: u64,
-        entries: impl IntoIterator<Item = (&'table BranchKey, BranchTableEntry)>,
-    ) -> Self {
+    /// The owner's table `view` shows, if one has reached its node.
+    pub(super) fn shown_by(view: &BranchTableView) -> Option<Self> {
+        view.owner.as_ref()?;
+        Some(Self::of(view.version, &view.branches))
+    }
+
+    fn of(version: u64, entries: &LinkedBranches) -> Self {
         let mut branches = BTreeMap::new();
-        for (key, entry) in entries {
-            let name = TENANTS
-                .into_iter()
-                .find(|name| &tenant(name) == key)
-                .assured("a table holds only branches these tests place");
-            let mut told = entry;
-            // How a branch came into a follower's table is a note of that follower.
-            told.witnessed = false;
-            branches.insert(name, told);
+        for name in TENANTS {
+            if let Some(entry) = entries.get(&tenant(name)) {
+                let mut told = entry.clone();
+                // How a branch came into a follower's table is a note of that follower.
+                told.witnessed = false;
+                branches.insert(name, told);
+            }
         }
+        assert_eq!(
+            branches.len(),
+            entries.len(),
+            "a table holds only branches these tests place"
+        );
         Self { version, branches }
     }
 }
@@ -287,7 +287,7 @@ impl FollowerNews for Way<'_> {
         let held = if follower.runs_graphs {
             follower
                 .service
-                .take_news(&owning(), news, |version| {
+                .take_news(&owning(), &news, |version| {
                     std::future::ready(complete_table(&self.nodes.home, version))
                 })
                 .await
@@ -304,20 +304,11 @@ impl FollowerNews for Way<'_> {
     }
 }
 
-/// The table of the owner's node as a follower builds it from the pages that node serves. They do
-/// not say how a branch came into the view of the owner's node.
+/// The table of the owner's node as a follower builds it from the pages that node serves.
 pub(super) fn served_table(home: &ParametrizerPartitionService) -> BranchTableView {
     let view = home.view.load_full();
-    let mut entries = Vec::with_capacity(view.branches.len());
-    for (key, entry) in view.decided() {
-        entries.push(BranchTableEntryWire {
-            key: BranchKey::to_remote_key(&Some(key.clone())),
-            incarnation: entry.incarnation,
-            draining: entry.draining,
-            wasm: entry.wasm.clone(),
-        });
-    }
-    BranchTableView::replace_from_wire(owning(), view.version, entries)
+    let entries = view.wire_entries(0, view.branches.len());
+    BranchTableView::replace_from_wire(tenant_order(), owning(), view.version, entries)
         .assured("a branch these tests place has a valid key")
 }
 
@@ -341,9 +332,11 @@ pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerP
         owner,
         owning(),
         RelayPartitioning::Whole,
+        tenant_order(),
         1,
         Default::default(),
         None,
+        Arc::default(),
     )
 }
 
@@ -355,10 +348,10 @@ pub(super) fn owner_from(
 ) -> (ParametrizerPartition, Arc<ParametrizerPartitionService>) {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        nonzero!(2usize),
+        Some(nonzero!(2usize)),
         std::time::Duration::from_millis(3),
         followers,
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
     for BranchSnapshotEntry {
@@ -366,9 +359,10 @@ pub(super) fn owner_from(
         last_ingestion,
         incarnation,
         wasm,
+        claimed_in,
     } in stored.entries
     {
-        owner.restore_entry(key, last_ingestion, incarnation, wasm);
+        owner.restore_entry(ordered(&key), last_ingestion, incarnation, wasm, claimed_in);
     }
     owner.registry.set_version(stored.version);
     owner.table.version = stored.version;
@@ -476,7 +470,7 @@ impl Partition {
 
     /// An entry point asks for the branch of tenant `name`.
     fn place(&mut self, name: &str, troubles: Troubles) {
-        let placed = self.owner.place(tenant(name), at(self.now));
+        let placed = self.owner.place(ordered(&tenant(name)), at(self.now));
         self.publish(placed.publication, troubles);
     }
 
@@ -846,7 +840,10 @@ fn a_follower_that_answers_with_another_table_stays_behind() {
     }
 
     let mut partition = Partition::start();
-    let change = partition.owner.place(tenant("acme"), at(1)).publication;
+    let change = partition
+        .owner
+        .place(ordered(&tenant("acme")), at(1))
+        .publication;
     let way = HoldsNone(Way::new(&partition.nodes, Troubles::default()));
     let round = partition
         .nodes
@@ -946,13 +943,13 @@ fn a_follower_refuses_news_of_a_node_that_does_not_own_the_partition() {
 
     let change = partition
         .owner
-        .place(tenant("beta"), at(1))
+        .place(ordered(&tenant("beta")), at(1))
         .publication
         .verified("a new branch changes the table");
     let answer = follower
         .take_news(
             &node("node-3"),
-            BranchPublicationRequest::Publish(change),
+            &BranchPublicationRequest::Publish(change),
             |version| std::future::ready(complete_table(&partition.nodes.home, version)),
         )
         .now_or_never();
@@ -977,25 +974,22 @@ async fn a_table_that_arrives_late_does_not_replace_later_news() {
     let arrival = blocking::Mutex::new(Some(arrival));
     let home = partition.nodes.home.clone();
     let owner = owning();
-    let mut late = std::pin::pin!(follower.take_news(
-        &owner,
-        BranchPublicationRequest::ReplaceTable {
-            subject: subject(),
-            version: announced,
-        },
-        |version| {
-            let first = arrival.lock().take();
-            let home = home.clone();
-            async move {
-                match first {
-                    Some(arrival) => Ok(arrival
-                        .await
-                        .assured("this test keeps the sender until it sends")),
-                    None => complete_table(&home, version),
-                }
+    let news = BranchPublicationRequest::ReplaceTable {
+        subject: subject(),
+        version: announced,
+    };
+    let mut late = std::pin::pin!(follower.take_news(&owner, &news, |version| {
+        let first = arrival.lock().take();
+        let home = home.clone();
+        async move {
+            match first {
+                Some(arrival) => Ok(arrival
+                    .await
+                    .assured("this test keeps the sender until it sends")),
+                None => complete_table(&home, version),
             }
-        },
-    ));
+        }
+    },));
     assert!(
         late.as_mut().now_or_never().is_none(),
         "the follower is still reading the table"
@@ -1073,7 +1067,10 @@ fn a_follower_that_leaves_during_a_round_is_passed_over_and_stays_behind() {
 
     let mut partition = Partition::start();
     partition.place("acme", Troubles::default());
-    let change = partition.owner.place(tenant("beta"), at(2)).publication;
+    let change = partition
+        .owner
+        .place(ordered(&tenant("beta")), at(2))
+        .publication;
     let way = DepartingFollower {
         inner: Way::new(&partition.nodes, Troubles::default()),
         departing: node("node-2"),

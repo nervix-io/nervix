@@ -48,12 +48,12 @@ impl ViewStep {
                 DiffItem::Update {
                     old: (_, old),
                     new: (_, entry),
-                } => (old.decision.is_some() && entry.decision.is_none(), entry),
+                } => (old.is_decided() && !entry.is_decided(), entry),
                 DiffItem::Remove(..) => continue,
             };
-            match &entry.decision {
+            match entry.decision() {
                 Some(decision) => {
-                    entry.parts.follow_at(
+                    entry.parts().follow_at(
                         if decision.draining {
                             BranchStanding::Draining
                         } else {
@@ -61,11 +61,11 @@ impl ViewStep {
                         },
                         sequence,
                     );
-                    entry.parts.end_earlier_at(sequence);
+                    entry.parts().end_earlier_at(sequence);
                 }
                 None if removed => {
-                    entry.parts.follow_at(BranchStanding::Ended, sequence);
-                    entry.parts.end_earlier_at(sequence);
+                    entry.parts().follow_at(BranchStanding::Ended, sequence);
+                    entry.parts().end_earlier_at(sequence);
                 }
                 // A unit holds a lifetime the owner has not decided about.
                 None => {}
@@ -80,10 +80,10 @@ impl ViewStep {
         if self.changed_nothing() {
             return;
         }
-        for (_, entry) in self.next.branches.iter() {
-            if entry.decision.is_none() {
-                entry.parts.follow_at(BranchStanding::Ended, sequence);
-                entry.parts.end_earlier_at(sequence);
+        for entry in self.next.branches.held() {
+            if !entry.is_decided() {
+                entry.parts().follow_at(BranchStanding::Ended, sequence);
+                entry.parts().end_earlier_at(sequence);
             }
         }
     }
@@ -198,7 +198,7 @@ impl ParametrizerPartitionService {
                 return false;
             }
             self.decide_all_while_locked(&mut taken, |current| {
-                StdArc::new(table.clone().adopting_parts(current))
+                StdArc::new(table.clone().in_place_of(current))
             })
         };
         if tell {
@@ -236,17 +236,16 @@ impl ParametrizerPartitionService {
 
     /// Put the complete table `view` in the place of this node's view, unless that is a later one
     /// of the same owner. Returns whether it did. The caller announces the view.
-    pub(super) fn replace_view(&self, view: &BranchTableView) -> bool {
+    pub(super) fn replace_view(&self, view: BranchTableView) -> bool {
+        let view = StdArc::new(view);
         let taken = std::cell::Cell::new(true);
         self.decide_all(|current| {
             // As for a change, the answer must describe the final attempt.
             taken.set(current.owner != view.owner || current.version <= view.version);
             if !taken.get() {
                 current.clone()
-            } else if self.decides_here {
-                StdArc::new(view.clone().adopting_parts(current))
             } else {
-                StdArc::new(view.clone().read_beside(current).adopting_parts(current))
+                StdArc::new(BranchTableView::clone(&view).in_place_of(current))
             }
         });
         taken.get()
@@ -265,11 +264,11 @@ impl ParametrizerPartitionService {
                 missed.entry(key).map(|held| held.incarnation) != Some(entry.incarnation)
             })
             .count();
-        self.replace_view(&BranchTableView::of_table(
-            self.scheduled_owner.clone(),
+        self.replace_view(BranchTableView::of_table(
             &owner.table,
+            self.scheduled_owner.clone(),
         ));
-        self.announce_endings();
+        self.announce_view();
         self.count_created(created);
     }
 
@@ -306,8 +305,9 @@ impl ParametrizerPartitionService {
                     let _replaced_structure = replaced.structure.lock();
                     let _structure = self.structure.lock();
                     let previous = replaced.view.load_full();
-                    self.view
-                        .rcu(|current| StdArc::new(current.adopting_late_parts(&previous)));
+                    self.view.rcu(|current| {
+                        StdArc::new(BranchTableView::clone(current).adopting_parts(&previous))
+                    });
                     publish();
                     replaced.supersede();
                     (previous, next)
@@ -318,7 +318,10 @@ impl ParametrizerPartitionService {
                         .assured("a partition decides about its branches fewer than 2^64 times");
                     *decisions = next;
                     publish();
-                    (StdArc::new(BranchTableView::default()), next)
+                    (
+                        StdArc::new(BranchTableView::empty(self.view.load().order().clone())),
+                        next,
+                    )
                 }
             }
         };

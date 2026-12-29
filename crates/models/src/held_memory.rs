@@ -2,8 +2,7 @@
 //! holder.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** The closed set of holder kinds, a node's report of what its graphs hold, and what an
-//!   inspection shows of a node whose report it could not obtain.
+//! - **Owns.** The closed set of holder kinds and a node's report of what its graphs hold.
 //! - **Depends on.** Serialization primitives.
 //! - **Must not know.** How a node counts its bytes, which holder holds what, or how a report
 //!   travels between nodes.
@@ -68,11 +67,13 @@ pub enum HeldMemoryHolder {
     Runs,
     /// A WASM processor guest's linear memory and table, for as long as the guest lives.
     Guests,
+    /// Live branches' runtime structures, channels and per-branch metric series on this node.
+    Branches,
 }
 
 impl HeldMemoryHolder {
     /// Every kind, in the order a report lists them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Ingest,
         Self::Buffers,
         Self::Relays,
@@ -84,6 +85,7 @@ impl HeldMemoryHolder {
         Self::Sessions,
         Self::Runs,
         Self::Guests,
+        Self::Branches,
     ];
 
     /// The name a text rendering and a metric label give the kind.
@@ -100,6 +102,7 @@ impl HeldMemoryHolder {
             Self::Sessions => "sessions",
             Self::Runs => "runs",
             Self::Guests => "guests",
+            Self::Branches => "branches",
         }
     }
 
@@ -117,6 +120,7 @@ impl HeldMemoryHolder {
             Self::Sessions => 8,
             Self::Runs => 9,
             Self::Guests => 10,
+            Self::Branches => 11,
         }
     }
 }
@@ -178,30 +182,6 @@ impl fmt::Display for HeldMemoryReport {
     }
 }
 
-/// What an inspection shows of a live node's held memory.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum NodeHeldMemory {
-    /// The figures the node reported when the node that answered asked it.
-    Reported(HeldMemoryReport),
-    /// The node that answered asked and obtained no figures: the node left, or its answer failed.
-    Unavailable {
-        /// Why, as the node that answered describes it.
-        reason: String,
-    },
-}
-
-/// Renders the figures as [`HeldMemoryReport`] does, or `not available: <reason>`.
-impl fmt::Display for NodeHeldMemory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Reported(report) => report.fmt(f),
-            Self::Unavailable { reason } => write!(f, "not available: {reason}"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,15 +210,8 @@ mod tests {
         assert_eq!(
             report.to_string(),
             "total=40 ingest=1 buffers=2 relays=3 waiting_for_room=4 deliveries=5 emitters=6 \
-             generators=7 state=8 sessions=9 runs=10 guests=11"
+             generators=7 state=8 sessions=9 runs=10 guests=11 branches=12"
         );
         assert_eq!(report.bytes_of(HeldMemoryHolder::Deliveries), Some(5));
-        assert_eq!(
-            NodeHeldMemory::Unavailable {
-                reason: "the node left".to_string()
-            }
-            .to_string(),
-            "not available: the node left"
-        );
     }
 }

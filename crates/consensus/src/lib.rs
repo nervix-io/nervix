@@ -100,6 +100,8 @@ mod archive_count_tests;
 mod cluster_identity;
 mod cluster_parameters;
 mod command_execution;
+mod committed_unit;
+pub use committed_unit::{AppliedUnit, CommittedUnit};
 mod continuation_secret;
 mod licensing;
 pub use licensing::{
@@ -4737,6 +4739,20 @@ impl Observer {
             .borrow_watched()
             .current_leader
             .clone()
+    }
+
+    /// Whether the membership Raft committed lists `node`, voter or learner. It is read from the
+    /// metrics a [`RaftTopologyWatcher`] wakes on, so a waiter that subscribed to the topology
+    /// before this read wakes at the committed change that drops `node`.
+    pub fn committed_membership_lists(&self, node: &ClusterNodeName) -> bool {
+        self.inner
+            .raft
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership()
+            .nodes()
+            .any(|(member, _)| member == node)
     }
 
     pub async fn membership_nodes(&self) -> BTreeMap<ClusterNodeName, String> {

@@ -16,9 +16,11 @@
 use std::ops::Range;
 
 use arrow_array::{
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array,
-    UInt16Array, UInt32Array,
+    Decimal128Array, Decimal256Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, UInt8Array, UInt16Array, UInt32Array,
 };
+use nervix_decimal::ExactTotal;
+use nervix_models::{DecimalType, DecimalValue, DecimalWidth};
 
 use super::{two_stacks::MergeableAggregate, *};
 
@@ -66,14 +68,27 @@ impl IntegerSum {
         self.sum = self.sum.checked_sub(sum).assured(SUM_BOUND);
     }
 
-    /// `SUM` in the integer type its call chose, which is null when no row contributed and an
-    /// error when the sum does not fit that type.
+    /// `SUM` in the integer type its call chose, or `AVG` in a `DECIMAL` type its call chose;
+    /// null when no row contributed and an error when the result does not fit that type.
     pub(super) fn evaluate(
         &self,
+        function: WindowAggregateFunction,
         output_type: &ArrowDataType,
     ) -> error_stack::Result<ArrayRef, WindowProcessorError> {
         if self.values == 0 {
             return Ok(new_null_array(output_type, 1));
+        }
+        if function == WindowAggregateFunction::Avg {
+            let target = DecimalType::of_arrow(output_type)
+                .verified("exact integer sum evaluates AVG only for a DECIMAL result type");
+            let total = ExactTotal::from_integer_sum(self.values, self.sum);
+            let value = total.average_into(0, target.digits()).ok_or_else(|| {
+                Report::new(WindowProcessorError::StatisticOverflow {
+                    function,
+                    data_type: output_type.clone(),
+                })
+            })?;
+            return Ok(decimal_singleton(target, value));
         }
         let sum = self.sum;
         let array: Option<ArrayRef> = match output_type {
@@ -113,6 +128,85 @@ impl IntegerSum {
         Report::new(WindowProcessorError::SumOverflow {
             data_type: output_type.clone(),
         })
+    }
+}
+
+/// The exact sum of the present values of a `DECIMAL` argument, retracted by exact subtraction.
+#[derive(Debug, Clone)]
+pub(in crate::runtime) struct DecimalSum {
+    source_scale: u8,
+    total: ExactTotal,
+}
+
+impl DecimalSum {
+    /// The source scale if `data_type` is a `DECIMAL`, or `None` otherwise.
+    pub(super) fn reads(data_type: &ArrowDataType) -> Option<u8> {
+        DecimalType::of_arrow(data_type).map(DecimalType::scale)
+    }
+
+    pub(super) fn new(source_scale: u8) -> Self {
+        Self {
+            source_scale,
+            total: ExactTotal::default(),
+        }
+    }
+
+    pub(super) fn admit(&mut self, column: &ArgumentColumn, rows: Range<usize>) {
+        column.admit_decimal_sum(rows, &mut self.total);
+    }
+
+    pub(super) fn retract(&mut self, column: &ArgumentColumn, rows: Range<usize>) {
+        column.retract_decimal_sum(rows, &mut self.total);
+    }
+
+    /// `SUM` or exact `AVG` in the `DECIMAL` type its call chose: null when no row contributed and
+    /// an error when the result does not fit that type.
+    pub(super) fn evaluate(
+        &self,
+        function: WindowAggregateFunction,
+        output_type: &ArrowDataType,
+    ) -> error_stack::Result<ArrayRef, WindowProcessorError> {
+        if self.total.count() == 0 {
+            return Ok(new_null_array(output_type, 1));
+        }
+        let target = DecimalType::of_arrow(output_type)
+            .verified("a decimal sum serves only SUM and AVG into a DECIMAL result type");
+        let value = match function {
+            WindowAggregateFunction::Sum => self
+                .total
+                .sum_into(self.source_scale, target.digits())
+                .ok_or_else(|| {
+                    Report::new(WindowProcessorError::SumOverflow {
+                        data_type: output_type.clone(),
+                    })
+                })?,
+            WindowAggregateFunction::Avg => self
+                .total
+                .average_into(self.source_scale, target.digits())
+                .ok_or_else(|| {
+                    Report::new(WindowProcessorError::StatisticOverflow {
+                        function,
+                        data_type: output_type.clone(),
+                    })
+                })?,
+            _ => None.verified("a decimal sum serves only SUM and AVG"),
+        };
+        Ok(decimal_singleton(target, value))
+    }
+}
+
+fn decimal_singleton(target: DecimalType, value: DecimalValue) -> ArrayRef {
+    let data_type = target.arrow_data_type();
+    match target.width() {
+        DecimalWidth::Bits128 => {
+            let unscaled = value
+                .unscaled_i128()
+                .verified("a 128-bit decimal value fits i128");
+            StdArc::new(Decimal128Array::from(vec![unscaled]).with_data_type(data_type))
+        }
+        DecimalWidth::Bits256 => {
+            StdArc::new(Decimal256Array::from(vec![value.unscaled()]).with_data_type(data_type))
+        }
     }
 }
 

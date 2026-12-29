@@ -106,8 +106,15 @@ reads credentials from that query parameter or the login form. An `Authorization
 authenticates the server's console requests, but supplying it when loading the page does not sign
 the browser app in; the page still shows its login form.
 
-The query parameter puts credentials into browser history and server access logs, so prefer the
-login form for anything but a local cluster.
+The query parameter puts the encoded login token into browser history, bookmarks, screenshots, and
+server access logs, so prefer the interactive login form over HTTPS (`--web-console-https-listen-addr`)
+for anything beyond a local cluster.
+
+In the browser REPL, commands that enter a user password position (valid, unfinished, malformed, or
+mixed) are omitted from `ArrowUp` command history, echoed in the terminal with `<redacted>` instead
+of the password, never persisted across page reloads or browser storage, and never sent raw in
+autocomplete requests. Error diagnostics redact password spans or omit the source excerpt when the
+password boundary cannot be recovered.
 
 ## Layout
 
@@ -416,9 +423,10 @@ shows `CLIENT SECRET '<key>'`. A RabbitMQ queue offers its declared `NO ACK`, `A
 `ACK PARALLEL` modes; the parallel window, batch timeout and retry settings are retained in the
 preview and submitted command. An entity that supports rate limits in some delivery mode edits
 its [`RATE LIMIT`](./ingestors.md#rate-limits) clauses as ordered rows of a count, an optional
-`OF` measure expression, a `PER` period and a `BURST`, each kept as typed. The chosen delivery mode
-determines whether a row can be added. If the mode refuses rate limits, the form shows the reason
-from the entity's declaration. The draft
+`OF` measure expression, a `PER` period, a `BURST` and a required `PAUSE` or `SKIP` behavior
+offered from the entity and delivery mode's declaration, each kept as typed. The chosen delivery
+mode determines whether a row can be added and which behaviors are enabled. If the mode refuses rate
+limits or `PAUSE`, the form shows the reason from the entity's declaration. The draft
 names the clause and the part a row is missing, and the preview writes the clauses after the mode
 in row order. A topic,
 queue, subject, channel, consumer group, queue group or subscription keeps its text exactly as

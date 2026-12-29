@@ -379,6 +379,33 @@ impl UnitRelays {
         }
     }
 
+    /// Takes every batch waiting with the unit whose branch key `matches` selects and refuses it
+    /// with `reason`, so its source sends it again.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller's predicate only checks whether a waiting batch's key should be \
+                      refused"
+        )
+    )]
+    pub(in crate::runtime) fn refuse_waiting_for(
+        &self,
+        matches: impl Fn(&Option<BranchKey>) -> bool,
+        reason: &str,
+    ) {
+        for relay in &self.relays {
+            for (batch, work) in relay
+                .readers
+                .take_waiting_matching(&matches, &self.counters)
+            {
+                for ack in batch.acks.iter() {
+                    ack.no_ack(reason);
+                }
+                drop(work);
+            }
+        }
+    }
+
     /// Ends the unit's reading as the drop that destroys the processor does: what neither the unit
     /// nor a branch took is released as done, and counted in `released`.
     pub(super) fn depart_releasing(&self, released: &mut entity_drop::DiscardedWorkCounts) {
@@ -425,7 +452,7 @@ impl WaitingLook {
 /// Where the unit lets one branch read. The branch's task leaves an offer here, and the unit takes
 /// it as it lets the branch read. A branch that lets go of its inputs leaves another one.
 #[derive(Clone)]
-pub(super) struct ReadingOffer(Arc<blocking::Mutex<Option<OfferedReading>>>);
+pub(in crate::runtime) struct ReadingOffer(Arc<blocking::Mutex<Option<OfferedReading>>>);
 
 struct OfferedReading {
     begin: oneshot::Sender<BranchReading>,
@@ -475,7 +502,7 @@ impl ReadingOffer {
 impl ReadingOffer {
     /// The offer of a task that never reads. It counts as taken, so what comes for its branch waits
     /// with the unit.
-    pub(super) fn of_no_reader() -> Self {
+    pub(in crate::runtime) fn of_no_reader() -> Self {
         Self(Arc::new(blocking::Mutex::new(None)))
     }
 }

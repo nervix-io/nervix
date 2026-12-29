@@ -17,6 +17,7 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
+use nervix_execution::{DataKind, Reservation};
 use nervix_interconnect::{RelayPayload, TransportOptions};
 use nervix_models::{AckMode, ParseAsType, RelayName};
 use nervix_primitives::{
@@ -27,13 +28,10 @@ use nervix_relay_channel::TryTake;
 
 use super::*;
 use crate::{
-    runtime::{
-        remote_ack_owner::ReservedPosition,
-        test_fixtures::{
-            commit_remote_ack_alive_interval,
-            delivering_nodes::{
-                DeliveringNode, HANG_GUARD, LeavingBatch, ReceivingRun, small_relay_memory,
-            },
+    runtime::test_fixtures::{
+        commit_remote_ack_alive_interval,
+        delivering_nodes::{
+            DeliveringNode, HANG_GUARD, LeavingBatch, ReceivingRun, small_relay_memory,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
@@ -103,25 +101,18 @@ impl StoppedTransport {
             .await
     }
 
-    /// Takes every place in which the records of a delivery wait for their answers, so that each
-    /// delivery waits for one.
-    async fn take_every_place(&self) -> Vec<ReservedPosition<'_>> {
-        let dispatcher = self
-            .services
-            .remote_dispatcher
-            .as_ref()
-            .assured("the fixture gives its relay a dispatcher");
-        let mut places = Vec::new();
-        loop {
-            // A fresh turn of the scheduler, so its budget never hides a place that is free.
-            nervix_primitives::task::yield_now().await;
-            match dispatcher.registry.reserve_records().now_or_never() {
-                Some(place) => {
-                    places.push(place.expect("no delivery of this node used its places up"));
-                }
-                None => return places,
-            }
-        }
+    /// Takes all transfer memory on this node so that each delivery waits for memory before it
+    /// starts.
+    fn hold_transfer_memory(&self) -> Reservation {
+        let executor = self.runtime.executor();
+        let free = executor
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .assured("Data and the Transfer Extra fit in u64")
+            .saturating_sub(executor.data_memory().total_bytes);
+        executor
+            .try_reserve(DataKind::Transfer, free)
+            .assured("an idle node has all of its transfer room free")
     }
 }
 
@@ -179,7 +170,7 @@ async fn a_delivery_to_the_relay_owner_reports_its_records_alive_while_it_waits(
 #[nervix_primitives::test(start_paused = true)]
 async fn a_delivery_to_a_remote_consumer_reports_its_records_alive_while_it_waits() {
     let stopped = StoppedTransport::of_relay_owned_by("node-1", Runtime::default()).await;
-    let places = stopped.take_every_place().await;
+    let places = stopped.hold_transfer_memory();
     let (acks, mut completion) = AckSet::root();
     stopped
         .send(&one_row_batch(acks.clone()))
@@ -208,7 +199,7 @@ async fn a_held_delivery_reports_its_records_alive_at_the_committed_alive_interv
     let committed = Duration::from_millis(300);
     commit_remote_ack_alive_interval(&runtime, committed);
     let stopped = StoppedTransport::of_relay_owned_by("node-1", runtime).await;
-    let places = stopped.take_every_place().await;
+    let places = stopped.hold_transfer_memory();
     let (acks, mut completion) = AckSet::root();
     let started = Instant::now();
     stopped
