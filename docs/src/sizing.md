@@ -208,11 +208,20 @@ serves any number of such consumers, and their deliveries wait on the emitter's 
 client reads.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
-state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`
-of each runtime thread, for example, is not part of any pool. Neither are the public listeners'
-transport buffers, which their [listener bounds](node-settings.md#listener-bounds) cap instead:
-gRPC clients hold at most `--public-listener-max-connections` times `--client-session-grpc-server-connection-receive-window-bytes` of
-input on a node, 1 GiB at the defaults. Nor are the databases' memtables, the buffers that collect
+state, engines and the 8 MiB `--execution-thread-stack-bytes` of each runtime thread need memory
+beside them. HTTP endpoint bodies and WebSocket endpoint messages count in Data. With the
+default WebSocket limits, one node must be able to admit 144 MiB for a fragmented message,
+covering one frame and two assembly buffers during growth.
+
+Size the uncharged client transport buffers using the [listener limits](node-settings.md#listener-bounds).
+At the defaults the HTTP/2 receive windows alone hold up to 1 GiB of unread bytes per node.
+For each open gRPC stream add its decoder buffers, backings retained by submitted producer
+batches and its send queue. The stream limit and the connection limit bound how many can
+coexist. For each console WebSocket add its frame and assembly buffers and its write queue.
+The transport queues also carry encoded copies of consumer deliveries. The emitter's charge
+covers the delivery itself until settlement.
+
+The databases also use memtables, the buffers that collect
 new writes before they reach disk. Each of the 15 keyspaces, 11 in the node database and 4 in the
 consensus database, fills one up to 64 MiB, and a keyspace whose writes outpace its disk writes
 keeps up to four full ones waiting before its writers pause. Nervix does not limit them, so a

@@ -805,17 +805,17 @@ fn endpoints_declare_the_node_settings_that_bound_their_input() {
             }
         )));
     }
-    for setting in [
-        "endpoint-websocket-max-message-bytes",
-        "endpoint-websocket-max-frame-bytes",
+    for parameter in [
+        nervix_models::ClusterParameterKey::EndpointWebsocketMaxMessageBytes,
+        nervix_models::ClusterParameterKey::EndpointWebsocketMaxFrameBytes,
     ] {
         let limit = BufferBound::Bounded {
-            capacity: BufferCapacity::NodeSetting(setting),
+            capacity: BufferCapacity::ClusterParameter(parameter),
             overflow: BufferOverflow::CloseSession,
         };
         assert!(
             websocket.buffers.iter().any(|buffer| buffer.bound == limit),
-            "{setting} must close only the session that sent the oversized input"
+            "{parameter} must close only the session that sent the oversized input"
         );
     }
     let write_buffer = BufferBound::Bounded {

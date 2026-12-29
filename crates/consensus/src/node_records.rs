@@ -349,6 +349,13 @@ mod tests {
 
     fn record_with_tags(incarnation: u64, tags: &str) -> NodeRecord {
         let node = ClusterNodeName::parse("worker").expect("node name");
+        let mut data_memory =
+            nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+                .node_data_memory_capabilities();
+        data_memory.data = std::num::NonZeroU64::new(
+            ClusterParameterValues::default().endpoint_websocket_receive_bytes(),
+        )
+        .expect("the fixture supports the default cluster receive limits");
         NodeRecord {
             claim: NodeCapabilityRecord {
                 operational: Default::default(),
@@ -359,11 +366,7 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_cpu_permit_capabilities(),
-                    data_memory: nervix_arbitrary::Arbitrary::new(
-                        &[],
-                        nervix_arbitrary::Domain::Vocabulary,
-                    )
-                    .node_data_memory_capabilities(),
+                    data_memory,
                     runtime: nervix_models::DataPlaneSettings::default().capabilities(),
                     shutdown: nervix_models::ShutdownSettings::default().capabilities(),
                     interconnect: nervix_interconnect::TransportSettings::default().capabilities(),
@@ -455,6 +458,40 @@ mod tests {
         record: &NodeRecord,
     ) -> Option<&'state CommittedNodeRecord> {
         state.node_records.get(record.identity().node_id())
+    }
+
+    #[test]
+    fn announcement_refuses_data_below_the_committed_websocket_receive_limits() {
+        let mut candidate = record(7);
+        let values = ClusterParameterValues::default();
+        let required = values.endpoint_websocket_receive_bytes();
+        let available = required - 1;
+        candidate.claim.capabilities.data_memory.data =
+            std::num::NonZeroU64::new(available).expect("this fixture has some Data");
+        let mut state = admitted_state(&candidate);
+        state.parameters = Some(ClusterParameterRecord {
+            revision: std::num::NonZeroU64::MIN,
+            values,
+        });
+        let before = state.clone();
+        assert_eq!(
+            announce(&mut state, &candidate).response,
+            ConsensusResponse::Conflict(ConsensusConflict::InvalidClusterParameter {
+                issue: nervix_models::ClusterParameterError::EndpointWebsocketReceiveCapacity {
+                    node: candidate.identity().node_id().clone(),
+                    required,
+                    available,
+                },
+            }),
+        );
+        assert_eq!(state, before, "the refusal publishes no capabilities");
+
+        candidate.claim.capabilities.data_memory.data =
+            std::num::NonZeroU64::new(required).expect("the receive capacity is positive");
+        assert_eq!(
+            announce(&mut state, &candidate).response,
+            ConsensusResponse::Applied
+        );
     }
 
     #[test]

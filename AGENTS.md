@@ -236,10 +236,14 @@ ownership. State the target contract and name any contradiction and the layer it
 - Every public listener enforces its declared
   [listener bounds](docs/src/node-settings.md#listener-bounds), node capabilities logged at startup
   and shown in `DESCRIBE CLUSTER`: a connection ceiling, request-head, TLS-handshake and idle
-  deadlines, keepalive, and body and message caps reserved in Data, as new work from a source,
-  before the bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
-  interconnect's included, and a node-local one waits the declared pause. The replacement for
-  class-based buffer charges is specified in [Node memory and CPU](#node-memory-and-cpu).
+  deadlines, keepalive, and body and message caps. Graph endpoint WebSockets use the committed
+  cluster frame and message limits. HTTP body storage and endpoint WebSocket frame and message
+  allocations reserve in Data as new work from a source before they hold payload bytes.
+  A listener waiting for Data pauses its read and the deadline that
+  would expire while the client waits for the node. Protocol size limits still produce a typed
+  refusal. The listener bounds document the transport buffers covered by their own size and
+  concurrency limits. An accept failure never stops an accept loop, the interconnect's included,
+  and a node-local one waits the declared pause.
 - A consensus append-stream adapter consumes the caller's first request before attempting peer
   admission, so the caller's retry and cancellation gates also govern immediate failures. Leading
   empty probes use management capacity, where an unconfirmed first-data prefix is checked before
