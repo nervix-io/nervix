@@ -11,6 +11,7 @@
 )]
 
 use error_stack::Report;
+use meticulous::ResultExt as _;
 
 use super::{ClusterParameterError, ClusterParameterKey};
 use crate::{ClusterParameters, SettingDefinition};
@@ -159,11 +160,9 @@ impl SettingDefinition for EndpointWebsocketMaxMessageBytes {
     }
 
     fn validate(value: &u64, _: &()) -> Result<(), Report<ClusterParameterError>> {
-        ClusterParameterKey::EndpointWebsocketMaxMessageBytes.validate_count(
-            *value,
-            1,
-            isize::MAX as u64,
-        )
+        let maximum =
+            u64::try_from(isize::MAX).assured("supported targets have at most 64-bit pointers");
+        ClusterParameterKey::EndpointWebsocketMaxMessageBytes.validate_count(*value, 1, maximum)
     }
 }
 
@@ -185,11 +184,9 @@ impl SettingDefinition for EndpointWebsocketMaxFrameBytes {
     }
 
     fn validate(value: &u64, _: &()) -> Result<(), Report<ClusterParameterError>> {
-        ClusterParameterKey::EndpointWebsocketMaxFrameBytes.validate_count(
-            *value,
-            1,
-            isize::MAX as u64,
-        )
+        let maximum =
+            u64::try_from(isize::MAX).assured("supported targets have at most 64-bit pointers");
+        ClusterParameterKey::EndpointWebsocketMaxFrameBytes.validate_count(*value, 1, maximum)
     }
 }
 
