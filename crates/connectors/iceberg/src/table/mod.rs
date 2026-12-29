@@ -8,7 +8,7 @@
 //!   factory. The catalog client and the table the emitter verifies before it writes. The
 //!   staged batches with the acknowledgements they retain, due at the `COMMIT EACH` cadence or the
 //!   maximum commit size, and its answers to the lifecycle's staged-commit hooks. Each commit's
-//!   groups under a bulk memory charge, its Parquet data files, its one fast-append attempt with
+//!   groups under an Emitting charge, its Parquet data files, its one fast-append attempt with
 //!   the append identity that recognizes it in the table's history, and what it reports published.
 //! - **Depends on.** The modules beside it; the connector contract's emitter lifecycle, row
 //!   emitter, host handle, deadlines, `BATCH` division, TLS provider and physical time; the node's
@@ -118,7 +118,7 @@ use nervix_connector::{
 use nervix_connector_iceberg_declarations::IcebergDeclarations;
 use nervix_dns::DnsResolver;
 use nervix_execution::{
-    AdmissionError, Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
+    AdmissionError, Cancellation, CpuForm, CpuSemaphore, Executor, Reservation,
 };
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, IcebergCatalogProperties,
@@ -324,7 +324,7 @@ struct IcebergTableEmitterClient {
 /// table. A failed attempt keeps it, so the retry neither writes the data files again nor publishes
 /// batches staged after the commit began.
 ///
-/// A commit loads the batches it covers in groups the bulk memory class can hold at once and writes
+/// A commit loads the batches it covers in groups Data and the Emitting Extra can hold at once and writes
 /// each group's rows into data files of their own; the data files of every group join the one
 /// catalog append.
 struct IcebergCommitPreparation {
@@ -460,9 +460,8 @@ struct IcebergLoadGroup {
 }
 
 impl IcebergLoadGroup {
-    /// The leading batches of `unwritten` a bulk memory class of `capacity` bytes holds together,
-    /// and at least the first. A first batch larger than the whole class is read alone, charged
-    /// with the whole class.
+    /// The leading batches of `unwritten` that fit the Emitting ceiling, or the first batch's
+    /// exact length if it is larger. Admission reports that batch's size before any read.
     fn leading(unwritten: &[IcebergStagedBatch], capacity: u64) -> Self {
         let mut batches = 0_usize;
         let mut bytes = 0_u64;
@@ -478,53 +477,25 @@ impl IcebergLoadGroup {
                 .assured("a group counts batches this emitter already staged");
             bytes = with_batch;
         }
-        let charge = if bytes > capacity {
-            IcebergLoadCharge::WholeClass {
-                batch_bytes: bytes,
-                capacity,
-            }
-        } else {
-            IcebergLoadCharge::Staged { bytes }
-        };
-        Self { batches, charge }
+        Self {
+            batches,
+            charge: IcebergLoadCharge { bytes },
+        }
     }
 }
 
-/// What one load charges the bulk memory class for the staged batches it reads.
+/// The admitted size of the staged batches one load reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IcebergLoadCharge {
-    /// Every byte of the staged batches, which the class holds together.
-    Staged { bytes: u64 },
-    /// One staged batch larger than the whole class, which a route on the same node can produce by
-    /// flushing batches above it. The load charges the whole class: every byte of the batch the
-    /// class can account for, leaving none for other bulk work beside the read.
-    WholeClass { batch_bytes: u64, capacity: u64 },
+struct IcebergLoadCharge {
+    bytes: u64,
 }
 
 impl IcebergLoadCharge {
-    /// The bytes the load reserves in the bulk memory class.
-    fn reserved_bytes(self) -> u64 {
-        match self {
-            Self::Staged { bytes } => bytes,
-            Self::WholeClass { capacity, .. } => capacity,
-        }
-    }
-
-    /// What the emitter shows as its transient status while the commit waits for room for this
-    /// charge in a full bulk class.
     fn waiting(self) -> String {
-        match self {
-            Self::Staged { bytes } => format!(
-                "Iceberg commit waits for room in the bulk memory class for {bytes} staged bytes"
-            ),
-            Self::WholeClass {
-                batch_bytes,
-                capacity,
-            } => format!(
-                "Iceberg commit waits for the whole bulk memory class of {capacity} bytes for a \
-                 staged batch of {batch_bytes} bytes"
-            ),
-        }
+        format!(
+            "Iceberg commit waits for emitting memory for {} staged bytes",
+            self.bytes
+        )
     }
 
     /// The commit failure a refusal of this charge becomes: a charge larger than the whole class,
@@ -537,7 +508,7 @@ impl IcebergLoadCharge {
             AdmissionError::ExceedsBudget { .. }
             | AdmissionError::BudgetClosed { .. }
             | AdmissionError::DifferentBudget { .. } => format!(
-                "Iceberg commit could not charge the bulk memory class: {}",
+                "Iceberg commit could not charge Data and the Emitting Extra: {}",
                 refusal.current_context()
             ),
         };
@@ -549,7 +520,7 @@ impl IcebergLoadCharge {
     }
 }
 
-/// The rows of one load group, read back into memory, and the bulk memory charge that covers them
+/// The rows of one load group, read back into memory, and the Emitting charge that covers them
 /// for as long as the commit holds them.
 struct IcebergLoadedGroup {
     batches: Vec<RecordBatch>,
@@ -1147,7 +1118,7 @@ impl IcebergTableEmitter {
         // The append allocates nothing beyond the batches it streams, so it takes only the
         // admission token onto the blocking runtime.
         let reservation = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Emitting)
             .await
             .change_context(EmitterWriteError::Publish {
                 connector: Self::connector_name(),
@@ -1169,7 +1140,7 @@ impl IcebergTableEmitter {
     }
 
     /// Read the contiguous staged batches each of `spans` names back on the runtime's shared
-    /// blocking threads once the bulk memory class has granted their `charge`, checking before
+    /// blocking threads once Data and the Emitting Extra has granted their `charge`, checking before
     /// each span whether the commit stopped waiting. The reservation comes back with the rows it
     /// covers, so it lasts for as long as the commit holds them.
     ///
@@ -1186,23 +1157,24 @@ impl IcebergTableEmitter {
         spans: Vec<staging::Span>,
         charge: IcebergLoadCharge,
     ) -> EmitterWriteResult<IcebergLoadedGroup> {
-        let reservation = match executor.try_reserve(MemoryClass::Bulk, charge.reserved_bytes()) {
-            Ok(reservation) => reservation,
-            Err(refusal)
-                if matches!(
-                    refusal.current_context(),
-                    AdmissionError::BudgetExhausted { .. }
-                ) =>
-            {
-                host.record_transient_error(charge.waiting(), Duration::ZERO);
-                let granted = executor
-                    .reserve(MemoryClass::Bulk, charge.reserved_bytes())
-                    .await;
-                host.clear_transient_error();
-                granted.map_err(|refusal| charge.refused(refusal))?
-            }
-            Err(refusal) => return Err(charge.refused(refusal)),
-        };
+        let reservation =
+            match executor.try_reserve(nervix_execution::DataKind::Emitting, charge.bytes) {
+                Ok(reservation) => reservation,
+                Err(refusal)
+                    if matches!(
+                        refusal.current_context(),
+                        AdmissionError::BudgetExhausted { .. }
+                    ) =>
+                {
+                    host.record_transient_error(charge.waiting(), Duration::ZERO);
+                    let granted = executor
+                        .reserve(nervix_execution::DataKind::Emitting, charge.bytes)
+                        .await;
+                    host.clear_transient_error();
+                    granted.map_err(|refusal| charge.refused(refusal))?
+                }
+                Err(refusal) => return Err(charge.refused(refusal)),
+            };
         executor
             .run_blocking(reservation, move |reservation, cancellation| {
                 let mut batches = Vec::new();
@@ -1522,7 +1494,7 @@ impl IcebergTableEmitter {
         // only the admission token onto the blocking runtime.
         let reservation = self
             .executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Emitting)
             .await
             .change_context(EmitterWriteError::Publish {
                 connector: Self::connector_name(),
@@ -1701,7 +1673,9 @@ impl IcebergTableEmitter {
     /// a file of its own.
     async fn commit_covered(&mut self) -> EmitterWriteResult<()> {
         let staged_batches = self.staged_batches.len();
-        let capacity = self.executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = self
+            .executor
+            .budget_capacity(nervix_execution::DataKind::Emitting);
         if self.commit_state.preparation.is_none() {
             self.appending_to = None;
         }

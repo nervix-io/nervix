@@ -1,6 +1,7 @@
 //! Layer: test harness.
 //! Owns: focused verification of the branch lifecycle an ingestor unit carries while its installed
-//! plan keeps it suspended, and of the checkpoint a handoff or backup asks of such a unit.
+//! plan keeps it suspended, of the checkpoint a handoff or backup asks of such a unit, and of the
+//! one lifecycle an ingestor unit's routes save between them.
 //! May depend on: runtime internals, current Plexus fixtures, a loopback node and test-only storage.
 //! Must not know: production control-plane orchestration or edge protocols.
 
@@ -13,8 +14,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use fjall::Database;
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, ModelKind, NodeRef, ScheduledDomain, SchemaFingerprint,
-    Unit,
+    ClusterNodeName, ModelKind, NodeRef, ScheduledDomain, SchemaFingerprint, Unit,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -186,22 +186,7 @@ impl SuspendedReader {
     /// on this node: stored as the unit's checkpoint, and recorded as the copy that start reads.
     fn transfer(&self, snapshot: &PersistedRuntimeStateEntry) {
         self.store(snapshot);
-        self.runtime.inner.prepared_runtime_state_snapshots.insert(
-            self.placement.clone(),
-            PreparedRuntimeStateSnapshot {
-                preparation: RuntimeStatePreparationIdentity::OwnershipHandoff {
-                    coordination: CoordinationIdentity::new(named("node-2"), 1, 1),
-                    operation_id: "move-here".to_string(),
-                },
-                copy: CheckpointMetadata {
-                    lineage: nervix_models::CheckpointLineage::new(0),
-                    lsm: snapshot.lsm,
-                    length: u64::try_from(snapshot.payload.len())
-                        .assured("a test lifecycle's length fits u64"),
-                    digest: *blake3::hash(&snapshot.payload).as_bytes(),
-                },
-            },
-        );
+        self.runtime.leave_moved_copy(&self.placement, snapshot);
     }
 }
 
@@ -267,6 +252,33 @@ async fn a_suspended_ingestor_unit_without_a_held_lifecycle_carries_the_stored_o
     reader.store(&stored);
 
     assert_eq!(reader.carried(), stored);
+}
+
+/// The routes of an ingestor without a parametrizer save one lifecycle between them and number
+/// their saves apart, so one can save a lower number after another saved a higher one. The storage
+/// keeps the newer lifecycle, and a replica is only ever sent the one that is published and stored.
+/// The node therefore keeps publishing the newer one: with the lower one in its place, a replica
+/// that asks would be sent nothing until some route's number passed the stored one.
+#[nervix_primitives::test]
+async fn a_lower_numbered_save_of_another_route_leaves_replicas_the_newer_lifecycle() {
+    let reader = SuspendedReader::new();
+    for lsm in [5, 3] {
+        reader
+            .runtime
+            .persist_branch_lru_snapshot(
+                reader.placement.clone(),
+                branch_lifecycle_snapshot(lsm, &[None]),
+            )
+            .assured("the reader's storage takes each route's save");
+    }
+
+    let sent = reader
+        .runtime
+        .capture_state_checkpoint(&reader.placement, None)
+        .await
+        .assured("the reader's storage reads the lifecycle")
+        .assured("a replica that holds nothing is sent the lifecycle");
+    assert_eq!(sent.describe().await.lsm, 5);
 }
 
 /// A suspended reader that kept no lifecycle has no branches, and carries an empty lifecycle

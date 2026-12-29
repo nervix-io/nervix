@@ -32,8 +32,9 @@ use nervix_client_wire::{
     ChoiceValue, DomainPaceChoice,
 };
 use nervix_models::{
-    CanonicalPlexusError, CreateStatement, CreateSubscription, DomainName, IngestorName, Model,
-    ModelKind, ModelName, RelayName, RequestedResourceVersion, Statement, SubscriptionName,
+    CanonicalPlexusError, CreateStatement, CreateSubscription, DomainName, EntityLabels,
+    IngestorName, MemoryRequest, Model, ModelKind, ModelName, RelayName, RequestedResourceVersion,
+    Statement, SubscriptionName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_recovery::Discarded as _;
@@ -92,6 +93,7 @@ mod labels_draft;
 )]
 mod labels_draft_tests;
 mod labels_editor;
+mod memory_request_field;
 mod placement_draft;
 mod placement_editor;
 mod processor_assignment_editor;
@@ -183,6 +185,7 @@ pub(crate) use labels_draft::{LabelTarget, LabelTargetKind};
 use labels_editor::ignore_test_label_read;
 use labels_editor::{CreationLabelsEditor, LabelEditEditor};
 pub(crate) use labels_editor::{KnownLabelTarget, LabelReadResponse};
+use memory_request_field::{MemoryRequestDraft, MemoryRequestDraftError, MemoryRequestField};
 use placement_draft::{PlacementCoverage, PlacementDraft, PlacementDraftError, PlacementForm};
 use placement_editor::PlacementEditor;
 use processor_draft::{ProcessorDraft, ProcessorDraftError, ProcessorFamily};
@@ -821,6 +824,8 @@ enum CreateDraftError {
     #[error("{0}")]
     Labels(#[from] LabelsDraftError),
     #[error("{0}")]
+    MemoryRequest(#[from] MemoryRequestDraftError),
+    #[error("{0}")]
     Emitter(#[from] EmitterDraftError),
     #[error("{0}")]
     Processor(#[from] ProcessorDraftError),
@@ -886,16 +891,33 @@ impl SubscriptionDispatch {
     }
 }
 
+/// The clauses a form writes through the dialog's shared fields, whatever entity it creates.
+#[derive(Debug, Clone, Default)]
+struct CreationClauses {
+    labels: EntityLabels,
+    /// Absent for a kind whose statement takes no memory request.
+    memory_request: Option<MemoryRequest>,
+}
+
+impl CreationClauses {
+    fn write_into(&self, model: &mut Model<RequestedResourceVersion>) {
+        *model.labels_mut() = self.labels.clone();
+        if let Some(place) = model.memory_request_mut() {
+            *place = self.memory_request;
+        }
+    }
+}
+
 impl CreateSubmission {
-    /// A domain-owned Model created through the durable command path, carrying `labels`.
+    /// A domain-owned Model created through the durable command path, carrying `clauses`.
     fn domain_model(
         kind: CreateKind,
         model: Model,
         if_not_exists: bool,
         scope: DomainName,
-        labels: nervix_models::EntityLabels,
+        clauses: CreationClauses,
     ) -> error_stack::Result<Self, CreateDraftError> {
-        Self::domain_requested_model(kind, model.into(), if_not_exists, scope, labels)
+        Self::domain_requested_model(kind, model.into(), if_not_exists, scope, clauses)
     }
 
     fn domain_requested_model(
@@ -903,7 +925,7 @@ impl CreateSubmission {
         model: Model<RequestedResourceVersion>,
         if_not_exists: bool,
         scope: DomainName,
-        labels: nervix_models::EntityLabels,
+        clauses: CreationClauses,
     ) -> error_stack::Result<Self, CreateDraftError> {
         let presentation = model.clone();
         Self::domain_requested_model_with_presentation(
@@ -912,11 +934,11 @@ impl CreateSubmission {
             presentation,
             if_not_exists,
             scope,
-            labels,
+            clauses,
         )
     }
 
-    /// The created Model and the one the preview shows carry the same labels: a form's masked
+    /// The created Model and the one the preview shows carry the same clauses: a form's masked
     /// presentation differs only in the secrets it hides.
     fn domain_requested_model_with_presentation(
         kind: CreateKind,
@@ -924,10 +946,10 @@ impl CreateSubmission {
         mut presentation_model: Model<RequestedResourceVersion>,
         if_not_exists: bool,
         scope: DomainName,
-        labels: nervix_models::EntityLabels,
+        clauses: CreationClauses,
     ) -> error_stack::Result<Self, CreateDraftError> {
-        *presentation_model.labels_mut() = labels.clone();
-        *model.labels_mut() = labels;
+        clauses.write_into(&mut model);
+        clauses.write_into(&mut presentation_model);
         let statement = Statement::Create(CreateStatement::new(Box::new(model), if_not_exists));
         let query = statement
             .to_canonical_plexus()
@@ -1008,6 +1030,8 @@ pub(crate) struct CreateSignals {
     wasm: RwSignal<ProcessorDraft>,
     /// The labels each create form adds to the entity it creates, kept with that form.
     creation_labels: RwSignal<BTreeMap<CreateKind, CreationLabelsDraft>>,
+    /// The memory request each create form writes, kept with that form.
+    memory_requests: RwSignal<BTreeMap<CreateKind, MemoryRequestDraft>>,
     /// The edit of an existing entity's labels.
     label_edit: RwSignal<LabelEditDraft>,
     /// The number the next generated subscription name carries. Numbers only increase, so no two
@@ -1045,20 +1069,31 @@ impl CreateSignals {
         Some(self.processor(family))
     }
 
-    /// The submission of one processor form: its complete Model, with `labels`, in the captured
+    /// The submission of one processor form: its complete Model, with `clauses`, in the captured
     /// domain, with any resource binding at its requested version.
     fn processor_submission(
         self,
         kind: CreateKind,
         family: ProcessorFamily,
         captured_domain: Option<DomainName>,
-        labels: nervix_models::EntityLabels,
+        clauses: CreationClauses,
     ) -> error_stack::Result<CreateSubmission, CreateDraftError> {
         let scope =
             captured_domain.ok_or_else(|| Report::new(CreateDraftError::ScopedDomainRequired))?;
         let draft = self.processor(family).get_untracked();
         let model = draft.build().map_err(draft_error)?;
-        CreateSubmission::domain_requested_model(kind, model, draft.if_not_exists, scope, labels)
+        CreateSubmission::domain_requested_model(kind, model, draft.if_not_exists, scope, clauses)
+    }
+
+    /// The clauses the shared fields of the open form of `kind` write.
+    fn creation_clauses_of(
+        self,
+        kind: CreateKind,
+    ) -> error_stack::Result<CreationClauses, CreateDraftError> {
+        Ok(CreationClauses {
+            labels: self.creation_labels_of(kind)?,
+            memory_request: self.memory_request_of(kind)?,
+        })
     }
 
     pub(crate) fn new() -> Self {
@@ -1102,6 +1137,7 @@ impl CreateSignals {
             inferencer: RwSignal::new(ProcessorDraft::new(ProcessorFamily::Inferencer)),
             wasm: RwSignal::new(ProcessorDraft::new(ProcessorFamily::Wasm)),
             creation_labels: RwSignal::new(BTreeMap::new()),
+            memory_requests: RwSignal::new(BTreeMap::new()),
             label_edit: RwSignal::new(LabelEditDraft::default()),
             next_subscription_name: RwSignal::new(2),
             choices: StoredValue::new(ChoiceControls::new()),
@@ -1241,6 +1277,8 @@ impl CreateSignals {
     }
 
     fn close(self) {
+        self.user
+            .update(|draft| zeroize::Zeroize::zeroize(&mut draft.password));
         self.open.set(None);
         self.advance_revision();
         let focus_id = self.return_focus.get_untracked();
@@ -1887,10 +1925,10 @@ impl CreateSignals {
             .get_untracked()
             .ok_or_else(|| Report::new(CreateDraftError::KindRequired))?;
         let captured_domain = self.captured_domain.get_untracked();
-        // The label rows of the open form; a form that stores no entity has none.
-        let labels = self.creation_labels_of(kind)?;
+        // The shared fields of the open form; a form that stores no entity has none.
+        let clauses = self.creation_clauses_of(kind)?;
         match kind {
-            CreateKind::Domain => self.domain.get_untracked().submission(labels),
+            CreateKind::Domain => self.domain.get_untracked().submission(clauses.labels),
             CreateKind::Model(ModelKind::Placement) => {
                 let scope = captured_domain
                     .ok_or_else(|| Report::new(CreateDraftError::ScopedDomainRequired))?;
@@ -1900,14 +1938,14 @@ impl CreateSignals {
                     Model::Placement(draft.build().map_err(draft_error)?),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
-            CreateKind::User => self.user.get_untracked().submission(labels),
+            CreateKind::User => self.user.get_untracked().submission(clauses.labels),
             CreateKind::Resource => self
                 .resource
                 .get_untracked()
-                .submission(captured_domain, labels),
+                .submission(captured_domain, clauses.labels),
             CreateKind::Model(ModelKind::Schema)
             | CreateKind::Model(ModelKind::WireJsonSchema)
             | CreateKind::Model(ModelKind::WireCborSchema)
@@ -1937,7 +1975,7 @@ impl CreateSignals {
                         )
                     }
                 };
-                CreateSubmission::domain_model(kind, model, if_not_exists, scope, labels)
+                CreateSubmission::domain_model(kind, model, if_not_exists, scope, clauses)
             }
             CreateKind::Model(ModelKind::Relay) => {
                 let scope = captured_domain
@@ -1949,7 +1987,7 @@ impl CreateSignals {
                     Model::Relay(relay),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::Codec) => {
@@ -1962,7 +2000,7 @@ impl CreateSignals {
                     Model::Codec(codec),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::SignalingProtocol) => {
@@ -1975,7 +2013,7 @@ impl CreateSignals {
                     Model::SignalingProtocol(protocol),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::Client) => {
@@ -1989,7 +2027,7 @@ impl CreateSignals {
                     completed.presentation,
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::Vhost) => {
@@ -2002,7 +2040,7 @@ impl CreateSignals {
                     Model::Vhost(vhost),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::Endpoint) => {
@@ -2015,7 +2053,7 @@ impl CreateSignals {
                     Model::Endpoint(endpoint),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::Lookup) => {
@@ -2028,7 +2066,7 @@ impl CreateSignals {
                     Model::Lookup(lookup),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::Udf) => {
@@ -2041,7 +2079,7 @@ impl CreateSignals {
                     Model::Udf(udf),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::Ingestor) => {
@@ -2054,7 +2092,7 @@ impl CreateSignals {
                     Model::Ingestor(ingestor),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(ModelKind::Emitter) => {
@@ -2067,7 +2105,7 @@ impl CreateSignals {
                     Model::Emitter(emitter),
                     draft.if_not_exists,
                     scope,
-                    labels,
+                    clauses,
                 )
             }
             CreateKind::Model(
@@ -2084,7 +2122,7 @@ impl CreateSignals {
                 let family = kind
                     .processor_family()
                     .assured("every processor kind names its processor family");
-                self.processor_submission(kind, family, captured_domain, labels)
+                self.processor_submission(kind, family, captured_domain, clauses)
             }
             CreateKind::Subscription => {
                 let scope = captured_domain
@@ -2546,6 +2584,8 @@ pub(crate) fn CreateDialog(
 
                         <CreateKindFields signals=signals name_input=name_input request_tx=request_tx session_generation=session_generation read_labels=read_labels known_label_targets=known_label_targets />
 
+                        <MemoryRequestField signals=signals />
+
                         <IfNotExistsField signals=signals />
 
                         <CreationLabelsEditor signals=signals />
@@ -2647,14 +2687,14 @@ fn CreateKindFields(
         <Show when=move || signals.open.get() == Some(CreateKind::User) fallback=|| ()>
             <label class="create-field">
                 <span>"User name"</span>
-                <input node_ref=name_input class="create-name" type="text" autocomplete="off" prop:value=move || signals.user.get().name disabled=move || signals.progress.get().is_pending() on:input=move |event| {
+                <input node_ref=name_input class="create-name" type="text" autocomplete="off" prop:value=move || signals.user.with(|draft| draft.name.clone()) disabled=move || signals.progress.get().is_pending() on:input=move |event| {
                     signals.user.update(|draft| draft.name = event_target_value(&event));
                     signals.edit();
                 } />
             </label>
             <label class="create-field">
                 <span>"Password"</span>
-                <input class="create-password" type="password" autocomplete="new-password" prop:value=move || signals.user.get().password disabled=move || signals.progress.get().is_pending() on:input=move |event| {
+                <input class="create-password" type="password" autocomplete="new-password" prop:value=move || signals.user.with(|draft| draft.password.clone()) disabled=move || signals.progress.get().is_pending() on:input=move |event| {
                     signals.user.update(|draft| draft.password = event_target_value(&event));
                     signals.edit();
                 } />

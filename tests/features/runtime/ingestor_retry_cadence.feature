@@ -28,11 +28,11 @@ Feature: Ingestor retry cadence
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{http_receiver.sqs}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret',
-        'timeout_ms' = 5000
+        endpoint = '{{http_receiver.sqs}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret',
+        timeout_ms = 5000
       };
       CREATE SQS QUEUE INGESTOR cadence_in
         FROM sqs_main QUEUE 'cadence_{{test_id}}'
@@ -86,11 +86,11 @@ Feature: Ingestor retry cadence
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{http_receiver.sqs}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret',
-        'timeout_ms' = 5000
+        endpoint = '{{http_receiver.sqs}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret',
+        timeout_ms = 5000
       };
       CREATE SQS QUEUE INGESTOR growing_in
         FROM sqs_main QUEUE 'growing_{{test_id}}'
@@ -238,7 +238,7 @@ Feature: Ingestor retry cadence
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec

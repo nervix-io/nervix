@@ -491,8 +491,8 @@ All paths are relative to the repository root.
 | `crates/simd-kernels/src/checked.rs`, `benches/checked_lanes.rs` | Checked integer addition, subtraction and multiplication in vector registers at the selected SIMD level, returning each lane's value together with the failure words, and their measurement beside the lane loop they replaced |
 | `crates/simd-kernels/src/division.rs`, `division/lanes.rs`, `benches/constant_division.rs` | Constant integer divisors prepared once per call, exact reciprocal quotient and remainder kernels, and comparisons with scalar reciprocal and checked division loops |
 | `crates/nervix-vm/src/datetime.rs` and `datetime/` | Fixed-unit datetime kernels, calendar arithmetic, time zones, formats, and the `DURATION` operators and conversions in `datetime/duration.rs` |
-| `crates/nervix-vm/src/decimal.rs` and `decimal/`, `runtime/decimal_arithmetic.rs` | The kernels over `DECIMAL` operands of any digits and either width: comparison, arithmetic, and the functions that keep the type of their argument; the members of an `IN` set moved to the digits of its operand; the dispatch of those kernels and the row error of each failed lane |
-| `crates/decimal/src/lib.rs`, `arithmetic.rs`, `rounding.rs`, `unscaled.rs` | A decimal's digits, its value, canonical text and stored bytes; how two values of any digits compare; the digits and the value of a sum, difference, product, quotient and remainder; rounding, a change of digits, exact or rounded, and the sign; the 128-, 256- and 512-bit integers all of it calculates in |
+| `crates/nervix-vm/src/decimal.rs` and `decimal/`, `runtime/decimal_arithmetic.rs`, `runtime/list_decimal.rs`, `runtime/list_arithmetic/decimal.rs` | The kernels over `DECIMAL` operands of any digits and either width: comparison, arithmetic, functions keeping the argument type, exact list `sum`/`mean`/`dot`, closest-`F64` `distance`, and decimal element-wise list arithmetic; the members of an `IN` set moved to the digits of its operand; the dispatch of those kernels and the row error of each failed lane |
+| `crates/decimal/src/lib.rs`, `arithmetic.rs`, `rounding.rs`, `total.rs`, `unscaled.rs` | A decimal's digits, its value, canonical text and stored bytes; how two values of any digits compare; the digits and the value of a sum, difference, product, quotient and remainder; exact 256/512-bit window/list totals, truncated decimal averages and exact dot products; rounding, a change of digits, exact or rounded, and the sign; the 128-, 256- and 512-bit integers all of it calculates in |
 | `crates/nervix-vm/src/text_column.rs` | The bounded builder for `STRING` and `BYTES` values whose length an argument chooses |
 | `crates/nervix-vm/src/text_search.rs`, `regexp.rs` | Splitting, joining, `LIKE`, `contains_any`, NFC normalization, and regular expressions with their caches |
 | `crates/nervix-vm/src/membership.rs`, `extremum.rs`, `count.rs` | `IN` sets, `greatest`, `least`, and `clamp`, and integer counts read without narrowing |
@@ -524,27 +524,30 @@ Window checkpoints nest two Arrow containers of the shared snapshot codec, the r
 and their argument columns, behind a header that counts the rows and both containers' bytes. A
 window whose retained rows fit one 8 MiB snapshot section is encoded in memory under the window's
 complete-payload admission; replica synchronization and ownership handoff use that resident
-encoding, which refuses a window whose rows exceed the whole bulk budget before it encodes a
-section. A larger window persists through the same container sealed in bounded pieces: each group
-of rows is sealed and staged on quota-owned disk as soon as it is encoded, the header is placed
-first once the groups are counted, and the pieces are concatenated one 64 KiB chunk at a time and
-published as a segmented checkpoint. Each bounded typed section of delayed histogram removals is
-encoded, staged and released before the next, so the removals never hold more than one section of
-the bulk budget. The two encodings are byte-identical for the same window.
+encoding, which checks whether the window fits its Quiesce admission before it encodes a section. A larger window persists through the same container, sealed one group of rows after another
+and published as a segmented checkpoint. Its header leads the container but counts the groups, so it
+is written into the place kept for it once every group is encoded. The container goes into one
+staged file, or straight into the chunks of the state store while the node's [staging
+area](backup-and-restore-architecture.md#staging-room) has no room for the file. The chunks are
+filed under the container's digest, and nothing can be written behind them, so that way encodes the
+window three times: for its header, for the digest and for the chunks. Each bounded typed section of
+delayed histogram removals is encoded, written and released before the next, so the removals never
+hold more than one section's encoding room. All these encodings are byte-identical for the same
+window.
 A backup restore seals an archived window the same way, one archived section at a time and a
 group's input rows before its argument columns, keeping each archived Arrow section whenever its
-rows' identities fit one identity record. A section whose sealing fails stages nothing and leaves
-the checkpoint as it was, so a restore the node refused only for room seals the same section again.
+rows' identities fit one identity record. A conversion takes room only from what its restore was
+promised before it read its archive, so it is never refused for want of room.
 
 Retained input keys may repeat, and argument rows are unparametrized. The relay restore boundary
 applies one-record-per-branch validation after this shared decoder; that relay invariant
 does not restrict retained window rows. A relay's restored row views stay within its 8 MiB metadata
 ceiling, while a branch reopening its window charges the row views of every retained row to the
-independent `state_read` memory class, whose capacity equals the relay pool's, so a window retaining
+independent `state_read` memory class, 1/16 of the node's memory by default, so a window retaining
 more rows than that ceiling reopens after a restart or a restore. The branch reads in place what the
 rows of both sections keep and takes it as one charge before it opens either section, so windows
 that reopen beside each other wait for each other's room and never hold it while they wait. A window
-the whole class could not hold is refused at once. Relay snapshot transfers use quota-owned files
+the whole class could not hold is refused at once. Relay snapshot transfers use staged files
 independently of the window's encoding.
 
 ## Worked Example: `clamp`
@@ -826,7 +829,7 @@ The VM's entry point alone decides where a program runs:
 The node resolves its semaphore permits and memory capacities once at startup;
 [Execution Capabilities](node-settings.md#execution-capabilities) defines the local bounds.
 A caller binds the operation to request work or to `AcceptedWork` and awaits the result; it chooses
-neither the semaphore nor the charge. An admitted execution is charged to the relay memory class for
+neither the semaphore nor the charge. An admitted execution reserves in Data, as accepted work, for
 the bytes the batch's columns hold, the usual order of what the program builds from them, and never more
 than one relay batch may decode into. A batch Arrow cannot measure is charged that bound. A UDF
 runs operator-supplied native code the node cannot bound, so its executions run behind the
@@ -859,7 +862,7 @@ An inline execution never yields and has no cancellation point: it runs every in
 its batch to completion, and the batch's size and the limits above bound that work. An admitted
 execution checks between its instructions whether its caller stopped waiting, and returns
 `RuntimeError::ExecutionCancelled` at the next instruction if it did, so it costs at most the
-instruction already running. It keeps its relay charge until it actually exits. Stopping a node
+instruction already running. It keeps its completion charge until it actually exits. Stopping a node
 or a processor otherwise takes effect between batches. Host loops call `consume_budget` once per
 batch iteration, not the VM. A UDF adds its own watchdog, described
 [below](#extension-boundaries).
@@ -1549,7 +1552,7 @@ the resulting list happens in an expression. Nervix's inferencer binds required 
 with fixed axes mapped to the corresponding fixed dimensions. [Inferencer](processors.md#inferencer).
 
 `CollectedSequence` measures selected Arrow slices and reserves their complete gather payload
-and metadata together from relay memory. It captures immutable row addresses cooperatively
+and metadata together in Data, as accepted work. It captures immutable row addresses cooperatively
 and waits for a data-path permit under the branch task's lifetime. The job, on a blocking thread,
 sorts the addresses by `(timestamp, sequence)`, gathers consecutive runs from their Arrow columns
 and checks cancellation between runs. Exact child capacities keep a selected empty vector from
@@ -1564,8 +1567,8 @@ uses a fixed-size Arrow list.
 | Fixed shape | Arrow's `i32::MAX` bounds each fixed width and the product of the necessarily present consecutive fixed levels in a fixed collection. `ArrayDimensions` checks the positive literal widths and addressable product of a reshape, which must equal the input element count. Flattening two fixed levels checks their product against the same fixed-width limit. |
 | Collected values | `CollectedSequence` requires the retained count to fit `i32`. During measurement, `SelectionShape` checks cumulative string bytes and variable-list offsets at each represented level against `i32::MAX`. Child capacities and byte charges use checked arithmetic. |
 | List statistic arguments | `ListPercentile` accepts literal percentiles in the inclusive range 0–100. Numeric elements and results follow the exact type and finite-result rules of the respective list functions. |
-| Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves from `RelayMemory` and runs behind the data-path semaphore, whose permits default to one for each CPU (`--execution-data-path-permits`). |
-| Emitted batch | `RelayDecodedBytes` bounds the final decoded output. A bounded Arrow IPC writer applies `RelayEncodedBytes`. Both defaults take a sixth of the resolved relay memory, capped at 32 MiB. [Node Settings](node-settings.md#execution-capabilities). |
+| Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves in Data, as accepted work, and runs behind the data-path semaphore, whose permits default to one for each CPU (`--execution-data-path-permits`). |
+| Emitted batch | `RelayDecodedBytes` bounds the final decoded output. A bounded Arrow IPC writer applies `RelayEncodedBytes`. Both default to 1/96 of the node's memory, capped at 32 MiB. [Node Settings](node-settings.md#execution-capabilities). |
 
 The `window_collection` benchmark measures full emission, including IPC size qualification.
 A typed gather, admission or output-size failure uses the window emission failure path: the
@@ -1648,6 +1651,7 @@ publishes an immutable generation through an `ArcSwap` on these occasions:
 
 - when it first changes after a publication, no sooner than one `--runtime-state-publication-interval`
   after the previous publication request
+- when a [`SYNC`](./domains-and-time.md#saving-a-domain-on-request) asks for a save
 - before an ownership-handoff checkpoint
 - when the branch stops
 

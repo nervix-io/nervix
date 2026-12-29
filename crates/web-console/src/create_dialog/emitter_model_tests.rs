@@ -24,6 +24,7 @@ use super::{
         AssignmentDraft, FlushDraft, InheritDraft, InheritedFieldDraft, InvocationDraft,
     },
     ingestor_source_draft::RequestHeaderDraft,
+    memory_request_field::tests::clauses_filled_for,
     processor_draft::{StateDependencyDraft, StatePolicyDraft},
     processor_input_draft::InputDraft,
     processor_model_tests::error_arms,
@@ -368,6 +369,9 @@ fn filled(value: &CreateEmitter) -> EmitterDraft {
     draft
 }
 
+/// Fills a draft and the dialog's shared fields from `value` and requires the complete Model and its
+/// canonical statement to survive unchanged. An emitter outside its batch contract is refused, and
+/// the answer is false.
 fn round_trip(value: CreateEmitter, conditional: bool) -> bool {
     let mut draft = filled(&value);
     draft.if_not_exists = conditional;
@@ -391,14 +395,15 @@ fn round_trip(value: CreateEmitter, conditional: bool) -> bool {
         assert_eq!(draft.batch.size, batch.max_size.to_string());
         return false;
     }
-    let actual = draft
+    let built = draft
         .build()
         .assured("every complete in-contract emitter is representable by its visual form");
-    assert_eq!(actual, value, "{}", value.connector.kind());
-    let statement = Statement::Create(CreateStatement::new(
-        Box::new(Model::Emitter(actual)),
-        conditional,
-    ));
+    let entity = value.connector.kind();
+    let value = Model::Emitter(value);
+    let mut actual = Model::Emitter(built);
+    clauses_filled_for(&value).write_into(&mut actual);
+    assert_eq!(actual, value, "{entity}");
+    let statement = Statement::Create(CreateStatement::new(Box::new(actual), conditional));
     let source = statement
         .to_canonical_plexus()
         .assured("every visual emitter renders canonical Plexus");

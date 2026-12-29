@@ -21,7 +21,8 @@ use nervix_models::CheckpointRevision;
 use super::super::{
     BranchKey,
     branch_checkpoint_catalog::{CatalogedCheckpoint, CheckpointListing, CheckpointPage},
-    branch_lifecycle_state::{AnnouncedCheckpoint, NamedBranches},
+    branch_lifecycle_state::{AnnouncedCheckpoint, NamedBranches, ReplicatedBranchLifecycle},
+    unit_sync::BranchRound,
 };
 
 /// What the replica task of one branch-keyed entity knows of the entity's branch checkpoints.
@@ -42,7 +43,7 @@ pub(super) struct ReplicaBranchCheckpoints {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    owner: HashMap<Option<BranchKey>, OwnerCheckpoint>,
+    owner: HashMap<Option<BranchKey>, ListedCheckpoint>,
     /// What this node holds of the state each branch had when the task last looked at it. A branch
     /// the task has not looked at since it started is absent: its step reads what this node holds
     /// first.
@@ -68,11 +69,20 @@ pub(super) struct ReplicaBranchCheckpoints {
     awaits_schedule: bool,
 }
 
-/// The newest checkpoint the owner catalogued for one branch.
+/// One checkpoint the owner holds of a branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OwnerCheckpoint {
     state: RuntimeState,
     revision: CheckpointRevision,
+}
+
+/// What the owner's catalog lists for one branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListedCheckpoint {
+    newest: OwnerCheckpoint,
+    /// Whether the owner waits for this node to say that it holds the checkpoint, which this node
+    /// does even when it held it before the catalog was read.
+    awaited: bool,
 }
 
 /// What this node holds of one state of a branch.
@@ -91,6 +101,9 @@ struct HeldCheckpoint {
 pub(super) enum Held {
     /// This node holds no checkpoint of the state.
     Nothing,
+    /// The owner catalogued the state at this revision, the first one, and had saved nothing of it
+    /// when this node asked. So there was nothing to copy, and this node lacks nothing up to there.
+    NothingSaved(CheckpointRevision),
     /// This node holds the checkpoint at this revision.
     Revision(CheckpointRevision),
 }
@@ -114,8 +127,8 @@ pub(super) struct BranchStep {
     pub(super) held: Option<Held>,
     /// The newest revision the owner catalogued or announced for the branch.
     pub(super) target: CheckpointRevision,
-    /// Whether the owner announced `target` and waits for this node to acknowledge it, which this
-    /// node does even when it already holds it.
+    /// Whether the owner announced `target`, or lists it as one it waits for. This node then
+    /// acknowledges it even when it already holds it.
     pub(super) acknowledge: bool,
 }
 
@@ -151,16 +164,16 @@ impl Held {
     /// The revision a request for a newer checkpoint names, nothing when this node holds none.
     pub(super) fn after_revision(self) -> Option<CheckpointRevision> {
         match self {
-            Self::Nothing => None,
+            Self::Nothing | Self::NothingSaved(_) => None,
             Self::Revision(revision) => Some(revision),
         }
     }
 
-    /// Whether this is `revision` or a newer checkpoint.
+    /// Whether this node lacks nothing the owner had of the state up to `revision`.
     pub(super) fn covers(self, revision: CheckpointRevision) -> bool {
         match self {
             Self::Nothing => false,
-            Self::Revision(held) => held >= revision,
+            Self::NothingSaved(held) | Self::Revision(held) => held >= revision,
         }
     }
 }
@@ -208,15 +221,15 @@ impl ReplicaBranchCheckpoints {
             state,
             lineage,
             lsm,
+            awaited,
         } in revised
         {
-            self.owner.insert(
-                branch.clone(),
-                OwnerCheckpoint {
-                    state,
-                    revision: CheckpointRevision::new(lineage, lsm),
-                },
-            );
+            let newest = OwnerCheckpoint {
+                state,
+                revision: CheckpointRevision::new(lineage, lsm),
+            };
+            self.owner
+                .insert(branch.clone(), ListedCheckpoint { newest, awaited });
             self.waiting(branch);
         }
         self.cursor = Some(cursor);
@@ -279,10 +292,11 @@ impl ReplicaBranchCheckpoints {
 
     /// The steps of the next round: one for every waiting branch this node may install a
     /// checkpoint of while `named` is the lifecycle it holds, and that it may not hold at its newest
-    /// known revision yet, or whose announcement it has to acknowledge. A waiting branch
-    /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
-    /// lifecycle that names it brings it back. A step for a state this node has recorded nothing of
-    /// reads its own copy first, whatever it holds of the branch's state before that one.
+    /// known revision yet, or that it has to acknowledge because the owner announced it or waits
+    /// for it. A waiting branch the lifecycle does not name is dropped: a checkpoint of it would be
+    /// refused, and the lifecycle that names it brings it back. A step for a state this node has
+    /// recorded nothing of reads its own copy first, whatever it holds of the branch's state before
+    /// that one.
     ///
     /// The steps are in the order of the branches' keys, unparametrized work first. The round asks
     /// the owner for their checkpoints in that order, so its requests never follow the order of
@@ -296,19 +310,19 @@ impl ReplicaBranchCheckpoints {
             if !Self::may_install(named, branch.as_ref()) {
                 continue;
             }
-            let catalogued = self.owner.get(&branch).copied();
+            let listed = self.owner.get(&branch).copied();
             // Revisions order the checkpoints of one state only. An announcement of another state,
             // such as guest state of a generation the catalog has since replaced, never hides the
             // catalogued checkpoint: the catalog lists a checkpoint once, while the owner repeats
             // an announcement until it is acknowledged.
-            let newest = match (catalogued, pending.announced) {
-                (Some(catalogued), Some(announced))
-                    if announced.state == catalogued.state
-                        && announced.revision > catalogued.revision =>
+            let newest = match (listed, pending.announced) {
+                (Some(listed), Some(announced))
+                    if announced.state == listed.newest.state
+                        && announced.revision > listed.newest.revision =>
                 {
                     announced
                 }
-                (Some(catalogued), _) => catalogued,
+                (Some(listed), _) => listed.newest,
                 (None, Some(announced)) => announced,
                 (None, None) => continue,
             };
@@ -316,7 +330,8 @@ impl ReplicaBranchCheckpoints {
                 Some(known) if known.state == newest.state => Some(known.held),
                 Some(_) | None => None,
             };
-            let acknowledge = pending.announced.is_some();
+            let acknowledge =
+                pending.announced.is_some() || listed.is_some_and(|listed| listed.awaited);
             if let Some(held) = held
                 && held.covers(newest.revision)
                 && !acknowledge
@@ -377,6 +392,59 @@ impl ReplicaBranchCheckpoints {
         if acknowledge && pending.announced.is_none() {
             pending.announced = Some(announced);
         }
+    }
+
+    /// What this node holds of the entity's branches after a round, for a sync that follows it. The
+    /// branches it still lacks are looked at again in the next round.
+    pub(super) async fn held_after_round(
+        &mut self,
+        lifecycle: &ReplicatedBranchLifecycle,
+    ) -> BranchRound {
+        let held = lifecycle.latest();
+        let unnamed = NamedBranches::default();
+        let mut list = None;
+        let mut named = &unnamed;
+        // The round reported a list that does not decode. It names no branch, so it counts as none.
+        if let Some(held) = held.as_ref()
+            && let Ok(branches) = held.branches()
+        {
+            list = Some(held.revision());
+            named = branches;
+        }
+        let lacking = self.look_again_at_lacking(named).await;
+        BranchRound {
+            list,
+            catalog: self.cursor,
+            lacking,
+        }
+    }
+
+    /// Look at every branch in the next round that this node may hold while `named` is the
+    /// lifecycle it holds, and that it does not hold at the newest checkpoint the owner catalogued.
+    /// Returns how many there are.
+    async fn look_again_at_lacking(&mut self, named: &NamedBranches) -> usize {
+        let mut lacking = 0_usize;
+        let mut visited = nervix_execution::CooperativeUnits::new();
+        for (branch, catalogued) in &self.owner {
+            visited.item().await;
+            if !Self::may_install(named, branch.as_ref()) {
+                continue;
+            }
+            if let Some(known) = self.held.get(branch)
+                && known.state == catalogued.newest.state
+                && known.held.covers(catalogued.newest.revision)
+            {
+                continue;
+            }
+            lacking = lacking
+                .checked_add(1)
+                .assured("it counts the entries of a map in memory");
+            if !self.pending.contains_key(branch) {
+                self.pending
+                    .insert(branch.clone(), PendingBranch::default());
+            }
+        }
+        lacking
     }
 
     /// Whether this node may install a checkpoint of `branch` while `named` is the lifecycle it

@@ -14,7 +14,6 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::MemoryClass;
 use nervix_interconnect::RuntimeState;
 use nervix_models::{
     ClusterNodeName, DomainNodeUnitRef, InferencerReplicaProgress, InferencerStateSummary,
@@ -118,7 +117,7 @@ impl Runtime {
         let charge = self
             .inner
             .executor
-            .reserve(MemoryClass::Bulk, working)
+            .reserve(nervix_execution::DataKind::Completion, working)
             .await
             .change_context(RuntimeObservationError::InferencerExecution)?;
         let sessions = self.inferencer_session_totals(&target);

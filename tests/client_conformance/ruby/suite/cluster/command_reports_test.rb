@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
 module RubySuite
-  # The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
-  # a stop ended and what it cut, and what each partition changed. Each test creates its own graph.
+  # The typed reports of a DROP, a STOP, a change of state rows and a SYNC, and the memory warnings of
+  # a change: what a dropped entity discarded, how a stop ended and what it cut, what each partition
+  # changed, how far each partition of a domain came, and what a change is planned to need that its
+  # servers lack. Each test creates its own graph.
   class CommandReportsTest < ClusterTest
     def test_a_drop_report_says_what_the_dropped_entity_discarded
       rows_held_by_a_reorderer(session, cluster.domain) do |reorderer, ordered|
@@ -25,6 +27,7 @@ module RubySuite
       end
       assert_nil execute('SHOW NODES;').drop_report
       assert_nil execute('SHOW NODES;').stop_report
+      assert_nil execute('SHOW NODES;').sync_report
     end
 
     def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut
@@ -62,6 +65,60 @@ module RubySuite
         enforced = execute('STOP ENFORCE AFTER 0s;', owner)
         assert_equal NX::StopEnding::ENFORCED_BY_OPERATOR, enforced.stop_report.ending
         assert_equal enforced.execution_reference, enforced.stop_report.enforcing_request
+      ensure
+        owner.close
+      end
+    end
+
+    def test_memory_warnings_say_what_a_change_needs_that_its_servers_lack
+      domain = "#{cluster.domain}_#{unique('memory')}"
+      completed("CREATE UNPACED DOMAIN #{domain};")
+      owner = cluster.connect(domain: domain)
+      begin
+        assert_nil completed('CREATE SCHEMA purchase ( customer STRING, amount I64 );', owner).memory_warnings
+        # ANCHOR: memory_warnings
+        # No server has a pebibyte of room, so the change does not fit. It is made all the same.
+        outcome = completed(
+          'CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;', owner
+        )
+        assert_instance_of NX::Outcome, outcome
+        warnings = outcome.memory_warnings
+        assert_instance_of NX::MemoryWarnings, warnings
+        assert_equal 1, warnings.shortfalls.length
+        shortfall = warnings.shortfalls.fetch(0)
+        assert_instance_of NX::ServerShortfall, shortfall
+        assert_equal 1, shortfall.nodes.length
+        node = shortfall.nodes.fetch(0)
+        assert_instance_of NX::NodeShortfall, node
+        assert_equal ['RELAY', 'purchases', 1], [node.entity_kind, node.entity, node.units]
+        # What it stands on: the request of the statement, not what the graph's limits allow.
+        assert_equal NX::PlanBasis::REQUEST, node.basis
+        planned = node.planned
+        assert_instance_of NX::PlannedMemory, planned
+        assert_equal [2**50, false], [planned.bytes, planned.at_least]
+        # No other server has the room either.
+        assert_nil node.elsewhere
+        room = shortfall.room
+        assert_instance_of NX::MemoryRoom, room
+        assert_equal (2**50) - room.bytes, shortfall.short_by.bytes, shortfall.server
+        # ANCHOR_END: memory_warnings
+        assert_equal [2**50, false], [shortfall.planned.bytes, shortfall.planned.at_least]
+        refute shortfall.short_by.at_least
+        assert_equal room.bound == NX::MemoryRoomBound::CONTROL_GROUP, !room.control_group.nil?
+        # A figure the server could not read makes its room incomplete, and changes nothing else.
+        assert_includes [true, false], room.complete
+        assert_empty warnings.awaiting
+        warnings.crowded.each do |crowded|
+          assert_instance_of NX::CrowdedParametrizer, crowded
+          flunk "#{crowded.parametrizer}: #{crowded.partitions} partitions, #{crowded.max_branches} branches"
+        end
+
+        # The relay keeps one batch in each partition, and their number is not known.
+        expected = {
+          %w[INGESTOR orders_in] => [6000 * (2**20), false, NX::PlanBasis::REQUEST],
+          %w[RELAY orders] => [2**20, true, NX::PlanBasis::MAXIMUM]
+        }
+        assert_equal expected, memory_pending_before_a_broker_answers(owner)
       ensure
         owner.close
       end
@@ -213,7 +270,102 @@ module RubySuite
       end
     end
 
+    def test_a_sync_report_says_how_far_each_partition_came
+      domain = "#{cluster.domain}_#{unique('sync')}"
+      emitter = unique('receipts')
+      completed("CREATE UNPACED DOMAIN #{domain};")
+      owner = cluster.connect(domain: domain)
+      begin
+        completed('START;', owner)
+        [
+          "CREATE SCHEMA row_#{emitter} ( id U32 );",
+          "CREATE RELAY rows_#{emitter} SCHEMA row_#{emitter} UNPARAMETRIZED;",
+          "CREATE CLIENT CONSUMER EMITTER #{emitter} FROM rows_#{emitter} TO SCHEMA row_#{emitter} " \
+          'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+          'INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;'
+        ].each { |statement| completed(statement, owner) }
+        rows_held_by_a_reorderer(owner, domain) do |reorderer, _ordered|
+          # ANCHOR: sync_report
+          outcome = execute('SYNC DURABLE TO OWNER;', owner)
+          assert_instance_of NX::Outcome, outcome
+          assert_equal NX::Disposition::COMPLETED, outcome.disposition, outcome.message
+          report = outcome.sync_report
+          assert_instance_of NX::SyncReport, report
+          assert_equal domain, report.domain
+          assert_equal NX::SyncLevel::DURABLE_TO_OWNER, report.level
+          assert_equal NX::SyncEnding::REACHED, report.ending
+          report.partitions.each do |partition|
+            assert_instance_of NX::PartitionSync, partition
+            assert_equal NX::PartitionSyncOutcome::REACHED, partition.outcome
+            refute_nil partition.owner
+          end
+          # What an emitter has not sent yet has no saved form, so no SYNC covers it.
+          assert_equal 1, report.unsaved.length
+          kept = report.unsaved.fetch(0)
+          assert_instance_of NX::UnsavedStates, kept
+          assert_equal ['EMITTER', emitter], [kept.entity_kind, kept.entity]
+          assert_equal [NX::OwnershipStateComponent::EMITTER_UNCOMMITTED_RECORDS], kept.states
+          # ANCHOR_END: sync_report
+          assert_nil report.level_replicas
+          assert_nil report.cancel_after_nanos
+          entities = report.partitions.map do |partition|
+            assert_instance_of NX::PartitionSync, partition
+            assert_equal NX::InspectionUnitKind::SINGLE, partition.unit_kind
+            assert_nil partition.unit_index
+            assert_equal 0, partition.asked
+            assert_nil partition.waiting_for
+            assert_nil partition.failure
+            [partition.entity_kind, partition.entity]
+          end
+          assert_equal [['EMITTER', emitter], ['INGESTOR', "readings_in_#{reorderer}"], ['REORDERER', reorderer]], entities
+          completed('ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;', owner)
+          begin
+            RubySuite.wait_until('no partition waited for more servers') do
+              every_partition_waits_for_more_servers?(owner)
+            end
+          ensure
+            completed('ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;', owner)
+          end
+          assert_nil completed('STOP;', owner).sync_report
+        end
+      ensure
+        owner.close
+      end
+    end
+
     private
+
+    # What the ingestor of a Kafka topic and its relay are planned to need while no broker has said
+    # how many partitions the topic has, which none does before the domain starts: the bytes, whether
+    # it can be more, and what the figure stands on.
+    def memory_pending_before_a_broker_answers(owner)
+      [
+        'CREATE SCHEMA customer_key ( customer STRING );',
+        'CREATE PARAMETRIZER by_customer SCHEMA customer_key ' \
+        'TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;',
+        'CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;',
+        'CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );',
+        'CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;',
+        "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };"
+      ].each { |statement| assert_nil completed(statement, owner).memory_warnings }
+      warnings = completed(
+        "CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN " \
+        'INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND ' \
+        'DECODE USING order_codec MEMORY REQUEST 2MiB ' \
+        'TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer ' \
+        'FLUSH EACH 1s MAX BATCH SIZE 1MiB;', owner
+      ).memory_warnings
+      assert_empty warnings.shortfalls
+      assert_empty warnings.crowded
+      pending = {}
+      warnings.awaiting.each do |awaiting|
+        assert_instance_of NX::AwaitingMemory, awaiting
+        planned = awaiting.planned
+        assert_instance_of NX::PlannedMemory, planned
+        pending[[awaiting.entity_kind, awaiting.entity]] = [planned.bytes, planned.at_least, awaiting.basis]
+      end
+      pending
+    end
 
     # How many of the records the relay keeps satisfy the condition.
     def records_kept(relay, condition)
@@ -260,6 +412,38 @@ module RubySuite
         writing.close(cancel: RubySuite.deadline)
       end
       deduplicator
+    end
+
+    # Asks for more replicas than the cluster has servers, which only the statement's own limit ends.
+    # A partition that was still saving then waited for that, so the caller asks again.
+    def every_partition_waits_for_more_servers?(owner)
+      # ANCHOR: sync_report_cancelled
+      outcome = execute('SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;', owner)
+      assert_equal NX::Disposition::FAILED, outcome.disposition
+      report = outcome.sync_report
+      assert_instance_of NX::SyncReport, report
+      assert_equal NX::SyncEnding::CANCELLED_BY_LIMIT, report.ending
+      waits = report.partitions.map do |partition|
+        assert_instance_of NX::PartitionSync, partition
+        assert_equal NX::PartitionSyncOutcome::CANCELLED, partition.outcome
+        assert_operator partition.confirmed, :<, partition.asked
+        partition.waiting_for
+      end
+      # ANCHOR_END: sync_report_cancelled
+      assert_equal NX::SyncLevel::IN_MEMORY_TO_REPLICAS, report.level
+      assert_equal 8, report.level_replicas
+      assert_equal 1_000_000_000, report.cancel_after_nanos
+      assert_equal 3, waits.length
+      waits.all? do |wait|
+        assert_instance_of NX::SyncWait, wait
+        next false unless wait.kind == NX::SyncWaitKind::SERVERS
+
+        # A server beside the owner keeps each copy, and the cluster has at most three.
+        assert_operator wait.assigned, :<, 3
+        assert_nil wait.states
+        assert_nil wait.nodes
+        true
+      end
     end
 
     # Two rows a reorderer holds back until its route's hourly flush, published through a client

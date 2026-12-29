@@ -478,25 +478,26 @@ async fn appended_data_files(catalog: &dyn Catalog) -> String {
 }
 
 /// Hold every byte of `executor`'s bulk class but `room`.
-fn hold_bulk_memory_leaving(executor: &Executor, room: u64) -> Reservation {
-    let memory = executor.memory(MemoryClass::Bulk);
-    let free = memory
-        .capacity_bytes
-        .checked_sub(memory.reserved_bytes)
-        .assured("a budget never reserves more than its capacity");
+fn hold_emitting_memory_leaving(executor: &Executor, room: u64) -> Reservation {
+    let free = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Emitting);
     let held = free
         .checked_sub(room)
         .assured("the fixture leaves at most what is free");
     executor
-        .try_reserve(MemoryClass::Bulk, held)
+        .try_reserve(nervix_execution::DataKind::Emitting, held)
         .assured("the fixture takes memory that is free")
 }
 
 /// An executor whose bulk class holds `capacity` bytes.
-fn executor_with_bulk_capacity(capacity: u64) -> Executor {
+fn executor_with_emitting_capacity(capacity: u64) -> Executor {
     let mut config = ExecutionConfig::default();
-    config.budgets.bulk = ubyte::ByteUnit::from(capacity);
-    // The bulk class must hold one sealed snapshot section beside one transfer chunk.
+    config.data.data = ubyte::ByteUnit::from(capacity - 1);
+    config.data.emitting_extra = ubyte::ByteUnit::Byte(1);
+    config.limits.relay_encoded_bytes = ubyte::ByteUnit::Byte(1);
+    config.limits.relay_decoded_bytes = ubyte::ByteUnit::Byte(1);
+    config.limits.relay_scratch_bytes = ubyte::ByteUnit::Byte(1);
     config.limits.snapshot_section_bytes = ubyte::ByteUnit::from(64_u64);
     config.limits.snapshot_header_bytes = ubyte::ByteUnit::from(64_u64);
     config.limits.bulk_chunk_bytes = ubyte::ByteUnit::from(64_u64);
@@ -531,7 +532,7 @@ async fn a_commit_the_bulk_class_has_no_room_for_waits_showing_its_wait_and_comm
     let short_by_one = staged
         .checked_sub(1)
         .assured("a staged batch holds at least its message header");
-    let held = hold_bulk_memory_leaving(&executor, short_by_one);
+    let held = hold_emitting_memory_leaving(&executor, short_by_one);
 
     let report = {
         let mut commit = std::pin::pin!(connector.commit());
@@ -547,7 +548,7 @@ async fn a_commit_the_bulk_class_has_no_room_for_waits_showing_its_wait_and_comm
         assert_eq!(
             host.observations().transient_error,
             Some(format!(
-                "Iceberg commit waits for room in the bulk memory class for {staged} staged bytes"
+                "Iceberg commit waits for emitting memory for {staged} staged bytes"
             )),
             "the emitter shows the wait while it lasts"
         );
@@ -560,7 +561,7 @@ async fn a_commit_the_bulk_class_has_no_room_for_waits_showing_its_wait_and_comm
         // A queued charge is assigned the room the class frees as it waits, so the class counts
         // that room toward it, but the commit's charge is not granted while it waits.
         assert!(
-            executor.memory(MemoryClass::Bulk).reserved_bytes < held.bytes() + staged,
+            executor.reserved(nervix_execution::DataKind::Emitting) < held.bytes() + staged,
             "a waiting commit holds no charge of its own"
         );
         drop(held);
@@ -584,7 +585,7 @@ async fn a_commit_the_bulk_class_has_no_room_for_waits_showing_its_wait_and_comm
         "the emitter clears the wait once the commit has its charge"
     );
     assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
+        executor.reserved(nervix_execution::DataKind::Emitting),
         0,
         "the commit returns its whole charge"
     );
@@ -611,7 +612,7 @@ async fn a_staged_total_larger_than_the_bulk_class_commits_in_groups_within_one_
     let capacity = two_batches
         .checked_add(batch_bytes / 2)
         .assured("a staged batch of one row is small");
-    let executor = executor_with_bulk_capacity(capacity);
+    let executor = executor_with_emitting_capacity(capacity);
     connector.executor = executor.clone();
 
     let report = connector
@@ -629,12 +630,11 @@ async fn a_staged_total_larger_than_the_bulk_class_commits_in_groups_within_one_
     );
     assert_eq!(acknowledgements.acknowledged(), 3);
     assert!(connector.staged_batches.is_empty());
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Emitting), 0);
 }
 
 #[nervix_primitives::test]
-async fn a_staged_batch_larger_than_the_whole_bulk_class_waits_and_commits_once_the_whole_class_is_free()
- {
+async fn a_staged_batch_larger_than_its_ceiling_stays_staged_until_it_can_fit() {
     let catalog: StdArc<dyn Catalog> = StdArc::new(memory_catalog().await);
     let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
     let acknowledgements = StdArc::new(RecordedAcknowledgements::default());
@@ -643,54 +643,29 @@ async fn a_staged_batch_larger_than_the_whole_bulk_class_waits_and_commits_once_
     let capacity = staged
         .checked_sub(1)
         .assured("a staged batch holds at least its message header");
-    let executor = executor_with_bulk_capacity(capacity);
+    connector.executor = executor_with_emitting_capacity(capacity);
+    let error = connector
+        .commit()
+        .await
+        .err()
+        .assured("a batch a node could never hold is refused");
+    assert!(matches!(
+        error.downcast_ref::<nervix_execution::AdmissionError>(),
+        Some(nervix_execution::AdmissionError::ExceedsBudget { requested, .. })
+            if *requested == staged
+    ));
+    assert_eq!(acknowledgements.acknowledged(), 0);
+    assert_eq!(acknowledgements.rejected(), 0);
+    assert!(committed_user_ids(catalog.as_ref()).await.is_empty());
+    assert_eq!(connector.staged_bytes, staged);
+
+    let executor = Executor::default();
     connector.executor = executor.clone();
-    // Other bulk work holds one byte, so the class is short of the whole of itself.
-    let all_but_one = capacity
-        .checked_sub(1)
-        .assured("the fixture's class holds more than one byte");
-    let held = hold_bulk_memory_leaving(&executor, all_but_one);
-    let host = nervix_connector_fake::FakeEmitterHost::on(executor.clone());
-    connector.host = host.host();
-
-    let report = {
-        let mut commit = std::pin::pin!(connector.commit());
-        let first = std::future::poll_fn(|context| {
-            std::task::Poll::Ready(std::future::Future::poll(commit.as_mut(), context))
-        })
-        .await;
-        assert!(
-            first.is_pending(),
-            "a staged batch larger than the class waits until the whole class is free"
-        );
-        assert_eq!(
-            host.observations().transient_error,
-            Some(format!(
-                "Iceberg commit waits for the whole bulk memory class of {capacity} bytes for a \
-                 staged batch of {staged} bytes"
-            ))
-        );
-        assert_eq!(acknowledgements.acknowledged(), 0);
-        assert_eq!(acknowledgements.rejected(), 0);
-        assert_eq!(
-            committed_user_ids(catalog.as_ref()).await,
-            Vec::<i64>::new()
-        );
-        // A queued charge is assigned the room the class frees as it waits, so the class counts
-        // that room toward it, but the commit's charge is not granted while it waits.
-        assert!(
-            executor.memory(MemoryClass::Bulk).reserved_bytes < held.bytes() + capacity,
-            "a waiting commit holds no charge of its own"
-        );
-        // The whole class is free now, and the batch is read charged with all of it.
-        drop(held);
-        nervix_primitives::time::timeout(Duration::from_secs(60), commit)
-            .await
-            .assured("the freed class reaches the waiting commit")
-            .assured("a free class admits a staged batch larger than itself")
-            .assured("the commit publishes the staged rows")
-    };
-
+    let report = connector
+        .commit()
+        .await
+        .assured("the retry fits its larger budget")
+        .assured("the retry publishes the staged rows");
     assert_eq!(report.messages, 8);
     assert_eq!(report.bytes, staged);
     assert_eq!(
@@ -701,7 +676,7 @@ async fn a_staged_batch_larger_than_the_whole_bulk_class_waits_and_commits_once_
     assert_eq!(acknowledgements.rejected(), 0);
     assert!(connector.staged_batches.is_empty());
     assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
+        executor.reserved(nervix_execution::DataKind::Emitting),
         0,
         "the commit returns its whole charge"
     );

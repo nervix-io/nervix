@@ -908,6 +908,7 @@ fn emitter_header_invocations_are_rejected_for_unsupported_emitters() {
     };
     let mut emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: nervix_models::EmitterInstances::ONE,
         name: named("emit"),
         from: ProcessorInputs::single(named("events")),
@@ -1012,6 +1013,7 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     };
     let mut emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: nervix_models::EmitterInstances::ONE,
         name: named("emit"),
         from: ProcessorInputs::single(named("events")),
@@ -1204,6 +1206,7 @@ fn mqtt_instances_greater_than_one_are_valid() {
             relay("notifications", "event_schema"),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: IngestorName::parse("mqtt_ing").expect("valid identifier"),
                 output_routes: unparametrized_transforming_outputs("notifications"),
                 input: nervix_models::IngestorInput::Transport(
@@ -1280,6 +1283,7 @@ fn ingestor_timestamp_field_must_use_rfc3339_schema_type() {
             relay("notifications", "event_schema"),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: IngestorName::parse("ing").expect("valid identifier"),
                 output_routes: unparametrized_transforming_outputs("notifications"),
                 input: nervix_models::IngestorInput::Transport(
@@ -1322,6 +1326,7 @@ fn ingestor_timestamp_field_must_use_rfc3339_schema_type() {
 fn client_ingestor(mode: nervix_models::ClientIngestMode) -> Model {
     Model::Ingestor(CreateIngestor {
         labels: Default::default(),
+        memory_request: None,
         name: IngestorName::parse("app_in").expect("valid identifier"),
         output_routes: unparametrized_transforming_outputs("notifications"),
         input: nervix_models::IngestorInput::Client(nervix_models::ClientProducerIngestor {
@@ -1773,6 +1778,7 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                 parametrizer_for_relay("notifications", "tenant_branch"),
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: IngestorName::parse("ing").expect("valid identifier"),
                     output_routes: (ProcessorOutputs::new(vec![ProcessorOutput {
                         relay: RelayName::parse("notifications").expect("valid identifier"),
@@ -1863,6 +1869,7 @@ fn ingestor_filter_map_compile_errors_are_reported_on_leader() {
             relay("notifications", "transformed_schema"),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: IngestorName::parse("ing").expect("valid identifier"),
                 output_routes: (ProcessorOutputs::new(vec![ProcessorOutput {
                     relay: RelayName::parse("notifications").expect("valid identifier"),
@@ -1960,6 +1967,7 @@ fn ingestor_inherit_all_except_rejects_required_uninitialized_field() {
             relay("notifications", "event_schema"),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: IngestorName::parse("ing").expect("valid identifier"),
                 output_routes: (ProcessorOutputs::new(vec![ProcessorOutput {
                     relay: RelayName::parse("notifications").expect("valid identifier"),
@@ -2242,6 +2250,7 @@ fn an_endpoint_ingestor_rejects_an_endpoint_of_the_other_type() {
                 relay("notifications", "event_schema"),
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("web_in"),
                     output_routes: unparametrized_transforming_outputs("notifications"),
                     input: nervix_models::IngestorInput::Transport(

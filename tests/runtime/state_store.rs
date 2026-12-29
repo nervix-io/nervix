@@ -1382,11 +1382,11 @@ fn a_malformed_key_segment_names_its_issue() {
 fn an_operation_under_a_replaced_assignment_is_refused() {
     let authority = StateAssignmentAuthority::default();
     let replaced = authority
-        .rebind(StateReplicationRoles::owned_by(None), None, 2)
+        .rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {})
         .token_for(StateCapability::Originate)
         .assured("a state without roles is originated locally");
     let current = authority
-        .rebind(StateReplicationRoles::owned_by(None), None, 2)
+        .rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {})
         .token_for(StateCapability::Originate)
         .assured("a state without roles is originated locally");
 
@@ -1442,7 +1442,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
         let store = open_store_on(&dir, executor.clone());
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 RuntimeStateStore::bounded_snapshot_working_bytes(limit)
                     .expect("bounded storage buffers"),
             )
@@ -1456,7 +1456,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
         );
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 RuntimeStateStore::bounded_snapshot_working_bytes(limit)
                     .expect("bounded storage buffers"),
             )

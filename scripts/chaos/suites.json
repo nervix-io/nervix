@@ -2,7 +2,7 @@
   "ci_reserve_minutes": 21,
   "suites": {
     "smoke": {
-      "description": "Three-node baseline, a leader crash with its restart, connector counters across ingestor and emitter owner crashes, the recovery from an isolated follower's partition, endpoint intake on one node and through a three-node owner crash, the lifetimes workloads through a three-node owner crash, every state inspection family read through a partitioned three-node owner crash, the Python binding through graceful stop, crash and restart, the rolling node-settings changes: a relay receive bound rolled across every node, a parameter change a returning node adopts and one applied live under load, and a node refused over a prerequisite, and node files reloaded on SIGHUP under load: unchanged files, interconnect credentials renewed from the run authority, and a key refused and then corrected",
+      "description": "Three-node baseline, a leader crash with its restart, connector counters across ingestor and emitter owner crashes, the recovery from an isolated follower's partition, endpoint intake on one node and through a three-node owner crash, the lifetimes workloads through a three-node owner crash, once more with the node of their sources full, every state inspection family read through a partitioned three-node owner crash, the Python binding through graceful stop, crash and restart, the rolling node-settings changes: a relay receive bound rolled across every node, a parameter change a returning node adopts and one applied live under load, and a node refused over a prerequisite, and node files reloaded on SIGHUP under load: unchanged files, interconnect credentials renewed from the run authority, and a key refused and then corrected",
       "entries": [
         {
           "id": "stateful-partitions-3-owner-crash",
@@ -42,6 +42,20 @@
           "run": ["credential-renewal"]
         },
         {
+          "id": "password-rotation",
+          "shard": 1,
+          "budget_minutes": 7,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["password-rotation", "--nodes", "3"]
+        },
+        {
+          "id": "lifetimes-fill-3-owner-crash",
+          "shard": 1,
+          "budget_minutes": 25,
+          "note": "the node of the sources held at its Data before and through the state owner's crash; budget estimated before the first CI measurement",
+          "run": ["lifetimes", "--nodes", "3", "--fault", "owner-crash", "--fill-data"]
+        },
+        {
           "id": "endpoints-1",
           "shard": 2,
           "budget_minutes": 10,
@@ -58,6 +72,13 @@
           "shard": 2,
           "budget_minutes": 12,
           "run": ["endpoints", "--nodes", "3", "--fault", "owner-crash"]
+        },
+        {
+          "id": "prometheus-exposition",
+          "shard": 2,
+          "budget_minutes": 10,
+          "note": "scrapes every node on an interval while the Prometheus exposition emitter owner is killed and restarted; budget estimated before the first CI measurement",
+          "run": ["prometheus-exposition", "--nodes", "3"]
         },
         {
           "id": "lifetimes-3-owner-crash",
@@ -248,6 +269,20 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
+          "id": "drained-expiry",
+          "shard": 1,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Graceful Lifecycle 12",
+          "run": ["drained-expiry"]
+        },
+        {
+          "id": "correlator-takeover",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of State Replication 04",
+          "run": ["correlator-takeover", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-45",
           "shard": 2,
           "budget_minutes": 60,
@@ -298,6 +333,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of a replica that restarts before it can take its owner's offers back up, and is never told about a newer copy again",
           "run": ["restarted-replica"]
+        },
+        {
+          "id": "blocked-replica",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of one unreachable replica stalling checkpoint offers to another healthy replica",
+          "run": ["blocked-replica"]
         },
         {
           "id": "moved-partition",
@@ -377,6 +419,13 @@
           "run": ["moved-timers", "--nodes", "3"]
         },
         {
+          "id": "claimed-timers",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of a second partial window result after a key changed partition while its old partition moved; budget estimated before the first CI measurement",
+          "run": ["claimed-timers", "--nodes", "3"]
+        },
+        {
           "id": "paused-subscriber",
           "shard": 6,
           "budget_minutes": 12,
@@ -410,6 +459,13 @@
           "budget_minutes": 12,
           "note": "An MQTT load with no subscriber backlog while the ingestor changes running copies",
           "run": ["kept-records", "--kept-records-session", "clean"]
+        },
+        {
+          "id": "altered-instances",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "An MQTT load with no subscriber backlog while ALTER changes INSTANCES up and down under ON QUIESCE BUFFER",
+          "run": ["altered-instances"]
         },
         {
           "id": "mixed-seed-136",
@@ -485,6 +541,34 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of Branch Ownership 24; budget estimated before the first CI measurement",
           "run": ["grown-topic", "--nodes", "3"]
+        },
+        {
+          "id": "second-growth",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 26; budget estimated before the first CI measurement",
+          "run": ["second-growth", "--nodes", "3"]
+        },
+        {
+          "id": "twice-grown-topic",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 34; budget estimated before the first CI measurement",
+          "run": ["twice-grown-topic", "--nodes", "3"]
+        },
+        {
+          "id": "grown-timers",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 25; budget estimated before the first CI measurement",
+          "run": ["grown-timers", "--nodes", "3"]
+        },
+        {
+          "id": "restarted-partition",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 28; budget estimated before the first CI measurement",
+          "run": ["restarted-partition", "--nodes", "3"]
         },
         {
           "id": "mixed-rotating-temporary",
@@ -727,6 +811,13 @@
           "run": ["interrupted-takeover"]
         },
         {
+          "id": "long-catalog",
+          "shard": 8,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of a replacement replica stopping after one catalog page on a quiet graph node; budget estimated before the first CI measurement",
+          "run": ["long-catalog"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
@@ -864,6 +955,13 @@
           "run": ["lifetimes", "--nodes", "3", "--fault", "cluster-restart"]
         },
         {
+          "id": "lifetimes-fill-3-owner-crash",
+          "shard": 4,
+          "budget_minutes": 25,
+          "note": "the node of the sources held at its Data before and through the state owner's crash; budget estimated before the first CI measurement",
+          "run": ["lifetimes", "--nodes", "3", "--fault", "owner-crash", "--fill-data"]
+        },
+        {
           "id": "repartition-sequential-group-holder-crash",
           "shard": 14,
           "budget_minutes": 23,
@@ -975,6 +1073,20 @@
           "run": ["stopped-rate-limit", "--nodes", "3"]
         },
         {
+          "id": "rate-limit-skip",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "a Kafka reader with a SKIP clause through planned STOP/START, ALTER and owner crash",
+          "run": ["rate-limit-skip"]
+        },
+        {
+          "id": "rate-limit-pause",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "a Kafka reader with counting and bytes PAUSE clauses through planned STOP/START, RELOCATE, ALTER and owner crash",
+          "run": ["rate-limit-pause"]
+        },
+        {
           "id": "stopped-poll-1",
           "shard": 6,
           "budget_minutes": 10,
@@ -1065,6 +1177,20 @@
           "run": ["crowded-links"]
         },
         {
+          "id": "binding-rate-limit-pause",
+          "shard": 10,
+          "budget_minutes": 15,
+          "note": "Python binding producer against CLIENT PRODUCER RATE LIMIT PAUSE across owner stop, planned relocate and owner crash; budget estimated before the first CI measurement",
+          "run": ["binding-rate-limit-pause"]
+        },
+        {
+          "id": "stopped-owner",
+          "shard": 17,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of confirmed readings a stopping node lost because it never moved the window beside a replicated placement group; budget estimated before the first CI measurement",
+          "run": ["stopped-owner"]
+        },
+        {
           "id": "crowded-sender",
           "shard": 13,
           "budget_minutes": 15,
@@ -1106,6 +1232,20 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "full-staging-1",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "one node restarts in order while a materialized relay's saves wait for room in its snapshot staging area",
+          "run": ["full-staging", "--nodes", "1"]
+        },
+        {
+          "id": "full-staging-3",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "lookups of another node and an orderly restart while a materialized relay's saves wait for room in its node's snapshot staging area",
+          "run": ["full-staging", "--nodes", "3"]
+        },
+        {
           "id": "moved-branch-holder-crash",
           "shard": 4,
           "budget_minutes": 15,
@@ -1113,11 +1253,67 @@
           "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
         },
         {
+          "id": "missed-move",
+          "shard": 9,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the new partitions that asked a former one to forget a branch while the node with the branch's state was out of reach",
+          "run": ["missed-move"]
+        },
+        {
+          "id": "missed-inherited-move",
+          "shard": 7,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a node that deleted the state of branches which had moved, with their producer's records, to partitions it could not hear of yet",
+          "run": ["missed-inherited-move"]
+        },
+        {
+          "id": "missed-rows",
+          "shard": 16,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a statement that deleted a relay's rows by a list of branches that lacked one that had moved; budget estimated before the first CI measurement",
+          "run": ["missed-rows"]
+        },
+        {
+          "id": "moved-branch-claimant-loss",
+          "shard": 14,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the partitions that asked for a forget before their replicas held the branch; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "claimant-loss"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,
           "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
           "run": ["replaced-state"]
+        },
+        {
+          "id": "surviving-copy",
+          "shard": 10,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of Sync 01",
+          "run": ["surviving-copy", "--nodes", "3"]
+        },
+        {
+          "id": "missing-copy",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of the copies Sync 01 has the cluster make once a node can take them",
+          "run": ["missing-copy", "--nodes", "3"]
+        },
+        {
+          "id": "replaced-replica",
+          "shard": 15,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of the copies Sync 01 has a restarted owner give a new replica",
+          "run": ["replaced-replica", "--nodes", "3"]
+        },
+        {
+          "id": "equal-copies",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of equal copies Sync 01 lets a recovery use although one replica joined later",
+          "run": ["equal-copies", "--nodes", "3"]
         },
         {
           "id": "wasm-replica-loss",
@@ -1148,6 +1344,13 @@
           "run": ["resumed-owner"]
         },
         {
+          "id": "lost-relay-owner",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Loop-Free Graph 11: a step writing into a relay whose owner died stalls failover on an upstream relay hold and loses unacknowledged records",
+          "run": ["lost-relay-owner"]
+        },
+        {
           "id": "moved-relay-order",
           "shard": 13,
           "budget_minutes": 12,
@@ -1169,6 +1372,13 @@
           "run": ["new-keys", "--nodes", "3"]
         },
         {
+          "id": "late-switch",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 32; budget estimated before the first CI measurement",
+          "run": ["late-switch", "--nodes", "3"]
+        },
+        {
           "id": "database-failure-consensus-volume",
           "shard": 12,
           "budget_minutes": 20,
@@ -1181,6 +1391,13 @@
           "budget_minutes": 10,
           "note": "the chaos reproduction of records lost while no node runs a relay's consumer; budget estimated before the first CI measurement",
           "run": ["unplaced-reader", "--nodes", "3"]
+        },
+        {
+          "id": "prometheus-exposition",
+          "shard": 9,
+          "budget_minutes": 10,
+          "note": "scrapes every node on an interval while the Prometheus exposition emitter owner is killed and restarted; budget estimated before the first CI measurement",
+          "run": ["prometheus-exposition", "--nodes", "3"]
         },
         {
           "id": "node-file-failure",

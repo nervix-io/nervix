@@ -402,6 +402,17 @@ repartition_source_acknowledged() {
     esac
 }
 
+# The level the open change needs before its fault. The fault kills one node, whose units are
+# promoted from the copies of nodes that keep running, so nothing has to be forced to a disk. A
+# cluster without replicas has no such copy, and only the owner's own can be asked for.
+repartition_change_level() {
+    if ((${CHAOS_REPLICA_COUNT:-0} > 0)); then
+        printf 'IN MEMORY TO ALL REPLICAS\n'
+    else
+        printf 'DURABLE TO OWNER\n'
+    fi
+}
+
 # The stateful milestone. A declared run's sources hold one partition, so it is the stateful
 # scenario's own; an inherited run reads every partition of both sources and acknowledges the domain
 # offsets reader's records through its counted output.
@@ -449,46 +460,44 @@ repartition_milestone() {
     wait_for 'stateful outputs stable' 60 stateful_outputs_stable "${milestone_dir}/outputs.json" \
         || repartition_fail product 'stateful outputs kept changing after the source drained'
     local reader="${node_hosts[0]}"
-    wait_for "the newest guest saves on the owner's disk and every replica" 60 \
-        stateful_guest_saves_copied "${reader}" "${milestone_dir}/wasm-saves.json" \
-        || repartition_fail product "the WASM processor did not report its newest saves on the owner's disk and every replica at the milestone"
     wait_for "materialized profile version ${stateful_profile_milestone} for both branches" 60 \
         stateful_profiles_at "${stateful_profile_milestone}" "${reader}" "${milestone_dir}/profiles" \
         || repartition_fail product 'the materialized relay did not hold the milestone profile version'
-    local interval_ms
-    interval_ms="$(stateful_snapshot_interval_ms)" \
-        || repartition_fail controller 'the configured snapshot interval could not be read'
-    local drained_ms hold_ms
-    drained_ms="$(epoch_ms)"
-    hold_ms=$((interval_ms * stateful_milestone_publications))
-    sleep "$((hold_ms / 1000)).$(printf '%03d' $((hold_ms % 1000)))"
-    stateful_outputs_stable "${milestone_dir}/outputs-after-hold.json" \
-        && cmp -s "${milestone_dir}/outputs.json" "${milestone_dir}/outputs-after-hold.json" \
-        || repartition_fail product 'stateful outputs changed while the milestone was held'
+    # As in stateful_milestone, the answer covers all state the verdicts call durable. An inherited
+    # run's domain offsets belong to it, which nothing outside Nervix shows.
+    local sync_level sync_started_ms sync_answered_ms
+    sync_level="$(stateful_milestone_level)"
+    sync_started_ms="$(epoch_ms)"
+    stateful_sync "${sync_level}" "${milestone_dir}/sync.txt" \
+        || repartition_fail product "SYNC ${sync_level} did not reach its level at the milestone; see repartition/milestone/sync.txt"
+    sync_answered_ms="$(epoch_ms)"
+    # The guest's own state page shows what the answer said of the guest. It counts a copy once the
+    # replica's report has reached the owner, which can be a moment after the answer.
+    wait_for "the newest guest saves on the owner's disk and every replica" 60 \
+        stateful_guest_saves_copied "${reader}" "${milestone_dir}/wasm-saves.json" \
+        || repartition_fail product "the WASM processor did not report its newest saves on the owner's disk and every replica at the milestone"
+    stateful_outputs_stable "${milestone_dir}/outputs-after-sync.json" \
+        && cmp -s "${milestone_dir}/outputs.json" "${milestone_dir}/outputs-after-sync.json" \
+        || repartition_fail product 'stateful outputs changed while the milestone was saved'
     stateful_milestone_records_observed="${held_end}"
     jq -n \
         --argjson records "${held_end}" \
         --arg partitioning "${repartition_partitioning}" \
-        --argjson interval_ms "${interval_ms}" \
-        --argjson publications "${stateful_milestone_publications}" \
-        --argjson drained_ms "${drained_ms}" \
-        --argjson released_ms "$(epoch_ms)" \
-        --slurpfile outputs "${milestone_dir}/outputs-after-hold.json" \
+        --arg sync_level "${sync_level}" \
+        --argjson sync_ms "$((sync_answered_ms - sync_started_ms))" \
+        --slurpfile outputs "${milestone_dir}/outputs-after-sync.json" \
         --slurpfile saves "${milestone_dir}/wasm-saves.json" \
         --slurpfile profiles "${milestone_dir}/profiles.json" \
         '{source_records: $records,
           committed: (if $partitioning == "inherited-group" then {chaos_stateful: $records} else null end),
           acknowledged: (if $partitioning == "inherited" then "the counted output held one row for each source record" else "committed by the consumer group" end),
           outputs: $outputs[0],
-          snapshot_interval_ms: $interval_ms,
-          held_ms: ($released_ms - $drained_ms),
-          required_hold_ms: ($interval_ms * $publications),
+          sync: {level: $sync_level, answered_after_ms: $sync_ms},
           wasm_saves: [$saves[0].units[].wasm | {checkpoints, branches: [.branches[].checkpoint]}],
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-acknowledged.txt", "milestone/outputs.json",
-                     "milestone/outputs-after-hold.json", "milestone/wasm-saves.txt",
-                     "milestone/profiles.txt"],
-          not_observable: "domain offsets stay inside Nervix; deduplicator, window, inferencer and materialized relay publications are not exposed publicly; the milestone holds the drained state for the configured publication intervals"}' \
+                     "milestone/profiles.txt", "milestone/sync.txt", "milestone/wasm-saves.txt",
+                     "milestone/outputs-after-sync.json"]}' \
         >"${case_dir}/milestone.json"
 }
 
@@ -1150,13 +1159,12 @@ run_repartition() {
         repartition_open_transition "${case_dir}" "${holder_node}" "${claimant_node}" "${leader}"
     fi
     # A claimed row persists on its claimant before its holder forgets it, and the units of waiting
-    # readers keep what they had when their readers stopped; the replicas take it at the next
-    # snapshot publications.
-    local interval_ms hold_ms
-    interval_ms="$(stateful_snapshot_interval_ms)" \
-        || repartition_fail controller 'the configured snapshot interval could not be read'
-    hold_ms=$((interval_ms * stateful_milestone_publications))
-    sleep "$((hold_ms / 1000)).$(printf '%03d' $((hold_ms % 1000)))"
+    # readers keep what they had when their readers stopped. The replicas must hold both before the
+    # fault.
+    local sync_level
+    sync_level="$(repartition_change_level)"
+    stateful_sync "${sync_level}" "${case_dir}/change/sync.txt" \
+        || repartition_fail product "SYNC ${sync_level} did not reach its level before the fault; see repartition/change/sync.txt"
 
     local fault_seconds target_node="" target_host=""
     fault_seconds="$(stateful_fault_seconds)"

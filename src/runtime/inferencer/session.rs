@@ -36,7 +36,7 @@ use ahash::{HashMap, HashMapExt};
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, DataKind, Executor, MemoryClass};
 use nervix_models::{
     HeldMemoryHolder, InferencerExecutionMode, InferencerTensorDeclaration, InferencerWorkingMemory,
 };
@@ -351,7 +351,7 @@ impl InferenceSession {
     /// declaration it serves. The first branch on the node to need the session loads the model at
     /// `path` behind the node's data-path semaphore; a branch that needs it while that load runs
     /// waits for the load rather than loading a second session, and every later branch runs the
-    /// same session. A held permit or a full bulk memory class waits, because the branch already
+    /// same session. A held permit or a full Commands memory class waits, because the branch already
     /// holds the batch that needs the session.
     pub(in crate::runtime) async fn load(
         &mut self,
@@ -373,7 +373,7 @@ impl InferenceSession {
                 // takes only the admission token behind the data-path semaphore. The session counts
                 // what it holds once it is loaded.
                 let reservation = executor
-                    .reserve_admission(MemoryClass::Bulk)
+                    .reserve_admission(MemoryClass::Commands)
                     .await
                     .change_context(InferencerError::LoadExecution)?;
                 let loaded = executor
@@ -606,7 +606,7 @@ impl InferenceSession {
         // The run's working memory counts in the node's held memory and in its unit's figures for
         // as long as the job that runs it lives.
         let charge = executor
-            .reserve(MemoryClass::Relay, chunk.charge.max(1))
+            .reserve(DataKind::Completion, chunk.charge.max(1))
             .await
             .change_context(InferencerError::RunExecution)?
             .held_as(&executor.held_memory().line(HeldMemoryHolder::Runs));

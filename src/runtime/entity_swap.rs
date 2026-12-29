@@ -47,6 +47,15 @@ pub(super) struct EntitySwapContext<'s, 'r> {
     pub(super) local_node_id: Option<&'s ClusterNodeName>,
 }
 
+/// The task that copied the branches of a unit to this node, taken from the unit's placement to be
+/// replaced, with what its successor takes over from it.
+struct ReplacedBranchCopies {
+    task: JoinHandle<()>,
+    /// Where every task that copies the unit tells a sync that it finished a round.
+    copies: UnitCopies,
+    shutdown: watch::Sender<bool>,
+}
+
 /// What a swap's change does to one processor it replaces or moves.
 #[derive(Clone, Copy)]
 pub(super) struct ProcessorChange {
@@ -78,11 +87,14 @@ impl ProcessorChange {
                 // each branch of the previous task releases them in that key's order as it hands
                 // over, before the replacement takes any input.
                 nervix_models::StatePurge::ReordererBuffer => ends_state = true,
-                // Window, correlator, inferencer and WASM state is carried through the branch
-                // handoff rather than persisted per keyspace, so their replacements start from the
-                // flushed snapshot instead of a purge.
+                // Each branch of the previous task cuts and reports the records that still wait in
+                // it as it hands over, and leaves a saved copy without any, so the replacement
+                // starts with none and there is nothing to purge.
+                nervix_models::StatePurge::CorrelationBuffer => {}
+                // Window, inferencer and WASM state is carried through the branch handoff rather
+                // than persisted per keyspace, so their replacements start from the flushed
+                // snapshot instead of a purge.
                 nervix_models::StatePurge::WindowAccumulator
-                | nervix_models::StatePurge::CorrelationBuffer
                 | nervix_models::StatePurge::InferencerWarmState
                 | nervix_models::StatePurge::WasmGuestState => {}
             }
@@ -302,8 +314,10 @@ impl Runtime {
         entities: &[NodeRef],
         installed: Option<&ExecutionRevision>,
         revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
     ) {
-        let Some(installed) = installed else {
+        // A node without a name in a cluster runs the whole graph itself and copies nothing.
+        let (Some(installed), Some(local_node_id)) = (installed, local_node_id) else {
             return;
         };
         for entity in entities {
@@ -321,23 +335,39 @@ impl Runtime {
             for unit in node.units.keys() {
                 nervix_primitives::task::consume_budget().await;
                 let owner = NodeUnitRef::new(entity.clone(), *unit);
-                let (copying, shutdown) = {
+                let replaced = {
                     let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                         return;
                     };
-                    let copying = match execution.placement_tasks.get_mut(&owner) {
-                        Some(tasks) => tasks.branch_copies.take(),
-                        None => None,
+                    let shutdown = execution.shutdown.clone();
+                    let Some(tasks) = execution.placement_tasks.get_mut(&owner) else {
+                        continue;
                     };
-                    (copying, execution.shutdown.clone())
+                    let Some(task) = tasks.branch_copies.take() else {
+                        continue;
+                    };
+                    ReplacedBranchCopies {
+                        task,
+                        copies: tasks.copies.clone(),
+                        shutdown,
+                    }
                 };
-                let Some(copying) = copying else {
-                    continue;
-                };
-                copying.abort();
-                copying.join_after_shutdown("replica branch copies").await;
+                replaced.task.abort();
+                replaced
+                    .task
+                    .join_after_shutdown("replica branch copies")
+                    .await;
+                // The unit's other tasks go on, and with them a sync that follows its copies.
+                replaced.copies.forget_branches();
                 let restarted = self
-                    .restart_branch_state_replica_poll_task(&shutdown, domain, node, *unit)
+                    .restart_branch_state_replica_poll_task(
+                        &replaced.shutdown,
+                        domain,
+                        node,
+                        *unit,
+                        local_node_id,
+                        replaced.copies,
+                    )
                     .assured(
                         "the swap published the unit's identity, and the task this replaces was \
                          placed in the unit's committed history",
@@ -618,7 +648,13 @@ impl Runtime {
         for unit in self.running_ingestor_units(domain, &ingestor) {
             nervix_primitives::task::consume_budget().await;
             self.keep_ingestor_listener(context.revision, &ingestor, unit, context.local_node_id);
-            self.stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+            let route_stop = Self::ingestor_swap_route_stop(
+                context.revision,
+                &ingestor,
+                unit,
+                context.local_node_id,
+            );
+            self.stop_ingestor_unit(domain, &ingestor, unit, route_stop)
                 .await
                 .change_context_lazy(build)?;
             journal.step(step).record_stopped(unit);
@@ -645,6 +681,7 @@ impl Runtime {
         domain: &DomainName,
         entity: &NodeRef,
         revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
@@ -711,10 +748,11 @@ impl Runtime {
                 entrypoints: old_entrypoints,
             }
         };
+        let route_stop = Self::reingestor_swap_route_stop(revision, entity, local_node_id);
         // A route that waits for the owner of a branch's partition holds up the task that feeds it,
         // so each route learns of its stop first.
         for route in &old_entrypoints {
-            route.begin_stop(RouteStop::Finish);
+            route.begin_stop(route_stop);
         }
         // The tasks end first: what they flush goes to the routes, which finish it afterwards.
         for task in old_tasks {
@@ -723,7 +761,7 @@ impl Runtime {
         }
         for runtime in old_entrypoints {
             nervix_primitives::task::consume_budget().await;
-            runtime.stop(RouteStop::Finish).await;
+            runtime.stop(route_stop).await;
         }
         Ok(())
     }

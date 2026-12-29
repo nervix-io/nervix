@@ -21,10 +21,10 @@ use std::num::NonZeroU64;
 use chumsky::{Boxed, prelude::*};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ChoiceRequirement, DeclaredQuiesce, EndpointPauseResponse, IngestAcknowledgement,
+    ChoiceRequirement, DeclaredQuiesce, EndpointPauseResponse, Expression, IngestAcknowledgement,
     IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestStartPosition, IngestorEntityCapabilities, IngestorEntityModel, IngestorInstances,
-    RateLimit, RateLimits, RateQuantity, RetryPolicy,
+    IngestStartPosition, IngestorEntityCapabilities, IngestorEntityKind, IngestorEntityModel,
+    IngestorInstances, RateLimit, RateLimitBehavior, RateLimits, RateQuantity, RetryPolicy,
 };
 use strum::IntoEnumIterator as _;
 
@@ -414,33 +414,118 @@ fn rate_quantity<'src>(
         .boxed()
 }
 
-/// `RATE LIMIT <count> [OF <measure>] PER <period> BURST <burst>`: one allowance a payload pays.
-fn rate_limit_clause<'src>()
--> impl Parser<'src, &'src [Token], RateLimit, extra::Err<ParseError<'src>>> + Clone {
+/// The required `PAUSE | SKIP` word at the end of a `RATE LIMIT` clause, for `entity` (and
+/// `delivery`, when known during `CREATE`, or `None` during `ALTER … SET RATE LIMIT`) and whether
+/// the clause carries an `OF <measure>` expression.
+///
+/// Completion offers only the words allowed here. When `PAUSE` is disallowed (either by the
+/// entity/mode declaration or because measured `PAUSE` is refused), the `PAUSE` token is still
+/// read without a label so writing it fails at that word with the declaration's reason while
+/// completion never offers it.
+fn rate_limit_behavior<'src>(
+    entity: IngestorEntityKind,
+    delivery: Option<IngestDeliveryKind>,
+    measured: bool,
+) -> Boxed<'src, 'src, &'src [Token], RateLimitBehavior, extra::Err<ParseError<'src>>> {
+    let declaration = IngestorEntityCapabilities::of(entity).rate_limit;
+    let pause_refusal = match delivery {
+        Some(delivery) => {
+            declaration.behavior_refusal(entity, delivery, RateLimitBehavior::Pause, measured)
+        }
+        None => declaration.alter_behavior_refusal(entity, RateLimitBehavior::Pause, measured),
+    };
+    let skip = kw(Identifier::Skip).to(RateLimitBehavior::Skip);
+    match pause_refusal {
+        None => choice((kw(Identifier::Pause).to(RateLimitBehavior::Pause), skip)).boxed(),
+        Some(refusal) => {
+            let refused_pause = select! {
+                Token::Word(Word::KnownWord { iden: Identifier::Pause, .. }) => ()
+            }
+            .try_map(move |(), span| Err(Rich::custom(span, refusal.to_string())));
+            choice((skip, refused_pause)).boxed()
+        }
+    }
+}
+
+/// The parsed prefix of a `RATE LIMIT` clause before its required `PAUSE | SKIP` word.
+type RateLimitPrefix = (((RateQuantity, Option<Expression>), String), RateQuantity);
+
+/// `RATE LIMIT <count> [OF <measure>] PER <period> BURST <burst> PAUSE | SKIP`: one allowance a
+/// payload pays, checked against `entity` and `delivery` (when known).
+fn rate_limit_clause_for<'src>(
+    entity: IngestorEntityKind,
+    delivery: Option<IngestDeliveryKind>,
+) -> impl Parser<'src, &'src [Token], RateLimit, extra::Err<ParseError<'src>>> + Clone {
+    let unmeasured = rate_limit_behavior(entity, delivery, false);
+    let measured = rate_limit_behavior(entity, delivery, true);
+    let behavior =
+        custom::<_, _, _, extra::Full<ParseError<'src>, (), RateLimitPrefix>>(move |input| {
+            let parser = if input.ctx().0.0.1.is_some() {
+                &measured
+            } else {
+                &unmeasured
+            };
+            input.parse(map_ctx::<
+                _,
+                _,
+                _,
+                extra::Full<ParseError<'src>, (), RateLimitPrefix>,
+                extra::Err<ParseError<'src>>,
+                _,
+            >(|_| (), parser.clone()))
+        });
+    // A client producer has no per-row payload measure, so completion offers `PER` directly rather
+    // than `OF`, while an explicit `OF <measure>` is still parsed so `OF payload.rows` and
+    // `OF payload.bytes` are refused with their batch-level reason and non-batch measures still work.
+    let of_keyword =
+        if entity == IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer) {
+            select! { Token::Word(Word::KnownWord { iden: Identifier::Of, .. }) => () }.boxed()
+        } else {
+            kw(Identifier::Of).boxed()
+        };
     kw_phrase2(Identifier::Rate, Identifier::Limit)
         .ignore_then(rate_quantity("rate_limit_count"))
         .then(
-            kw(Identifier::Of)
+            of_keyword
                 .ignore_then(embedded_expression("rate_limit_measure"))
+                .try_map(move |measure, span| {
+                    let mut refusal = None;
+                    measure.visit_fields(&mut |field| {
+                        if refusal.is_none() && field.scope == nervix_models::FieldScope::Payload {
+                            refusal = nervix_models::rate_limit_batch_measure_refusal(
+                                entity,
+                                field.field.as_str(),
+                            );
+                        }
+                    });
+                    if let Some(reason) = refusal {
+                        return Err(Rich::custom(span, reason.to_owned()));
+                    }
+                    Ok(measure)
+                })
                 .or_not(),
         )
         .then_ignore(kw(Identifier::Per))
         .then(duration_lit())
         .then_ignore(kw(Identifier::Burst))
         .then(rate_quantity("rate_limit_burst"))
-        .map(|(((count, measure), period), burst)| RateLimit {
-            count,
-            measure,
-            period,
-            burst,
-        })
+        .then_with_ctx(behavior)
+        .map(
+            |((((count, measure), period), burst), behavior)| RateLimit {
+                count,
+                measure,
+                period,
+                burst,
+                behavior,
+            },
+        )
         .boxed()
 }
 
-/// Every `RATE LIMIT` clause `SET RATE LIMIT` writes: at least one, in order.
-pub(super) fn rate_limit_sequence<'src>()
+/// Every `RATE LIMIT` clause `SET RATE LIMIT` writes for entity `S`: at least one, in order.
+pub(super) fn rate_limit_sequence_for<'src, S: IngestorEntityModel>()
 -> impl Parser<'src, &'src [Token], RateLimits, extra::Err<ParseError<'src>>> + Clone {
-    rate_limit_clause()
+    rate_limit_clause_for(S::KIND, None)
         .repeated()
         .at_least(1)
         .collect::<Vec<_>>()
@@ -462,8 +547,8 @@ where
 }
 
 /// What may follow `MODE <mode>` in the body of an entity `S` whose statement names the delivery
-/// mode `delivery`: any number of `RATE LIMIT` clauses where it holds or throttles, and otherwise
-/// none, refusing one written by name.
+/// mode `delivery`: any number of `RATE LIMIT` clauses where it accepts them, and otherwise none,
+/// refusing one written by name.
 pub(super) fn rate_limits_in<'src, S: IngestorEntityModel>(
     delivery: IngestDeliveryKind,
 ) -> Boxed<'src, 'src, &'src [Token], RateLimits, extra::Err<ParseError<'src>>> {
@@ -471,7 +556,7 @@ pub(super) fn rate_limits_in<'src, S: IngestorEntityModel>(
         .rate_limit
         .refusal(S::KIND, delivery)
     {
-        None => rate_limit_clause()
+        None => rate_limit_clause_for(S::KIND, Some(delivery))
             .repeated()
             .collect::<Vec<_>>()
             .map(RateLimits::from)

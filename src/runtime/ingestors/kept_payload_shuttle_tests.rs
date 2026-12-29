@@ -199,7 +199,7 @@ fn the_end_of_a_pause_meets_a_restart<E: FakeIngestorEntity>(mode: FakeMode, dec
         let arriving = nervix_primitives::task::spawn(async move {
             match mode {
                 FakeMode::NoAck => transport.send(message(LATE)).await.is_ok(),
-                FakeMode::AckSequential => false,
+                FakeMode::AckSequential | FakeMode::AckParallel { .. } => false,
             }
         });
         let_the_raced_work_go_on().await;
@@ -421,4 +421,130 @@ fn shuttle_what_a_pause_kept_goes_ahead_of_what_its_unit_reads_as_the_pause_ends
 fn shuttle_a_batch_that_meets_the_end_of_its_pause_keeps_its_order() {
     check_random_and_pct(the_end_of_a_pause_meets_a_batch::<FakeMqttTopic>);
     check_random_and_pct(the_end_of_a_pause_meets_a_batch::<FakeNatsStream>);
+}
+
+/// Races old-layout retirement against new-layout start during an `INSTANCES` change:
+/// - A surviving unit keeps its live listener across the layout swap under `EntityHold` while new
+///   messages arrive and the pause releases, delivering every message exactly once in order.
+/// - A departing unit that still retained earlier buffered payloads receives `DepartingUnit`,
+///   replays its kept payloads ahead of arriving input while routes are open, and retires with
+///   zero dropped or remaining buffered records.
+#[test]
+fn shuttle_old_layout_retirement_racing_new_layout_start_loses_and_repeats_nothing() {
+    check_random_and_pct(|| {
+        old_layout_retirement_races_new_layout_start::<FakeNatsSubject>(FakeMode::NoAck);
+    });
+    check_random_and_pct(|| {
+        old_layout_retirement_races_new_layout_start::<FakeMqttTopic>(FakeMode::AckSequential);
+    });
+}
+
+fn old_layout_retirement_races_new_layout_start<E: FakeIngestorEntity>(mode: FakeMode) {
+    shuttle::future::block_on(async {
+        // 1. Departing unit: retained payloads 1..=3 from an earlier pause, then receives
+        // DepartingUnit while payload 4 races on its transport and the earlier hold ends.
+        // Every retained payload replays ahead of payload 4 before intake and replay drain finish.
+        let (mut departing, hold) = PausedUnit::<E>::keeping(mode, Decoding::InTheLoop).await;
+        let departing_transport = departing.transport.clone();
+        let late_departing = nervix_primitives::task::spawn(async move {
+            let_the_raced_work_go_on().await;
+            departing_transport.send(message(LATE)).await.discarded(
+                "the departing unit may close its transport before the late send arrives",
+            );
+        });
+        let drain_departing = nervix_primitives::task::spawn({
+            let quiesce = departing.quiesce.clone();
+            async move {
+                let_the_raced_work_go_on().await;
+                quiesce.engage(IngestorQuiesceCause::DepartingUnit);
+                let_the_raced_work_go_on().await;
+                hold.end().await;
+            }
+        });
+        departing
+            .until(
+                "departing unit replays all kept records and suspends",
+                |unit| {
+                    let observations = unit.observations.lock();
+                    let expected = if observations.read.contains(&LATE) {
+                        4
+                    } else {
+                        3
+                    };
+                    unit.quiesce.counters().buffered_records == 0
+                        && observations.suspends >= 1
+                        && unit.delivered.len() >= expected
+                },
+            )
+            .await;
+        drain_departing.await.assured(JOIN);
+        late_departing.await.assured(JOIN);
+        departing.node.stop_copy().await;
+        departing.delivered.extend(departing.node.delivered_now());
+        if departing.has_read_the_late_payload() {
+            assert_eq!(departing.delivered, [1, 2, 3, 4]);
+        } else {
+            assert_eq!(departing.delivered, [1, 2, 3]);
+        }
+        assert_eq!(
+            departing.quiesce.counters(),
+            IngestorQuiesceCounters::default(),
+            "departing unit leaves nothing buffered or dropped on retirement"
+        );
+
+        // 2. Surviving unit: holds EntityHold (not OwnershipHandoff), requests listener retention,
+        // stops old layout copy while racing new arrivals + pause release + new layout copy start.
+        let node = ComposingNode::buffering(Executor::default())
+            .await
+            .retaining_listener();
+        let (transport, incoming) = mpsc::channel(8);
+        let connector = FakeIngestor::new(incoming);
+        let observations = connector.observations.clone();
+        let plan = FakeStartPlan::<E, BrokerLoop>::opening(connector);
+        let quiesce = node.start_copy(plan.in_mode(mode)).await;
+        let hold = node.hold(UNTIL_RELEASED).await;
+        let mut surviving = PausedUnit::<E> {
+            node,
+            quiesce,
+            transport,
+            observations,
+            delivered: Vec::new(),
+            unit: std::marker::PhantomData,
+        };
+        surviving.transport.send(message(1)).await.assured(JOIN);
+        surviving
+            .until(
+                "surviving unit retains first payload under EntityHold",
+                |unit| unit.quiesce.counters().buffered_records == 1,
+            )
+            .await;
+        let pause_mode = surviving
+            .quiesce
+            .listener_replacement_mode()
+            .assured("surviving unit keeps listener replacement under IngestorLayoutChange");
+        surviving.quiesce.listener_replacement.request(pause_mode);
+        let stream = surviving.transport.clone();
+        let publisher = nervix_primitives::task::spawn(async move {
+            let_the_raced_work_go_on().await;
+            stream.send(message(2)).await.assured(JOIN);
+            let_the_raced_work_go_on().await;
+            stream.send(message(3)).await.assured(JOIN);
+        });
+        surviving.node.stop_copy().await;
+        let (_unused_tx, unused_rx) = mpsc::channel(1);
+        let next_plan = FakeStartPlan::<E, BrokerLoop>::opening(FakeIngestor::new(unused_rx));
+        surviving.node.start_copy(next_plan.in_mode(mode)).await;
+        let ending = nervix_primitives::task::spawn(hold.end());
+        publisher.await.assured(JOIN);
+        ending.await.assured("layout change hold releases");
+        if let FakeMode::AckSequential = mode {
+            surviving
+                .until(
+                    "the surviving listener acknowledges all three messages",
+                    |unit| unit.observations.lock().acknowledged.len() >= 3,
+                )
+                .await;
+        }
+        surviving.delivers(&[1, 2, 3]).await;
+    });
 }

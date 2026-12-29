@@ -123,6 +123,8 @@ pub(super) enum ReingestorWorkEnd {
 /// programs and routes, how its wait for required materialized state ends, and where its routes
 /// buffer what they build.
 struct ReingestorBatchRun<'a> {
+    /// The reingestor's executor, within its quiesce scope.
+    executor: &'a Executor,
     handles: MaterializedDomainHandles<'a>,
     input: &'a BoundReingestorInput,
     wait_for_required_state: bool,
@@ -376,6 +378,9 @@ impl ReingestorDrop {
 
 #[derive(Clone, Copy)]
 pub(super) struct ReingestorDispatchContext<'a> {
+    /// The executor the reingestor's programs run through: the node's, within the reingestor's
+    /// quiesce scope.
+    pub(super) executor: &'a Executor,
     pub(super) routing: &'a DomainRoutingSnapshot,
     pub(super) domain: &'a DomainName,
     pub(super) reingestor: &'a ReingestorName,
@@ -691,6 +696,7 @@ impl Runtime {
         PlannedGeneralFailure,
     > {
         let ReingestorDispatchContext {
+            executor,
             reingestor,
             remote_ack_timing,
             ..
@@ -706,7 +712,7 @@ impl Runtime {
         let execution_now = scope.execution_now;
         let executed = execute_filter_map_program_on_batch(
             ProgramRun {
-                executor: self.executor(),
+                executor,
                 now: execution_now,
                 ack_timing: remote_ack_timing,
             },
@@ -809,7 +815,7 @@ impl Runtime {
                             batch,
                             evaluate_parametrization_program(
                                 ProgramRun {
-                                    executor: self.executor(),
+                                    executor,
                                     now: execution_now,
                                     ack_timing: remote_ack_timing,
                                 },
@@ -1117,6 +1123,9 @@ impl Runtime {
         }
 
         let RelayRecordBatch { acks, .. } = batch;
+        // What the routes made of the batch counts in the batch's branch until the reingestor
+        // passes it on.
+        let (acks, work) = acks.into_parts();
         let mut ack_queues = Vec::with_capacity(delivery_counts.len());
         for (row, ack) in acks.into_iter().enumerate() {
             let delivery_count = delivery_counts[row];
@@ -1156,7 +1165,7 @@ impl Runtime {
             let output_index = pending_batch.output_index;
             let rows = std::mem::take(&mut pending_batch.input_rows);
             let error_acks = batch_acks.clone();
-            match pending_batch.into_relay_batch(batch_acks) {
+            match pending_batch.into_relay_batch(RowAcks::new(batch_acks, work.clone())) {
                 Ok(batch) => batches_by_output[output_index].push(ReingestorRouteBatch {
                     batch,
                     positions: input_positions.for_route(rows),
@@ -1174,6 +1183,13 @@ impl Runtime {
             }
         }
         // Every output took its shares, so what is left are the shares of the route errors.
+        if let Some(work) = &work {
+            for route_error in &pending_errors {
+                for share in &mut ack_queues[route_error.error.row] {
+                    share.hold(work.clone());
+                }
+            }
+        }
         Some(ReingestorSplitBatch {
             batches_by_output,
             error_shares: ack_queues,
@@ -1373,7 +1389,7 @@ impl Runtime {
         if batches.is_empty() {
             return ReingestorWorkEnd::Finished;
         }
-        let forwarded = match RelayRecordBatch::concat_preserving(batches) {
+        let mut forwarded = match RelayRecordBatch::concat_preserving(batches) {
             Ok(batch) => batch,
             Err(failure) => {
                 self.handle_internal_processor_error_for_acks(
@@ -1411,10 +1427,13 @@ impl Runtime {
             return ReingestorWorkEnd::Dropped;
         };
         match reserved {
-            Ok(place) => place.send(forwarded),
+            Ok(place) => {
+                forwarded.acks.pass_on();
+                place.send(forwarded);
+            }
             Err(_closed) => {
                 if mode == AckMode::Detached {
-                    for ack in forwarded.acks {
+                    for ack in &forwarded.acks {
                         ack.ack_success();
                     }
                     return ReingestorWorkEnd::Finished;
@@ -1451,7 +1470,8 @@ impl Runtime {
                     for key in output_buffers.keys() {
                         nervix_primitives::task::consume_budget().await;
                         let pending = output_buffers.take(&key);
-                        acks.extend(pending.batches.into_iter().flat_map(|batch| batch.acks));
+                        let batches = pending.batches.into_iter();
+                        acks.extend(batches.flat_map(|batch| batch.acks.into_rows()));
                     }
                     self.handle_internal_processor_error_for_acks(
                         context.domain,
@@ -1529,6 +1549,7 @@ impl Runtime {
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorFilter {
         let ReingestorDispatchContext {
+            executor,
             domain,
             reingestor,
             execution_now,
@@ -1537,7 +1558,7 @@ impl Runtime {
             ..
         } = context;
         let run = ProgramRun {
-            executor: self.executor(),
+            executor,
             now: execution_now,
             ack_timing: remote_ack_timing,
         };
@@ -1650,6 +1671,7 @@ impl Runtime {
         let accepted_input =
             DomainNodeRef::node_in(domain.clone(), ModelKind::Reingestor, &input.reingestor);
         let force_flush = self.force_flush_participant(domain, quiesce_counters.clone());
+        let unit_executor = self.unit_executor(&quiesce_counters);
         let dispatcher = self.inner.remote_dispatcher.load();
         let input_metrics = self.inner.metrics.resolve_node_input_metrics(
             domain,
@@ -1727,7 +1749,8 @@ impl Runtime {
                         .line(nervix_models::HeldMemoryHolder::Buffers),
                 ),
                 None => RelayInteractionInput::immediate(task_from_relay.clone(), receiver),
-            };
+            }
+            .outside_branches(task_mode);
             let mut interaction = RelayInteraction::with_stop(
                 vec![interaction_input],
                 shutdown_rx,
@@ -1755,6 +1778,7 @@ impl Runtime {
                         let ended = runtime
                             .drain_ready_reingestor_required_wait(
                                 ReingestorBatchRun {
+                                    executor: &unit_executor,
                                     handles: MaterializedDomainHandles {
                                         routing: &mut routing,
                                         domain_clock: &domain_clock,
@@ -1855,6 +1879,7 @@ impl Runtime {
                             runtime
                                 .drain_ready_reingestor_required_wait(
                                     ReingestorBatchRun {
+                                        executor: &unit_executor,
                                         handles: MaterializedDomainHandles {
                                             routing: &mut routing,
                                             domain_clock: &domain_clock,
@@ -1920,6 +1945,7 @@ impl Runtime {
                         let wait_for_required_state = !interaction.is_terminal_drain();
                         let batch_run = runtime.run_reingestor_batch(
                             ReingestorBatchRun {
+                                executor: &unit_executor,
                                 handles: MaterializedDomainHandles {
                                     routing: &mut routing,
                                     domain_clock: &domain_clock,
@@ -1991,6 +2017,7 @@ impl Runtime {
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorBatchRun {
+            executor,
             handles,
             input,
             wait_for_required_state: _,
@@ -2038,6 +2065,7 @@ impl Runtime {
                 } => {
                     let dispatch = self.dispatch_reingestor_outputs(
                         ReingestorDispatchContext {
+                            executor,
                             routing: routing.load(),
                             domain,
                             reingestor,
@@ -2091,6 +2119,7 @@ impl Runtime {
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorBatchRun {
+            executor,
             handles,
             input,
             wait_for_required_state,
@@ -2152,6 +2181,7 @@ impl Runtime {
         };
         self.dispatch_reingestor_outputs(
             ReingestorDispatchContext {
+                executor,
                 routing: routing.load(),
                 domain,
                 reingestor,

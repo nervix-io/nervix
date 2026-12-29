@@ -172,6 +172,7 @@ impl DeduplicatorUnit {
             template: &self.template,
             domain_clock: &self.domain_clock,
             course: &self.context.course,
+            saves: &self.context.saves,
             stop: &stop,
             tenure: &staying_unit(),
         };
@@ -268,7 +269,7 @@ impl DeduplicatorUnit {
             self.context.clone(),
             &self.template,
             key.clone(),
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             incarnation,
             &RetainedStateOpening::OnNodeExecutor,
         )
@@ -283,7 +284,7 @@ impl DeduplicatorUnit {
             key.clone(),
             resumed_at,
             incarnation,
-            ProcessorBranchSlot::Live(prepared.start(VecDeque::new())),
+            ProcessorBranchSlot::Live(prepared.start(VecDeque::new(), None)),
         ));
     }
 
@@ -534,6 +535,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
             last_activity: handed_over.restored_at,
             incarnation: handed_over.incarnation,
             checkpoints: Vec::new(),
+            claimed_copy: None,
             start: holder_start(1),
         }),
     ));

@@ -19,11 +19,12 @@ use nervix_models::{
     ClusterNodeName, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef, DomainState,
     DynamicModelUpdate, EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
-    ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations,
-    WasmStateReset,
+    ParametrizerPartitionEpoch, PartitionEpochNumber, PlacedNode, ResolvedParametrization,
+    ScheduledDomain, ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit,
+    WasmStateGenerations, WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
+use sorted_vec::SortedSet;
 use thiserror::Error;
 
 #[cfg(test)]
@@ -33,7 +34,9 @@ use super::{
     ResourceExecutionPlans, ScheduleDelta, ServedHostnames, StateLeftBehind, SwapStopOrder,
     entity_pause_relays_for_schedule,
     hostname_transfer::HostnameTransferQuestion,
-    ownership_fingerprint::{UnitOwnership, owns_units_together},
+    ownership_fingerprint::{
+        ForcedRecoveryScope, ForcedRecoveryUnitOwnership, UnitOwnership, owns_units_together,
+    },
     processor_plan::{ParametrizedNodeSpecs, parametrized_node_specs_from_scheduled_nodes},
 };
 use crate::emitter_execution_plan::EmitterExecutionPlans;
@@ -143,7 +146,7 @@ pub(crate) struct ExecutionNode {
 }
 
 /// The partition transition one node that keeps state per key executes in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct NodePartitionTransition {
     pub(crate) parametrizer: ParametrizerName,
     pub(crate) epoch: nervix_models::PartitionEpochNumber,
@@ -155,7 +158,10 @@ pub(crate) struct NodePartitionTransition {
 }
 
 impl NodePartitionTransition {
-    fn of(placed: PlacedNode<'_>, scheduled: &ScheduledDomain) -> Option<Self> {
+    pub(in crate::registry) fn of(
+        placed: PlacedNode<'_>,
+        scheduled: &ScheduledDomain,
+    ) -> Option<Self> {
         if !placed.node.keeps_state_per_key() {
             return None;
         }
@@ -378,6 +384,22 @@ impl ExecutionNode {
             self.is_primary_on(node)
         }
     }
+
+    /// Every cluster node [`Self::executes_on`] accepts, across every unit: each assigned node of a
+    /// node that runs on every cluster node, and otherwise each unit's primary, or each of its
+    /// assigned nodes when it has no primary.
+    pub(crate) fn execution_nodes(&self) -> BTreeSet<&ClusterNodeName> {
+        let mut nodes = BTreeSet::new();
+        for unit in self.units.values() {
+            match &unit.primary_node {
+                Some(primary) if !self.executes_on_every_cluster_node => {
+                    nodes.insert(primary);
+                }
+                Some(_) | None => nodes.extend(&unit.assigned_nodes),
+            }
+        }
+        nodes
+    }
 }
 
 /// A complete, in-memory revision; every plan and assignment comes from the same schedule.
@@ -440,6 +462,17 @@ impl ExecutionRevision {
             }
         }
         owners
+    }
+
+    /// The epoch by which this revision routes the branches of `parametrizer`.
+    pub(crate) fn partition_epoch_of(
+        &self,
+        parametrizer: &ParametrizerName,
+    ) -> PartitionEpochNumber {
+        match self.partition_epochs.get(parametrizer) {
+            Some(epoch) => epoch.number,
+            None => PartitionEpochNumber::FIRST,
+        }
     }
 
     #[cfg(test)]
@@ -585,6 +618,45 @@ impl ExecutionRevision {
         self.owned_models.base(&unit.node, &self.owned_units(unit))
     }
 
+    /// What a forced recovery of `unit` is prepared against while this revision is installed:
+    /// scoped to `unit` and its own node definition, parametrization, partition transition,
+    /// placement, move history and guest-state lifetime without covering unrelated graph nodes.
+    pub(crate) fn forced_recovery_base(&self, unit: &NodeUnitRef) -> [u8; 32] {
+        let execution_node = self.nodes.get(&unit.node);
+        let resolved_parametrization = match execution_node {
+            Some(node) => node.resolved_parametrization.as_ref(),
+            None => None,
+        };
+        let parametrizer = match execution_node {
+            Some(node) => match node.parametrizer.as_ref() {
+                Some(parametrizer) => Some(&parametrizer.name),
+                None => match node.resolved_parametrization.as_ref() {
+                    Some(parametrization) => parametrization.parametrizer(),
+                    None => None,
+                },
+            },
+            None => None,
+        };
+        let partition_epoch = match parametrizer {
+            Some(parametrizer) => self.partition_epochs.get(parametrizer),
+            None => None,
+        };
+        let partition_transition = match execution_node {
+            Some(node) => node.partition_transition.as_ref(),
+            None => None,
+        };
+        let scope = ForcedRecoveryScope {
+            resolved_parametrization,
+            partition_epoch,
+            partition_transition,
+        };
+        self.owned_models.forced_recovery_base(
+            &unit.node,
+            &scope,
+            &self.forced_recovery_owned_units(unit),
+        )
+    }
+
     /// What a handoff of `unit` that commits this revision leaves committed: the definition of the
     /// unit's node with what [`Self::ownership_base`] covers of its units.
     pub(crate) fn ownership_target(&self, unit: &NodeUnitRef) -> [u8; 32] {
@@ -619,6 +691,21 @@ impl ExecutionRevision {
             for (identity, revised) in &node.units {
                 if owns_units_together(&unit.node) || *identity == unit.unit {
                     owned.push(UnitOwnership::revised((identity, revised)));
+                }
+            }
+        }
+        owned
+    }
+
+    fn forced_recovery_owned_units(
+        &self,
+        unit: &NodeUnitRef,
+    ) -> Vec<ForcedRecoveryUnitOwnership<'_>> {
+        let mut owned = Vec::new();
+        if let Some(node) = self.nodes.get(&unit.node) {
+            for (identity, revised) in &node.units {
+                if owns_units_together(&unit.node) || *identity == unit.unit {
+                    owned.push(ForcedRecoveryUnitOwnership::revised((identity, revised)));
                 }
             }
         }
@@ -713,15 +800,30 @@ impl PlannedClusterRevision {
         }
     }
 
+    /// The graph node `unit` belongs to, as this revision has it.
+    fn node_of(&self, unit: &DomainNodeUnitRef) -> Option<&ExecutionNode> {
+        let domain = self.domains.get(&unit.entity.domain)?;
+        domain.revision.nodes.get(&unit.entity.node)
+    }
+
     /// Whether `unit` executes on `node` once this revision is applied.
     pub(crate) fn executes_on(&self, unit: &DomainNodeUnitRef, node: &ClusterNodeName) -> bool {
-        let Some(domain) = self.domains.get(&unit.entity.domain) else {
-            return false;
-        };
-        let Some(entity) = domain.revision.nodes.get(&unit.entity.node) else {
+        let Some(entity) = self.node_of(unit) else {
             return false;
         };
         entity.unit_executes_on(unit.unit, node)
+    }
+
+    /// Whether this revision keeps `unit` but has no cluster node for it, neither to execute it nor
+    /// to keep a replica of it.
+    pub(crate) fn leaves_unplaced(&self, unit: &DomainNodeUnitRef) -> bool {
+        let Some(entity) = self.node_of(unit) else {
+            return false;
+        };
+        let Some(placed) = entity.units.get(&unit.unit) else {
+            return false;
+        };
+        placed.primary_node.is_none() && placed.assigned_nodes.is_empty()
     }
 }
 
@@ -911,6 +1013,7 @@ pub(crate) enum ExecutionDelta {
 
 pub(crate) struct EntitySwapExecution {
     pub(crate) entities: Vec<NodeRef>,
+    /// Every unit whose cluster nodes the change replaces, as its owner or as its replicas.
     pub(crate) reassignments: Vec<NodeUnitRef>,
     pub(crate) dynamic_updates: Vec<DynamicExecutionUpdate>,
     pub(crate) state_purges: BTreeMap<NodeRef, Vec<StatePurge>>,
@@ -981,9 +1084,14 @@ impl ExecutionDelta {
             }
             ScheduleDelta::EntitySwap {
                 entities,
-                reassignments,
+                mut reassignments,
+                replica_changes,
                 dynamic_updates,
             } => {
+                // A cluster node takes up both in the same way: it compares what it ran and kept of
+                // each unit with what it runs and keeps of it from then on.
+                reassignments.extend(replica_changes);
+                let reassignments = SortedSet::from_unsorted(reassignments).into_vec();
                 let mut state_purges = BTreeMap::new();
                 if let (Some(existing), Some(desired)) = (existing, desired) {
                     for entity in &entities {
@@ -1137,6 +1245,7 @@ mod tests {
         let relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("events"),
                 schema: named("event"),
                 buffer: capacity,
@@ -1147,6 +1256,33 @@ mod tests {
         )
         .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()));
         ScheduledDomain::new(named(domain), vec![schema, relay], Vec::new())
+    }
+
+    /// Which nodes execute a graph node is told in two ways, by asking about one node and by
+    /// listing them all. Both say the same of a node with a primary, of one that has none, and of a
+    /// listener, which executes wherever it is assigned.
+    #[test]
+    fn the_execution_nodes_are_exactly_the_nodes_an_entity_executes_on() {
+        let cluster = ["node-1", "node-2", "node-3"].map(named::<ClusterNodeName>);
+        let [owner, replica, _] = cluster.clone();
+        let assigned = vec![owner.clone(), replica.clone()];
+        for (primary, listens, expected) in [
+            (Some(owner.clone()), false, vec![&owner]),
+            (None, false, vec![&owner, &replica]),
+            (Some(owner.clone()), true, vec![&owner, &replica]),
+            (None, true, vec![&owner, &replica]),
+        ] {
+            let mut scheduled = schedule(nonzero!(2usize));
+            relay_placement(&mut scheduled).place_every_unit(primary, assigned.clone());
+            let revision = ExecutionRevision::from_scheduled(&scheduled)
+                .assured("the fixture schedules a complete domain");
+            let mut entity = revision.nodes[&relay()].clone();
+            entity.executes_on_every_cluster_node = listens;
+
+            let executing = cluster.iter().filter(|node| entity.executes_on(node));
+            assert_eq!(entity.execution_nodes(), executing.collect());
+            assert_eq!(entity.execution_nodes(), expected.into_iter().collect());
+        }
     }
 
     #[test]
@@ -1294,6 +1430,10 @@ mod tests {
         let committed = OwnershipFingerprints::of(&schedule)
             .assured("the committed schedule has stable ownership fingerprints");
         assert_eq!(revision.ownership_base(&unit), committed.base(&unit));
+        assert_eq!(
+            revision.forced_recovery_base(&unit),
+            committed.forced_recovery_base(&unit)
+        );
         assert_eq!(revision.ownership_target(&unit), committed.target(&unit));
     }
 
@@ -1334,6 +1474,34 @@ mod tests {
                 "a node that still runs the previous schedule names the source"
             );
         }
+    }
+
+    /// A unit that waits for a node is still part of its plan, and one the plan does not hold waits
+    /// for none.
+    #[test]
+    fn a_plan_tells_a_unit_it_has_no_node_for_from_one_it_does_not_hold() {
+        let unit_of = |domain: &str, relay: NodeRef| {
+            DomainNodeUnitRef::new(DomainNodeRef::new(named(domain), relay), Unit::SINGLE)
+        };
+        let unit = unit_of("testing", relay());
+        let node = named::<ClusterNodeName>("node-1");
+        let mut scheduled = schedule(nonzero!(2usize));
+        let plan_of = |scheduled: &ScheduledDomain| {
+            PlannedClusterRevision::of(&ClusterSchedule::from_iter([scheduled.clone()]))
+                .assured("a schema and its relay form one complete plan")
+        };
+        assert!(plan_of(&scheduled).leaves_unplaced(&unit));
+
+        let replicas_alone = vec![node.clone(), named("node-2")];
+        relay_placement(&mut scheduled).place_every_unit(None, replicas_alone);
+        assert!(!plan_of(&scheduled).leaves_unplaced(&unit));
+        place_relay(&mut scheduled, &node);
+        let placed = plan_of(&scheduled);
+        assert!(!placed.leaves_unplaced(&unit));
+
+        let dropped = NodeRef::new(ModelKind::Relay, named::<ModelName>("dropped"));
+        assert!(!placed.leaves_unplaced(&unit_of("testing", dropped)));
+        assert!(!placed.leaves_unplaced(&unit_of("another", relay())));
     }
 
     /// The next owner of a unit goes on from the state its previous owner kept while both revisions
@@ -1653,21 +1821,192 @@ mod tests {
                     let member = NodeUnitRef::new(relay.clone(), *key);
                     assert_eq!(revision.ownership_base(&member), committed.base(&member));
                     assert_eq!(
+                        revision.forced_recovery_base(&member),
+                        committed.forced_recovery_base(&member)
+                    );
+                    assert_eq!(
                         revision.ownership_target(&member),
                         committed.target(&member)
                     );
                     assert_eq!(committed.base(&member) != observed.base(&member), observes);
+                    assert_eq!(
+                        committed.forced_recovery_base(&member),
+                        observed.forced_recovery_base(&member)
+                    );
                     assert_eq!(committed.target(&member), observed.target(&member));
                     if *key == unit {
                         assert_ne!(committed.base(&member), moved.base(&member));
+                        assert_ne!(
+                            committed.forced_recovery_base(&member),
+                            moved.forced_recovery_base(&member)
+                        );
                         assert_ne!(committed.target(&member), moved.target(&member));
                     } else {
                         assert_eq!(after.placement.of(&relay).units[key], *assignment);
                         assert_eq!(committed.base(&member), moved.base(&member));
+                        assert_eq!(
+                            committed.forced_recovery_base(&member),
+                            moved.forced_recovery_base(&member)
+                        );
                         assert_eq!(committed.target(&member), moved.target(&member));
                     }
                 }
             });
+    }
+
+    #[test]
+    fn forced_recovery_base_isolates_unrelated_graph_changes_and_fences_unit_changes() {
+        let owner = named::<ClusterNodeName>("node-3");
+        let replica = named::<ClusterNodeName>("node-1");
+        let relay = relay();
+        let unrelated = NodeRef::new(ModelKind::Relay, named::<ModelName>("unrelated"));
+        let unit = NodeUnitRef::new(relay.clone(), Unit::SINGLE);
+
+        let mut base = schedule(nonzero!(4usize));
+        place_relay(&mut base, &owner);
+        base.placement
+            .unit_mut(&unit)
+            .assured("the relay has one unit")
+            .assigned_nodes = vec![owner.clone(), replica.clone()];
+        let unrelated_node = NodeSchedule::new(
+            Model::Relay(CreateRelay {
+                labels: Default::default(),
+                memory_request: None,
+                name: named("unrelated"),
+                schema: named("event"),
+                buffer: nonzero!(4usize),
+                parametrization: RelayParametrization::unparametrized(),
+                materialized_state: None,
+            }),
+            SchemaFingerprint::from_digest([7; 32]),
+        )
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+        .placed_on(Some(replica.clone()), vec![replica.clone()]);
+        base.placement
+            .place(unrelated.clone(), unrelated_node.placement);
+        base.schedule
+            .nodes
+            .insert(unrelated.clone(), unrelated_node.node);
+
+        let base_fingerprints =
+            OwnershipFingerprints::of(&base).assured("the base schedule fingerprints");
+        let base_revision = ExecutionRevision::from_scheduled(&base)
+            .assured("the base schedule builds an execution revision");
+        assert_eq!(
+            base_revision.forced_recovery_base(&unit),
+            base_fingerprints.forced_recovery_base(&unit)
+        );
+
+        // Altering an unrelated node changes whole-domain ownership_base but leaves
+        // forced_recovery_base for the unchanged unit identical.
+        let mut unrelated_changed = base.clone();
+        let Model::Relay(unrelated_cfg) = unrelated_changed
+            .schedule
+            .nodes
+            .get_mut(&unrelated)
+            .assured("unrelated relay exists")
+            .config
+            .as_mut()
+        else {
+            unreachable!("unrelated is a relay");
+        };
+        unrelated_cfg.buffer = nonzero!(16usize);
+        let unrelated_fp = OwnershipFingerprints::of(&unrelated_changed)
+            .assured("the updated schedule fingerprints");
+        let unrelated_rev = ExecutionRevision::from_scheduled(&unrelated_changed)
+            .assured("the updated schedule builds an execution revision");
+        assert_ne!(
+            base_fingerprints.base(&unit),
+            unrelated_fp.base(&unit),
+            "planned-handoff whole-domain base still detects unrelated changes"
+        );
+        assert_eq!(
+            base_fingerprints.forced_recovery_base(&unit),
+            unrelated_fp.forced_recovery_base(&unit)
+        );
+        assert_eq!(
+            base_revision.forced_recovery_base(&unit),
+            unrelated_rev.forced_recovery_base(&unit)
+        );
+
+        // Changing an unrelated parametrizer's partition epoch leaves forced_recovery_base intact.
+        let mut unrelated_epoch = base.clone();
+        unrelated_epoch.schedule.partition_epochs.insert(
+            named("other_param"),
+            nervix_models::ParametrizerPartitionEpoch {
+                number: nervix_models::PartitionEpochNumber::new(nonzero!(2u64)),
+                partitions: nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(2u16)),
+                transition: None,
+            },
+        );
+        assert_eq!(
+            base_fingerprints.forced_recovery_base(&unit),
+            OwnershipFingerprints::of(&unrelated_epoch)
+                .assured("the schedule fingerprints")
+                .forced_recovery_base(&unit)
+        );
+
+        // Changing the unit's own definition invalidates forced_recovery_base.
+        let mut own_def_changed = base.clone();
+        let Model::Relay(own_cfg) = own_def_changed
+            .schedule
+            .nodes
+            .get_mut(&relay)
+            .assured("relay exists")
+            .config
+            .as_mut()
+        else {
+            unreachable!("relay is a relay");
+        };
+        own_cfg.buffer = nonzero!(32usize);
+        assert_ne!(
+            base_fingerprints.forced_recovery_base(&unit),
+            OwnershipFingerprints::of(&own_def_changed)
+                .assured("the schedule fingerprints")
+                .forced_recovery_base(&unit)
+        );
+
+        // Changing the unit's replica set invalidates forced_recovery_base.
+        let mut replica_changed = base.clone();
+        replica_changed
+            .placement
+            .unit_mut(&unit)
+            .assured("the relay has one unit")
+            .assigned_nodes
+            .push(named("node-2"));
+        assert_ne!(
+            base_fingerprints.forced_recovery_base(&unit),
+            OwnershipFingerprints::of(&replica_changed)
+                .assured("the schedule fingerprints")
+                .forced_recovery_base(&unit)
+        );
+
+        // A round-trip move back to the same owner records a new OwnershipTransition and
+        // invalidates forced_recovery_base even when primary_node and assigned_nodes match.
+        let mut history_changed = base.clone();
+        history_changed
+            .placement
+            .unit_mut(&unit)
+            .assured("the relay has one unit")
+            .ownership_transition = Some(OwnershipTransition {
+            id: "returned-to-owner".to_owned(),
+            source: named("node-2"),
+            destination: owner.clone(),
+            state_recovery: OwnershipStateRecoveryOutcome::Complete,
+            resets: Vec::new(),
+        });
+        assert_eq!(
+            base_fingerprints.target(&unit),
+            OwnershipFingerprints::of(&history_changed)
+                .assured("the schedule fingerprints")
+                .target(&unit)
+        );
+        assert_ne!(
+            base_fingerprints.forced_recovery_base(&unit),
+            OwnershipFingerprints::of(&history_changed)
+                .assured("the schedule fingerprints")
+                .forced_recovery_base(&unit)
+        );
     }
 
     #[test]
@@ -2064,7 +2403,7 @@ mod tests {
                 "CREATE KAFKA TOPIC INGESTOR limited FROM broker TOPIC 'events' OFFSET BY \
                  CONSUMER GROUP 'group' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s \
                  RETRY POLICY BACKOFF 200ms MAX 5s RATE LIMIT 1KiB OF payload.bytes PER 1s BURST \
-                 16 ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL \
+                 16 SKIP ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL \
                  UNPARAMETRIZED FLUSH IMMEDIATE",
                 vec![
                     State::BranchAggregated,

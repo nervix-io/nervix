@@ -341,6 +341,8 @@ pub(crate) enum RateLimitMeasureIssue {
     Nondeterministic,
     #[error("must compute an exact, non-null, non-sensitive U64")]
     Program,
+    #[error("{reason}")]
+    BatchPayloadField { reason: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
@@ -493,6 +495,8 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         emitter: nervix_models::EmitterName,
     },
+    #[error("cannot plan the memory of domain '{domain}'")]
+    MemoryPlan { domain: DomainName },
     #[error("{parameter} limit {maximum} is below {actual} required by resource {resource:?}")]
     ResourceParameterLimit {
         resource: nervix_models::ResourceId,
@@ -1075,6 +1079,18 @@ pub(crate) enum RegistryError {
         arm: ErrorArmPosition,
         scope: &'static str,
         class: MessageErrorClass,
+    },
+    /// An ingestor writes an `ON THROTTLED ERROR` arm without any `RATE LIMIT ... SKIP` clause
+    /// that could raise a `THROTTLED` error.
+    #[error(
+        "ingestor '{node}'{list} in domain '{domain}' error arm {arm} handles THROTTLED errors, \
+         which only a RATE LIMIT ... SKIP clause raises"
+    )]
+    ThrottledErrorArmRequiresSkip {
+        domain: DomainName,
+        node: ModelName,
+        list: ErrorArmList,
+        arm: ErrorArmPosition,
     },
     #[error(
         "emitter '{emitter}' in domain '{domain}' VALUES target '{target}' for {connector} would \

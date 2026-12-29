@@ -24,7 +24,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT receive_client
-        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+        CONFIG { addr = '{{nats_controlled_addr}}', max_message_size = 1024 };
       CREATE NATS SUBJECT INGESTOR intake
         FROM receive_client SUBJECT 'receive_limit_{{test_id}}'
         QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -105,7 +105,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT receive_client
-        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+        CONFIG { addr = '{{nats_controlled_addr}}', max_message_size = 1024 };
       CREATE NATS SUBJECT INGESTOR intake
         FROM receive_client SUBJECT 'announced_connect_{{test_id}}'
         QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -158,7 +158,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT receive_client
-        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+        CONFIG { addr = '{{nats_controlled_addr}}', max_message_size = 1024 };
       CREATE NATS SUBJECT INGESTOR intake
         FROM receive_client SUBJECT 'announced_reconnect_{{test_id}}'
         QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -225,7 +225,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT receive_client
-        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+        CONFIG { addr = '{{nats_controlled_addr}}', max_message_size = 1024 };
       CREATE NATS SUBJECT INGESTOR intake
         FROM receive_client SUBJECT 'announced_info_{{test_id}}'
         QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -300,7 +300,7 @@ Feature: NATS ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_addr}}', max_message_size = 1048576
         };
         CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT '<subscribe_subject>' QUEUE GROUP 'nats_notifications_group_{{test_id}}' INSTANCES <instances> MODE NO ACK
@@ -361,7 +361,7 @@ Feature: NATS ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_addr}}', max_message_size = 1048576
         };
         CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT 'notifications_reconnect_{{test_id}}' QUEUE GROUP 'nats_notifications_reconnect_group_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -423,7 +423,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_controlled_addr}}', max_message_size = 1048576
         };
       CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT 'notifications_lost_{{test_id}}' QUEUE GROUP 'nats_notifications_lost_group_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -508,8 +508,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'orders_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE <mode>
@@ -578,8 +578,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (name string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576 }
-        INGESTOR { 'max_pull_bytes' = '256' };
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_controlled_addr}}', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = '256' };
       CREATE NATS STREAM INGESTOR intake
         FROM nats_main STREAM 'sized_{{test_id}}' CONSUMER 'nervix_{{test_id}}' MODE <mode>
           RETRY POLICY BACKOFF 100ms MAX 1s
@@ -636,8 +636,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (name string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }
-        INGESTOR { 'max_pull_bytes' = 256 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 256 };
       CREATE NATS STREAM INGESTOR intake
         FROM nats_main STREAM 'limited_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -681,8 +681,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 33554432 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 33554432 };
       CREATE NATS STREAM INGESTOR nats_bulk
         FROM nats_main STREAM 'bulk_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK PARALLEL MAX 100000 BATCH TIMEOUT 50ms ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
@@ -722,8 +722,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'redelivered_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -784,8 +784,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'absent_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -826,8 +826,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'unconsumed_{{test_id}}' CONSUMER 'missing_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -873,8 +873,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec_v2 FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'suspended_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -943,8 +943,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_release_peer}}', 'max_message_size' = 1048576, 'timeout_ms' = 500
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_release_peer}}', max_message_size = 1048576, timeout_ms = 500
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'release_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -994,8 +994,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'first_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -1081,8 +1081,8 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'failover_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s

@@ -12,7 +12,7 @@
 )]
 
 use error_stack::Report;
-use nervix_models::{ClientConfigEntry, RequestedResourceVersion, ResourceName};
+use nervix_models::{ClientConfigEntry, ProtobufConfigKey, RequestedResourceVersion, ResourceName};
 use thiserror::Error;
 
 use super::SelectedReference;
@@ -91,13 +91,13 @@ impl ResourceBindingDraft {
         let mut config = Vec::new();
         if !self.file.is_empty() {
             config.push(ClientConfigEntry {
-                key: "file".to_string(),
+                key: ProtobufConfigKey::File.as_str().to_string(),
                 value: self.file.clone(),
             });
         }
         if !self.include.is_empty() {
             config.push(ClientConfigEntry {
-                key: "include".to_string(),
+                key: ProtobufConfigKey::Include.as_str().to_string(),
                 value: self.include.clone(),
             });
         }

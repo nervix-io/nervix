@@ -663,8 +663,12 @@ pub(super) async fn flush_branch_wasm_processor(
         return;
     }
 
-    let (envelope, input_ack_map) = match wasm_envelope_from_relay_batch(
-        branch.runtime.executor(),
+    let WasmInput {
+        envelope,
+        ack_map: input_ack_map,
+        charge: input_charge,
+    } = match wasm_envelope_from_relay_batch(
+        &branch.executor,
         &branch.remote_ack_timing,
         &forwarded,
         next_ack_token,
@@ -695,6 +699,11 @@ pub(super) async fn flush_branch_wasm_processor(
             nervix_wasm::WasmExecutionContext::new(execution_now),
         )
         .await;
+    // The guest has its own copy of the input now. The host's copy and its reservation end here,
+    // before the outputs wait for room to become the routes' batches, so that wait holds nothing
+    // of the input.
+    drop(envelope);
+    drop(input_charge);
     // The request belongs to the callback that made it, whether or not the callback then failed,
     // so it is taken before the result decides anything.
     let requested_lifetime = live.guest.take_requested_state_reset();
@@ -722,6 +731,7 @@ pub(super) async fn flush_branch_wasm_processor(
         replicated_state,
         callback: WasmCallbackOutput::Process,
         result_roots,
+        origin: forwarded.acks.origin(),
         execution_now,
     }
     .complete(process_result, instance, ack_map)
@@ -813,7 +823,7 @@ impl Runtime {
         let executor = self.executor();
         let wasm = executor
             .run_blocking(
-                executor.charge_nothing(nervix_execution::MemoryClass::Bulk),
+                executor.charge_nothing(nervix_execution::DataKind::Quiesce),
                 move |_charge, _cancellation| module.read_all(),
             )
             .await
@@ -959,7 +969,7 @@ pub(super) async fn ensure_wasm_processor_instance(
             .await;
         let instantiation = compiled_module
             .instantiate_branch(
-                branch.runtime.executor(),
+                &branch.executor,
                 module,
                 limits,
                 init,
@@ -986,6 +996,15 @@ pub(super) async fn ensure_wasm_processor_instance(
     Ok(())
 }
 
+/// A guest's input built from one relay batch: the envelope a guest call reads, what each of its
+/// acknowledgement tokens stands for, and the charge for the envelope's encoded batch, which the
+/// caller keeps until the guest call that reads it ends.
+pub(super) struct WasmInput {
+    pub(super) envelope: WasmEnvelope,
+    pub(super) ack_map: WasmAckMap,
+    pub(super) charge: nervix_execution::Reservation,
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(
@@ -997,12 +1016,22 @@ pub(super) async fn wasm_envelope_from_relay_batch(
     ack_timing: &SharedRemoteAckTiming,
     batch: &RelayRecordBatch,
     next_ack_token: &mut u64,
-) -> error_stack::Result<(WasmEnvelope, WasmAckMap), WasmInstanceError> {
-    let arrow_ipc_batch = ack_timing
-        .keep_alive_while_pending(batch, batch.batch.encode_arrow_ipc(executor))
+) -> error_stack::Result<WasmInput, WasmInstanceError> {
+    // The guest's input is accepted work the node finishes: its encoding reserves as such, and
+    // the encoded bytes become the envelope's own, still under that charge, rather than a copy no
+    // charge covers.
+    let encoded = ack_timing
+        .keep_alive_while_pending(
+            batch,
+            batch
+                .batch
+                .encode_arrow_ipc_as(executor, nervix_execution::DataKind::Completion),
+        )
         .await
-        .change_context(WasmInstanceError::EncodeInput)?
-        .to_vec();
+        .change_context(WasmInstanceError::EncodeInput)?;
+    let (arrow_ipc_batch, charge) = encoded
+        .try_into_parts()
+        .assured("a body encoded just above is the one handle on its whole allocation");
     let row_count = batch.batch.batch().num_rows();
     if row_count != batch.acks.len() || row_count != batch.metadata.len() {
         return Err(Report::new(WasmInstanceError::InputRowCount {
@@ -1014,7 +1043,10 @@ pub(super) async fn wasm_envelope_from_relay_batch(
     let mut rows = Vec::with_capacity(batch.acks.len());
     let mut ack_map = HashMap::with_capacity(batch.acks.len());
     let input_batch = Arc::new(batch.batch.clone());
-    for (input_row, (metadata, acks)) in batch.metadata.rows().zip(batch.acks.iter()).enumerate() {
+    // The guest decides each input by itself and at its own time, so each one is counted in its
+    // branch for as long as the guest holds it.
+    let input_acks = batch.acks.clone().into_rows();
+    for (input_row, (metadata, acks)) in batch.metadata.rows().zip(input_acks).enumerate() {
         let token = *next_ack_token;
         *next_ack_token = next_ack_token
             .checked_add(1)
@@ -1026,15 +1058,15 @@ pub(super) async fn wasm_envelope_from_relay_batch(
         ack_map.insert(
             token,
             WasmAckContext {
-                acks: acks.clone(),
+                acks,
                 metadata,
                 input_batch: Arc::clone(&input_batch),
                 input_row,
             },
         );
     }
-    Ok((
-        WasmEnvelope::input(
+    Ok(WasmInput {
+        envelope: WasmEnvelope::input(
             arrow_ipc_batch,
             WasmAckSidecar {
                 rows,
@@ -1044,7 +1076,8 @@ pub(super) async fn wasm_envelope_from_relay_batch(
             },
         ),
         ack_map,
-    ))
+        charge,
+    })
 }
 
 #[cfg(test)]
@@ -1507,6 +1540,7 @@ mod tests {
         let scheduled = NodeSchedule::new(
             nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
                 labels: Default::default(),
+                memory_request: None,
                 name: nervix_models::WasmProcessorName::parse("sessionizer")
                     .expect("valid identifier"),
                 from: nervix_models::ProcessorInputs::single(
@@ -1548,6 +1582,7 @@ mod tests {
         let relay_node = |name: &str| {
             scheduled_model(nervix_models::Model::Relay(nervix_models::CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: RelayName::parse(name).expect("valid relay name"),
                 schema: schema.clone(),
                 buffer: nonzero!(2usize),

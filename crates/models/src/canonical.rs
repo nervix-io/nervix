@@ -15,11 +15,19 @@ mod entity_labels;
 mod entity_presentation;
 mod error_arms;
 
-use std::{borrow::Cow, fmt::Display, num::NonZeroU64};
+use std::{borrow::Cow, fmt::Display};
 
 pub use emitter_payload::{EmitterPayloadContainer, EmitterPayloadPresentation};
 pub use entity_presentation::EntityPresentation;
 pub(crate) use entity_presentation::{request_headers_to_plexus, upgrade_headers_to_plexus};
+
+pub(crate) fn append_entity_labels(creation: String, labels: &crate::EntityLabels) -> String {
+    entity_labels::append_labels(creation, labels)
+}
+
+pub(crate) fn render_string_literal(value: &str) -> String {
+    string_literal(value)
+}
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use thiserror::Error;
@@ -54,11 +62,11 @@ use crate::{
     MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
     MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
     ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
-    RouteParametrization, SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, Statement, SubscriptionLiteral, TransactionInspectionTarget,
-    UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
+    ProcessorInputs, ProcessorOutputs, ProtobufConfigKey, RangeOperator, RelayName,
+    RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
+    RetryPolicy, RouteConstruction, RouteParametrization, SchemaField, SignalingProtocolName,
+    SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement, SubscriptionLiteral,
+    TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -896,6 +904,10 @@ impl Statement {
         match self {
             Self::MutateEntityLabels(edit) => Ok(edit.to_canonical_plexus()),
             Self::ShowLabels(show) => Ok(show.to_canonical_plexus()),
+            Self::ShowUsers(show) => Ok(show.to_canonical_plexus()),
+            Self::ShowCurrentUser(show) => Ok(show.to_canonical_plexus()),
+            Self::DescribeUser(describe) => Ok(describe.to_canonical_plexus()),
+            Self::ShowCreateUser(show) => Ok(show.to_canonical_plexus()),
             Self::AlterCluster(alter) => Ok(alter.to_canonical_plexus()),
             Self::Create(create) => {
                 let rendered = create.body.to_canonical_plexus()?;
@@ -944,6 +956,11 @@ impl Statement {
                 );
                 Ok(entity_labels::append_labels(creation, &create.labels))
             }
+            Self::SetUserPassword(change) => Ok(format!(
+                "ALTER USER {} SET PASSWORD {};",
+                change.name.as_str(),
+                string_literal(&change.password),
+            )),
             Self::CreateResource(create) => {
                 let modifier = if create.if_not_exists {
                     "IF NOT EXISTS "
@@ -1014,6 +1031,7 @@ impl Statement {
                 None => "STOP;".to_string(),
                 Some(limit) => format!("STOP {};", wait_limit_clause(limit)),
             }),
+            Self::SyncDomain(sync) => Ok(sync.to_canonical_plexus()),
             Self::ResolveOperation(resolve) => Ok(format!(
                 "{} {};",
                 resolve.resolution.keyword(),
@@ -1688,6 +1706,7 @@ impl AlterRelay {
                     "SET MATERIALIZED STATE LAST BY TIMESTAMP".to_string()
                 }
                 AlterRelayOperation::DropMaterializedState => "DROP MATERIALIZED STATE".to_string(),
+                AlterRelayOperation::AlterMemoryRequest { alteration } => alteration.to_string(),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -1817,14 +1836,19 @@ pub fn alter_avro_wire_schema_to_canonical_plexus(
 
 impl AlterClient {
     fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let schema = crate::ClientDeclaration::of(self.connector).map(|decl| decl.config);
         let clauses = match &self.operation {
-            AlterClientOperation::SetConfig(config) => client_config_clauses(config, true)?,
+            AlterClientOperation::SetConfig(config) => client_config_clauses(schema, config, true)?,
             AlterClientOperation::SetMaxRequests(maximum) => {
                 vec![Clause::line(format!("SET MAX REQUESTS {maximum}"))]
             }
         };
         Ok(clause_statement(
-            format!("ALTER CLIENT {}", self.client.as_str()),
+            format!(
+                "ALTER {} CLIENT {}",
+                self.connector.keyword(),
+                self.client.as_str()
+            ),
             clauses,
         ))
     }
@@ -1868,7 +1892,11 @@ macro_rules! impl_standard_client_canonical {
                             mount.version,
                         )));
                     }
-                    clauses.extend(client_config_clauses(&self.config, false)?);
+                    clauses.extend(client_config_clauses(
+                        Some(Self::DECLARATION.config),
+                        &self.config,
+                        false,
+                    )?);
 
                     Ok(clause_statement(
                         format!("CREATE {} CLIENT {}", Self::CONNECTOR.keyword(), self.name.as_str()),
@@ -1914,7 +1942,8 @@ impl<Version: Display> CreateClientS3<Version> {
     pub(crate) fn configuration_to_canonical_plexus(
         &self,
     ) -> error_stack::Result<String, CanonicalPlexusError> {
-        let config = config_entry_items(&self.config.global)?.join(", ");
+        let schema = Some(Self::DECLARATION.config);
+        let config = config_entry_items(schema, &self.config.global)?.join(", ");
 
         let mut statement = format!(
             "CREATE {} CLIENT {}{} CONFIG {{{}}}",
@@ -1925,7 +1954,7 @@ impl<Version: Display> CreateClientS3<Version> {
         );
         for (block, entries) in self.config.blocks() {
             if block != crate::ClientConfigBlock::Global {
-                let items = config_entry_items(entries)?.join(", ");
+                let items = config_entry_items(schema, entries)?.join(", ");
                 statement.push_str(&format!(" {block} {{{items}}}"));
             }
         }
@@ -1959,7 +1988,11 @@ impl<Version: Display> CreateClientWebsockets<Version> {
                 mount.version,
             )));
         }
-        clauses.extend(client_config_clauses(&self.config, false)?);
+        clauses.extend(client_config_clauses(
+            Some(Self::DECLARATION.config),
+            &self.config,
+            false,
+        )?);
         Ok(clause_statement(
             format!(
                 "CREATE {} CLIENT {}",
@@ -2088,7 +2121,7 @@ impl<Version: Display> SignalingWireFormat<Version> {
         let Self::Protobuf(config) = self else {
             return Ok(self.as_ref().to_string());
         };
-        let protobuf_config = config_entry_items(&config.config)?.join(", ");
+        let protobuf_config = protobuf_config_entry_items(&config.config)?.join(", ");
         Ok(format!(
             "PROTOBUF USING RESOURCE {} VERSION {} CONFIG {{{}}} SEND MESSAGE {} WAIT MESSAGE {}",
             config.resource.as_str(),
@@ -2188,7 +2221,7 @@ impl<Version: Display> CreateCodec<Version> {
                 )));
                 clauses.push(Clause::braced(
                     "CONFIG",
-                    config_entry_items(&config.config)?,
+                    protobuf_config_entry_items(&config.config)?,
                 ));
                 let batch_message = match &config.batch_message {
                     Some(message) => format!(" BATCH MESSAGE {}", string_literal(message)),
@@ -2232,12 +2265,32 @@ impl<Version: Display> CreateCodec<Version> {
 
 /// Renders configuration entries as the items of a `CONFIG` block, in declaration order.
 fn config_entry_items(
+    schema: Option<crate::ClientConfigSchema>,
     entries: &[ClientConfigEntry],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
-    entries.iter().map(client_config_entry_to_plexus).collect()
+    entries
+        .iter()
+        .map(|entry| client_config_entry_to_plexus(schema, entry))
+        .collect()
+}
+
+fn protobuf_config_entry_items(
+    entries: &[ClientConfigEntry],
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    entries
+        .iter()
+        .map(|entry| {
+            let value = string_literal(&entry.value);
+            match ProtobufConfigKey::from_exact_name(&entry.key) {
+                Some(key) => Ok(format!("{} = {value}", key.as_str())),
+                None => Ok(format!("{} = {value}", entry.key)),
+            }
+        })
+        .collect()
 }
 
 fn client_config_clauses(
+    schema: Option<crate::ClientConfigSchema>,
     config: &crate::ClientConfig,
     patch: bool,
 ) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
@@ -2251,7 +2304,7 @@ fn client_config_clauses(
         } else {
             block.keyword().to_string()
         };
-        clauses.push(Clause::braced(head, config_entry_items(entries)?));
+        clauses.push(Clause::braced(head, config_entry_items(schema, entries)?));
     }
     Ok(clauses)
 }
@@ -2346,6 +2399,7 @@ impl CreateIngestor {
             clauses.push(Clause::line(timestamp.trim_start().to_string()));
         }
         clauses.extend(filter_where_clause(&self.filter_where)?);
+        clauses.extend(memory_request_clause(self.memory_request));
         clauses.extend(self.error_arms.clauses()?);
         clauses.extend(processor_outputs_clauses(&self.output_routes)?);
 
@@ -2379,6 +2433,7 @@ impl CreateGenerator {
             Clause::line(format!("EACH {}", duration_literal(self.each.as_nanos()))),
             Clause::line(node_parametrization_to_plexus(&self.parametrized_by)),
         ];
+        clauses.extend(memory_request_clause(self.memory_request));
         clauses.extend(processor_outputs_clauses(&self.output_routes)?);
 
         Ok(clause_statement(
@@ -2416,6 +2471,9 @@ impl CreateRelay {
         if let Some(state) = &self.materialized_state {
             rendered.push_str(" WITH MATERIALIZED STATE ");
             rendered.push_str(state.as_ref());
+        }
+        if let Some(request) = self.memory_request {
+            rendered.push_str(&format!(" {request}"));
         }
         rendered.push(';');
         Ok(rendered)
@@ -2520,6 +2578,7 @@ impl CreateJunction {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            self.memory_request,
             &self.error_arms,
             &self.output_routes,
         )?);
@@ -2542,10 +2601,12 @@ impl crate::ProcessorKey {
 impl crate::CorrelationKey {
     /// The key on one line, as `CORRELATE BY` writes it after its keywords.
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let name = NamePosition::Bare.spell(self.schema.as_str());
         let left = route_construction_to_plexus(&self.left.construction())?;
         let right = route_construction_to_plexus(&self.right.construction())?;
-        Ok(format!("SCHEMA {name} LEFT {left} RIGHT {right}"))
+        Ok(format!(
+            "SCHEMA {} LEFT {left} RIGHT {right}",
+            self.schema.as_str()
+        ))
     }
 
     /// The `CORRELATE BY` clause, with each side's construction on its own line.
@@ -2557,10 +2618,7 @@ impl crate::CorrelationKey {
             sides.push(Clause::line(format!("{side} {construction}")));
         }
         Ok(Clause::group(
-            format!(
-                "CORRELATE BY SCHEMA {}",
-                NamePosition::Bare.spell(self.schema.as_str())
-            ),
+            format!("CORRELATE BY SCHEMA {}", self.schema.as_str()),
             sides,
         ))
     }
@@ -2590,6 +2648,7 @@ impl CreateDeduplicator {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            self.memory_request,
             &self.error_arms,
             &self.output_routes,
         )?);
@@ -2628,6 +2687,7 @@ impl CreateCorrelator {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            self.memory_request,
             &self.error_arms,
             &self.output_routes,
         )?);
@@ -2661,13 +2721,14 @@ impl CreateReorderer {
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
             "BY SCHEMA {}",
-            NamePosition::Bare.spell(self.order_by.schema.as_str())
+            self.order_by.schema.as_str()
         )));
         clauses.extend(route_construction_clauses(&self.order_by.construction())?);
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            self.memory_request,
             &self.error_arms,
             &self.output_routes,
         )?);
@@ -2706,6 +2767,7 @@ impl CreateWindowProcessor {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            self.memory_request,
             &self.error_arms,
             &self.output_routes,
         )?);
@@ -2738,6 +2800,7 @@ impl CreateEmitter {
         }
         clauses.push(Clause::line(self.mode.as_ref()));
         clauses.extend(materialized_state_clauses(&self.materialized_state)?);
+        clauses.extend(memory_request_clause(self.memory_request));
         let (reference, body) =
             emitter_destination_parts(&self.connector, &self.body, &self.envelope, None)?;
         let to = if reference.is_empty() {
@@ -2793,6 +2856,7 @@ impl CreateReingestor {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.extend(materialized_state_clauses(&self.materialized_state)?);
+        clauses.extend(memory_request_clause(self.memory_request));
         clauses.extend(self.error_arms.clauses()?);
         clauses.extend(processor_outputs_clauses(&self.output_routes)?);
 
@@ -2840,6 +2904,7 @@ impl<Version: Display> CreateInferencer<Version> {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            None,
             &self.error_arms,
             &self.output_routes,
         )?);
@@ -2873,7 +2938,7 @@ impl<Version: Display> CreateWasmProcessor<Version> {
         clauses.push(Clause::line(format!("MAX FUEL {}", self.limits.max_fuel)));
         clauses.push(Clause::line(format!(
             "MAX MEMORY {}",
-            byte_size_literal(self.limits.max_memory_bytes)
+            crate::ByteSize(self.limits.max_memory_bytes.get())
         )));
         clauses.push(Clause::line(format!(
             "MAX TABLE ELEMENTS {}",
@@ -2882,6 +2947,7 @@ impl<Version: Display> CreateWasmProcessor<Version> {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            self.memory_request,
             &self.error_arms,
             &self.output_routes,
         )?);
@@ -3100,11 +3166,17 @@ fn materialized_state_clauses(
         .collect()
 }
 
-/// The clauses every processor writes after its own: branch, state, the node's own error arms,
-/// then routes.
+/// `MEMORY REQUEST <bytes>`, where the node writes one.
+fn memory_request_clause(request: Option<crate::MemoryRequest>) -> Option<Clause> {
+    request.map(|request| Clause::line(request.to_string()))
+}
+
+/// The clauses every processor writes after its own: branch, state, memory request, the node's own
+/// error arms, then routes.
 fn processor_tail_clauses(
     parametrized_by: &NodeParametrization,
     materialized_state: &[MaterializedStateDependency],
+    memory_request: Option<crate::MemoryRequest>,
     error_arms: &crate::ErrorArms,
     outputs: &ProcessorOutputs,
 ) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
@@ -3112,6 +3184,7 @@ fn processor_tail_clauses(
         parametrized_by,
     ))];
     clauses.extend(materialized_state_clauses(materialized_state)?);
+    clauses.extend(memory_request_clause(memory_request));
     clauses.extend(error_arms.clauses()?);
     clauses.extend(processor_outputs_clauses(outputs)?);
     Ok(clauses)
@@ -3244,6 +3317,7 @@ fn alter_generator_operation_to_plexus(
             relay.as_str(),
             alteration.to_canonical_plexus()?
         )),
+        AlterGeneratorOperation::AlterMemoryRequest { alteration } => Ok(alteration.to_string()),
     }
 }
 
@@ -3316,10 +3390,11 @@ fn alter_processor_operation_to_plexus(
             alteration.to_canonical_plexus()?
         )),
         AlterProcessorOperation::AlterErrorArms { alteration } => alteration.to_canonical_plexus(),
+        AlterProcessorOperation::AlterMemoryRequest { alteration } => Ok(alteration.to_string()),
     }
 }
 
-/// One operation of an `ALTER` that changes only a processor's error arms.
+/// One change to the error arms of a processor whose construction no `ALTER` changes.
 fn alter_error_arms_operation_to_plexus(
     operation: &crate::AlterErrorArmsOperation,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
@@ -3335,22 +3410,30 @@ fn alter_error_arms_operation_to_plexus(
     }
 }
 
-/// `<head> <operation>, …;` for an `ALTER` that changes only a processor's error arms.
-fn alter_error_arms_to_plexus(
+/// `<head> <operation>, …;` for an `ALTER` of a processor that uses host memory alone and whose
+/// construction no `ALTER` changes.
+fn alter_host_processor_to_plexus(
     head: &str,
     name: &str,
-    operations: &[crate::AlterErrorArmsOperation],
+    operations: &[crate::AlterHostProcessorOperation],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let mut texts = Vec::with_capacity(operations.len());
     for operation in operations {
-        texts.push(alter_error_arms_operation_to_plexus(operation)?);
+        texts.push(match operation {
+            crate::AlterHostProcessorOperation::ErrorArms(operation) => {
+                alter_error_arms_operation_to_plexus(operation)?
+            }
+            crate::AlterHostProcessorOperation::AlterMemoryRequest { alteration } => {
+                alteration.to_string()
+            }
+        });
     }
     Ok(format!("{head} {name} {};", texts.join(", ")))
 }
 
 impl crate::AlterWindowProcessor {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        alter_error_arms_to_plexus(
+        alter_host_processor_to_plexus(
             "ALTER WINDOW PROCESSOR",
             self.window_processor.as_str(),
             &self.operations,
@@ -3360,7 +3443,7 @@ impl crate::AlterWindowProcessor {
 
 impl crate::AlterCorrelator {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        alter_error_arms_to_plexus(
+        alter_host_processor_to_plexus(
             "ALTER CORRELATOR",
             self.correlator.as_str(),
             &self.operations,
@@ -3370,17 +3453,21 @@ impl crate::AlterCorrelator {
 
 impl crate::AlterInferencer {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        alter_error_arms_to_plexus(
-            "ALTER INFERENCER",
+        let mut operations = Vec::with_capacity(self.operations.len());
+        for operation in &self.operations {
+            operations.push(alter_error_arms_operation_to_plexus(operation)?);
+        }
+        Ok(format!(
+            "ALTER INFERENCER {} {};",
             self.inferencer.as_str(),
-            &self.operations,
-        )
+            operations.join(", ")
+        ))
     }
 }
 
 impl crate::AlterWasmProcessor {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        alter_error_arms_to_plexus(
+        alter_host_processor_to_plexus(
             "ALTER WASM PROCESSOR",
             self.wasm_processor.as_str(),
             &self.operations,
@@ -3454,6 +3541,7 @@ fn alter_emitter_operation_to_plexus(
             Ok(format!("SET {}", flush_policy.to_canonical_plexus()))
         }
         AlterEmitterOperation::AlterEnvelope { alteration } => alteration.to_canonical_plexus(),
+        AlterEmitterOperation::AlterMemoryRequest { alteration } => Ok(alteration.to_string()),
     }
 }
 
@@ -3555,6 +3643,7 @@ pub(crate) fn alter_ingestor_operation_to_plexus<
             alteration.to_canonical_plexus()?
         )),
         AlterIngestorOperation::AlterErrorArms { alteration } => alteration.to_canonical_plexus(),
+        AlterIngestorOperation::AlterMemoryRequest { alteration } => Ok(alteration.to_string()),
     }
 }
 
@@ -3689,9 +3778,13 @@ fn optional_suffix(optional: bool) -> &'static str {
 }
 
 fn client_config_entry_to_plexus(
+    schema: Option<crate::ClientConfigSchema>,
     entry: &ClientConfigEntry,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
-    let key = string_literal(&entry.key);
+    let key = match schema.map(|schema| schema.key_written_form(&entry.key)) {
+        Some(crate::ClientConfigKeyWrittenForm::Keyword) => entry.key.clone(),
+        Some(crate::ClientConfigKeyWrittenForm::Quoted) | None => string_literal(&entry.key),
+    };
     let value = string_literal(&entry.value);
     Ok(format!("{key} = {value}"))
 }
@@ -3752,6 +3845,8 @@ impl crate::RateLimit {
         clause.push_str(&self.period);
         clause.push_str(" BURST ");
         clause.push_str(self.burst.as_str());
+        clause.push(' ');
+        clause.push_str(self.behavior.keyword());
         Ok(clause)
     }
 }
@@ -4136,29 +4231,6 @@ pub(crate) fn duration_literal(nanos: impl Into<u128>) -> String {
         }
     }
     format!("{nanos}ns")
-}
-
-/// Renders a stored byte count using the largest binary prefix that divides it exactly.
-///
-/// Byte sizes elsewhere in Plexus keep the author's spelling, but WASM memory limits are stored as a
-/// count, so `64MiB` would otherwise come back as `67108864B`. Only exact multiples take a prefix,
-/// which keeps the rendering total, deterministic, and lossless.
-fn byte_size_literal(bytes: NonZeroU64) -> String {
-    let bytes = bytes.get();
-    const UNITS: [(u64, &str); 4] = [
-        (1 << 40, "TiB"),
-        (1 << 30, "GiB"),
-        (1 << 20, "MiB"),
-        (1 << 10, "KiB"),
-    ];
-
-    for (scale, suffix) in UNITS {
-        if bytes >= scale && bytes.is_multiple_of(scale) {
-            return format!("{}{suffix}", bytes / scale);
-        }
-    }
-
-    format!("{bytes}B")
 }
 
 /// Wraps `value` in a dollar-quoted delimiter that first occurs where the closing delimiter
@@ -4659,7 +4731,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE HTTP CLIENT http_main\n  CONFIG {\n    'endpoint' = 'https://example.com',\n    'timeout_ms' = '5000'\n  };",
+                "CREATE HTTP CLIENT http_main\n  CONFIG {\n    endpoint = 'https://example.com',\n    timeout_ms = '5000'\n  };",
             ),
             (
                 CreateClientSentry::<u64> {
@@ -4674,7 +4746,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE SENTRY CLIENT sentry_main\n  CONFIG {\n    'dsn' = 'https://key@sentry.example/42'\n  };",
+                "CREATE SENTRY CLIENT sentry_main\n  CONFIG {\n    dsn = 'https://key@sentry.example/42'\n  };",
             ),
             (
                 CreateClientMqtt::<u64> {
@@ -4756,7 +4828,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE POSTGRES CLIENT postgres_tls\n  POOL SIZE MIN 0 MAX 1\n  MOUNT dev_tls VERSION 3\n  CONFIG {\n    'addr' = 'postgresql://db.example.com/nervix?sslmode=verify-full',\n    'tls_ca_file' = '{{ dev_tls }}/ca.pem'\n  };",
+                "CREATE POSTGRES CLIENT postgres_tls\n  POOL SIZE MIN 0 MAX 1\n  MOUNT dev_tls VERSION 3\n  CONFIG {\n    addr = 'postgresql://db.example.com/nervix?sslmode=verify-full',\n    tls_ca_file = '{{ dev_tls }}/ca.pem'\n  };",
             ),
             (
                 CreateClientZeroMq::<u64> {
@@ -4767,7 +4839,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE ZEROMQ CLIENT zmq_main\n  CONFIG {\n    'bind' = 'tcp://*:5555'\n  };",
+                "CREATE ZEROMQ CLIENT zmq_main\n  CONFIG {\n    bind = 'tcp://*:5555'\n  };",
             ),
             (
                 CreateClientSyslog::<u64> {
@@ -4786,7 +4858,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE SYSLOG CLIENT syslog_main\n  MOUNT syslog_tls VERSION 2\n  CONFIG {\n    'protocol' = 'tls',\n    'addr' = 'logs.example.com:6514',\n    'tls_ca_file' = '{{ syslog_tls }}/ca.pem'\n  };",
+                "CREATE SYSLOG CLIENT syslog_main\n  MOUNT syslog_tls VERSION 2\n  CONFIG {\n    protocol = 'tls',\n    addr = 'logs.example.com:6514',\n    tls_ca_file = '{{ syslog_tls }}/ca.pem'\n  };",
             ),
             (
                 CreateClientSqs::<u64> {
@@ -4797,7 +4869,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE SQS CLIENT sqs_main\n  CONFIG {\n    'region' = 'us-east-1'\n  };",
+                "CREATE SQS CLIENT sqs_main\n  CONFIG {\n    region = 'us-east-1'\n  };",
             ),
             (
                 CreateClientWebsockets::<u64> {
@@ -4943,7 +5015,7 @@ mod tests {
                 .to_canonical_plexus()
                 .expect("must render"),
             "CREATE SIGNALING PROTOCOL orders_ws FORMAT PROTOBUF USING RESOURCE proto_bundle \
-             VERSION 2 CONFIG {'file' = 'signaling.proto'} SEND MESSAGE 'nervix.test.Subscribe' \
+             VERSION 2 CONFIG {file = 'signaling.proto'} SEND MESSAGE 'nervix.test.Subscribe' \
              WAIT MESSAGE 'nervix.test.Ack' FAIL JAQ '.error' ON CONNECT SEND JAQ '{id: 1}' WAIT \
              JAQ '.authed' FAIL JAQ '.denied' CAPTURE '{token: .token}' ACCEPT DATA SEND JAQ \
              '{id: 2, token: $state.token}' WAIT JAQ '.id == 2' TIMEOUT 5s;"
@@ -5080,9 +5152,9 @@ mod tests {
         assert_eq!(
             protobuf_codec.to_canonical_plexus().expect("must render"),
             "CREATE PROTOBUF CODEC orders_proto\n  USING RESOURCE proto_bundle VERSION 3\n  \
-             CONFIG {\n    'file' = 'order.proto'\n  }\n  MESSAGE 'nervix.test.Order'\n  TO \
-             SCHEMA orders\n  WITH JAQ TRANSFORMATIONS ON INGESTION '.payload' ON EMITTING \
-             '{payload: .}';"
+             CONFIG {\n    file = 'order.proto'\n  }\n  MESSAGE 'nervix.test.Order'\n  TO SCHEMA \
+             orders\n  WITH JAQ TRANSFORMATIONS ON INGESTION '.payload' ON EMITTING '{payload: \
+             .}';"
         );
 
         let batching_protobuf_codec: CreateCodec = CreateCodec {
@@ -5115,6 +5187,7 @@ mod tests {
 
         let relay = CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_stream"),
             schema: named("orders"),
             buffer: nonzero!(1usize),
@@ -5128,6 +5201,7 @@ mod tests {
 
         let relay = CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_stream"),
             schema: named("orders"),
             buffer: nonzero!(1usize),
@@ -5141,6 +5215,7 @@ mod tests {
 
         let junction = CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_junction"),
             from: ProcessorInputs::new(vec![named("orders_a"), named("orders_b")], Vec::new())
                 .with_collect_policy("25ms".to_string(), Some("2MiB".to_string())),
@@ -5160,6 +5235,7 @@ mod tests {
 
         let deduplicator = CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_dedup"),
             from: ProcessorInputs::single(named("orders_in")),
             output_routes: flushed_outputs("orders_out"),
@@ -5188,6 +5264,7 @@ mod tests {
 
         let correlator = CreateCorrelator {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_correlator"),
             left: ProcessorInputs::new(
                 vec![named("orders_left"), named("orders_left_archive")],
@@ -5248,6 +5325,7 @@ mod tests {
 
         let window_processor = CreateWindowProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named("latency_window"),
             from: ProcessorInputs::single(named("orders_in")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
@@ -5296,6 +5374,7 @@ mod tests {
 
         let reingestor = CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_repartition"),
             from: ProcessorInputs::single(named("orders_in")),
             output_routes: flushed_outputs("orders_out")
@@ -5313,6 +5392,7 @@ mod tests {
 
         let route_reingestor = CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_splitter"),
             from: ProcessorInputs::single(named("orders_in")),
             output_routes: ProcessorOutputs::new(vec![
@@ -5548,6 +5628,7 @@ mod tests {
             let rendered_kind = connector.kind().phrase();
             let emitter = CreateEmitter {
                 labels: Default::default(),
+                memory_request: None,
                 instances: crate::EmitterInstances::ONE,
                 name: named("emit_orders"),
                 from: ProcessorInputs::single(named("orders_stream"))
@@ -5702,6 +5783,7 @@ mod tests {
     fn renders_postgres_conflict_action_canonical() {
         let emitter = CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: crate::EmitterInstances::ONE,
             name: named("emit_notifications"),
             from: ProcessorInputs::single(named("notifications")),
@@ -5766,6 +5848,7 @@ mod tests {
     fn renders_mysql_conflict_action_canonical() {
         let emitter = CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: crate::EmitterInstances::ONE,
             name: named("emit_notifications"),
             from: ProcessorInputs::single(named("notifications")),
@@ -5827,6 +5910,7 @@ mod tests {
     fn renders_mongodb_conflict_action_canonical() {
         let emitter = CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: crate::EmitterInstances::ONE,
             name: named("emit_notifications"),
             from: ProcessorInputs::single(named("notifications")),
@@ -5891,6 +5975,7 @@ mod tests {
     fn orders_ingestor(name: &str, input: crate::IngestorInput) -> CreateIngestor {
         CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             output_routes: flushed_ingestor_outputs("orders"),
             input,
@@ -6281,24 +6366,6 @@ mod tests {
     }
 
     #[test]
-    fn byte_sizes_take_the_largest_prefix_that_divides_exactly() {
-        assert_eq!(super::byte_size_literal(nonzero!(67_108_864u64)), "64MiB");
-        assert_eq!(super::byte_size_literal(nonzero!(1_024u64)), "1KiB");
-        assert_eq!(super::byte_size_literal(nonzero!(1_073_741_824u64)), "1GiB");
-        assert_eq!(
-            super::byte_size_literal(nonzero!(1_099_511_627_776u64)),
-            "1TiB"
-        );
-    }
-
-    #[test]
-    fn byte_sizes_that_divide_no_prefix_exactly_stay_counts() {
-        assert_eq!(super::byte_size_literal(nonzero!(1u64)), "1B");
-        assert_eq!(super::byte_size_literal(nonzero!(100_000u64)), "100000B");
-        assert_eq!(super::byte_size_literal(nonzero!(1_048_577u64)), "1048577B");
-    }
-
-    #[test]
     fn string_literals_choose_a_quote_style_that_represents_the_value() {
         assert_eq!(super::string_literal("plain"), "'plain'");
         assert_eq!(super::string_literal("can't fail"), "\"can't fail\"");
@@ -6404,6 +6471,7 @@ mod tests {
     fn a_statement_holding_a_non_finite_float_reports_the_literal_it_cannot_spell() {
         let junction = CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named("scored_orders"),
             from: ProcessorInputs::single(named("orders")),
             output_routes: flushed_outputs("scored"),

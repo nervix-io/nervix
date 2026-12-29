@@ -2,12 +2,12 @@
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** Pure derivation of the relay gates required by a scheduled entity scope, of the
-//!   cluster nodes a planned move's gate engages, of the order in which a gate engages its cluster
-//!   nodes, and of when a moved ingestor drains.
-//! - **Depends on.** Scheduled Models, the vocabulary's one answer to which relays a Model reads
-//!   rows from and writes rows into, how rows travel through one schedule, and their typed node
-//!   identities.
+//! - **Owns.** Pure derivation of the relay gates required by a scheduled entity scope, of what a
+//!   change holds beside the units it moves, of the cluster nodes a planned move's gate engages, of
+//!   the order in which a gate engages its cluster nodes, and of when a moved ingestor drains.
+//! - **Depends on.** Scheduled Models, what a change does to them and to their schedule, the
+//!   vocabulary's one answer to which relays a Model reads rows from and writes rows into, how rows
+//!   travel through one schedule, and their typed node identities.
 //! - **Must not know.** Runtime tasks, gate leases, cluster coordination or persistence.
 
 #![cfg_attr(
@@ -28,7 +28,9 @@ use nervix_models::{
 use super::{
     entity_hold_order::{EntityHoldOrder, HeldRows, MovedIngestorTurn},
     graph::is_schedulable_model,
+    mutation::QuiescePlan,
     record_carriers::RecordCarriers,
+    schedule_delta::ScheduleDelta,
     swap_stop_order::RecordFlow,
     unit_placement::units_exchange_rows,
     validation::parametrization::model_parametrization,
@@ -41,6 +43,53 @@ pub(crate) struct EntityGatePlan {
 }
 
 impl EntityGatePlan {
+    /// The gate that a change of the models holds itself in the running domain, beside the gate of
+    /// the units it moves. `current` is the schedule that runs and `desired` the one that the change
+    /// leaves. `definitions` says what the change does to the graph nodes and `schedule` what it does
+    /// to the schedule. `moved` names the units that it hands over, which
+    /// [`Self::for_ownership_handoff`] holds.
+    ///
+    /// A change that moves units, and neither replaces nor drops a graph node, holds nothing here.
+    /// The gate of the move waits for the rows of those units alone, while this one empties every
+    /// relay it closes for all of its readers. A reader that stays where it is can take a long time
+    /// over the rows it has queued.
+    ///
+    /// Beside anything that the change replaces, this gate holds the reassigned units too. What a
+    /// moved one still has may have to pass a relay that this gate closes, so it has to drain first.
+    /// It holds them beside a drop as well. A dropped reader ends with the rows it has queued, so it
+    /// takes them in before that, as in every other pause of a relay it reads.
+    pub(crate) fn beside_planned_moves(
+        current: Option<&ScheduledDomain>,
+        desired: Option<&ScheduledDomain>,
+        definitions: Option<&QuiescePlan>,
+        schedule: &ScheduleDelta,
+        moved: &BTreeSet<NodeUnitRef>,
+    ) -> Self {
+        let mut affected = BTreeSet::new();
+        let mut changed = BTreeSet::new();
+        if let Some(definitions) = definitions
+            && definitions.level().requires_entity_pause()
+        {
+            affected.extend(definitions.affected_entities().iter().cloned());
+            for change in definitions.changed() {
+                if change.level.requires_entity_pause() {
+                    changed.insert(change.node.clone());
+                }
+            }
+        }
+        if affected.is_empty() && schedule.only_moves(moved) && !drops_graph_node(current, desired)
+        {
+            return Self::default();
+        }
+        let rescheduled = schedule.entity_gate_entities();
+        affected.extend(rescheduled.iter().cloned());
+        changed.extend(rescheduled);
+        if affected.is_empty() {
+            return Self::default();
+        }
+        Self::for_model_change(current.map(|current| &current.schedule), affected, changed)
+    }
+
     pub(crate) fn for_model_change(
         current: Option<&DomainSchedule>,
         affected_entities: impl IntoIterator<Item = NodeRef>,
@@ -172,7 +221,7 @@ impl EntityGatePlan {
                 EntityHoldOrder::plan(&running.schedule, affected, &self.relays, rows)
             }
             EntityGateTargets::Units(moved) => EntityHoldOrder::plan_move(
-                &running.schedule,
+                running,
                 moved,
                 &self.relays,
                 rows,
@@ -327,6 +376,23 @@ pub(crate) fn entity_pause_relays_for_schedule(
     relays.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     relays.dedup();
     relays
+}
+
+/// Whether `desired` no longer holds a graph node that `current` runs.
+fn drops_graph_node(current: Option<&ScheduledDomain>, desired: Option<&ScheduledDomain>) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    for node in current.schedule.nodes.keys() {
+        if !node.kind.is_schedulable() {
+            continue;
+        }
+        match desired {
+            Some(desired) if desired.schedule.nodes.contains_key(node) => {}
+            Some(_) | None => return true,
+        }
+    }
+    false
 }
 
 /// The relays a planned move of the units `moved` names holds in the domain that runs `current`:
@@ -2211,8 +2277,8 @@ mod tests {
                     relays: &["aside", "input"],
                     phases: &[ExpectedPhase {
                         closes: &["input"],
-                        targets: &[("changed", 2)],
-                        drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        targets: &[("onlooker", 1)],
+                        drain: EntityHoldDrain::RelaysEmptiedEverywhere,
                     }],
                     whole: EntityHoldDrain::EmptiedOnceHandedOn,
                 },
@@ -2255,18 +2321,11 @@ mod tests {
                 },
                 otherwise: ExpectedHold {
                     relays: &["arriving", "aside"],
-                    phases: &[
-                        ExpectedPhase {
-                            closes: &["arriving"],
-                            targets: &[("feeder", 2)],
-                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
-                        },
-                        ExpectedPhase {
-                            closes: &[],
-                            targets: &[("changed", 2)],
-                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
-                        },
-                    ],
+                    phases: &[ExpectedPhase {
+                        closes: &["arriving"],
+                        targets: &[("onlooker", 1)],
+                        drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                    }],
                     whole: EntityHoldDrain::EmptiedOnceHandedOn,
                 },
             },

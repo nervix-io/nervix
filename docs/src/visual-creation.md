@@ -86,6 +86,10 @@ domain, user or resource statement, before the statement is rendered; the canoni
 writes the trailing `LABELS { … }` clause. A row without a key, an invalid key and a repeated key
 fail the build like any other field. Subscriptions carry no labels.
 
+Every family whose graph nodes take a [memory request](memory-planning.md#write-down-what-you-expect)
+keeps its text beside those rows, one **MEMORY REQUEST** field that these forms share. An empty field
+writes no request. Any other text has to be a byte size a statement can write, or the build fails.
+
 A completed Model becomes a `CREATE` statement with its `IF NOT EXISTS` flag. Domains, users and
 resources build their own statements, and a subscription builds the client statement
 `CREATE SUBSCRIPTION`. The statement is rendered by the vocabulary's canonical renderer, and the

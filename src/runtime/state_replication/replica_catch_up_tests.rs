@@ -1,7 +1,8 @@
 //! Layer: test harness.
 //! Owns: owner regressions for the round in which a replica task catches the branch states of an
 //! entity up: the requests a round sends its owner, the branches it fetches, the branches it looks
-//! at again, and the schedules that start another round; and for when a replica drops its copy of a
+//! at again, the schedules that start another round and the catalogs that take several, and what a
+//! replica tells an owner of the copies it held before; and for when a replica drops its copy of a
 //! branch its owner forgot.
 //! May depend on: runtime internals and an owner runtime the replica reaches in the same process.
 //! Must not know: the interconnect, production control-plane orchestration or edge protocols.
@@ -11,27 +12,29 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
+use nervix_execution::Executor;
 use nervix_models::{
-    CheckpointLineage, CheckpointRevision, DomainNodeRef, ModelKind, ModelName, SchemaFingerprint,
-    Timestamp, WasmStateGeneration, WasmStateGenerations,
+    CheckpointLineage, CheckpointRevision, DataPlaneSettingOverrides, DataPlaneSettings,
+    DomainNodeRef, ModelKind, ModelName, SchemaFingerprint, Timestamp, WasmStateGeneration,
+    WasmStateGenerations,
 };
 use nervix_primitives::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        watch,
-    },
+    sync::{Arc, watch},
     time::timeout,
 };
 
-use super::*;
+use super::{
+    in_process_owner::{InProcessOwner, OwnerRequest},
+    *,
+};
 use crate::runtime::{
     branch_checkpoint_catalog::BranchCheckpointCatalog,
-    branch_lifecycle_state::LifecycleReach,
+    branch_lifecycle_state::{ChangedBranches, LifecycleReach},
     branch_lru_state::decode_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
+    state_replication::tasks::FollowedEntity,
 };
 
 const DEDUPLICATOR: &str = "dedup_orders";
@@ -39,125 +42,20 @@ const DEDUPLICATOR: &str = "dedup_orders";
 /// The revision of the branch lifecycle the owner and its caught-up replica hold.
 const LIFECYCLE: u64 = 1;
 
+/// How long a test waits for something that has to happen.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 fn rev(lsm: u64) -> CheckpointRevision {
     CheckpointRevision::new(CheckpointLineage::new(0), lsm)
 }
 
-/// A request a replica round sent its owner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum OwnerRequest {
-    /// The entity's branch lifecycle, when newer than the revision the replica holds.
-    Lifecycle { after_lsm: Option<u64> },
-    /// One page of the owner's catalog of the entity's branch checkpoints.
-    Listing,
-    /// The checkpoint of one branch, when newer than the revision the replica holds.
-    Checkpoint {
-        branch: Option<BranchKey>,
-        after_lsm: Option<u64>,
-    },
-}
-
-/// An owner runtime a replica reaches in the same process, recording every request it answers.
-struct InProcessOwner {
-    runtime: Runtime,
-    /// The replica whose store the owner's checkpoints are received into.
-    replica: Runtime,
-    node: ClusterNodeName,
-    /// The requests answered since a test last took them, which a test can also wait for.
-    requests: watch::Sender<Vec<OwnerRequest>>,
-    /// Whether every catalog read fails, as one does when the owner does not answer in time.
-    listing_fails: AtomicBool,
-}
-
-impl InProcessOwner {
-    fn record(&self, request: OwnerRequest) {
-        self.requests.send_modify(|requests| requests.push(request));
-    }
-}
-
-impl StateOwner for InProcessOwner {
-    fn node(&self) -> &ClusterNodeName {
-        &self.node
-    }
-
-    async fn checkpoint_after(
-        &self,
-        placement: &RuntimeStatePlacement,
-        after: Option<CheckpointRevision>,
-    ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
-        let after_lsm = after.map(|revision| revision.lsm);
-        self.record(OwnerRequest::Checkpoint {
-            branch: placement.branch_key.clone(),
-            after_lsm,
-        });
-        let Some(source) = self
-            .runtime
-            .capture_state_checkpoint(placement, after_lsm)
-            .await?
-        else {
-            return Ok(None);
-        };
-        self.replica
-            .receive_in_process(placement, source)
-            .await
-            .map(Some)
-    }
-
-    async fn lifecycle_after(
-        &self,
-        placement: &RuntimeStatePlacement,
-        after: Option<CheckpointRevision>,
-    ) -> error_stack::Result<
-        Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
-        StateReplicationError,
-    > {
-        let after_lsm = after.map(|revision| revision.lsm);
-        self.record(OwnerRequest::Lifecycle { after_lsm });
-        let Some(source) = self
-            .runtime
-            .capture_state_checkpoint(placement, after_lsm)
-            .await?
-        else {
-            return Ok(None);
-        };
-        self.runtime
-            .read_in_process(source)
-            .await
-            .change_context(StateReplicationError::Capture {
-                placement: placement.clone(),
-            })
-            .map(Some)
-    }
-
-    async fn checkpoint_listing(
-        &self,
-        lifecycle: &RuntimeStatePlacement,
-        after: Option<BranchCheckpointCursor>,
-    ) -> error_stack::Result<OwnerCheckpointListing, StateReplicationError> {
-        self.record(OwnerRequest::Listing);
-        if self.listing_fails.load(Ordering::Relaxed) {
-            return Err(Report::new(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the checkpoint catalog request timed out",
-            ))
-            .change_context(StateReplicationError::Request {
-                target: self.node.clone(),
-                placement: lifecycle.clone(),
-            }));
-        }
-        Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
-    }
-
-    /// No interconnect joins the two runtimes, so nothing carries an acknowledgement.
-    fn acknowledge(&self, _placement: &RuntimeStatePlacement, _revision: CheckpointRevision) {}
-}
-
+use super::in_process_owner::ReportedCopy;
 #[nervix_primitives::test]
 async fn runtime_report_chain_replica_catalog_failure() {
     use crate::runtime::report_observer::ReportLogObserver;
 
     let mut replica = CaughtUpReplica::new(1);
-    replica.owner.listing_fails.store(true, Ordering::Relaxed);
+    replica.owner.fail_listings();
     let mut logs = ReportLogObserver::new();
     let requests = logs.observe(replica.round()).await;
     assert!(requests.contains(&OwnerRequest::Listing));
@@ -166,7 +64,8 @@ async fn runtime_report_chain_replica_catalog_failure() {
         record.fields["error"],
         format!(
             "failed to request {} from node '{}': the checkpoint catalog request timed out",
-            replica.branch_lru, replica.owner.node
+            replica.branch_lru,
+            replica.owner.node()
         )
     );
 }
@@ -253,13 +152,7 @@ impl CaughtUpReplica {
             .install_replica_branch_lru_snapshot(&branch_lru, &lifecycle, named_branches)
             .expect("the branch lifecycle installs");
         Self {
-            owner: InProcessOwner {
-                replica: replica.clone(),
-                runtime: owner,
-                node: ClusterNodeName::parse("node-1").expect("valid node name"),
-                requests: watch::Sender::new(Vec::new()),
-                listing_fails: AtomicBool::new(false),
-            },
+            owner: InProcessOwner::new(owner, named("node-1"), replica.clone(), named("node-2")),
             replica,
             branch_lru,
             lifecycle,
@@ -292,7 +185,7 @@ impl CaughtUpReplica {
                 round,
             )
             .await;
-        self.owner.requests.send_replace(Vec::new())
+        self.owner.take_requests()
     }
 
     /// Where the owner and the replica keep the state of branch `index`.
@@ -325,18 +218,31 @@ impl CaughtUpReplica {
         }
     }
 
-    /// Leave with the replica's lifecycle the owner's offer of the entity's changes as they are
-    /// now: the lifecycle the owner tells its replicas of and how far its catalog reached.
-    fn offer_owner_changes(&self) {
+    /// What the owner offers of the entity's changes as it holds them now: the lifecycle it tells its
+    /// replicas of and how far its catalog reached.
+    fn owner_changes(&self) -> ChangedBranches {
         let owner = self
             .owner
             .runtime
             .branch_lifecycle(&self.branch_lru)
             .expect("the owner keeps the entity's lifecycle");
-        self.lifecycle.announce_branches_changed(
-            owner.offered().map(|offered| offered.revision()),
-            owner.catalog().cursor(),
-        );
+        ChangedBranches {
+            lifecycle: owner.offered().map(|offered| offered.revision()),
+            catalog: owner.catalog().cursor(),
+        }
+    }
+
+    /// Leave `offered`, which the owner offered of the entity's changes, with the replica's
+    /// lifecycle.
+    fn offer(&self, offered: ChangedBranches) {
+        self.lifecycle
+            .announce_branches_changed(offered.lifecycle, offered.catalog);
+    }
+
+    /// Leave with the replica's lifecycle the owner's offer of the entity's changes as the owner
+    /// holds them now.
+    fn offer_owner_changes(&self) {
+        self.owner.offer_changes(&self.branch_lru, &self.lifecycle);
     }
 
     /// Publish a new generation of the owner's state of branch `index`, without announcing it, and
@@ -446,6 +352,48 @@ async fn an_offer_of_the_entitys_changes_asks_only_for_what_the_replica_lacks() 
     );
 }
 
+/// An offer the owner made before it saved for a sync can reach the replica together with that
+/// sync, and the two then start one round. The offer names only what the replica holds already, so
+/// the round goes by what the sync wants and asks the owner for its newest state.
+#[nervix_primitives::test]
+async fn a_round_a_sync_wants_asks_the_owner_whatever_an_earlier_offer_names() {
+    for the_offer_arrives_first in [true, false] {
+        let mut replica = CaughtUpReplica::new(2);
+        replica.round().await;
+        let earlier = replica.owner_changes();
+        let saved = replica.revise(1);
+        assert!(saved > 0, "the branch published a new generation");
+        if the_offer_arrives_first {
+            replica.offer(earlier);
+        }
+        replica.lifecycle.ask_for_newest();
+        if !the_offer_arrives_first {
+            replica.offer(earlier);
+        }
+
+        let fetches_saved_branch = OwnerRequest::Checkpoint {
+            branch: replica.branches[1].clone(),
+            after_lsm: Some(0),
+        };
+        let mut asks_for_everything = replica.quiet_round();
+        asks_for_everything.push(fetches_saved_branch.clone());
+        assert_eq!(
+            replica.offered_round().await,
+            asks_for_everything,
+            "the round reads the owner's newest list and catalog, and fetches the branch that was \
+             saved"
+        );
+
+        replica.offer_owner_changes();
+        assert_eq!(
+            replica.offered_round().await,
+            vec![fetches_saved_branch],
+            "the next round goes by its offer again, and only looks at the branch this node \
+             refused to install"
+        );
+    }
+}
+
 #[nervix_primitives::test]
 async fn a_replica_fetches_only_the_branch_that_changed_and_again_until_it_holds_it() {
     let mut replica = CaughtUpReplica::new(16);
@@ -526,14 +474,18 @@ async fn a_replica_task_whose_branch_waits_for_a_schedule_follows_the_schedule()
     let replica = CaughtUpReplica::new(4);
     replica.install_schedule(SchemaFingerprint::from_digest([8; 32]));
     replica.revise(2);
-    let mut asked = replica.owner.requests.subscribe();
+    let mut asked = replica.owner.watch_requests();
     let (_stop, stopping) = watch::channel(false);
     let runtime = &replica.replica;
+    let followed = FollowedEntity {
+        branch_lru: replica.branch_lru.clone(),
+        lifecycle: replica.lifecycle.clone(),
+        branch_states: Some(RuntimeStateKind::Deduplicator),
+        copies: UnitCopies::default(),
+    };
     let task = runtime.follow_branch_state_owner(
         &replica.owner,
-        &replica.branch_lru,
-        &replica.lifecycle,
-        Some(RuntimeStateKind::Deduplicator),
+        &followed,
         AssignmentWatch::new(
             runtime.state_assignment_for_unit(&replica.branch_lru.unit_ref()),
             runtime.state_assignment_publications(),
@@ -563,10 +515,96 @@ async fn a_replica_task_whose_branch_waits_for_a_schedule_follows_the_schedule()
     }
 }
 
+/// A replica of the WASM processor `counting_guest`, which holds the list of the processor's branches
+/// and a copy of none of them.
+struct GuestReplica {
+    runtime: Runtime,
+    processor: DomainNodeRef,
+    branch_lru: RuntimeStatePlacement,
+    lifecycle: Arc<ReplicatedBranchLifecycle>,
+    /// The replica's state directory, kept for as long as its store.
+    _directory: tempfile::TempDir,
+}
+
+impl GuestReplica {
+    const SCHEMA: SchemaFingerprint = SchemaFingerprint::from_digest([7; 32]);
+
+    /// The replica whose list names `branches`, under the first schedule of the processor.
+    fn naming(branches: &[Option<BranchKey>]) -> Self {
+        let name = named::<ModelName>("counting_guest");
+        let processor =
+            DomainNodeRef::node_in(domain("default"), ModelKind::WasmProcessor, name.clone());
+        let directory = tempfile::tempdir().expect("the replica state directory opens");
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the state database opens");
+        let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+            .expect("the runtime opens its state store");
+        Self::publish_schedule(&runtime, &processor, WasmStateGenerations::first());
+        let branch_lru = runtime
+            .state_placement(
+                &domain("default"),
+                RuntimeStateKind::BranchLru,
+                ModelKind::WasmProcessor,
+                name,
+                None,
+            )
+            .expect("the published identity places the branch lifecycle");
+        let lifecycle = runtime.replicated_branch_lifecycle(&branch_lru);
+        runtime
+            .install_replica_branch_lru_snapshot(
+                &branch_lru,
+                &lifecycle,
+                branch_lifecycle_snapshot(LIFECYCLE, branches),
+            )
+            .expect("the branch lifecycle installs");
+        Self {
+            runtime,
+            processor,
+            branch_lru,
+            lifecycle,
+            _directory: directory,
+        }
+    }
+
+    fn publish_schedule(
+        runtime: &Runtime,
+        processor: &DomainNodeRef,
+        generations: WasmStateGenerations,
+    ) {
+        runtime.publish_state_assignment(
+            processor.clone(),
+            ScheduledStateAssignment {
+                checkpoint_lineage: CheckpointLineage::new(0),
+                identity: ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: Self::SCHEMA,
+                    wasm_state_generations: Some(generations),
+                },
+                checkpoint_owners: None,
+            },
+        );
+    }
+
+    /// Install the schedule that names `generations`.
+    fn install_schedule(&self, generations: WasmStateGenerations) {
+        Self::publish_schedule(&self.runtime, &self.processor, generations);
+    }
+
+    /// The state a guest keeps for each of its branches in `generation`.
+    fn guest_state(generation: WasmStateGeneration) -> RuntimeState {
+        RuntimeState::WasmProcessor {
+            schema: Self::SCHEMA,
+            generation,
+        }
+    }
+}
+
 /// The owner of a WASM processor that keeps the request for one branch's checkpoint open until a
 /// test lets it go. It holds no checkpoint newer than the replica's, so nothing is installed.
 struct SlowOwner {
     node: ClusterNodeName,
+    replica: ClusterNodeName,
     catalog: BranchCheckpointCatalog,
     /// The branch whose request stays open until `released` says so.
     slow: Option<BranchKey>,
@@ -584,6 +622,10 @@ impl SlowOwner {
 impl StateOwner for SlowOwner {
     fn node(&self) -> &ClusterNodeName {
         &self.node
+    }
+
+    fn replica(&self) -> &ClusterNodeName {
+        &self.replica
     }
 
     async fn checkpoint_after(
@@ -640,67 +682,23 @@ impl StateOwner for SlowOwner {
 /// next schedule by then, so the task must know which schedule was installed before the round.
 #[nervix_primitives::test]
 async fn a_schedule_installed_while_a_round_runs_starts_the_next_one() {
-    let processor = DomainNodeRef::node_in(
-        domain("default"),
-        ModelKind::WasmProcessor,
-        named::<ModelName>("counting_guest"),
-    );
-    let schema = SchemaFingerprint::from_digest([7; 32]);
-    let directory = tempfile::tempdir().expect("the replica state directory opens");
-    let db = fjall::Database::builder(directory.path())
-        .open()
-        .expect("the state database opens");
-    let replica = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
-        .expect("the runtime opens its state store");
-    let install_schedule = |generations: WasmStateGenerations| {
-        replica.publish_state_assignment(
-            processor.clone(),
-            ScheduledStateAssignment {
-                checkpoint_lineage: CheckpointLineage::new(0),
-                identity: ScheduledStateIdentity {
-                    inferencer_model: None,
-                    schema_fingerprint: schema,
-                    wasm_state_generations: Some(generations),
-                },
-                checkpoint_owners: None,
-            },
-        );
-    };
-    let mut generations = WasmStateGenerations::first();
-    install_schedule(generations.clone());
-    let branch_lru = replica
-        .state_placement(
-            &domain("default"),
-            RuntimeStateKind::BranchLru,
-            ModelKind::WasmProcessor,
-            named::<ModelName>("counting_guest"),
-            None,
-        )
-        .expect("the published identity places the branch lifecycle");
-    let lifecycle = replica.replicated_branch_lifecycle(&branch_lru);
     let kept = string_branch_key("tenant", "kept");
     let reset = string_branch_key("tenant", "reset");
-    replica
-        .install_replica_branch_lru_snapshot(
-            &branch_lru,
-            &lifecycle,
-            branch_lifecycle_snapshot(LIFECYCLE, &[kept.clone(), reset.clone()]),
-        )
-        .expect("the branch lifecycle installs");
-
+    let replica = GuestReplica::naming(&[kept.clone(), reset.clone()]);
+    let mut generations = WasmStateGenerations::first();
     let started = generations.begin_branch(
         reset
             .as_ref()
             .expect("a tenant has a branch key")
             .fingerprint(),
     );
-    let guest_state =
-        |generation: WasmStateGeneration| RuntimeState::WasmProcessor { schema, generation };
     let catalog = BranchCheckpointCatalog::with_epoch(1);
-    let _kept_state = catalog.register(kept.clone(), guest_state(WasmStateGeneration::FIRST), 5);
-    let _reset_state = catalog.register(reset.clone(), guest_state(started), 1);
+    let first = GuestReplica::guest_state(WasmStateGeneration::FIRST);
+    let _kept_state = catalog.register(kept.clone(), first, 5);
+    let _reset_state = catalog.register(reset.clone(), GuestReplica::guest_state(started), 1);
     let owner = SlowOwner {
-        node: ClusterNodeName::parse("node-1").expect("valid node name"),
+        node: named("node-1"),
+        replica: named("node-2"),
         catalog,
         slow: kept.clone(),
         released: watch::Sender::new(false),
@@ -713,23 +711,24 @@ async fn a_schedule_installed_while_a_round_runs_starts_the_next_one() {
     };
     let mut asked = owner.requests.subscribe();
     let (_stop, stopping) = watch::channel(false);
-    let task = replica.follow_branch_state_owner(
-        &owner,
-        &branch_lru,
-        &lifecycle,
-        Some(RuntimeStateKind::WasmProcessor),
-        AssignmentWatch::new(
-            replica.state_assignment_for_unit(&branch_lru.unit_ref()),
-            replica.state_assignment_publications(),
-        ),
-        stopping,
+    let runtime = &replica.runtime;
+    let schedule = AssignmentWatch::new(
+        runtime.state_assignment_for_unit(&replica.branch_lru.unit_ref()),
+        runtime.state_assignment_publications(),
     );
+    let followed = FollowedEntity {
+        branch_lru: replica.branch_lru.clone(),
+        lifecycle: replica.lifecycle.clone(),
+        branch_states: Some(RuntimeStateKind::WasmProcessor),
+        copies: UnitCopies::default(),
+    };
+    let task = runtime.follow_branch_state_owner(&owner, &followed, schedule, stopping);
     let fetched = async {
         asked
             .wait_for(|requests| requests.contains(&fetch_of(&kept)))
             .await
             .expect("the owner keeps recording");
-        install_schedule(generations);
+        replica.install_schedule(generations);
         owner.released.send_replace(true);
         asked
             .wait_for(|requests| requests.contains(&fetch_of(&reset)))
@@ -758,6 +757,62 @@ async fn a_schedule_installed_while_a_round_runs_starts_the_next_one() {
     );
 }
 
+/// The owner catalogues a guest's branch as the branch starts, before the guest has saved anything,
+/// and answers a request for its copy with nothing, because there is nothing. A guest whose module
+/// was replaced can stay like that until its next input. The replica has all there is of that branch
+/// once it asked, so a sync that waits for copies does not wait for this one. A branch whose save the
+/// owner did catalogue stays lacking for as long as the owner hands out no copy.
+#[nervix_primitives::test]
+async fn a_state_its_owner_has_saved_nothing_of_is_not_lacking() {
+    let started_over = string_branch_key("tenant", "started-over");
+    let saved = string_branch_key("tenant", "saved");
+    let replica = GuestReplica::naming(&[started_over.clone(), saved.clone()]);
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let state = GuestReplica::guest_state(WasmStateGeneration::FIRST);
+    let _nothing_saved = catalog.register(started_over.clone(), state, 0);
+    let _one_save = catalog.register(saved.clone(), state, 1);
+    let owner = SlowOwner {
+        node: named("node-1"),
+        replica: named("node-2"),
+        catalog,
+        slow: None,
+        released: watch::Sender::new(false),
+        requests: watch::Sender::new(Vec::new()),
+    };
+
+    let mut checkpoints = ReplicaBranchCheckpoints::default();
+    for round in [CatchUpRound::First, CatchUpRound::Offered] {
+        replica
+            .runtime
+            .catch_up_replica_branches(
+                &owner,
+                &replica.branch_lru,
+                &replica.lifecycle,
+                &mut checkpoints,
+                Some(RuntimeStateKind::WasmProcessor),
+                round,
+            )
+            .await;
+        let held = checkpoints.held_after_round(&replica.lifecycle).await;
+        assert_eq!(
+            held.lacking, 1,
+            "after the round {round:?} only the branch with a save is missing here"
+        );
+    }
+    let mut asked_for = Vec::new();
+    for request in owner.requests.borrow().iter() {
+        if let OwnerRequest::Checkpoint { branch, .. } = request {
+            asked_for.push(branch.clone());
+        }
+    }
+    asked_for.sort_by(BranchKey::canonical_order);
+    assert_eq!(
+        asked_for,
+        [saved.clone(), saved, started_over],
+        "the second round asks only for the save that is missing here"
+    );
+}
+
 #[nervix_primitives::test]
 async fn an_announced_revision_the_replica_holds_is_not_fetched_again() {
     let mut replica = CaughtUpReplica::new(4);
@@ -781,7 +836,7 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
     let mut replica = CaughtUpReplica::new(4);
     replica.round().await;
     let revised = replica.revise(1);
-    replica.owner.listing_fails.store(true, Ordering::Relaxed);
+    replica.owner.fail_listings();
 
     replica.lifecycle.announce_branch(
         replica.branches[1].clone(),
@@ -805,9 +860,9 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
 }
 
 /// A replica drops its copy of a branch with the first lifecycle that no longer names it. A unit
-/// that gave the branch's key away stores such a lifecycle before it confirms the forget, and the
-/// replica's copy can be the only one left beside the key's new owner then. So the replica keeps it
-/// until the unit's next regular save, whose lifecycle its owner tells it of.
+/// that gave the branch's key away stores such a lifecycle before it confirms the forget, and tells
+/// its replicas of it with its next regular save, as of every other branch that ended. A replica
+/// that asks before gets the lifecycle from before the forget, and keeps its copy.
 #[nervix_primitives::test]
 async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_regular_save() {
     let replica = CaughtUpReplica::new(2);
@@ -820,6 +875,7 @@ async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_re
         replica.branch_lru.clone(),
         without_forgotten.lsm,
         decode_branch_lru_snapshot(&without_forgotten.payload).expect("the lifecycle decodes"),
+        None,
         LifecycleReach::Node,
     );
     let saved = save.until_ended().await;
@@ -830,7 +886,7 @@ async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_re
     replica.take_owners_lifecycle().await;
     assert!(
         replica.lifecycle.passive_checkpoint(&forgotten).is_some(),
-        "the replica dropped a copy that may be the only one left beside the key's new owner"
+        "the replica dropped its copy before its owner's regular save told it of the lifecycle"
     );
 
     replica
@@ -939,33 +995,59 @@ fn owner_since_schedule(
         }
         assert_eq!(state.generations.load().revision, copies);
     }
-    InProcessOwner {
-        runtime,
-        replica: replica.clone(),
-        node: named("node-1"),
-        requests: watch::Sender::new(Vec::new()),
-        listing_fails: AtomicBool::new(false),
+    InProcessOwner::new(runtime, named("node-1"), replica.clone(), named("node-2"))
+}
+
+/// What a replica task of the deduplicator keeps from one round to the next.
+struct ReplicaTask {
+    list: RuntimeStatePlacement,
+    lifecycle: Arc<ReplicatedBranchLifecycle>,
+    checkpoints: ReplicaBranchCheckpoints,
+}
+
+impl ReplicaTask {
+    async fn round_started_by(
+        &mut self,
+        replica: &Runtime,
+        owner: &InProcessOwner,
+        round: CatchUpRound,
+    ) {
+        replica
+            .catch_up_replica_branches(
+                owner,
+                &self.list,
+                &self.lifecycle,
+                &mut self.checkpoints,
+                Some(RuntimeStateKind::Deduplicator),
+                round,
+            )
+            .await;
+    }
+
+    /// Runs the round that the owner's offer of what changed among the entity's branches starts.
+    async fn take_offer(&mut self, replica: &Runtime, owner: &InProcessOwner) {
+        owner.offer_changes(&self.list, &self.lifecycle);
+        self.round_started_by(replica, owner, CatchUpRound::Offered)
+            .await;
     }
 }
 
 /// Runs the first round of the replica task that `replica` starts for the deduplicator under the
-/// schedule in force.
-async fn start_replica_task(replica: &Runtime, owner: &InProcessOwner) {
+/// schedule in force, and returns the task.
+async fn start_replica_task(replica: &Runtime, owner: &InProcessOwner) -> ReplicaTask {
     let list = deduplicator_placement(replica, RuntimeStateKind::BranchLru, None);
     let lifecycle = replica.replicated_branch_lifecycle(&list);
     replica
         .restore_replica_branch_lifecycle(&list, &lifecycle)
         .expect("the replica reads the list its storage keeps");
-    replica
-        .catch_up_replica_branches(
-            owner,
-            &list,
-            &lifecycle,
-            &mut ReplicaBranchCheckpoints::default(),
-            Some(RuntimeStateKind::Deduplicator),
-            CatchUpRound::First,
-        )
+    let mut task = ReplicaTask {
+        list,
+        lifecycle,
+        checkpoints: ReplicaBranchCheckpoints::default(),
+    };
+    task.round_started_by(replica, owner, CatchUpRound::First)
         .await;
+    task
 }
 
 /// What a replica holds of the deduplicator, as the node that takes over from its owner finds it.
@@ -1041,5 +1123,442 @@ async fn a_replica_takes_the_copies_of_a_deduplicator_whose_first_schema_returne
             tenants: vec![Held::Revision(rev(1)); 2],
         },
         "the replica holds what the owner saved since the change was taken back"
+    );
+}
+
+/// The revision of the list that names the branches an owner took over, and the one it took the
+/// state of each of them over at.
+const NAMED_IN: u64 = 7;
+const COPIED: u64 = 3;
+
+/// The owner of a deduplicator that took branches over, beside a replica that holds the list that
+/// names them and a copy of each. The owner heard of none of it.
+struct UnheardReplica {
+    owner: InProcessOwner,
+    replica: Runtime,
+    task: ReplicaTask,
+    /// The directories of the nodes' stores, kept for as long as the stores.
+    _directories: [tempfile::TempDir; 2],
+}
+
+impl UnheardReplica {
+    async fn of(tenants: &[&str]) -> Self {
+        let directories = [(); 2].map(|()| tempfile::tempdir().expect("a state directory opens"));
+        let [owning, replica] = directories.each_ref().map(node_with_store);
+        for (node, runtime) in [("node-1", &owning), ("node-2", &replica)] {
+            attach_loopback_cluster(runtime, &named(node)).await;
+            schedule_deduplicator(runtime, SchemaFingerprint::from_digest([7; 32]));
+        }
+        let owner = owner_since_schedule(owning, &replica, NAMED_IN, COPIED, tenants);
+        owner.reports_are_lost.store(true, Ordering::Relaxed);
+        let task = start_replica_task(&replica, &owner).await;
+        assert_eq!(
+            held_copies(&replica, tenants),
+            HeldCopies {
+                list: Some(rev(NAMED_IN)),
+                tenants: vec![Held::Revision(rev(COPIED)); tenants.len()],
+            }
+        );
+        owner.reports_are_lost.store(false, Ordering::Relaxed);
+        owner.requests.send_replace(Vec::new());
+        let list = deduplicator_placement(&owner.runtime, RuntimeStateKind::BranchLru, None);
+        let lifecycle = owner
+            .runtime
+            .branch_lifecycle(&list)
+            .expect("the owner keeps the entity's lifecycle");
+        assert!(
+            lifecycle.claim_changed_branch_offers(),
+            "no branch runs here that makes the offers, so the test does"
+        );
+        Self {
+            owner,
+            replica,
+            task,
+            _directories: directories,
+        }
+    }
+
+    /// The branch of `tenant`, which the owner's lists name from revision `since` on.
+    fn taken_over(&self, tenant: &str, since: u64) -> TakenOver {
+        let list = deduplicator_placement(&self.owner.runtime, RuntimeStateKind::BranchLru, None);
+        let key = string_branch_key("tenant", tenant).expect("one field forms a branch key");
+        TakenOver::branch(list, since, key)
+    }
+}
+
+/// A replica tells its owner of a copy when it installs it. The task that was to repeat that until
+/// the owner took it can end first, as when either server restarts, and nothing has the replica look
+/// again at a branch without input. An owner that took the branch over waits for exactly that.
+#[nervix_primitives::test]
+async fn a_replica_task_that_starts_again_tells_its_owner_of_the_copy_it_waits_for() {
+    let unheard = UnheardReplica::of(&["acme", "globex"]).await;
+    let taken = unheard.taken_over("acme", NAMED_IN);
+    let ended = CancellationToken::new();
+    let owner = &unheard.owner;
+    let mut waiting = pin!(
+        owner
+            .runtime
+            .until_replicas_hold(&taken, WhileMissing::Wait, &ended)
+    );
+    assert!(
+        futures_util::poll!(waiting.as_mut()).is_pending(),
+        "the owner heard nothing of its replica's copies"
+    );
+
+    start_replica_task(&unheard.replica, owner).await;
+
+    let held = timeout(PATIENCE, waiting)
+        .await
+        .expect("the owner hears that its replica has the branch");
+    assert!(held.is_some(), "nothing ended the wait");
+    assert_eq!(
+        *owner.reports.borrow(),
+        vec![
+            ReportedCopy {
+                branch: None,
+                lsm: NAMED_IN,
+            },
+            ReportedCopy {
+                branch: string_branch_key("tenant", "acme"),
+                lsm: COPIED,
+            },
+        ],
+        "a replica says nothing of a branch that its owner does not wait for"
+    );
+}
+
+/// An owner that builds its unit again starts without what the replicas told the unit before, while
+/// they go on with every copy they had. The replica learns from the owner's next offer that the
+/// owner waits for a branch, and fetches nothing for it but the list that names it.
+#[nervix_primitives::test]
+async fn a_replica_that_has_a_copy_tells_an_owner_that_begins_to_wait_for_it() {
+    let tenants = ["acme", "globex"];
+    let mut unheard = UnheardReplica::of(&tenants).await;
+    let named_again = NAMED_IN + 1;
+    let taken = unheard.taken_over("acme", named_again);
+    let owner = &unheard.owner;
+    owner
+        .runtime
+        .persist_branch_lru_snapshot(
+            unheard.task.list.clone(),
+            branch_lifecycle_snapshot(
+                named_again,
+                &tenants.map(|tenant| string_branch_key("tenant", tenant)),
+            ),
+        )
+        .expect("the owner saves its list of branches");
+    let ended = CancellationToken::new();
+    let mut waiting = pin!(
+        owner
+            .runtime
+            .until_replicas_hold(&taken, WhileMissing::Wait, &ended)
+    );
+    assert!(
+        futures_util::poll!(waiting.as_mut()).is_pending(),
+        "the owner heard nothing of its replica's copies"
+    );
+
+    unheard.task.take_offer(&unheard.replica, owner).await;
+
+    let held = timeout(PATIENCE, waiting)
+        .await
+        .expect("the owner hears that its replica has the branch");
+    assert!(held.is_some(), "nothing ended the wait");
+    assert_eq!(
+        *owner.requests.borrow(),
+        vec![
+            OwnerRequest::Lifecycle {
+                after_lsm: Some(NAMED_IN),
+            },
+            OwnerRequest::Listing,
+        ]
+    );
+    assert_eq!(
+        *owner.reports.borrow(),
+        vec![
+            ReportedCopy {
+                branch: None,
+                lsm: named_again,
+            },
+            ReportedCopy {
+                branch: string_branch_key("tenant", "acme"),
+                lsm: COPIED,
+            },
+        ]
+    );
+}
+
+/// A node with a state store in `directory` whose replica tasks read one page of a catalog in a
+/// round.
+fn node_reading_a_page_a_round(directory: &tempfile::TempDir) -> Runtime {
+    let database = fjall::Database::builder(directory.path())
+        .open()
+        .expect("the state database opens");
+    let environment = RuntimeEnvironment {
+        db: Some(database),
+        ..RuntimeEnvironment::transient(Executor::default())
+    };
+    let mut settings = RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
+        .expect("the runtime settings declare no validation");
+    settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
+        catch_up_pages: Some(1),
+        ..Default::default()
+    })
+    .expect("a round may read a single page");
+    Runtime::with_environment(environment, settings).expect("the runtime opens its state store")
+}
+
+/// How many pages of its catalog `requests` asked an owner for.
+fn pages_read(requests: &watch::Sender<Vec<OwnerRequest>>) -> usize {
+    let requests = requests.borrow();
+    let pages = requests
+        .iter()
+        .filter(|request| **request == OwnerRequest::Listing);
+    pages.count()
+}
+
+/// The owner of a quiet graph node offers its replicas nothing after the offer that started them.
+/// So a replica that finds more branches there than a round reads goes on by itself, until it has
+/// them all.
+#[nervix_primitives::test]
+async fn a_replica_copies_every_branch_of_a_catalog_longer_than_a_round_reads() {
+    let tenants = ["acme", "globex", "hooli", "initech", "umbrella"];
+    let directories = [(); 2].map(|()| tempfile::tempdir().expect("a state directory opens"));
+    let replica = node_reading_a_page_a_round(&directories[0]);
+    let owning = node_with_store(&directories[1]);
+    attach_loopback_cluster(&replica, &named("node-2")).await;
+    for runtime in [&replica, &owning] {
+        schedule_deduplicator(runtime, SchemaFingerprint::from_digest([7; 32]));
+    }
+    let mut owner = owner_since_schedule(owning, &replica, NAMED_IN, COPIED, &tenants);
+    owner.page = Some(nonzero_ext::nonzero!(2_usize));
+    let list = deduplicator_placement(&replica, RuntimeStateKind::BranchLru, None);
+    let lifecycle = replica.replicated_branch_lifecycle(&list);
+    let mut reports = owner.reports.subscribe();
+    let (stop, stopping) = watch::channel(false);
+    let followed = FollowedEntity {
+        branch_lru: list.clone(),
+        lifecycle: lifecycle.clone(),
+        branch_states: Some(RuntimeStateKind::Deduplicator),
+        copies: crate::runtime::unit_sync::UnitCopies::default(),
+    };
+    let task = replica.follow_branch_state_owner(
+        &owner,
+        &followed,
+        AssignmentWatch::new(
+            replica.state_assignment_for_unit(&list.unit_ref()),
+            replica.state_assignment_publications(),
+        ),
+        stopping,
+    );
+    let copied = async {
+        reports
+            .wait_for(|reports| {
+                tenants.iter().all(|tenant| {
+                    reports.contains(&ReportedCopy {
+                        branch: string_branch_key("tenant", tenant),
+                        lsm: COPIED,
+                    })
+                })
+            })
+            .await
+            .expect("the owner keeps recording");
+        stop.send_replace(true);
+    };
+    timeout(PATIENCE, futures_util::future::join(task, copied))
+        .await
+        .expect("the replica copies the branches of every page, although nothing changes");
+
+    assert_eq!(
+        held_copies(&replica, &tenants),
+        HeldCopies {
+            list: Some(rev(NAMED_IN)),
+            tenants: vec![Held::Revision(rev(COPIED)); tenants.len()],
+        }
+    );
+    assert_eq!(
+        pages_read(&owner.requests),
+        3,
+        "each round read one page of two branches, and none read a page again"
+    );
+}
+
+/// A node or domain that stops waits for its replica tasks, however much of a catalog they have
+/// still to read.
+#[nervix_primitives::test]
+async fn a_replica_task_told_to_stop_leaves_the_rest_of_a_long_catalog_unread() {
+    let directory = tempfile::tempdir().expect("the replica state directory opens");
+    let replica = node_reading_a_page_a_round(&directory);
+    publish_state_identity(
+        &replica,
+        &domain("default"),
+        ModelKind::Deduplicator,
+        named::<ModelName>(DEDUPLICATOR),
+    );
+    let mut tenants = Vec::new();
+    for index in 0..20 {
+        tenants.push(string_branch_key("tenant", &format!("tenant-{index}")));
+    }
+    let list = deduplicator_placement(&replica, RuntimeStateKind::BranchLru, None);
+    let lifecycle = replica.replicated_branch_lifecycle(&list);
+    replica
+        .install_replica_branch_lru_snapshot(
+            &list,
+            &lifecycle,
+            branch_lifecycle_snapshot(LIFECYCLE, &tenants),
+        )
+        .expect("the branch lifecycle installs");
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let mut states = Vec::new();
+    for tenant in &tenants {
+        let state = RuntimeState::Deduplicator {
+            schema: SchemaFingerprint::from_digest([7; 32]),
+        };
+        states.push(catalog.register(tenant.clone(), state, 5));
+    }
+    let owner = SlowOwner {
+        node: named("node-1"),
+        replica: named("node-2"),
+        catalog,
+        slow: tenants[0].clone(),
+        released: watch::Sender::new(false),
+        requests: watch::Sender::new(Vec::new()),
+    };
+    let mut asked = owner.requests.subscribe();
+    let (stop, stopping) = watch::channel(false);
+    let followed = FollowedEntity {
+        branch_lru: list.clone(),
+        lifecycle: lifecycle.clone(),
+        branch_states: Some(RuntimeStateKind::Deduplicator),
+        copies: crate::runtime::unit_sync::UnitCopies::default(),
+    };
+    let task = replica.follow_branch_state_owner(
+        &owner,
+        &followed,
+        AssignmentWatch::new(
+            replica.state_assignment_for_unit(&list.unit_ref()),
+            replica.state_assignment_publications(),
+        ),
+        stopping,
+    );
+    let stopped = async {
+        let fetch = OwnerRequest::Checkpoint {
+            branch: tenants[0].clone(),
+            after_lsm: None,
+        };
+        asked
+            .wait_for(|requests| requests.contains(&fetch))
+            .await
+            .expect("the owner keeps recording");
+        stop.send_replace(true);
+        owner.released.send_replace(true);
+    };
+    timeout(PATIENCE, futures_util::future::join(task, stopped))
+        .await
+        .expect("the task ends after the round it was in");
+
+    assert_eq!(
+        pages_read(&owner.requests),
+        1,
+        "the task read more of the catalog after it was told to stop"
+    );
+}
+
+/// While a round fetches the branches of one catalog page, an earlier offer from the owner can
+/// still arrive naming the cursor that page reached. The replica already knows the catalog has
+/// further pages after that cursor, so that offer must not keep it from reading the rest.
+#[nervix_primitives::test]
+async fn an_offer_that_reached_no_further_than_the_last_page_does_not_stop_a_long_catalog() {
+    let directory = tempfile::tempdir().expect("the replica state directory opens");
+    let replica = node_reading_a_page_a_round(&directory);
+    publish_state_identity(
+        &replica,
+        &domain("default"),
+        ModelKind::Deduplicator,
+        named::<ModelName>(DEDUPLICATOR),
+    );
+    let mut tenants = Vec::new();
+    for index in 0..20 {
+        tenants.push(string_branch_key("tenant", &format!("tenant-{index}")));
+    }
+    let list = deduplicator_placement(&replica, RuntimeStateKind::BranchLru, None);
+    let lifecycle = replica.replicated_branch_lifecycle(&list);
+    replica
+        .install_replica_branch_lru_snapshot(
+            &list,
+            &lifecycle,
+            branch_lifecycle_snapshot(LIFECYCLE, &tenants),
+        )
+        .expect("the branch lifecycle installs");
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let mut states = Vec::new();
+    for tenant in &tenants {
+        let state = RuntimeState::Deduplicator {
+            schema: SchemaFingerprint::from_digest([7; 32]),
+        };
+        states.push(catalog.register(tenant.clone(), state, 5));
+    }
+    let first_page_cursor = match catalog.changes_after(None, nonzero_ext::nonzero!(8_usize)) {
+        crate::runtime::branch_checkpoint_catalog::CheckpointListing::Restarted(page)
+        | crate::runtime::branch_checkpoint_catalog::CheckpointListing::Continued(page) => {
+            assert!(page.more, "the first page leaves further pages unread");
+            page.cursor
+        }
+    };
+    let owner = SlowOwner {
+        node: named("node-1"),
+        replica: named("node-2"),
+        catalog,
+        slow: tenants[0].clone(),
+        released: watch::Sender::new(false),
+        requests: watch::Sender::new(Vec::new()),
+    };
+    let mut asked = owner.requests.subscribe();
+    let (stop, stopping) = watch::channel(false);
+    let followed = FollowedEntity {
+        branch_lru: list.clone(),
+        lifecycle: lifecycle.clone(),
+        branch_states: Some(RuntimeStateKind::Deduplicator),
+        copies: crate::runtime::unit_sync::UnitCopies::default(),
+    };
+    let task = replica.follow_branch_state_owner(
+        &owner,
+        &followed,
+        AssignmentWatch::new(
+            replica.state_assignment_for_unit(&list.unit_ref()),
+            replica.state_assignment_publications(),
+        ),
+        stopping,
+    );
+    let driver = async {
+        let first_branch = OwnerRequest::Checkpoint {
+            branch: tenants[0].clone(),
+            after_lsm: None,
+        };
+        asked
+            .wait_for(|requests| requests.contains(&first_branch))
+            .await
+            .expect("the owner keeps recording");
+        // An offer that reached only the end of page 1 arrives while page 1 is being fetched.
+        lifecycle.announce_branches_changed(Some(rev(LIFECYCLE)), first_page_cursor);
+        owner.released.send_replace(true);
+        let last_branch = OwnerRequest::Checkpoint {
+            branch: tenants[19].clone(),
+            after_lsm: None,
+        };
+        asked
+            .wait_for(|requests| requests.contains(&last_branch))
+            .await
+            .expect("the owner keeps recording");
+        stop.send_replace(true);
+    };
+    timeout(PATIENCE, futures_util::future::join(task, driver))
+        .await
+        .expect("an offer at page 1's cursor must not keep the replica from reading pages 2 and 3");
+
+    assert_eq!(
+        pages_read(&owner.requests),
+        3,
+        "the replica read all three pages despite the offer at page 1's cursor"
     );
 }

@@ -375,6 +375,201 @@ fn drain_require_group_prefers_policy_target_over_common_replica() {
     }));
 }
 
+/// What the first `steps` steps of draining `node-2` move, in order, while `node-1` and `node-3` can
+/// take its work. A drain repeats such a step until one finds nothing to move, so a step beyond the
+/// expected moves shows whether the drain ends.
+fn first_moves_off_node_2(
+    schedule: &mut ScheduledDomain,
+    desired: &ScheduledDomain,
+    steps: usize,
+) -> Vec<String> {
+    let live_nodes = BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ]);
+    let targets = super::UnitTargets::unconstrained(BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-3"),
+    ]));
+    let mut moved = Vec::new();
+    for _ in 0..steps {
+        let step = SessionServiceImpl::move_next_scheduled_node_for_drain(
+            schedule,
+            desired,
+            &node_named("node-2"),
+            &live_nodes,
+            &targets,
+        );
+        if let Some(drain_move) = step {
+            moved.push(drain_move.label);
+        }
+    }
+    moved
+}
+
+#[test]
+fn drain_moves_a_replicated_require_group_once_and_goes_on_to_the_next_unit() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let members = vec![
+        placement_member("corridor_source", ModelKind::Junction),
+        placement_member("corridor_emitter", ModelKind::Junction),
+    ];
+    let replicated_junction = |name: &str, primary: &str| {
+        scheduled_node(name, ModelKind::Junction).placed_on(
+            Some(node_named(primary)),
+            vec![node_named(primary), node_named("node-3")],
+        )
+    };
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            replicated_junction("corridor_source", "node-2"),
+            replicated_junction("corridor_emitter", "node-2"),
+            replicated_junction("side_route", "node-2"),
+        ],
+        vec![placement_group(members.clone())],
+    );
+    let desired = ScheduledDomain::new(
+        domain,
+        vec![
+            replicated_junction("corridor_source", "node-1"),
+            replicated_junction("corridor_emitter", "node-1"),
+            replicated_junction("side_route", "node-1"),
+        ],
+        vec![placement_group(members)],
+    );
+
+    let moved = first_moves_off_node_2(&mut schedule, &desired, 3);
+
+    assert_eq!(
+        moved,
+        vec![
+            "placement group [corridor_source, corridor_emitter]".to_string(),
+            "junction side_route".to_string(),
+        ]
+    );
+    for (identity, placement) in schedule.placement.nodes() {
+        let unit = placement.single_unit();
+        assert_eq!(
+            unit.primary_node.as_ref(),
+            Some(&node_named("node-1")),
+            "{identity:?}"
+        );
+        assert_eq!(
+            unit.assigned_nodes,
+            vec![node_named("node-1"), node_named("node-2")],
+            "the drained node keeps the replica of {identity:?}"
+        );
+    }
+}
+
+#[test]
+fn drain_leaves_a_require_group_the_node_only_replicates() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let members = vec![
+        placement_member("corridor_source", ModelKind::Junction),
+        placement_member("corridor_emitter", ModelKind::Junction),
+    ];
+    let junction_replicated_on = |name: &str, replica: &str| {
+        scheduled_node(name, ModelKind::Junction).placed_on(
+            Some(node_named("node-1")),
+            vec![node_named("node-1"), node_named(replica)],
+        )
+    };
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            junction_replicated_on("corridor_source", "node-2"),
+            junction_replicated_on("corridor_emitter", "node-2"),
+        ],
+        vec![placement_group(members.clone())],
+    );
+    let desired = ScheduledDomain::new(
+        domain,
+        vec![
+            junction_replicated_on("corridor_source", "node-3"),
+            junction_replicated_on("corridor_emitter", "node-3"),
+        ],
+        vec![placement_group(members)],
+    );
+    let before = schedule.clone();
+
+    let moved = first_moves_off_node_2(&mut schedule, &desired, 1);
+
+    assert_eq!(moved, Vec::<String>::new());
+    assert_eq!(schedule, before);
+}
+
+#[test]
+fn drain_moves_the_partition_groups_the_node_runs_and_leaves_those_it_replicates() {
+    use nervix_models::{NodeUnitRef, PlacementGroup, Unit};
+
+    // A partitioned parametrizer has one hard group per partition over the same graph nodes. The
+    // drained node replicates partition 0 and runs partition 1.
+    let partitions = [Unit::partition(0), Unit::partition(1)];
+    let mut groups = Vec::new();
+    for partition in partitions {
+        groups.push(PlacementGroup {
+            members: vec![
+                NodeUnitRef::new(
+                    placement_member("corridor_source", ModelKind::Junction),
+                    partition,
+                ),
+                NodeUnitRef::new(
+                    placement_member("corridor_emitter", ModelKind::Junction),
+                    partition,
+                ),
+            ],
+        });
+    }
+    let partitioned_corridor = |hosts: [[&str; 2]; 2]| {
+        let mut junctions = Vec::new();
+        for name in ["corridor_source", "corridor_emitter"] {
+            let mut junction = scheduled_node(name, ModelKind::Junction).with_units(&partitions);
+            for (partition, [primary, replica]) in partitions.into_iter().zip(hosts) {
+                assert!(junction.placement.place_unit(
+                    partition,
+                    Some(node_named(primary)),
+                    vec![node_named(primary), node_named(replica)],
+                ));
+            }
+            junctions.push(junction);
+        }
+        ScheduledDomain::new(named("payments"), junctions, groups.clone())
+    };
+    let mut schedule = partitioned_corridor([["node-1", "node-2"], ["node-2", "node-3"]]);
+    let desired = partitioned_corridor([["node-1", "node-3"], ["node-3", "node-1"]]);
+
+    let moved = first_moves_off_node_2(&mut schedule, &desired, 2);
+
+    assert_eq!(
+        moved,
+        vec![
+            "placement group [corridor_source partition 1, corridor_emitter partition 1]"
+                .to_string()
+        ]
+    );
+    let hosts = [["node-1", "node-2"], ["node-3", "node-2"]];
+    for (identity, placement) in schedule.placement.nodes() {
+        for (partition, [primary, replica]) in partitions.into_iter().zip(hosts) {
+            let unit = &placement.units[&partition];
+            assert_eq!(
+                unit.primary_node.as_ref(),
+                Some(&node_named(primary)),
+                "{identity:?}{}",
+                partition.label_suffix()
+            );
+            assert_eq!(
+                unit.assigned_nodes,
+                vec![node_named(primary), node_named(replica)],
+                "{identity:?}{}",
+                partition.label_suffix()
+            );
+        }
+    }
+}
+
 #[test]
 fn planned_drain_replaces_an_unavailable_replica_with_the_former_owner() {
     let domain = DomainName::parse("payments").expect("valid domain");
@@ -565,10 +760,8 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
     let mut next = ScheduledDomain::new(
         domain.clone(),
         vec![
-            scheduled_node("ingest_notifications", ModelKind::Ingestor).placed_on(
-                Some(node_named("node-1")),
-                vec![node_named("node-2"), node_named("node-3")],
-            ),
+            scheduled_node("ingest_notifications", ModelKind::Ingestor)
+                .placed_on(Some(node_named("node-2")), vec![node_named("node-2")]),
         ],
         Vec::new(),
     );
@@ -595,6 +788,82 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
     assert_eq!(
         single_unit(&next, 0).assigned_nodes,
         vec![named::<ClusterNodeName>("node-1")]
+    );
+}
+
+/// A deduplicator's committed assignment, and the one the scheduler would give it now.
+struct ReplicaMerge {
+    existing: &'static [&'static str],
+    desired: &'static [&'static str],
+}
+
+impl ReplicaMerge {
+    fn schedule(assigned: &[&str]) -> ScheduledDomain {
+        let owner = assigned.first().map(|owner| node_named(owner));
+        let assigned = assigned.iter().map(|node| node_named(node)).collect();
+        ScheduledDomain::new(
+            named::<DomainName>("payments"),
+            vec![scheduled_node("ledger", ModelKind::Deduplicator).placed_on(owner, assigned)],
+            Vec::new(),
+        )
+    }
+
+    /// The assignment that is published while all three servers are live.
+    fn published(&self) -> Vec<ClusterNodeName> {
+        let mut next = Self::schedule(self.desired);
+        SessionServiceImpl::merge_existing_schedule_data(
+            &mut next,
+            Some(&Self::schedule(self.existing)),
+            &["node-1", "node-2", "node-3"].map(node_named),
+        );
+        let unit = single_unit(&next, 0);
+        assert_eq!(
+            unit.primary_node.as_ref(),
+            self.existing
+                .first()
+                .map(|owner| node_named(owner))
+                .as_ref(),
+            "a unit never changes its owner to gain a replica"
+        );
+        unit.assigned_nodes.clone()
+    }
+}
+
+#[test]
+fn a_unit_gains_the_replicas_it_lacks_beside_its_owner_and_those_it_has() {
+    let first_replica = ReplicaMerge {
+        existing: &["node-1"],
+        desired: &["node-2", "node-3"],
+    };
+    assert_eq!(
+        first_replica.published(),
+        ["node-1", "node-2"].map(node_named)
+    );
+    let second_replica = ReplicaMerge {
+        existing: &["node-1", "node-3"],
+        desired: &["node-2", "node-3", "node-1"],
+    };
+    assert_eq!(
+        second_replica.published(),
+        ["node-1", "node-3", "node-2"].map(node_named)
+    );
+}
+
+#[test]
+fn a_unit_with_every_replica_asked_for_keeps_its_assignment() {
+    let elsewhere = ReplicaMerge {
+        existing: &["node-1", "node-3"],
+        desired: &["node-2", "node-1"],
+    };
+    assert_eq!(elsewhere.published(), ["node-1", "node-3"].map(node_named));
+    let fewer = ReplicaMerge {
+        existing: &["node-1", "node-3", "node-2"],
+        desired: &["node-2", "node-1"],
+    };
+    assert_eq!(
+        fewer.published(),
+        ["node-1", "node-3", "node-2"].map(node_named),
+        "asking for fewer replicas takes none away"
     );
 }
 
@@ -888,6 +1157,80 @@ fn failover_relocates_a_require_group_to_one_target() {
             .nodes()
             .all(|(_, node)| node.single_unit().primary_node.as_ref() == Some(group_host))
     );
+}
+
+/// The domain of a hard group whose deduplicators are placed as `first` and `second` say. The first
+/// name of each is the owner.
+fn deduplicators_together(first: &[&str], second: &[&str]) -> ScheduledDomain {
+    let mut nodes = Vec::new();
+    for (name, assigned) in [("first_seen", first), ("second_seen", second)] {
+        let assigned = assigned.iter().copied().map(node_named).collect::<Vec<_>>();
+        nodes.push(
+            scheduled_node(name, ModelKind::Deduplicator)
+                .placed_on(assigned.first().cloned(), assigned),
+        );
+    }
+    ScheduledDomain::new(
+        named("payments"),
+        nodes,
+        vec![placement_group(vec![
+            placement_member("first_seen", ModelKind::Deduplicator),
+            placement_member("second_seen", ModelKind::Deduplicator),
+        ])],
+    )
+}
+
+/// Node-2 ran the group. The second member joined it after the loss, so it runs on another node. No
+/// copy of either member decides against that one: moving the member off it would leave behind what
+/// it has seen since its last copy.
+#[test]
+fn failover_sends_the_lost_members_of_a_group_to_the_one_that_runs() {
+    let live = ["node-1", "node-3", "node-4"].map(node_named);
+    let live = BTreeSet::from(live);
+    let targets = super::UnitTargets::unconstrained(live.clone());
+    for (lost, runs) in [
+        // Node-4 has a copy of both.
+        (vec!["node-2", "node-4"], vec!["node-1", "node-4"]),
+        (vec!["node-2", "node-4"], vec!["node-3", "node-4"]),
+        // No node has a copy of both, or of either.
+        (vec!["node-2", "node-4"], vec!["node-3", "node-1"]),
+        (vec!["node-2"], vec!["node-3"]),
+    ] {
+        for (first, second) in [(&lost, &runs), (&runs, &lost)] {
+            let before = deduplicators_together(first, second);
+            let mut after = before.clone();
+            let moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
+                &mut after, None, &live, &targets,
+            );
+            assert_eq!(moves.len(), 1, "the group moves once");
+            let server = node_named(runs[0]);
+            for (position, assigned) in [first, second].into_iter().enumerate() {
+                let unit = placement(&after, position).single_unit();
+                assert_eq!(unit.primary_node.as_ref(), Some(&server), "{assigned:?}");
+                let transition = unit.ownership_transition.as_ref();
+                assert_eq!(
+                    transition.map(|transition| (&transition.source, &transition.destination)),
+                    (assigned == &lost).then_some((&node_named("node-2"), &server)),
+                    "{assigned:?}: only the member that was lost changes its owner"
+                );
+            }
+        }
+    }
+}
+
+/// The node of the running member takes no new unit, so the group goes to one that does.
+#[test]
+fn failover_takes_a_group_off_a_node_that_does_not_take_its_lost_members() {
+    let live = BTreeSet::from(["node-1", "node-3"].map(node_named));
+    let mut schedule = deduplicators_together(&["node-2"], &["node-3"]);
+    let moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
+        &mut schedule,
+        None,
+        &live,
+        &super::UnitTargets::unconstrained(BTreeSet::from([node_named("node-1")])),
+    );
+    assert_eq!(moves.len(), 1);
+    assert_eq!(group_host(&schedule), Some(&node_named("node-1")));
 }
 
 #[test]

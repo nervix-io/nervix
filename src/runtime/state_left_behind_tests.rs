@@ -165,7 +165,7 @@ async fn counting_guest() -> String {
     )
     .assured("the row matches its schema");
     let mut next_token = TOKEN;
-    let (read, _) = wasm_envelope_from_relay_batch(
+    let read = wasm_envelope_from_relay_batch(
         &Executor::default(),
         &SharedRemoteAckTiming::default(),
         &row,
@@ -173,7 +173,7 @@ async fn counting_guest() -> String {
     )
     .await
     .assured("one row becomes a message to a guest");
-    let read = read.encode().assured("the message encodes");
+    let read = read.envelope.encode().assured("the message encodes");
     let answer = WasmEnvelope::output(
         wasm_generated_pool(
             vec![ArrowField::new("seq", ArrowDataType::Int64, false)],

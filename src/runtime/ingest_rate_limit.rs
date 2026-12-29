@@ -28,15 +28,19 @@ use std::{
 use arrow_array::RecordBatchOptions;
 use error_stack::ResultExt as _;
 use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
-use nervix_models::{DurationValue, IngestorPayloadField, RateLimitHandling};
+use nervix_models::{DurationValue, IngestorPayloadField, RateLimitBehavior};
 use nervix_primitives::time::uuid_v7;
-use nervix_rate_limit::{Admission, Charge, Clause, Limiter, Quota, UnitCapacity};
+use nervix_rate_limit::{
+    Admission, Charge, Clause, Limiter, Quota, ReadMessageVerdict, SplitRead, UnitCapacity,
+    split_read,
+};
 use uuid::Uuid;
 
 use super::{
     filter_map::{FilterMapBatchInputs, execute_filter_map_program_on_batch},
     message_error_decode::{
-        RefusalContext, TransportPosition, offer_refused_payload, refused_payload_bytes,
+        RefusalContext, TransportPosition, offer_refused_payload,
+        offer_refused_payload_with_batch_rows, refused_payload_bytes,
     },
     *,
 };
@@ -46,14 +50,10 @@ use crate::{metrics::IngestorRateLimitCounters, registry::RateLimitCharge};
 /// ingestor on this node shares.
 #[derive(Debug)]
 pub(crate) struct BoundRateLimit {
-    handling: RateLimitHandling,
     clauses: Vec<BoundClause>,
-    /// The position of every clause, which a read's hold asks about: no payload is admitted while
-    /// one of them has no room for a single unit.
-    every: Vec<usize>,
-    /// The positions of the clauses every payload pays one unit of, which alone bound how many
-    /// payloads a read may take.
-    counting: Vec<usize>,
+    /// The positions of the `PAUSE` clauses, which alone take part in sizing and pausing reads
+    /// before taking messages from the source.
+    pause_clauses: Vec<usize>,
     /// What the clauses' measure programs read of each payload. Absent where no clause runs one.
     measured: Option<Arc<IngestMetadataProjection>>,
 }
@@ -62,6 +62,7 @@ pub(crate) struct BoundRateLimit {
 struct BoundClause {
     quota: Quota,
     charge: BoundCharge,
+    behavior: RateLimitBehavior,
 }
 
 #[derive(Debug)]
@@ -79,19 +80,16 @@ impl BoundRateLimit {
     /// projection the measures read, built where any clause runs one.
     pub(super) fn bind<E>(
         clauses: &[crate::registry::RateLimitClausePlan],
-        handling: RateLimitHandling,
         measured: Option<Arc<IngestMetadataProjection>>,
         mut compile: impl FnMut(
             &crate::registry::LoweredMeasure,
         ) -> Result<CompiledProgramWithMaterializedInterest, E>,
     ) -> Result<Self, E> {
         let mut bound = Vec::with_capacity(clauses.len());
-        let mut every = Vec::with_capacity(clauses.len());
-        let mut counting = Vec::new();
+        let mut pause_clauses = Vec::new();
         for (position, clause) in clauses.iter().enumerate() {
-            every.push(position);
-            if clause.charge.counts_payloads() {
-                counting.push(position);
+            if clause.behavior == RateLimitBehavior::Pause {
+                pause_clauses.push(position);
             }
             let charge = match &clause.charge {
                 RateLimitCharge::Payload => BoundCharge::Payload,
@@ -101,13 +99,12 @@ impl BoundRateLimit {
             bound.push(BoundClause {
                 quota: clause.quota,
                 charge,
+                behavior: clause.behavior,
             });
         }
         Ok(Self {
-            handling,
             clauses: bound,
-            every,
-            counting,
+            pause_clauses,
             measured,
         })
     }
@@ -139,6 +136,22 @@ pub(super) enum AllowanceDecision {
     Rejected {
         clause: usize,
         cause: RateLimitRejectionCause,
+    },
+    Pause {
+        until: Instant,
+    },
+}
+
+/// What admitting one row of a client producer batch decided: admitted into the graph, consumed as
+/// a `SKIP` / `LIMIT` / `EVALUATION` error, or stopped by a `PAUSE` clause at `until`.
+pub(super) enum RowAllowanceDecision {
+    Admitted,
+    Rejected {
+        clause: usize,
+        cause: RateLimitRejectionCause,
+    },
+    Paused {
+        until: Instant,
     },
 }
 
@@ -179,25 +192,18 @@ impl UnitAllowance {
         }
     }
 
-    pub(super) fn handling(&self) -> RateLimitHandling {
-        self.bound.handling
-    }
-
     /// How many messages the next read may take: the `window` its delivery mode leaves room for,
-    /// lowered to how many payloads the clauses every payload pays one unit of admit now. A clause
-    /// with a measure bounds no payload count, so its payloads pay once the read returned; while
-    /// any clause has no room for even one unit, no payload could be admitted, so the read waits.
+    /// lowered to how many payloads the `PAUSE` clauses admit now. `SKIP` clauses never size or
+    /// delay a read; they judge each payload after it is read.
     pub(super) fn read_budget(&self, window: NonZeroUsize) -> IngestorReadBudget {
-        let now = Instant::now();
-        match self.limiter.unit_capacity_at(&self.bound.every, now) {
-            Ok(UnitCapacity::ExhaustedUntil(until)) => return IngestorReadBudget::WaitUntil(until),
-            Ok(UnitCapacity::Available(_)) => {}
-            Err(error) => return self.unsized_read(window, &error),
-        }
-        if self.bound.counting.is_empty() {
+        if self.bound.pause_clauses.is_empty() {
             return IngestorReadBudget::Take(window);
         }
-        match self.limiter.unit_capacity_at(&self.bound.counting, now) {
+        let now = Instant::now();
+        match self
+            .limiter
+            .unit_capacity_at(&self.bound.pause_clauses, now)
+        {
             Ok(UnitCapacity::Available(units)) => {
                 let units: usize = units.get().arch_into();
                 let units = NonZeroUsize::new(units)
@@ -439,11 +445,19 @@ impl UnitAllowance {
         let now = Instant::now();
         let (clause, cause) = match self
             .limiter
-            .admit_at(&charges, now)
+            .admit_in_order_at(&charges, now)
             .change_context(AllowanceError::Admission)?
         {
             Admission::Admitted => return Ok(AllowanceDecision::Admitted),
             Admission::WaitUntil { clause, until } => {
+                let refusing = self
+                    .bound
+                    .clauses
+                    .get(clause)
+                    .verified("the refusing clause index is within the bound clauses");
+                if refusing.behavior == RateLimitBehavior::Pause {
+                    return Ok(AllowanceDecision::Pause { until });
+                }
                 let retry_after = until.checked_duration_since(now).verified(
                     "an exhausted allowance returns an instant after this admission attempt",
                 );
@@ -480,18 +494,140 @@ impl UnitAllowance {
         Ok(AllowanceDecision::Rejected { clause, cause })
     }
 
-    /// Counts one hold of the unit's source for the allowance as it starts, so a long hold is
-    /// visible while it lasts.
-    pub(super) fn record_hold_started(&self) {
-        self.reporting.counters.held.inc();
+    /// Whether any clause runs a measure or reads a payload fact rather than charging one unit per
+    /// message.
+    pub(super) fn has_measures(&self) -> bool {
+        self.bound
+            .clauses
+            .iter()
+            .any(|clause| !matches!(clause.charge, BoundCharge::Payload))
     }
 
-    /// Adds the time one hold of the unit's source lasted, once it ended.
-    pub(super) fn record_hold_ended(&self, held: Duration) {
+    /// How many `RATE LIMIT` clauses this allowance checks.
+    pub(super) fn clause_count(&self) -> usize {
+        self.bound.clauses.len()
+    }
+
+    /// The counters of this execution unit's allowance, cloned so the endpoint can record pause
+    /// starts and durations when admission suspends and reopens.
+    pub(super) fn counters(&self) -> IngestorRateLimitCounters {
+        self.reporting.counters.clone()
+    }
+
+    /// Judges one row of a client producer batch against every clause in written order.
+    ///
+    /// Unlike [`Self::admit`], which assumes `PAUSE` clauses were pre-budgeted before reading,
+    /// this judges both `PAUSE` and `SKIP` clauses per row: a `PAUSE` refusal returns
+    /// [`RowAllowanceDecision::Paused`] with the instant the limiter gives for this row, without
+    /// charging any clause; a `SKIP` refusal returns [`RowAllowanceDecision::Rejected`] with
+    /// [`RateLimitRejectionCause::Throttled`].
+    pub(super) fn admit_row(
+        &mut self,
+        charges: &[Charge],
+    ) -> Result<RowAllowanceDecision, Report<AllowanceError>> {
+        let now = Instant::now();
+        match self
+            .limiter
+            .admit_in_order_at(charges, now)
+            .change_context(AllowanceError::Admission)?
+        {
+            Admission::Admitted => Ok(RowAllowanceDecision::Admitted),
+            Admission::WaitUntil { clause, until } => {
+                let refusing = self
+                    .bound
+                    .clauses
+                    .get(clause)
+                    .verified("the refusing clause index is within the bound clauses");
+                if refusing.behavior == RateLimitBehavior::Pause {
+                    return Ok(RowAllowanceDecision::Paused { until });
+                }
+                let retry_after = until.checked_duration_since(now).unwrap_or(Duration::ZERO);
+                let nanoseconds = i64::try_from(retry_after.as_nanos()).verified(
+                    "a quota bounds the complete burst horizon below 2^63 nanoseconds, and the \
+                     remaining wait is no longer than that horizon",
+                );
+                let clause = clause
+                    .checked_add(1)
+                    .verified("a body's clauses are far fewer than usize::MAX");
+                Ok(RowAllowanceDecision::Rejected {
+                    clause,
+                    cause: RateLimitRejectionCause::Throttled {
+                        retry_after: DurationValue::from_nanoseconds(nanoseconds),
+                    },
+                })
+            }
+            Admission::NeverAdmissible {
+                clause,
+                cost,
+                burst,
+            } => {
+                let clause = clause
+                    .checked_add(1)
+                    .verified("a body's clauses are far fewer than usize::MAX");
+                Ok(RowAllowanceDecision::Rejected {
+                    clause,
+                    cause: RateLimitRejectionCause::AboveBurst {
+                        cost: cost.get().into(),
+                        burst,
+                    },
+                })
+            }
+            Admission::KeyBudgetExhausted { .. } => Err(Report::new(AllowanceError::Admission)),
+        }
+    }
+
+    /// Judges the messages of one read in order through [`split_read`], stopping at the first
+    /// `PAUSE` refusal so that message and every message after it return unconsumed.
+    pub(super) fn split_batch(
+        &mut self,
+        costs: Vec<PayloadCost>,
+        metadata: &[IngestMetadataRow<'_>],
+        occurred_at: Timestamp,
+    ) -> Result<SplitRead<RateLimitRejection, Instant>, Report<AllowanceError>> {
+        let mut costs = costs.into_iter();
+        split_read(metadata.len(), |index| {
+            let cost = costs
+                .next()
+                .verified("costs holds one entry for each payload of the read");
+            let row = metadata
+                .get(index)
+                .verified("split_read visits only indices within the read");
+            match self.admit(cost)? {
+                AllowanceDecision::Admitted => Ok(ReadMessageVerdict::Accepted),
+                AllowanceDecision::Rejected { clause, cause } => {
+                    let rejection = RateLimitRejection::new(clause, cause, row, occurred_at);
+                    if matches!(rejection.cause, RateLimitRejectionCause::Throttled { .. }) {
+                        Ok(ReadMessageVerdict::Skipped(rejection))
+                    } else {
+                        Ok(ReadMessageVerdict::NeverAdmissible(rejection))
+                    }
+                }
+                AllowanceDecision::Pause { until } => Ok(ReadMessageVerdict::Paused(until)),
+            }
+        })
+    }
+
+    /// Counts `returned` messages that a `PAUSE` clause returned unconsumed to the transport or
+    /// answered not taken.
+    pub(super) fn record_returned(&self, returned: usize) {
         self.reporting
             .counters
-            .hold_seconds
-            .inc_by(held.as_secs_f64());
+            .returned
+            .inc_by(returned.arch_into());
+    }
+
+    /// Counts one pause of the unit's source for a `PAUSE` allowance as it starts, so a long
+    /// pause is visible while it lasts.
+    pub(super) fn record_pause_started(&self) {
+        self.reporting.counters.paused.inc();
+    }
+
+    /// Adds the time one pause of the unit's source lasted, once it ended.
+    pub(super) fn record_pause_ended(&self, paused: Duration) {
+        self.reporting
+            .counters
+            .pause_seconds
+            .inc_by(paused.as_secs_f64());
     }
 
     /// Whether a payload this unit rejects keeps its bytes for its ingestor's own arms.
@@ -506,6 +642,17 @@ impl UnitAllowance {
     /// ingestor's own arms. The ingestor consumes the payload and resolves `refused.acks` once
     /// the graph accepts what the arms send.
     pub(super) async fn reject(&self, rejection: &RateLimitRejection, refused: RefusedPayload<'_>) {
+        self.reject_with_batch_rows(rejection, refused, None).await;
+    }
+
+    /// Like [`Self::reject`], passing `batch_rows` for a client producer row so ingest metadata
+    /// projections that include `payload.rows` populate every declared column.
+    pub(super) async fn reject_with_batch_rows(
+        &self,
+        rejection: &RateLimitRejection,
+        refused: RefusedPayload<'_>,
+        batch_rows: Option<usize>,
+    ) {
         match rejection.cause {
             RateLimitRejectionCause::AboveBurst { .. } => self.reporting.counters.rejected.inc(),
             RateLimitRejectionCause::MeasureFailed { .. } => {
@@ -524,18 +671,37 @@ impl UnitAllowance {
             ..
         } = &self.reporting;
         let node = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
-        offer_refused_payload(
-            runtime,
-            RefusalContext {
-                routing,
-                domain,
-                node: &node,
-                metadata,
-            },
-            refused,
-            rejection.raised(),
-        )
-        .await;
+        match batch_rows {
+            Some(rows) => {
+                offer_refused_payload_with_batch_rows(
+                    runtime,
+                    RefusalContext {
+                        routing,
+                        domain,
+                        node: &node,
+                        metadata,
+                    },
+                    refused,
+                    Some(rows),
+                    rejection.raised(),
+                )
+                .await;
+            }
+            None => {
+                offer_refused_payload(
+                    runtime,
+                    RefusalContext {
+                        routing,
+                        domain,
+                        node: &node,
+                        metadata,
+                    },
+                    refused,
+                    rejection.raised(),
+                )
+                .await;
+            }
+        }
     }
 }
 

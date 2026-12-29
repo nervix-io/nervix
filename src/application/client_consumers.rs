@@ -723,7 +723,7 @@ async fn serve_owner(
     largest_sent: NonZeroU32,
 ) {
     let largest_chunk = request.largest_chunk.min(largest_sent);
-    // The window reserves nothing here: each delivery is charged to this node's bulk pool when the
+    // The window reserves nothing here: each delivery is charged as Emitting work when the
     // emitter prepares it, until the application settles it.
     let opened = runtime
         .open_client_consumer(

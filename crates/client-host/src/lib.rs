@@ -58,15 +58,22 @@ mod event;
 mod failure;
 mod fields;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notice;
-pub use cluster_status::ClusterStatus;
+mod user_inspection;
+pub use cluster_status::{ClusterStatus, UnderReplicatedUnit};
 pub use command_reports::{
-    DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, StopCut, StopCutKind,
-    StopCutReason, StopEnding, StopNode, StopReport,
+    DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, OwnershipStateComponent,
+    PartitionSync, PartitionSyncOutcome, StopCut, StopCutKind, StopCutReason, StopEnding, StopNode,
+    StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWait, SyncWaitKind,
+    UnsavedStates,
 };
 pub use entity_labels::{EntityLabelViewKind, EntityLabelsInspection};
 pub use node_inspection::NodeInspection;
+pub use user_inspection::{
+    UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
+};
 mod outcome;
 mod producer;
 mod schema;
@@ -93,6 +100,10 @@ pub use event::{
 };
 pub use failure::{Failure, FailureKind};
 pub use fields::Fields;
+pub use memory_warnings::{
+    AwaitingMemory, CrowdedParametrizer, MemoryRoom, MemoryRoomBound, MemoryWarnings,
+    NodeShortfall, PlanBasis, PlannedMemory, ServerShortfall,
+};
 pub use notice::{Notice, NoticeKind, NoticeLevel};
 pub use outcome::{Disposition, Outcome, RestoreSummary, UploadFailure};
 pub use producer::{Admission, Producer};

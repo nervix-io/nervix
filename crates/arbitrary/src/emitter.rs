@@ -89,6 +89,7 @@ impl Arbitrary<'_> {
         let envelope = self.emitter_envelope_of(kind);
         CreateEmitter {
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             instances: self.emitter_instances_of(kind),

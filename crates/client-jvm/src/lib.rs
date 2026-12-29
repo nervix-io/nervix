@@ -77,10 +77,12 @@ mod endpoints;
 mod entity_labels;
 mod events;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notices;
 mod sessions;
 mod state_change;
+mod user_inspection;
 
 use jni::sys::jlong;
 

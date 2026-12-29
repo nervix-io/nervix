@@ -30,13 +30,14 @@ use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_models::{InheritedRemoteBranchKey, RemoteRuntimeElementValue, RemoteRuntimeField};
 
 use super::{
-    BranchKey, DecodedIdentity, MaterializedGenerationRecord, MaterializedRecordLayout,
-    MaterializedSnapshotError, RestoredMaterializedRecord, RestoredRows, SealedRecordIdentities,
-    SealedRecordIdentity, SealedSnapshotHeader, SliceCursor,
+    BranchKey, CONTAINER_FRAME_BYTES, DecodedIdentity, MaterializedGenerationRecord,
+    MaterializedRecordLayout, MaterializedSnapshotError, RestoredMaterializedRecord, RestoredRows,
+    SECTION_FRAME_BYTES, SealedRecordIdentities, SealedRecordIdentity, SealedSnapshotHeader,
+    SliceCursor,
 };
 use crate::{
     runtime_schema::{
@@ -177,8 +178,8 @@ pub(super) fn identity_decoded_bound(
     length.checked_mul(expansion.decoded).ok_or_else(too_large)
 }
 
-/// What decoding an identity section of `length` bytes takes on the bulk class: the aligned copy
-/// of the section rkyv reads from, and the remote identities it decodes into.
+/// The temporary memory for decoding an identity section of `length` bytes: the aligned copy of
+/// the section rkyv reads from and the remote identities it decodes into.
 pub(super) fn identity_decode_scratch(
     length: u64,
 ) -> Result<u64, Report<MaterializedSnapshotError>> {
@@ -357,6 +358,27 @@ fn section_bound(
     SectionEncoding::encoded_bound(body, framing).ok_or_else(too_large)
 }
 
+/// What one group's sections of `identities` and `columns` bytes take in a container, each behind
+/// its frame.
+fn framed_sections(
+    identities: u64,
+    columns: u64,
+) -> Result<u64, Report<MaterializedSnapshotError>> {
+    let too_large = || Report::new(MaterializedSnapshotError::Admission);
+    let frame: u64 = SECTION_FRAME_BYTES.arch_into();
+    let identities = identities.checked_add(frame).ok_or_else(too_large)?;
+    let columns = columns.checked_add(frame).ok_or_else(too_large)?;
+    identities.checked_add(columns).ok_or_else(too_large)
+}
+
+/// What a container's framed header takes, which is the same for every container.
+pub(super) fn framed_header_bytes() -> u64 {
+    let frame: u64 = CONTAINER_FRAME_BYTES.arch_into();
+    frame
+        .checked_add(header_bytes())
+        .assured("a twelve-byte frame and a header of five numbers fit a u64")
+}
+
 /// The exact lengths of one group's record identity section and its Arrow column section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SealedGroupLayout {
@@ -527,7 +549,7 @@ impl<'a> OpeningCount<'a> {
         rows: RestoredRows,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let limits = executor.limits();
-        let relay_budget = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let relay_budget = executor.data_limits().data.as_u64();
         let layout = MaterializedRecordLayout::of(records, groups, rows, relay_budget)?;
         let metadata = layout.metadata_bytes.max(1);
         Ok(Self {
@@ -615,6 +637,12 @@ pub(super) struct GroupFill {
     open: bool,
 }
 
+/// The file footprint and the largest simultaneous charge of sealing one group.
+pub(super) struct SealedGroupBound {
+    pub(super) framed: u64,
+    pub(super) working: u64,
+}
+
 impl GroupFill {
     /// Groups records of `schema`, whose empty column section takes `framing` bytes, within the
     /// identity record bound `identity_limit` and the section bound `section_limit`.
@@ -638,21 +666,42 @@ impl GroupFill {
         })
     }
 
-    /// Adds `record`, and whether it closes the open group and starts the next one.
+    /// Adds `record`. When it closes the open group and starts the next one, the answer is the most
+    /// bytes and working memory the closed group takes.
     pub(super) fn add(
         &mut self,
         record: &MaterializedGenerationRecord,
-    ) -> Result<bool, Report<MaterializedSnapshotError>> {
+    ) -> Result<Option<SealedGroupBound>, Report<MaterializedSnapshotError>> {
         if self.open && !self.fits(record)? {
+            let closed = self.bound()?;
             self.start(record)?;
-            return Ok(true);
+            return Ok(Some(closed));
         }
         if self.open {
             self.join();
         } else {
             self.start(record)?;
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Counts the two encoders in order. Only one section and its encoder coexist.
+    pub(super) fn bound(&self) -> Result<SealedGroupBound, Report<MaterializedSnapshotError>> {
+        let too_large = || Report::new(MaterializedSnapshotError::Admission);
+        let identities = self.identities.seal()?;
+        let columns = column_encoding(&self.columns, self.framing)?;
+        let identity_bytes = identities
+            .working
+            .checked_add(identities.section)
+            .ok_or_else(too_large)?;
+        let column_working = columns.working().ok_or_else(too_large)?;
+        let column_bytes = column_working
+            .checked_add(columns.encoded)
+            .ok_or_else(too_large)?;
+        Ok(SealedGroupBound {
+            framed: framed_sections(identities.section, columns.encoded)?,
+            working: identity_bytes.max(column_bytes),
+        })
     }
 
     /// Whether `record` joins the open group within both bounds, leaving the group with it as the

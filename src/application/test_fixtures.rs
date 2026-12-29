@@ -76,6 +76,30 @@ pub(in crate::application) fn test_execution_reference() -> CommandExecutionRefe
         .assured("a UUIDv7 in its hyphenated form is a valid execution reference")
 }
 
+/// An execution reference whose retry validity of `validity` ends `left` from now, as a client
+/// generated it that much earlier.
+#[cfg(feature = "testing")]
+pub(in crate::application) fn expiring_execution_reference(
+    validity: Duration,
+    left: Duration,
+) -> CommandExecutionReference {
+    let issued_at = nervix_primitives::time::system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .assured("a test runs after the Unix epoch")
+        .checked_add(left)
+        .assured("the wall clock is far from its end")
+        .checked_sub(validity)
+        .assured("a retry validity is shorter than the time since the Unix epoch");
+    let millis = u64::try_from(issued_at.as_millis())
+        .assured("milliseconds since the Unix epoch fit 64 bits");
+    CommandExecutionReference::parse(
+        uuid::Builder::from_unix_timestamp_millis(millis, &[9; 10])
+            .into_uuid()
+            .to_string(),
+    )
+    .assured("a UUIDv7 in its hyphenated form is a valid execution reference")
+}
+
 /// A session command request for `query` in `domain`, with its own execution reference.
 ///
 /// Tests that append to a transaction or fence a commit set the expectation fields themselves;
@@ -107,6 +131,7 @@ impl SessionServiceImpl {
             request,
             subscriptions,
             &admission,
+            None,
             &mut super::command_result::discard_command_record,
         )
         .await
@@ -416,6 +441,16 @@ fn test_session_service(
         );
     let traffic = super::client_traffic::ClientTraffic::new(runtime.metrics().client_traffic());
     let licensing = crate::licensing::PolicyHandle::new(&consensus.observer());
+    let run = nervix_models::ClusterNodeIdentity::new(
+        consensus.proposer().local_node_id().clone(),
+        cluster.local_incarnation(),
+    );
+    let node_memory = super::node_memory::NodeMemoryReader::new(
+        run.clone(),
+        Vec::new(),
+        crate::capacity::HostMemorySource::default(),
+        runtime.clone(),
+    );
     SessionServiceImpl {
         inner: Arc::new(SessionServiceInner {
             licensing,
@@ -433,11 +468,9 @@ fn test_session_service(
             resource_store,
             https_certificates,
             runtime,
+            node_memory,
             runtime_admission: Arc::new(super::runtime_admission::RuntimeAdmission::new(
-                nervix_models::ClusterNodeIdentity::new(
-                    consensus.proposer().local_node_id().clone(),
-                    cluster.local_incarnation(),
-                ),
+                run,
                 nervix_models::NodeOperationalCapabilities::default()
                     .control_plane
                     .runtime_state_retry_interval(),
@@ -477,15 +510,16 @@ fn test_session_service(
             transaction_bindings: DashMap::with_hasher(RandomState::new()),
             command_executions: super::command_execution::CommandExecutionOwners::default(),
             domain_stops: super::domain_stop::DomainStops::default(),
+            domain_syncs: super::domain_sync::DomainSyncs::default(),
+            prepared_takeovers: Default::default(),
             transaction_executions: DashMap::with_hasher(RandomState::new()),
             transaction_recovery: Default::default(),
             ownership_handoff_operations: nervix_primitives::sync::Mutex::new(()),
             resource_upload_executions: Default::default(),
             resource_replication_executions: DashMap::with_hasher(RandomState::new()),
             retained_backups: Default::default(),
-            captured_backup_sections: Default::default(),
+            coordinated_captures: Default::default(),
             backup_stage_additions: nervix_primitives::sync::watch::channel(0).0,
-            restored_state_uploads: Default::default(),
             restore_archives: Default::default(),
             continuations: crate::state_inspection_cursor::ContinuationSeal::new(
                 consensus.proposer().local_node_id().clone(),
@@ -529,6 +563,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
     match kind {
         ModelKind::Ingestor => Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named(identifier_raw),
             output_routes: ProcessorOutputs::new(Vec::new()),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
@@ -555,6 +590,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
         }),
         ModelKind::Emitter => Model::Emitter(CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: nervix_models::EmitterInstances::ONE,
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
@@ -584,6 +620,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
         }),
         ModelKind::Junction => Model::Junction(CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
@@ -595,6 +632,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
         }),
         ModelKind::Deduplicator => Model::Deduplicator(CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
@@ -612,6 +650,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
         }),
         ModelKind::WasmProcessor => Model::WasmProcessor(CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
@@ -840,7 +879,7 @@ pub(in crate::application) async fn build_test_service_inner(
         node_id: expected_leader.clone(),
         interconnect_advertise_addr: interconnect.local_addr().into(),
         interconnect: interconnect.clone(),
-        executor: executor.clone(),
+        executor,
         raft_timings: RaftTimings::resolve(Some(Duration::from_millis(25)))
             .expect("the fixture's Raft heartbeat is valid"),
         raft_retention: RaftRetentionSettings::default(),
@@ -978,10 +1017,18 @@ pub(in crate::application) async fn build_test_service_inner(
                         password: std::num::NonZeroU64::MIN,
                         control: std::num::NonZeroU64::MIN,
                     },
+                    data_memory: nervix_models::DataMemoryCapabilities {
+                        data: std::num::NonZeroU64::MIN,
+                        completion_extra: std::num::NonZeroU64::MIN,
+                        transfer_extra: std::num::NonZeroU64::MIN,
+                        emitting_extra: std::num::NonZeroU64::MIN,
+                        quiesce_extra: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::listener_settings::ListenerSettings::default()
                         .bounds(),
                     cpu_count: Some(std::num::NonZeroU64::MIN),
                     memory_bytes: Some(std::num::NonZeroU64::MIN),
+                    host_memory_bytes: None,
                     database_volume_bytes: 1 << 40,
                     receive: interconnect.local_receive_bounds(),
                 },
@@ -1014,7 +1061,7 @@ pub(in crate::application) async fn build_test_service_inner(
         &consensus,
         registry.clone(),
         StdArc::new(
-            ResourceStore::open(path.join("resources"), executor)
+            ResourceStore::open(path.join("resources"), runtime.executor().clone())
                 .expect("resource store should open"),
         ),
         interconnect,

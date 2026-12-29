@@ -74,12 +74,15 @@ enum OutcomeRecord {
     /// The server keeps nothing of a statement that did this to state rows, so running it again is
     /// another change.
     NotKept(StateChangeOperation),
+    /// The server keeps nothing of a `SYNC`. What it saved stays saved, and running it again is
+    /// always safe.
+    SyncNotKept,
 }
 
 impl OutcomeRecord {
     /// The record of `query` as sent while the session is bound to `transaction`, if to any. An
-    /// active transaction refuses a statement that changes state rows, and the server records that
-    /// refusal like the outcome of every other statement of the transaction.
+    /// active transaction refuses a `SYNC` and a statement that changes state rows, and the server
+    /// records that refusal like the outcome of every other statement of the transaction.
     fn of(query: &str, transaction: Option<&TransactionStatus>) -> Self {
         if transaction.is_some_and(|transaction| transaction.lifecycle().is_active()) {
             return Self::Kept;
@@ -91,16 +94,18 @@ impl OutcomeRecord {
             [ClientStatement::Server(Statement::ChangeState(statement))] => {
                 Self::NotKept(statement.change.operation())
             }
+            [ClientStatement::Server(Statement::SyncDomain(_))] => Self::SyncNotKept,
             _ => Self::Kept,
         }
     }
 }
 
 /// A statement whose outcome did not arrive when the REPL last ran it, kept so that running it
-/// again repeats it rather than starting another command.
+/// again repeats it rather than starting another command. Stores only a session-keyed digest of
+/// the submitted text so plaintext credentials are not retained beside the execution handle.
 struct UncertainStatement {
-    /// The statement as it was submitted, without the whitespace around it.
-    text: String,
+    /// Session-keyed HMAC-SHA-256 tag of the submitted statement without surrounding whitespace.
+    tag: [u8; nervix_crypto::mac::TAG_LEN],
     execution: ExecutionHandle,
 }
 
@@ -108,15 +113,18 @@ struct UncertainStatement {
 pub(super) struct StatementRunner {
     source: StatementSource,
     repetition: Repetition,
+    retry_key: nervix_crypto::mac::LookupKey,
     uncertain: Option<UncertainStatement>,
 }
 
 impl StatementRunner {
     /// A runner for the statements typed at the REPL's prompt.
     pub(super) fn at_prompt() -> Self {
+        let secret = nervix_crypto::secret::SecretBytes::random();
         Self {
             source: StatementSource::Prompt,
             repetition: Repetition::default(),
+            retry_key: nervix_crypto::mac::LookupKey::new(&secret),
             uncertain: None,
         }
     }
@@ -124,11 +132,17 @@ impl StatementRunner {
     /// A runner for the one statement `--command` or a subcommand sends, repeated under
     /// `repetition` when the operator passed one back.
     pub(super) fn for_arguments(repetition: Repetition) -> Self {
+        let secret = nervix_crypto::secret::SecretBytes::random();
         Self {
             source: StatementSource::Arguments,
             repetition,
+            retry_key: nervix_crypto::mac::LookupKey::new(&secret),
             uncertain: None,
         }
+    }
+
+    fn statement_tag(&self, query: &str) -> [u8; nervix_crypto::mac::TAG_LEN] {
+        self.retry_key.tag(query.trim().as_bytes())
     }
 
     /// Runs `query`, prints its outcome, and returns how it ended. At the prompt a failed request
@@ -158,7 +172,7 @@ impl StatementRunner {
         };
         if let (RunEnd::Uncertain, OutcomeRecord::Kept) = (end, record) {
             self.uncertain = Some(UncertainStatement {
-                text: query.trim().to_string(),
+                tag: self.statement_tag(&query),
                 execution,
             });
         }
@@ -171,7 +185,11 @@ impl StatementRunner {
     async fn execution_for(&mut self, client: &Client, query: &str) -> ExecutionHandle {
         if let Some(uncertain) = self.uncertain.take() {
             let domain = client.domain().await;
-            if uncertain.text == query.trim() && uncertain.execution.domain() == domain.as_ref() {
+            if self
+                .retry_key
+                .verify(query.trim().as_bytes(), &uncertain.tag)
+                && uncertain.execution.domain() == domain.as_ref()
+            {
                 let repeated = uncertain.execution;
                 if parse_upload_resource_query(query).is_ok() {
                     emit_terminal_line(format!(
@@ -467,6 +485,11 @@ impl StatementRunner {
                  table lists the values its rows have now. Running the statement again updates \
                  every row that matches then, also one it has updated already."
             ),
+            (OutcomeRecord::SyncNotKept, _) => format!(
+                "outcome: not known; {admission}. The server keeps no outcome of a SYNC, so \
+                 execution reference {reference} recovers none. What it saved stays saved, and \
+                 running the statement again is always safe."
+            ),
             (OutcomeRecord::Kept, StatementSource::Prompt) => format!(
                 "outcome: not known yet; {admission}. Run the same statement again to recover its \
                  outcome under execution reference {reference}."
@@ -612,7 +635,7 @@ impl<'a> PrintedOutcome<'a> {
             disposition: outcome.disposition.clone(),
             message: &outcome.message,
             diagnostics: &outcome.diagnostics,
-            tells_each_part: outcome.state_change.is_some(),
+            tells_each_part: outcome.state_change.is_some() || outcome.user_inspection.is_some(),
         }
     }
 
@@ -658,6 +681,8 @@ impl<'a> PrintedOutcome<'a> {
                 vec![self.message.to_string()]
             }
             CommandDisposition::Failed
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
             | CommandDisposition::TransactionDetached { .. }
             | CommandDisposition::TransactionTakenOver { .. }
             | CommandDisposition::ExecutionReferenceConflict(_)
@@ -693,6 +718,8 @@ fn print_outcome(outcome: &PrintedOutcome<'_>, query_source: &str) {
             }
         }
         CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
         | CommandDisposition::NotLeader(_)
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
@@ -739,9 +766,20 @@ pub(super) fn human_bytes(bytes: u64) -> String {
 }
 
 pub(super) fn print_diagnostics(source_id: &str, source: &str, diagnostics: &[Diagnostic]) {
+    let redacted = nervix_plexus::user::redact_user_passwords(source);
+    let safe_source = if redacted.whole_submission_redacted() {
+        ""
+    } else {
+        redacted.text()
+    };
     let config = Config::default().with_index_type(IndexType::Byte);
     for diagnostic in diagnostics {
-        let report = match diagnostic_range(source, diagnostic.span) {
+        let range = if redacted.whole_submission_redacted() {
+            None
+        } else {
+            diagnostic_range(safe_source, diagnostic.span)
+        };
+        let report = match range {
             Some(range) => Report::build(ReportKind::Error, (source_id, range.clone()))
                 .with_config(config)
                 .with_message("server parse error")
@@ -760,7 +798,7 @@ pub(super) fn print_diagnostics(source_id: &str, source: &str, diagnostics: &[Di
                 .finish(),
         };
 
-        if let Err(err) = report.eprint((source_id, Source::from(source))) {
+        if let Err(err) = report.eprint((source_id, Source::from(safe_source))) {
             eprintln!("failed to render diagnostic: {err}");
         }
     }
@@ -1065,22 +1103,24 @@ mod tests {
         )));
     }
 
+    /// The status of a session bound to a transaction in `lifecycle` that holds no statement.
+    fn bound_to(lifecycle: TransactionLifecycle) -> TransactionStatus {
+        TransactionStatus::new(
+            "tx-1".to_string(),
+            DomainName::parse("default").assured("the test domain name is valid"),
+            lifecycle,
+            TransactionPosition::new(0),
+            0,
+        )
+        .assured("a transaction without statements is consistent")
+    }
+
     #[test]
     fn a_state_change_whose_answer_was_lost_is_told_to_look_and_not_to_recover() {
         let deletion =
             "DELETE RELAY profiles MATERIALIZED STATE record WHERE branch.tenant = 'acme';";
         let update =
             "UPDATE RELAY profiles MATERIALIZED STATE record SET logins = state.logins + 1;";
-        let bound_to = |lifecycle| {
-            TransactionStatus::new(
-                "tx-1".to_string(),
-                DomainName::parse("default").assured("the test domain name is valid"),
-                lifecycle,
-                TransactionPosition::new(0),
-                0,
-            )
-            .assured("a transaction without statements is consistent")
-        };
         let ended = bound_to(TransactionLifecycle::Committed);
         for (unrecorded, operation) in [
             (deletion, StateChangeOperation::Delete),
@@ -1162,6 +1202,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sync_whose_answer_was_lost_is_told_to_run_again_and_not_to_recover() {
+        let sync = "SYNC DURABLE TO ALL REPLICAS CANCEL AFTER 5m;";
+        for transaction in [None, Some(bound_to(TransactionLifecycle::Committed))] {
+            assert_eq!(
+                OutcomeRecord::of(sync, transaction.as_ref()),
+                OutcomeRecord::SyncNotKept,
+                "{transaction:?}"
+            );
+        }
+        // An open transaction refuses the statement, and the refusal can be recovered.
+        let open = bound_to(TransactionLifecycle::Open);
+        assert_eq!(OutcomeRecord::of(sync, Some(&open)), OutcomeRecord::Kept);
+        assert_eq!(
+            OutcomeRecord::of("BEGIN; SYNC DURABLE TO OWNER; COMMIT;", None),
+            OutcomeRecord::Kept
+        );
+        for runner in [
+            StatementRunner::at_prompt(),
+            StatementRunner::for_arguments(Repetition::default()),
+        ] {
+            assert_eq!(
+                runner.command_recovery(
+                    OutcomeRecord::of(sync, None),
+                    "the command may have been admitted",
+                    &reference(),
+                ),
+                format!(
+                    "outcome: not known; the command may have been admitted. The server keeps no \
+                     outcome of a SYNC, so execution reference {REFERENCE} recovers none. What it \
+                     saved stays saved, and running the statement again is always safe."
+                )
+            );
+        }
+    }
+
     /// A deletion that `CANCEL AFTER` ended once partition 0 was done and before partition 1 began.
     fn half_done_deletion() -> StateChangeReport {
         let name = ModelName::parse("seen_txns").assured("the test entity name is valid");
@@ -1215,7 +1291,10 @@ mod tests {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
+            user_inspection: None,
         }
     }
 
@@ -1293,5 +1372,45 @@ mod tests {
 
         let refused = plain_outcome(CommandDisposition::Failed, "the statement was refused");
         assert!(PrintedOutcome::of_command(&refused).is_unexplained());
+    }
+
+    #[test]
+    fn cluster_status_shows_under_replicated_units_unchanged() {
+        let message = "[schedule]\n- domain=orders kind=deduplicator name=ledger owner=node-1 \
+                       replicas=- requested_replicas=1";
+        let mut outcome = plain_outcome(
+            CommandDisposition::Completed {
+                already_existed: false,
+            },
+            message,
+        );
+        outcome.cluster_status = Some(Box::new(nervix_models::ClusterStatus {
+            node: nervix_models::ClusterNodeName::parse("node-1")
+                .assured("the test node name is valid"),
+            graphs: nervix_models::NodeGraphs {
+                loaded_revision: Some(1),
+                refused: None,
+            },
+            under_replicated_units: vec![nervix_models::UnderReplicatedUnit {
+                domain: nervix_models::DomainName::parse("orders")
+                    .assured("the test domain name is valid"),
+                node: NodeRef::new(
+                    ModelKind::Deduplicator,
+                    ModelName::parse("ledger").assured("the test entity name is valid"),
+                ),
+                unit: Unit::SINGLE,
+                replicas: 0,
+                requested_replicas: 1,
+            }],
+        }));
+
+        assert_eq!(PrintedOutcome::of_command(&outcome).summary(), [message]);
+        assert_eq!(
+            outcome
+                .cluster_status
+                .as_deref()
+                .map(|status| status.under_replicated_units.len()),
+            Some(1)
+        );
     }
 }

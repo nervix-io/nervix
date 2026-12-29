@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Deterministic tests for [`PartitionClaimant`], [`ReadCatalog`], [`ForgetPages`],
-//!   [`UnitPartitionTransition`] and claim step routing and waiting.
+//!   [`UnitPartitionTransition`], claim step routing and waiting, and what holds for the branch
+//!   tables on the claimant's node as a holder is asked.
 //! - **Depends on.** The production partition-claim types and loopback test fixtures.
 //! - **Must not know.** Processor branch execution or materialized relay storage.
 
@@ -12,14 +13,21 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_interconnect::Transport;
-use nervix_models::{DeduplicatorName, FieldName, ModelName};
+use nervix_interconnect::{RuntimeState, Transport};
+use nervix_models::{
+    CheckpointLineage, DeduplicatorName, FieldName, ModelName, ResolvedParametrizerPartitions,
+    SchemaFingerprint,
+};
 use nervix_primitives::sync::mpsc;
 
 use super::*;
 use crate::{
     runtime::{
-        parametrizer_partition::follower_tests::OwnerAndFollower,
+        RuntimeStatePlacement,
+        parametrizer_partition::{
+            follower_tests::OwnerAndFollower,
+            transition_tests::{direct, inherited},
+        },
         test_fixtures::{
             attach_loopback_cluster, domain, install_test_domain_revision, named, place_test_units,
             test_execution_revision,
@@ -36,9 +44,43 @@ fn tenant(name: &str) -> BranchKey {
     .assured("one field forms a branch key")
 }
 
+/// A key's partition is the remainder of its fingerprint's seed under each count. So a branch comes
+/// to a partition only from the ones whose number leaves the same remainder under the greatest
+/// common divisor of both counts. Where external partitions decide, it can come from any.
+#[test]
+fn a_branch_comes_to_a_unit_only_from_units_that_share_its_remainder() {
+    type Partitions = ResolvedParametrizerPartitions;
+
+    let moving_to = |unit: u32, from: u16, to: u16, count: fn(u16) -> Partitions| {
+        let change = UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST,
+            current: RelayPartitioning::of_partitions(count(to)),
+            previous: RelayPartitioning::of_partitions(count(from)),
+            holding: BTreeSet::new(),
+            unit: Unit::partition(unit),
+        };
+        change.units_moving_here()
+    };
+    let partitions = |numbers: &[u32]| {
+        let units = numbers.iter().map(|number| Unit::partition(*number));
+        units.collect::<BTreeSet<_>>()
+    };
+    assert_eq!(moving_to(5, 4, 8, direct), partitions(&[1, 5]));
+    assert_eq!(moving_to(1, 4, 8, direct), partitions(&[1]));
+    assert_eq!(moving_to(1, 8, 4, direct), partitions(&[1, 5]));
+    assert_eq!(moving_to(1, 6, 4, direct), partitions(&[1, 3, 5]));
+    assert_eq!(moving_to(2, 3, 4, direct), partitions(&[0, 1, 2]));
+    assert_eq!(
+        moving_to(5, 1, 8, direct),
+        BTreeSet::from([Unit::SINGLE, Unit::partition(5)])
+    );
+    assert_eq!(moving_to(1, 2, 4, inherited), partitions(&[0, 1, 2, 3]));
+}
+
 /// A placement holds a shared stream while its partition claims the key from another one. The
-/// holder of a processor's or a relay's state may need such a stream to report activity before
-/// it answers. So the two claims must not take streams from each other, and travel as different
+/// holder of a processor's state may wait for a reingestor that needs such a stream before it
+/// answers. So the two claims must not take streams from each other, and travel as different
 /// requests. Each node here answers only the one it should get.
 #[nervix_primitives::test]
 async fn a_claim_on_a_partition_and_a_claim_on_state_travel_as_different_requests() {
@@ -89,6 +131,90 @@ async fn a_claim_on_a_partition_and_a_claim_on_state_travel_as_different_request
             .expect("the node that owns the unit answers this kind of claim");
         assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
     }
+}
+
+/// A partition took the branch of `beta` over while the claimant's node was out of reach of the
+/// partition's owner, so no table on that node tells of it. Once the holder gave up what it keeps
+/// of the branch, only the claimant's unit has it. So by the time the holder is asked, nobody on
+/// the node lists the unit's branches any more, until the owner confirmed its table. The table
+/// names `acme`, whose claim has nobody wait.
+#[nervix_primitives::test]
+async fn nobody_lists_branches_once_a_holder_is_asked_for_one_that_no_table_tells_of() {
+    let nodes = OwnerAndFollower::start().await;
+    let claimant = nodes.owner.runtime.clone();
+    let transition = UnitPartitionTransition {
+        parametrizer: named("by_tenant"),
+        epoch: PartitionEpochNumber::FIRST.next(),
+        current: RelayPartitioning::of_partitions(inherited(8)),
+        previous: RelayPartitioning::of_partitions(inherited(1)),
+        holding: BTreeSet::new(),
+        unit: Unit::partition(5),
+    };
+    let own = claimant.install_test_branch_partition_of_epoch(
+        &domain("default"),
+        &transition.parametrizer,
+        transition.unit,
+        transition.epoch,
+        named("node-3"),
+    );
+    own.replace(1, [(tenant("acme"), 1)]);
+    let lists = {
+        let claimant = claimant.clone();
+        let parametrizer = transition.parametrizer.clone();
+        let unit = transition.unit;
+        move || {
+            claimant
+                .settled_branch_table(&domain("default"), &parametrizer, unit)
+                .is_ok()
+        }
+    };
+    let (asked, mut listed_as_asked) = mpsc::channel(1);
+    nodes
+        .follower
+        .transport
+        .register_handler::<StateClaimRequest, _, _>({
+            let lists = lists.clone();
+            move |_context, _request| {
+                let listed = lists();
+                let asked = asked.clone();
+                async move {
+                    asked
+                        .send(listed)
+                        .await
+                        .assured("the test reads what each question finds");
+                    PartitionTransitionResponse {
+                        result: Ok(PartitionTransitionAnswer::Claim(
+                            PartitionClaimOutcome::NotHeld,
+                        )),
+                    }
+                }
+            }
+        })
+        .assured("the fixture registers no handler for a claim");
+
+    let subject = PartitionClaimSubject {
+        domain: domain("default"),
+        entity: NodeRef::new(ModelKind::Relay, named::<ModelName>("tenant_events")),
+        epoch: transition.epoch,
+        holder: Unit::SINGLE,
+        claimant: transition.unit,
+    };
+    for (name, listed) in [("acme", true), ("beta", false)] {
+        claimant
+            .ask_for_state(
+                &subject,
+                &transition,
+                &tenant(name),
+                PartitionReleaseTime::WorkFinished,
+            )
+            .await
+            .expect("the node that runs the relay answers");
+        assert_eq!(listed_as_asked.recv().await, Some(listed));
+        assert_eq!(lists(), listed);
+    }
+    own.receive_complete_table(2, [(tenant("acme"), 1), (tenant("beta"), 1)])
+        .await;
+    assert!(lists());
 }
 
 /// A step of a claim on a processor waits for what other processors do, so it must not keep a
@@ -262,9 +388,9 @@ fn the_keys_a_holder_is_asked_to_forget_fill_as_few_requests_as_their_size_allow
 }
 
 /// A backup's copy can settle every claim of a unit at once, and all their forgets then wait for
-/// the end of the pause. So a forget that waits holds no request yet.
+/// the replicas or the end of the pause. So a forget that waits holds no request yet.
 #[test]
-fn a_forget_that_waits_for_the_end_of_a_copy_holds_no_request() {
+fn a_forget_that_waits_for_the_replicas_or_the_end_of_a_copy_holds_no_request() {
     let runtime = Runtime::default();
     let subject = PartitionClaimSubject {
         domain: domain("payments"),
@@ -274,10 +400,23 @@ fn a_forget_that_waits_for_the_end_of_a_copy_holds_no_request() {
         claimant: Unit::partition(5),
     };
     let beta = ForgetPage::of(&tenant("beta"), subject.holder);
+    let lifecycle = RuntimeStatePlacement {
+        checkpoint_lineage: CheckpointLineage::new(0).into(),
+        domain: subject.domain.clone(),
+        state: RuntimeState::BranchLru {
+            schema: SchemaFingerprint::from_digest([0; 32]),
+        },
+        kind: subject.entity.kind,
+        identifier: subject.entity.identifier.clone(),
+        unit: subject.claimant,
+        branch_key: None,
+    };
+    let taken = TakenOver::branch(lifecycle, 1, tenant("beta"));
     let ended = CancellationToken::new();
 
     let awaited_by = ForgetAwaitedBy::Transition;
-    let waiting = size_of_val(&runtime.forget_claimed_keys(&subject, &beta, awaited_by, &ended));
+    let waiting =
+        size_of_val(&runtime.forget_claimed_keys(&subject, &beta, &taken, awaited_by, &ended));
     let request = size_of_val(&runtime.request_partition_forget(&subject, &beta, awaited_by));
 
     assert!(
@@ -1106,4 +1245,151 @@ fn a_lingering_holding_unit_joins_the_transitions_units_and_peers() {
     assert!(!claimant.is_previous_unit());
     assert!(claimant.units().contains(&Unit::SINGLE));
     assert!(claimant.catalog_peers().contains(&Unit::SINGLE));
+}
+
+/// Across two topic growths, a third partition's lookup can find a newer copy in one unit and an
+/// older copy in the first partition whose branch belongs to the second partition. The lookup must
+/// not tell the first partition to forget that copy while another partition goes on with a branch
+/// from before the change.
+#[nervix_primitives::test]
+async fn a_third_partitions_lookup_does_not_forget_a_lower_epoch_copy_belonging_to_another_partition()
+ {
+    use nervix_interconnect::PartitionKeyLocation;
+    use nervix_models::{
+        InheritedPartitionOrigin, ParametrizerPartitionEpoch, ResolvedParametrizerPartitions,
+    };
+
+    let nodes = OwnerAndFollower::start().await;
+    let owner_id = nodes.owner.transport.node_id().clone();
+    let follower_id = nodes.follower.transport.node_id().clone();
+    let domain_name = domain("default");
+    let entity = NodeRef::new(
+        ModelKind::Deduplicator,
+        named::<ModelName>("distinct_events"),
+    );
+    let inherited = |count: u16| {
+        ResolvedParametrizerPartitions::Inherited(
+            std::num::NonZeroU16::new(count).assured("the test uses positive partition counts"),
+        )
+    };
+    let epoch_1 = PartitionEpochNumber::FIRST;
+    let epoch_2 = epoch_1.next();
+    let epoch_3 = epoch_2.next();
+    let first_growth = ParametrizerPartitionEpoch::changed(None, inherited(4), inherited(8));
+    let grown =
+        ParametrizerPartitionEpoch::changed(Some(&first_growth), inherited(8), inherited(16));
+    let mut revision =
+        crate::runtime::test_fixtures::test_repartitioning_revision(&domain_name, &grown, []);
+    let units: Vec<Unit> = (0..16).map(Unit::partition).collect();
+    place_test_units(&mut revision, &entity, units.iter().copied(), &follower_id);
+    crate::runtime::test_fixtures::install_test_domain_revision(
+        &nodes.owner.runtime,
+        &domain_name,
+        revision,
+        crate::runtime::DomainRoutingSnapshot::default(),
+    );
+
+    let parametrizer = ParametrizerName::parse("by_tenant").assured("valid test name");
+    let second = Unit::partition(5);
+    let third = Unit::partition(13);
+    let holder_old = Unit::partition(1);
+    let holder_newer = Unit::partition(4);
+    let key = crate::runtime::test_fixtures::inherited_tenant_key("acme", 13, epoch_3);
+    let key_second = crate::runtime::test_fixtures::inherited_tenant_key("acme", 5, epoch_3);
+    let begun_anew = nervix_branches::EpochLifetimes::of(epoch_3).first();
+
+    for unit in units {
+        let table = nodes.owner.runtime.install_test_branch_partition_of_epoch(
+            &domain_name,
+            &parametrizer,
+            unit,
+            epoch_3,
+            owner_id.clone(),
+        );
+        if unit == second {
+            table.replace(1, [(key_second.clone(), 4)]);
+        } else if unit == third {
+            table.replace(1, [(key.clone(), begun_anew)]);
+        } else {
+            table.replace(1, []);
+        }
+    }
+
+    let (forgotten_tx, mut forgotten_rx) = mpsc::channel(4);
+    nodes
+        .follower
+        .transport
+        .register_handler::<StateClaimRequest, _, _>(move |_context, request| async move {
+            let answer = match request.0 {
+                PartitionTransitionRequest::Locate { subject, .. }
+                    if subject.holder == holder_old =>
+                {
+                    PartitionTransitionAnswer::Located(Some(PartitionKeyLocation {
+                        origin: Some(InheritedPartitionOrigin {
+                            partition: nervix_models::ExternalPartition::new(1),
+                            epoch: epoch_1,
+                            unit: holder_old,
+                        }),
+                        standing: nervix_models::InheritedCopyStanding::Retained,
+                    }))
+                }
+                PartitionTransitionRequest::Locate { subject, .. }
+                    if subject.holder == holder_newer =>
+                {
+                    PartitionTransitionAnswer::Located(Some(PartitionKeyLocation {
+                        origin: Some(InheritedPartitionOrigin {
+                            partition: nervix_models::ExternalPartition::new(4),
+                            epoch: epoch_2,
+                            unit: holder_newer,
+                        }),
+                        standing: nervix_models::InheritedCopyStanding::Retained,
+                    }))
+                }
+                PartitionTransitionRequest::Locate { .. } => {
+                    PartitionTransitionAnswer::Located(None)
+                }
+                _ => PartitionTransitionAnswer::Forgotten,
+            };
+            PartitionTransitionResponse { result: Ok(answer) }
+        })
+        .assured("the fixture registers no StateClaimRequest handler");
+    nodes
+        .follower
+        .transport
+        .register_handler::<ProcessorClaimRequest, _, _>(move |_context, request| {
+            let forgotten_tx = forgotten_tx.clone();
+            async move {
+                if let PartitionTransitionRequest::Forget { subject, .. } = request.0 {
+                    forgotten_tx
+                        .send(subject.holder)
+                        .await
+                        .assured("the test reads every forget");
+                }
+                PartitionTransitionResponse {
+                    result: Ok(PartitionTransitionAnswer::Forgotten),
+                }
+            }
+        })
+        .assured("the fixture registers no ProcessorClaimRequest handler");
+
+    let transition = UnitPartitionTransition {
+        parametrizer,
+        epoch: epoch_3,
+        current: RelayPartitioning::of_partitions(inherited(16)),
+        previous: RelayPartitioning::of_partitions(inherited(8)),
+        holding: BTreeSet::new(),
+        unit: third,
+    };
+    let winner = nodes
+        .owner
+        .runtime
+        .locate_partition_key(&domain_name, &entity, &transition, &key)
+        .await
+        .expect("lookup succeeds");
+    assert_eq!(winner, Some(LocatedKey::only_in(holder_newer)));
+    assert!(
+        forgotten_rx.try_recv().is_err(),
+        "lookup must not tell the first partition to forget a copy while another partition goes \
+         on with a former branch"
+    );
 }

@@ -24,7 +24,7 @@ use error_stack::{Report, ResultExt as _};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body as _, Incoming};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, Charge, DataKind, Executor, Reservation};
 use nervix_primitives::{
     sync::{Arc, CancellationToken, blocking::Mutex},
     time::{Instant, timeout},
@@ -133,11 +133,12 @@ impl ActiveInput {
 }
 
 /// Refuse at once input that could never be charged: what the request already holds and the
-/// `more` bytes it needs together pass the whole intake class, so no room the class frees is
-/// enough while the request keeps its input, and a wait would last until the body's deadline.
-/// The bytes the request received cannot be given back and read again, so it is refused instead.
+/// `more` bytes it needs together pass Data, the most new work from a source may reserve, so no
+/// room the node frees is enough while the request keeps its input, and a wait would last until
+/// the body's deadline. The bytes the request received cannot be given back and read again, so it
+/// is refused instead.
 fn within_the_class(executor: &Executor, held: u64, more: u64) -> Result<(), Report<InputRefusal>> {
-    let capacity = executor.memory(MemoryClass::Intake).capacity_bytes;
+    let capacity = executor.data_limits().data.as_u64();
     let requested = nervix_primitives::expect_lint!(
         nervix::clamped_arithmetic,
         "a need beyond u64 bytes counts as the most, which no class can hold",
@@ -147,7 +148,7 @@ fn within_the_class(executor: &Executor, held: u64, more: u64) -> Result<(), Rep
         return Ok(());
     }
     Err(Report::new(AdmissionError::ExceedsBudget {
-        class: MemoryClass::Intake.as_str(),
+        class: Charge::from(DataKind::Source).as_str(),
         requested,
         capacity,
     })
@@ -233,7 +234,7 @@ impl InputAccounting {
             "Bounds the wait by the operation's deadline",
             timeout(
                 deadline.remaining(),
-                executor.reserve(MemoryClass::Intake, charge),
+                executor.reserve(DataKind::Source, charge),
             )
         )
         .await
@@ -359,7 +360,7 @@ impl InputAccounting {
                     within_the_class(&active.executor, active.held(), extra)?;
                     let executor = active.executor.clone();
                     active.growth = Some(Box::pin(async move {
-                        executor.reserve(MemoryClass::Intake, extra).await
+                        executor.reserve(DataKind::Source, extra).await
                     }));
                     return Ok(Observed::Waiting);
                 }
@@ -588,7 +589,7 @@ impl BodyBuffer {
                     "Bounds the wait by the operation's deadline",
                     timeout(
                         deadline.remaining(),
-                        executor.reserve(MemoryClass::Intake, charge),
+                        executor.reserve(DataKind::Source, charge),
                     )
                 )
                 .await
@@ -671,7 +672,7 @@ impl BodyBuffer {
                 "Bounds the wait by the operation's deadline",
                 timeout(
                     deadline.remaining(),
-                    executor.reserve(MemoryClass::Intake, extra),
+                    executor.reserve(DataKind::Source, extra),
                 )
             )
             .await
@@ -934,7 +935,7 @@ mod tests {
             .input_scratch_bytes()
             .assured("the default scratch fits");
         let reservation = executor
-            .try_reserve(MemoryClass::Intake, initial)
+            .try_reserve(DataKind::Source, initial)
             .assured("the class has room for the scratch");
         accounting.admit(executor, reservation, initial, 0)
     }
@@ -969,8 +970,8 @@ mod tests {
             (ingest, report.total_bytes)
         };
         let reservation = executor
-            .try_reserve(MemoryClass::Intake, 4_096)
-            .assured("an idle executor's intake class has room for 4 KiB");
+            .try_reserve(DataKind::Source, 4_096)
+            .assured("an idle executor's Data has room for 4 KiB");
         let body = AccountedBody {
             bytes: Bytes::from_static(br#"{"user_id":7}"#),
             _reservation: reservation,
@@ -1055,12 +1056,12 @@ mod tests {
         let executor = Executor::new(ExecutionConfig::default()).assured("valid executor");
         let accounting = InputAccounting::new(ListenerSettings::default());
         let guard = admitted(&accounting, &executor);
-        let scratch = executor.memory(MemoryClass::Intake).reserved_bytes;
+        let scratch = executor.data_memory().total_bytes;
         assert!(scratch > 0);
         let charged_beyond_scratch = || {
             executor
-                .memory(MemoryClass::Intake)
-                .reserved_bytes
+                .data_memory()
+                .total_bytes
                 .checked_sub(scratch)
                 .assured("observations only add to the scratch")
         };
@@ -1085,8 +1086,7 @@ mod tests {
         observed_now(&accounting, window(65536, 73728));
         assert_eq!(charged_beyond_scratch(), 24576);
         drop(guard);
-        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     #[test]
@@ -1123,7 +1123,7 @@ mod tests {
             let worker = executor.clone();
             let holder = AbortOnDropHandle::new(task::spawn(async move {
                 let reservation = worker
-                    .try_reserve(MemoryClass::Intake, 0)
+                    .try_reserve(DataKind::Source, 0)
                     .assured("empty worker charge");
                 worker
                     .run(
@@ -1156,7 +1156,7 @@ mod tests {
 
     async fn intake_returns_to_zero(executor: &Executor) {
         timeout(std::time::Duration::from_secs(30), async {
-            while executor.memory(MemoryClass::Intake).reserved_bytes != 0 {
+            while executor.data_memory().total_bytes != 0 {
                 nervix_primitives::task::yield_now().await;
             }
         })
@@ -1206,22 +1206,20 @@ mod tests {
         assert_eq!(buffer.bytes, b"leftright0123456789");
         assert_eq!(buffer.bytes.capacity(), 36);
         assert_eq!(
-            executor.memory(MemoryClass::Intake).reserved_bytes,
+            executor.data_memory().total_bytes,
             36,
             "only the moved allocation stays charged"
         );
         drop(buffer);
         occupied.release().await;
-        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     /// A read allocation the whole class could never hold is refused at once, before any I/O,
     /// and the refusal keeps its typed admission cause.
     #[nervix_primitives::test]
     async fn input_memory_beyond_the_class_refuses_immediately_and_keeps_its_typed_cause() {
-        let mut config = ExecutionConfig::default();
-        config.budgets.intake = ubyte::ByteUnit::Mebibyte(2);
-        let executor = Executor::new(config).assured("positive independent input pool");
+        let executor = data_of(ubyte::ByteUnit::Mebibyte(2));
         let accounting = InputAccounting::new(ListenerSettings::default());
         let guard = accounting
             .begin(
@@ -1253,26 +1251,26 @@ mod tests {
         );
         drop(ledger);
         drop(guard);
-        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     /// A read into an allocation the class has no room for now waits for room rather than
     /// failing the request, and reads once other input releases enough.
     #[nervix_primitives::test]
     async fn a_read_into_a_new_allocation_waits_for_intake_room_and_reads_once_it_frees() {
-        let mut config = ExecutionConfig::default();
-        config.budgets.intake = ubyte::ByteUnit::Mebibyte(4);
-        let executor = Executor::new(config).assured("positive independent input pool");
+        let executor = data_of(ubyte::ByteUnit::Mebibyte(4));
         let accounting = InputAccounting::new(ListenerSettings::default());
         let guard = admitted(&accounting, &executor);
-        let free = executor.memory(MemoryClass::Intake);
+        let free = executor.data_memory();
         let room = free
-            .capacity_bytes
-            .checked_sub(free.reserved_bytes)
-            .assured("the scratch fits the class");
+            .limits
+            .data
+            .as_u64()
+            .checked_sub(free.total_bytes)
+            .assured("the scratch fits Data");
         // Other input holds all but 64 KiB of the room, which a 1 MiB allocation needs more of.
         let held = executor
-            .try_reserve(MemoryClass::Intake, room - 64 * 1024)
+            .try_reserve(DataKind::Source, room - 64 * 1024)
             .assured("the rest of the class is free");
         let mut stream = AccountedIo::new(tokio::io::empty(), accounting.clone());
         let mut bytes = vec![0; 1048576];
@@ -1291,31 +1289,31 @@ mod tests {
             .await
             .assured("the released room reaches the waiting read")
             .assured("the read goes ahead once its allocation is charged");
-        let charged = executor.memory(MemoryClass::Intake).reserved_bytes;
+        let charged = executor.data_memory().total_bytes;
         assert!(
             charged >= 1048576,
             "the read's allocation is charged before it is filled, found {charged}"
         );
         drop(guard);
-        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     /// A request that ends while its read waits for room gives up its place in the class's
     /// queue and every charge it held.
     #[nervix_primitives::test]
     async fn a_request_ending_while_its_read_waits_gives_up_its_place_and_charge() {
-        let mut config = ExecutionConfig::default();
-        config.budgets.intake = ubyte::ByteUnit::Mebibyte(4);
-        let executor = Executor::new(config).assured("positive independent input pool");
+        let executor = data_of(ubyte::ByteUnit::Mebibyte(4));
         let accounting = InputAccounting::new(ListenerSettings::default());
         let guard = admitted(&accounting, &executor);
-        let free = executor.memory(MemoryClass::Intake);
+        let free = executor.data_memory();
         let room = free
-            .capacity_bytes
-            .checked_sub(free.reserved_bytes)
-            .assured("the scratch fits the class");
+            .limits
+            .data
+            .as_u64()
+            .checked_sub(free.total_bytes)
+            .assured("the scratch fits Data");
         let held = executor
-            .try_reserve(MemoryClass::Intake, room - 64 * 1024)
+            .try_reserve(DataKind::Source, room - 64 * 1024)
             .assured("the rest of the class is free");
         let window = ReadAllocation {
             start: 0,
@@ -1327,18 +1325,27 @@ mod tests {
         );
         drop(guard);
         drop(held);
-        let whole = executor.memory(MemoryClass::Intake).capacity_bytes;
+        let whole = executor.data_limits().data.as_u64();
         let after = executor
-            .try_reserve(MemoryClass::Intake, whole)
+            .try_reserve(DataKind::Source, whole)
             .assured("the ended request left no waiter ahead and held nothing");
         drop(after);
     }
 
-    /// An intake class of 4 MiB, and the growth of a body limited to `limit` bytes.
-    fn four_mebibyte_intake(limit: usize) -> (Executor, BodyGrowth) {
+    /// An executor whose Data is `data`, with relay operations small enough for a pair of them to
+    /// fit it.
+    fn data_of(data: ubyte::ByteUnit) -> Executor {
         let mut config = ExecutionConfig::default();
-        config.budgets.intake = ubyte::ByteUnit::Mebibyte(4);
-        let executor = Executor::new(config).assured("positive independent input pool");
+        config.data.data = data;
+        config.limits.relay_encoded_bytes = ubyte::ByteUnit::Kibibyte(64);
+        config.limits.relay_decoded_bytes = ubyte::ByteUnit::Kibibyte(64);
+        config.limits.relay_scratch_bytes = ubyte::ByteUnit::Kibibyte(64);
+        Executor::new(config).assured("Data holds a pair of the small relay operations")
+    }
+
+    /// Data of 4 MiB, and the growth of a body limited to `limit` bytes.
+    fn four_mebibyte_intake(limit: usize) -> (Executor, BodyGrowth) {
+        let executor = data_of(ubyte::ByteUnit::Mebibyte(4));
         let growth = BodyGrowth {
             limit,
             inline_copy: 16,
@@ -1369,10 +1376,10 @@ mod tests {
         // The request holds 1 MiB and other input 2.5 MiB, so the 1 MiB copy of two 256 KiB
         // frames fits the class beside the request, but not while the other input holds it.
         let input = executor
-            .try_reserve(MemoryClass::Intake, 1024 * 1024)
+            .try_reserve(DataKind::Source, 1024 * 1024)
             .assured("the request's input fits");
         let other = executor
-            .try_reserve(MemoryClass::Intake, 5 * 512 * 1024)
+            .try_reserve(DataKind::Source, 5 * 512 * 1024)
             .assured("the other input fits");
         let first = Bytes::from(vec![1; 256 * 1024]);
         let second = Bytes::from(vec![2; 256 * 1024]);
@@ -1406,7 +1413,7 @@ mod tests {
         assert_eq!(buffer.reservation.bytes(), 1024 * 1024);
         drop(buffer);
         drop(input);
-        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     /// A body's copy the class could never hold beside the input its request holds is refused at
@@ -1416,7 +1423,7 @@ mod tests {
         let (executor, growth) = four_mebibyte_intake(2 * 1024 * 1024);
         // The request holds 3 MiB; its two 384 KiB frames start a 1.5 MiB copy.
         let input = executor
-            .try_reserve(MemoryClass::Intake, 3 * 1024 * 1024)
+            .try_reserve(DataKind::Source, 3 * 1024 * 1024)
             .assured("the request's input fits");
         let first = Bytes::from(vec![1; 384 * 1024]);
         let second = Bytes::from(vec![2; 384 * 1024]);
@@ -1441,12 +1448,12 @@ mod tests {
         };
         assert_refused_beyond_the_class(&error);
         assert_eq!(
-            executor.memory(MemoryClass::Intake).reserved_bytes,
+            executor.data_memory().total_bytes,
             3 * 1024 * 1024,
             "the refused copy took no charge"
         );
         drop(input);
-        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     /// Moving a body into a larger allocation keeps both while the bytes move. A move the class
@@ -1455,7 +1462,7 @@ mod tests {
     async fn a_body_move_the_class_could_never_hold_beside_its_input_is_refused_at_once() {
         let (executor, growth) = four_mebibyte_intake(4 * 1024 * 1024);
         let input = executor
-            .try_reserve(MemoryClass::Intake, 2 * 1024 * 1024)
+            .try_reserve(DataKind::Source, 2 * 1024 * 1024)
             .assured("the request's input fits");
         let held = input.bytes();
         let first = Bytes::from(vec![1; 256 * 1024]);
@@ -1495,7 +1502,7 @@ mod tests {
         let accounting = InputAccounting::new(ListenerSettings::default());
         let guard = admitted(&accounting, &executor);
         let copy = executor
-            .try_reserve(MemoryClass::Intake, 2 * 1024 * 1024)
+            .try_reserve(DataKind::Source, 2 * 1024 * 1024)
             .assured("the body's copy fits beside the read scratch");
         guard.record_copy(copy.bytes());
         let window = ReadAllocation {
@@ -1519,7 +1526,7 @@ mod tests {
         );
         drop(guard);
         drop(copy);
-        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 }
 
@@ -1546,7 +1553,7 @@ mod shuttle_checks {
                     .input_scratch_bytes()
                     .assured("the default scratch fits");
                 let reservation = executor
-                    .try_reserve(MemoryClass::Intake, initial)
+                    .try_reserve(DataKind::Source, initial)
                     .assured("input admission");
                 let guard = accounting.admit(&executor, reservation, initial, 0);
                 let reader = accounting.clone();
@@ -1566,7 +1573,7 @@ mod shuttle_checks {
                 });
                 drop(guard);
                 observation.join().assured("the observation completes");
-                assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+                assert_eq!(executor.data_memory().total_bytes, 0);
                 assert!(accounting.ledger.lock().active.is_none());
             },
             None,

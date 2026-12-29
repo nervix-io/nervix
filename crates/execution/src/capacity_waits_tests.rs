@@ -7,7 +7,7 @@ use nervix_primitives::{task::JoinHandle, time::timeout};
 
 use super::*;
 use crate::{
-    CpuPermitCounts, CpuSemaphore, ExecutionConfig, Executor, MemoryClass,
+    CpuPermitCounts, CpuSemaphore, DataKind, ExecutionConfig, Executor, MemoryClass,
     cpu_semaphore::HeldPermit,
 };
 
@@ -47,7 +47,7 @@ impl BusySemaphore {
             submitting
                 .run_behind(
                     semaphore,
-                    submitting.charge_nothing(MemoryClass::Bulk),
+                    submitting.charge_nothing(MemoryClass::Commands),
                     |_, _| (),
                 )
                 .await
@@ -88,7 +88,7 @@ async fn waits_for_a_permit_of(semaphore: CpuSemaphore) {
         reporting
             .run_behind(
                 semaphore,
-                reporting.charge_nothing(MemoryClass::Bulk),
+                reporting.charge_nothing(MemoryClass::Commands),
                 |_, _| (),
             )
             .await
@@ -150,8 +150,8 @@ async fn a_carrying_cpu_job_tells_its_owner_while_it_waits() {
     let waits = CapacityWaits::new();
     let reporting = executor.reporting_waits_to(&waits);
     let charge = executor
-        .try_reserve(MemoryClass::Relay, 1)
-        .expect("the relay class has room");
+        .try_reserve(DataKind::Completion, 1)
+        .expect("the node's total has room");
     let carrying = nervix_primitives::task::spawn(async move {
         let mut home = None;
         reporting
@@ -191,7 +191,7 @@ async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the
     reporting
         .run_behind(
             CpuSemaphore::Control,
-            reporting.charge_nothing(MemoryClass::Bulk),
+            reporting.charge_nothing(MemoryClass::Commands),
             |_, _| (),
         )
         .await
@@ -206,7 +206,7 @@ async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the
 
     let waiting = Box::pin(reporting.run_behind(
         CpuSemaphore::Control,
-        reporting.charge_nothing(MemoryClass::Bulk),
+        reporting.charge_nothing(MemoryClass::Commands),
         |_, _| panic!("a job dropped while it waits never runs"),
     ));
     let (waiting, pending) = first_poll(waiting).await;

@@ -89,6 +89,10 @@ pub(super) struct UnfoldingDomain {
 
 impl UnfoldingDomain {
     pub(super) async fn start() -> Self {
+        Self::start_with_format(unfolding_wire_format()).await
+    }
+
+    pub(super) async fn start_with_format(wire_format: nervix_models::CodecWireFormat) -> Self {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("event_source");
         let executor = single_worker_executor();
@@ -100,8 +104,7 @@ impl UnfoldingDomain {
             &ClusterNodeName::parse("node-1").expect("valid name"),
         )
         .await;
-        let runtime =
-            start_endpoint_ingestor(runtime, &domain, &ingestor, unfolding_wire_format()).await;
+        let runtime = start_endpoint_ingestor(runtime, &domain, &ingestor, wire_format).await;
         let subscriber = RelaySubscriptionDefinition::new(
             Arc::new(compile_schema(&CreateSchema {
                 labels: Default::default(),
@@ -287,7 +290,7 @@ impl UnfoldingDomain {
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
             loop {
                 let snapshot = self.executor.snapshot();
-                if snapshot.relay_memory.reserved_bytes > 0 {
+                if snapshot.semaphore(CpuSemaphore::DataPath).waiting > 1 {
                     return;
                 }
                 nervix_primitives::task::yield_now().await;
@@ -499,7 +502,7 @@ async fn a_polls_line_counts_only_the_batches_not_taken_in_yet() {
     let executor = fixture.executor.clone();
     let holder = nervix_primitives::task::spawn(async move {
         let reservation = executor
-            .try_reserve(nervix_execution::MemoryClass::Relay, 0)
+            .try_reserve(nervix_execution::DataKind::Completion, 0)
             .expect("an empty charge fits");
         executor
             .run_behind(

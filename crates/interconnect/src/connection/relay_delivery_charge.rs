@@ -49,9 +49,11 @@ pub(super) struct RelayDeliveryCharge {
     metadata_bytes: u64,
     /// The rows of the delivery.
     rows: usize,
-    /// The most one relay operation of this node holds at once, which its relay class has room for
-    /// twice.
-    whole_operation_bytes: u64,
+    /// The smallest fixed charge any smaller part of this delivery still takes on this node:
+    /// decoding room (`relay_decoded_bytes + relay_scratch_bytes`), the channel watermark, and one
+    /// row's acknowledgement watch when every row registers an acknowledgement. A smaller delivery
+    /// cannot fit unless free Data exceeds this floor.
+    minimum_delivery_bytes: u64,
 }
 
 /// A granted delivery's charge, divided between the owners whose lifetimes end its parts.
@@ -71,19 +73,32 @@ impl RelayDeliveryCharge {
         metadata_bytes: u64,
         limits: &OperationLimits,
     ) -> Result<Self, Report<TransportError>> {
+        let rows = grant.metadata.acks.len();
         let ack_watches = NonZeroUsize::new(grant.metadata.acks.iter().flatten().count());
         let ack_watch_bytes = match ack_watches {
             Some(watches) => RemoteAckWatchCharge::bytes(watches),
             None => 0,
         };
         let overflow = || TransportError::RelayGrant("relay operation limits overflow".to_string());
-        let whole_operation_bytes = limits.relay_operation_bytes().ok_or_else(overflow)?;
+        let decoding_bytes = limits.relay_decoding_bytes().ok_or_else(overflow)?;
+        let watermark_bytes = RelayChannelWatermarks::watermark_charge();
+        let minimum_watch_bytes = match ack_watches {
+            Some(watches) if watches.get() == rows => {
+                RemoteAckWatchCharge::bytes(NonZeroUsize::MIN)
+            }
+            _ => 0,
+        };
+        let minimum_delivery_bytes = decoding_bytes
+            .checked_add(watermark_bytes)
+            .ok_or_else(overflow)?
+            .checked_add(minimum_watch_bytes)
+            .ok_or_else(overflow)?;
         let parts = [
             grant.body_bytes,
-            limits.relay_decoding_bytes().ok_or_else(overflow)?,
+            decoding_bytes,
             ack_watch_bytes,
             metadata_bytes,
-            RelayChannelWatermarks::watermark_charge(),
+            watermark_bytes,
         ];
         let mut whole_bytes: u64 = 0;
         for part in parts {
@@ -93,8 +108,8 @@ impl RelayDeliveryCharge {
             whole_bytes,
             ack_watches,
             metadata_bytes,
-            rows: grant.metadata.acks.len(),
-            whole_operation_bytes,
+            rows,
+            minimum_delivery_bytes,
         })
     }
 
@@ -114,7 +129,7 @@ impl RelayDeliveryCharge {
         executor: &Executor,
     ) -> Result<RelayDeliveryReservations, Report<AdmissionError>> {
         let charge = executor
-            .reserve(MemoryClass::Relay, self.whole_bytes)
+            .reserve(DataKind::Arriving, self.whole_bytes)
             .await?;
         let (metadata, charge) = charge
             .split(self.metadata_bytes)
@@ -139,29 +154,36 @@ impl RelayDeliveryCharge {
     }
 
     /// Whether the delivery has more rows than this node can wait for room for, so that its sender
-    /// is asked for fewer of them at once. The relay class of the node holds `capacity` bytes, and
-    /// the batches the node itself sends in parts hold `in_parts` of them.
+    /// is asked for fewer of them at once. The node's Data limit is `capacity` bytes, the batches
+    /// this node itself sends in parts count `in_parts` of them in `RelayPartsMemory`, and the node
+    /// currently holds `held_bytes` in Data overall.
     ///
-    /// That is so when the whole class could never hold the delivery. It is so as well when the
-    /// class could not hold it beside those parts. What they hold comes back only once their rows
-    /// are answered, and the way of those rows can lead back here in this very delivery, which would
-    /// then wait for itself. Only a single row, which has no smaller part, waits for them.
+    /// That is so when Data could never hold the delivery even when empty. It is so as well when
+    /// this node is sending a batch in parts (`in_parts > 0`) and Data does not have enough free
+    /// room beside what the node currently holds (`max(held_bytes, in_parts)`): under the unified
+    /// Data total, the unsent batch waiting to go in parts and any retained graph state sit in Data
+    /// beside `in_parts`, and what they hold comes back only once those rows are answered, whose
+    /// way can lead back here in this very delivery. Only a single row, which has no smaller part,
+    /// waits for them.
     ///
-    /// The delivery also waits for the parts while they leave less than one whole operation, as
-    /// several batches in parts at once can. A smaller delivery would carry few rows then, and the
-    /// sender goes on with no more rows at a time than it was once asked for, so the rest of its
-    /// batch would go a few rows at a time.
-    pub(super) fn has_too_many_rows(&self, capacity: u64, in_parts: u64) -> bool {
+    /// When this node sends no batch in parts (`in_parts == 0`), a full Data total is ordinary
+    /// backpressure and the delivery waits whole unless it exceeds `capacity`. The delivery also
+    /// waits whole when free Data is at or below `minimum_delivery_bytes`, because no smaller part
+    /// of this delivery could fit in that room even at a single row.
+    pub(super) fn has_too_many_rows(&self, capacity: u64, in_parts: u64, held_bytes: u64) -> bool {
         if self.whole_bytes > capacity {
             return true;
         }
-        // The count is read beside the class, so for a moment it can be ahead of it.
-        let Some(beside_parts) = capacity.checked_sub(in_parts) else {
+        if in_parts == 0 || self.rows <= 1 {
+            return false;
+        }
+        // `in_parts` is counted before its reservation in Data, so for a moment it can be ahead of
+        // `held_bytes`.
+        let occupied = held_bytes.max(in_parts);
+        let Some(available) = capacity.checked_sub(occupied) else {
             return false;
         };
-        self.rows > 1
-            && self.whole_bytes > beside_parts
-            && beside_parts >= self.whole_operation_bytes
+        self.whole_bytes > available && available > self.minimum_delivery_bytes
     }
 }
 
@@ -203,6 +225,7 @@ mod tests {
                 domain: DomainName::parse("charged").assured("the fixture's domain is valid"),
                 relay: RelayName::parse("records").assured("the fixture's relay is valid"),
                 unit: nervix_models::Unit::SINGLE,
+                branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 metadata: Vec::new(),
                 acks,
@@ -217,7 +240,7 @@ mod tests {
     async fn a_delivery_takes_every_part_it_needs_in_one_charge() {
         let executor = Executor::default();
         let limits = executor.limits();
-        let memory = || executor.memory(MemoryClass::Relay);
+        let memory = || executor.data_memory();
         let charge =
             RelayDeliveryCharge::of(&grant(700, 900, &[true, false, true, true]), 256, limits)
                 .assured("the fixture's sizes fit in u64");
@@ -238,20 +261,20 @@ mod tests {
         } = charge
             .reserve(&executor)
             .await
-            .assured("an idle relay budget holds one delivery");
+            .assured("an idle Data limit holds one delivery");
         assert_eq!(memory().granted, granted + 1, "the parts are one admission");
-        assert_eq!(memory().reserved_bytes, charge.bytes());
+        assert_eq!(memory().total_bytes, charge.bytes());
         assert_eq!(operation_memory.bytes(), operation);
         assert_eq!(metadata_memory.bytes(), 256);
         assert_eq!(watermark_memory.bytes(), watermark);
         drop((operation_memory, metadata_memory, watermark_memory));
         assert_eq!(
-            memory().reserved_bytes,
+            memory().total_bytes,
             watches,
             "the watches outlive the rest of their delivery"
         );
         drop(ack_watches);
-        assert_eq!(memory().reserved_bytes, 0);
+        assert_eq!(memory().total_bytes, 0);
     }
 
     /// A delivery none of whose rows asks for its acknowledgement is charged for no watch.
@@ -276,9 +299,10 @@ mod tests {
         assert!(reservations.ack_watches.is_none());
     }
 
-    /// A delivery is asked for with fewer rows when the class can hold it neither at all nor beside
-    /// the parts of the batches this node sends, unless those leave less than one operation or the
-    /// delivery is a single row.
+    /// A delivery is asked for with fewer rows when Data can hold it neither at all nor beside what
+    /// this node currently holds while sending batches in parts, unless free Data leaves no room
+    /// above the fixed floor of a smaller part, no batch is in parts, or the delivery is a single
+    /// row.
     #[test]
     fn a_delivery_the_class_has_no_room_for_beside_the_parts_has_too_many_rows() {
         let limits = OperationLimits::default();
@@ -291,47 +315,59 @@ mod tests {
         };
         let several = charge_of(700, 4096);
         let needed = several.bytes();
-        assert!(needed < operation);
+        let floor = several.minimum_delivery_bytes;
+        assert!(floor < needed && needed < operation);
         let capacity = operation * 2;
-        for (capacity, in_parts, too_many) in [
-            (capacity, 0, false),
-            (needed, 0, false),
-            (needed - 1, 0, true),
-            // The parts leave one whole operation, and the delivery needs less than that.
-            (capacity, operation, false),
+        for (capacity, in_parts, held_bytes, too_many) in [
+            (capacity, 0, 0, false),
+            // Full Data with no batch in parts waits whole instead of splitting.
+            (capacity, 0, capacity - needed + 1, false),
+            (needed, 0, 0, false),
+            (needed - 1, 0, 0, true),
+            // Free Data still fits the delivery beside what is held.
+            (capacity, operation, operation, false),
+            // Other Data held beside `in_parts` leaves less than `needed` yet above the floor.
+            (capacity, 1024, capacity - needed + 1, true),
+            // Free Data still above the floor even when below one whole operation.
+            (capacity, 1024, capacity - (floor + 1), true),
+            // Free Data at or below the floor cannot fit even a single-row part, so it waits whole.
+            (capacity, 1024, capacity - floor, false),
+            // `in_parts` momentarily ahead of `held_bytes` still counts as occupied.
+            (capacity, capacity - needed + 1, 0, true),
+            // Total at or above Data (e.g. via an Extra) leaves no room for Arriving, so it waits.
+            (capacity, 1024, capacity, false),
+            (capacity, 1024, capacity + 1, false),
         ] {
             assert_eq!(
-                several.has_too_many_rows(capacity, in_parts),
+                several.has_too_many_rows(capacity, in_parts, held_bytes),
                 too_many,
-                "{needed} bytes of {capacity}, of which parts hold {in_parts}"
+                "{needed} bytes of {capacity}, parts={in_parts}, held={held_bytes}, floor={floor}"
             );
         }
 
-        // The longest body and the watches of these rows together need more than an operation.
+        // A single row never splits when it fits within Data, even while parts are out.
         let longest = limits.relay_encoded_bytes.as_u64();
-        let several = charge_of(longest, 4096);
-        let needed = several.bytes();
-        assert!(operation < needed && needed < capacity);
-        for (in_parts, too_many) in [
-            (0, false),
-            (capacity - needed, false),
-            (capacity - needed + 1, true),
-            (capacity - operation, true),
-            (capacity - operation + 1, false),
-            (capacity, false),
-            (capacity + 1, false),
-        ] {
-            assert_eq!(
-                several.has_too_many_rows(capacity, in_parts),
-                too_many,
-                "{needed} bytes beside parts that hold {in_parts} of {capacity}"
-            );
-        }
-
         let single = charge_of(longest, 1);
-        assert!(operation < single.bytes());
-        assert!(!single.has_too_many_rows(capacity, capacity - operation));
-        assert!(single.has_too_many_rows(single.bytes() - 1, 0));
+        assert!(operation < single.bytes() && single.bytes() < capacity);
+        assert!(!single.has_too_many_rows(capacity, 1024, capacity - single.bytes() + 1));
+        assert!(single.has_too_many_rows(single.bytes() - 1, 0, 0));
+
+        // Mixed or unacknowledged deliveries use only decoding + watermark as their floor.
+        let unacknowledged =
+            RelayDeliveryCharge::of(&grant(700, 900, &[false, false]), 256, &limits)
+                .assured("the fixture's sizes fit in u64");
+        let decoding_and_watermark = limits
+            .relay_decoding_bytes()
+            .assured("the default limits fit in u64")
+            + RelayChannelWatermarks::watermark_charge();
+        assert_eq!(
+            unacknowledged.minimum_delivery_bytes,
+            decoding_and_watermark
+        );
+        assert!(
+            several.minimum_delivery_bytes
+                == decoding_and_watermark + RemoteAckWatchCharge::bytes(NonZeroUsize::MIN)
+        );
     }
 
     /// Sizes that overflow are a refusal of the grant, never a smaller charge.

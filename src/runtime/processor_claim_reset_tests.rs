@@ -136,6 +136,9 @@ struct CountingUnit {
     /// The generations of guest state in the schedule this node applies.
     generations: GuestGenerations,
     partition: TestBranchPartition,
+    /// The other partitions of the transition, kept alive so the unit sees every partition's list
+    /// when a branch ends during a partition count change.
+    _others: BTreeMap<Unit, TestBranchPartition>,
     input: RelayBroadcast<RelayRecordBatch>,
     processor: RunningProcessor,
     /// How many resets the test began. Each closes a gate of its own.
@@ -153,7 +156,8 @@ impl CountingUnit {
     async fn claimant_in(generations: GuestGenerations) -> Self {
         let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
         let (unit, partition) = counting(unit, &[("beta", 4), ("zeta", 2)], &generations).await;
-        Self::run(unit, partition, generations).await
+        let others = unit.decide_other_partitions();
+        Self::run(unit, partition, others, generations).await
     }
 
     /// The holder, which came back with `beta`, a key the claimant takes over, as the lifetime 3
@@ -170,17 +174,19 @@ impl CountingUnit {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation,
+                claimed_in: None,
             });
         }
-        let lifecycle =
-            encode_branch_lru_snapshot(&lifetimes).expect("a current branch lifecycle encodes");
+        let lifecycle = encode_branch_lru_snapshot(&lifetimes, None)
+            .expect("a current branch lifecycle encodes");
         unit.store_state(&unit.lifecycle_placement(), 5, &lifecycle);
-        Self::run(unit, partition, generations).await
+        Self::run(unit, partition, BTreeMap::new(), generations).await
     }
 
     async fn run(
         unit: RepartitionedUnit,
         partition: TestBranchPartition,
+        _others: BTreeMap<Unit, TestBranchPartition>,
         generations: GuestGenerations,
     ) -> Self {
         let input = RelayBroadcast::with_capacity(nonzero_capacity(INPUT_CAPACITY));
@@ -189,6 +195,7 @@ impl CountingUnit {
             unit,
             generations,
             partition,
+            _others,
             input,
             processor,
             resets: 0,
@@ -436,16 +443,9 @@ impl CountingUnit {
     /// Has the partition end each of its branches, as its owner does once a branch had no input for
     /// longer than it lives.
     async fn end_idle_branches(&self) {
-        let mut owner = self.partition.service.owner.lock().await;
-        let ended = owner
-            .as_mut()
-            .expect("the unit's node owns the partition")
-            .expire(Timestamp::from_unix_nanos(i64::MAX))
-            .expect("the partition has branches to end");
-        assert!(
-            self.partition.service.publish(&ended),
-            "the owner's decision applies to the table it published"
-        );
+        self.partition
+            .expire_at(Timestamp::from_unix_nanos(i64::MAX))
+            .await;
     }
 
     /// Waits until the unit took every row and every claim report that was queued before.
@@ -1273,6 +1273,7 @@ fn asks_again(report: &ClaimProgress, key: &BranchKey) -> bool {
             key: claimed,
             result: Ok(ClaimedKey::Installed { incarnation: 4, .. }),
             offer: None,
+            ..
         } if claimed == key
     )
 }
@@ -1282,13 +1283,13 @@ fn asks_again(report: &ClaimProgress, key: &BranchKey) -> bool {
 /// key, and the unit builds the branch once the reset let go of the key.
 #[nervix_primitives::test]
 async fn a_claimed_branch_that_waits_for_memory_gives_way_to_a_reset() {
-    let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
+    let unit = RepartitionedUnit::on(small_quiesce_executor(), SNAPSHOTS_LATER);
     let beta = tenant("beta");
     unit.store_crashed_unit(&beta).await;
     let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
-    let held = HeldBulkMemory::hold(&unit.executor);
+    let held = HeldQuiesceMemory::hold(&unit.executor);
     let Some(install) = claims.progress(installed_claim(&beta, 4)).install else {
         panic!("a claim that brought its key's state asks for the key's branch");
     };
@@ -1334,9 +1335,10 @@ async fn a_claimed_branch_built_as_a_reset_begins_is_built_again_after_it() {
         .moves
         .follow_reset(Some(WasmStateResetScope::AllBranches));
 
-    let Some(aside) = claims
-        .moves
-        .set_aside(&claims.context, &claims.template, built)
+    let Some(aside) =
+        claims
+            .moves
+            .set_aside(&claims.context, &claims.template, &claims.instances, built)
     else {
         panic!("a claim that input waits for goes on after the reset");
     };

@@ -102,7 +102,7 @@ pub(super) fn processor_reset_targets(
     let Some(view) = published_view else {
         return Ok(targets);
     };
-    for (branch, _) in view.branches.iter() {
+    for (branch, _) in view.decided() {
         if !scope.contains(Some(&branch.fingerprint())) {
             continue;
         }
@@ -131,7 +131,7 @@ fn begins_from_view(
         Some(transition) => transition.may_lie_elsewhere(key),
         None => false,
     };
-    !entry.draining && !elsewhere
+    entry.is_living() && !elsewhere
 }
 
 /// Starts each of `branches`, which a reset stopped, with the lifetime it handed over, in place of
@@ -161,6 +161,8 @@ async fn restore_processor_wasm_state_reset_branches(
         let ProcessorBranchHandoff {
             restored_at,
             incarnation,
+            claimed_in,
+            claimed_copy,
             pending_materialized,
             ..
         } = handoff;
@@ -173,7 +175,7 @@ async fn restore_processor_wasm_state_reset_branches(
                 template,
                 key.clone(),
                 pending_materialized,
-                ProcessorBranchLifetime::Restored,
+                ProcessorBranchLifetime::Restored { claimed_copy },
                 incarnation,
             )
         )
@@ -186,10 +188,11 @@ async fn restore_processor_wasm_state_reset_branches(
             "the branch creation transition registers its one metric identity",
             runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &key)
         );
-        instances.insert_external_changed(
+        instances.insert_external_changed_claimed(
             key,
             restored_at,
             incarnation,
+            claimed_in,
             ProcessorBranchSlot::Live(task),
         );
     }
@@ -254,6 +257,7 @@ pub(super) struct ResetPreparationRequest {
 pub(super) struct ResetTarget {
     pub(super) key: Option<BranchKey>,
     incarnation: Option<u64>,
+    claimed_in: Option<nervix_models::PartitionEpochNumber>,
     slot: Option<Arc<ProcessorBranchSlot>>,
 }
 
@@ -265,6 +269,7 @@ impl ResetTarget {
     ) -> Self {
         Self {
             incarnation: Self::kept_incarnation(instances, published_view, &key),
+            claimed_in: instances.claimed_in_of(&key),
             slot: instances.get(&key),
             key,
         }
@@ -452,11 +457,13 @@ impl ProcessorWasmStateResetContext<'_> {
             if let Some(slot) = &target.slot {
                 match slot.as_ref() {
                     ProcessorBranchSlot::Live(_) => {
-                        instances.replace_state(&target.key, ProcessorBranchSlot::Changing);
+                        instances.replace_state(&target.key, slot.changing());
                     }
                     // A released key's state moves to the unit claiming it, whose own reset covers
                     // it. A changing one kept the preparation waiting above.
-                    ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing => continue,
+                    ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing { .. } => {
+                        continue;
+                    }
                 }
             }
             reached.push(target);
@@ -648,7 +655,10 @@ async fn prepare_reset_targets(
                 )
                 .await;
                 match receiver.await {
-                    Ok(handoff) => Some(handoff),
+                    Ok(mut handoff) => {
+                        handoff.claimed_in = target.claimed_in;
+                        Some(handoff)
+                    }
                     Err(error) => {
                         let error =
                             Report::new(WasmStateResetRuntimeError::StopBranch { processor })

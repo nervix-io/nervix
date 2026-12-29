@@ -47,6 +47,11 @@ pub(in crate::runtime) enum RouteStop {
     /// snapshot and removes its branches. It asks the owner of a branch's partition for as long as
     /// that owner can still answer.
     Finish,
+    /// An in-place swap replaces this unit with a local successor on this same node. Any batch
+    /// already admitted flushes normally; any batch whose partition owner rests (for example, a
+    /// former partition epoch superseded by a new partition count) is carried in order to the
+    /// replacement route so this node can finish switching without refusing or dropping records.
+    ReplaceInPlace,
     /// The route ends because its domain leaves this node. It finishes as [`Self::Finish`] says,
     /// but asks a partition's owner once at most, and not at all when the domain's plan has already
     /// left the node: the owner can run the domain's next plan by now, or be stopping itself.
@@ -125,7 +130,13 @@ pub(super) enum BranchEntrypointError {
 )]
 pub(super) struct BranchRuntime {
     pub(super) key: Option<BranchKey>,
+    /// What the branch has in motion on this node, resolved when the branch was built. `None` for
+    /// execution no parametrizer partition decides about.
+    pub(super) work: Option<BranchWork>,
     pub(super) runtime: Runtime,
+    /// The executor the branch's work runs through: the node's, within its unit's quiesce scope,
+    /// so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) routing: Option<DomainRoutingCache>,
     pub(super) routing_snapshot: Option<StdArc<DomainRoutingSnapshot>>,
@@ -135,11 +146,14 @@ pub(super) struct BranchRuntime {
     pub(super) relays: HashMap<RelayName, ConcreteRelayRuntime>,
     pub(super) materialized_states: HashMap<RelayName, MaterializedRelayStateOriginator>,
     pub(super) relay_state_epoch: Option<u64>,
-    pub(super) processors: HashMap<ModelName, RelayProcessorNode>,
+    pub(super) processors: HashMap<ModelName, Box<RelayProcessorNode>>,
     pub(super) metrics: BranchRuntimeMetrics,
     /// The node's installed remote acknowledgement timing, kept from the branch's creation. Work the
     /// branch holds reads its committed alive interval here once it waits.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
+    /// Fixed retained memory of a parametrized branch runtime, counted on the node's `branches`
+    /// line until this runtime drops. `None` for unparametrized singletons.
+    pub(super) _held: Option<nervix_execution::HeldBytes>,
     /// What the handle of a processor's unit told it of its end and of its state, which the
     /// branch's task binds as it starts. The branch of an ingestor or a reingestor has no such
     /// unit.
@@ -149,7 +163,7 @@ pub(super) struct BranchRuntime {
 pub(super) struct BranchRuntimeMetrics {
     pub(super) source_dirty: BranchMetricsMark,
     pub(super) processor_dirty: HashMap<ModelName, BranchMetricsMark>,
-    pub(super) source: BatchMetricsHandle,
+    pub(super) source: Option<BatchMetricsHandle>,
     pub(super) source_input: Option<MessageMetricsHandle>,
     pub(super) processor_inputs: HashMap<ModelName, HashMap<RelayName, NodeInputMetricsHandle>>,
     pub(super) processor_outputs: HashMap<ModelName, HashMap<RelayName, BatchMetricsHandle>>,
@@ -227,9 +241,12 @@ impl Drop for PendingMaterializedBatch {
 pub(super) struct BranchExecutionRuntime {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
-    pub(super) sender: mpsc::Sender<BranchHandOver>,
+    pub(super) sender: mpsc::Sender<Box<BranchHandOver>>,
     pub(super) checkpoints:
         mpsc::Sender<oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>>,
+    /// Where a sync asks for a save of the branch list this entry point keeps. The list of a
+    /// parametrized entry point belongs to its parametrizer's partition, so it has no such place.
+    pub(super) list_saves: Option<UnitSaves>,
     /// What the branch lifecycle task was told about its end.
     ending: watch::Sender<RouteEnding>,
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<JoinHandle<()>>>,
@@ -254,10 +271,13 @@ pub(super) struct PendingIngestorRouteBatch {
 
 pub(super) struct IngestorRouteTask {
     pub(super) runtime_handle: Runtime,
+    /// The executor the route's work runs through: the node's, within the ingestor unit's quiesce
+    /// scope, so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     pub(super) template: IngestorRouteTemplate,
-    pub(super) branch_sender: mpsc::Sender<BranchHandOver>,
+    pub(super) branch_sender: mpsc::Sender<Box<BranchHandOver>>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -274,6 +294,11 @@ pub(super) struct IngestorRouteTask {
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
     /// The node's line for route and collect buffers, resolved when the route task started.
     pub(super) held: super::held_batches::HeldBatchLine,
+    /// Set once an in-place swap wakes an owner question on a resting partition so subsequent
+    /// inputs queue directly behind the carried batch without blocking or reordering.
+    pub(super) carrying: bool,
+    /// Batches and inputs carried across an in-place swap in arrival order.
+    pub(super) carried: std::collections::VecDeque<CarriedRouteItem>,
 }
 
 #[derive(Clone, Copy)]
@@ -290,7 +315,7 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
 struct BranchDispatchCompletion {
     key: Option<BranchKey>,
     admission: BranchAdmission,
-    acks: Vec<AckSet>,
+    acks: RowAcks,
     /// What the dispatch task returned, or its cancellation. Its panic ends the process.
     result: Result<Option<Timestamp>, nervix_primitives::task::Cancelled>,
 }
@@ -615,9 +640,20 @@ impl BranchRuntime {
         for relay in self.relays.values_mut() {
             relay.retire();
         }
+        // A branch that only moved to another partition took the rows of its windows along.
+        let removed = self.work.as_ref().is_some_and(BranchWork::is_removed);
         let executor = self.runtime.executor();
         for (name, processor) in &mut self.processors {
             processor.drop_collected_inputs("processor branch was evicted");
+            let resting = processor.resting_window_rows();
+            if removed && resting > 0 {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a branch counts the rows of its windows once, when it is removed",
+                    self.runtime
+                        .observe_dropped_window_rows(&self.domain, name, resting)
+                );
+            }
             if let Err(error) = processor.remove_window_state(executor) {
                 warn!(
                     domain = self.domain.as_str(),
@@ -630,6 +666,7 @@ impl BranchRuntime {
             processor.evict_deduplicator_state();
             processor.evict_inferencer_state();
             processor.evict_reorderer_state();
+            processor.evict_correlator_state();
         }
     }
 
@@ -835,7 +872,7 @@ impl BranchRuntime {
             UnitCourse::Ends => self
                 .processors
                 .get(processor_id)
-                .is_none_or(RelayProcessorNode::may_release_held_rows),
+                .is_none_or(|processor| processor.may_release_held_rows()),
         }
     }
 
@@ -846,7 +883,7 @@ impl BranchRuntime {
     ) -> Option<branch_listing::BranchListing> {
         self.processors
             .get(processor_id)
-            .and_then(RelayProcessorNode::awaited_listing)
+            .and_then(|processor| processor.awaited_listing())
     }
 
     /// The partition lists this branch: `processor_id` may pass on the rows it holds.
@@ -1012,7 +1049,7 @@ impl BranchRuntime {
     }
 
     fn rebind_input_origin(&mut self, key: &Option<BranchKey>) {
-        if BranchKey::same_origin(&self.key, key) {
+        if !BranchKey::replaces_origin(&self.key, key) {
             return;
         }
         self.key = key.clone();
@@ -1039,11 +1076,13 @@ impl BranchRuntime {
                 batch.domain_timestamp(),
             );
         }
-        self.metrics.source.observe(
-            batch.message_count(),
-            batch.estimated_bytes(),
-            batch.domain_timestamp(),
-        );
+        if let Some(source) = &self.metrics.source {
+            source.observe(
+                batch.message_count(),
+                batch.estimated_bytes(),
+                batch.domain_timestamp(),
+            );
+        }
         self.metrics.source_dirty.mark();
         if let Err(rejected) = self.dispatch_stream(&root_relay, &batch).await {
             // The relay's owner on another node can take the first rows before the rest fails.
@@ -1103,8 +1142,13 @@ impl BranchRuntime {
         batch: RelayRecordBatch,
     ) {
         let mut processor = self.processors.remove(processor_id);
-        self.accept_processor_input(processor_id, processor.as_mut(), incoming_relay, batch)
-            .await;
+        self.accept_processor_input(
+            processor_id,
+            processor.as_deref_mut(),
+            incoming_relay,
+            batch,
+        )
+        .await;
         if let Some(processor) = processor {
             self.processors.insert(processor_id.clone(), processor);
         }
@@ -1369,10 +1413,17 @@ impl BranchRuntime {
             .min()
     }
 
+    /// Has the branch count what it owes as work in motion (`RelayProcessorNode::count_owed_results`).
+    pub(super) fn count_owed_results(&mut self, now: Timestamp, waits: bool) {
+        for processor in self.processors.values_mut() {
+            processor.count_owed_results(now, waits);
+        }
+    }
+
     pub(super) fn buffer_deadlines(&self) -> Vec<BranchBufferDeadline> {
         self.processors
             .values()
-            .flat_map(RelayProcessorNode::buffer_deadlines)
+            .flat_map(|processor| processor.buffer_deadlines())
             .collect()
     }
 
@@ -1389,14 +1440,31 @@ impl BranchRuntime {
     }
 }
 
+mod carried_route;
 mod entrypoint;
+mod held_memory;
+mod list_saves;
+mod lru_snapshot;
 mod owner_question;
 mod table_following;
+
+pub(in crate::runtime) use carried_route::{CarriedRouteItem, CarriedRouteKey};
 use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
+use list_saves::wait_for_asked_list_save;
+pub(super) use list_saves::{save_branch_list, save_restored_branch_list};
+use lru_snapshot::checkpoint_branch_lru_snapshot;
+pub(super) use lru_snapshot::{
+    branch_lru_placement, branch_lru_snapshot, handoff_branch_lru_snapshot,
+    persist_branch_lru_snapshot, publish_branch_lru_snapshot, restore_branch_lru_snapshot,
+};
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
 use table_following::{EntrypointBranchMetricGuard, wait_for_entrypoint_branch_table_change};
 
 impl BranchExecutionRuntime {
+    /// Learns the branch that takes a batch which waited here, and counts `acks`, its rows, in it.
+    ///
+    /// The route counted the rows in their branch, whose lifetime takes them, draining or not. If
+    /// that branch was removed meanwhile, they go on in the one that lives now, or in a new one.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1412,27 +1480,81 @@ impl BranchExecutionRuntime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
         accepted_at: Timestamp,
+        acks: &mut RowAcks,
     ) -> RouteBranch {
-        if let Ok(Some(incarnation)) =
+        if let Some(hold) = acks.work()
+            && !hold.branch().is_removed()
+        {
+            return RouteBranch::Held(hold.clone());
+        }
+        let counted =
             context
                 .runtime_handle
-                .entrypoint_branch_incarnation(context.domain, parametrizer, key)
-        {
-            return RouteBranch::Held(incarnation);
+                .count_entrypoint_input(context.domain, parametrizer, key);
+        let branch = match counted {
+            Ok(Some(hold)) => RouteBranch::Held(hold),
+            Ok(None) | Err(_) => {
+                // A schedule can replace the owner after the route accepted this batch but before
+                // its branch lane dispatches it. Ask the current owner to place the key.
+                OwnerQuestion {
+                    runtime_handle: context.runtime_handle,
+                    domain: context.domain,
+                    ingestor: context.ingestor,
+                    parametrizer,
+                    key,
+                    accepted_at,
+                    ending: context.ending,
+                }
+                .place()
+                .await
+            }
+        };
+        if let RouteBranch::Held(hold) = &branch {
+            acks.count_in(hold.clone());
         }
-        // A schedule can replace the owner after the route accepted this batch but before its
-        // branch lane dispatches it. Ask the current owner to place the key.
-        OwnerQuestion {
-            runtime_handle: context.runtime_handle,
-            domain: context.domain,
-            ingestor: context.ingestor,
-            parametrizer,
-            key,
-            accepted_at,
-            ending: context.ending,
+        branch
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "carries waiting batches once as the branch lane stops for a local in-place \
+                      swap"
+        )
+    )]
+    fn carry_prepared_inputs(
+        runtime_handle: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        lanes: &mut BranchDispatchLanes,
+        first: AdmittedBranchDispatch,
+        rest: std::vec::IntoIter<AdmittedBranchDispatch>,
+    ) {
+        let mut carried = std::collections::VecDeque::new();
+        for item in std::iter::once(first).chain(rest) {
+            lanes.release(item.admission);
+            carried.push_back(CarriedRouteItem::Prepared(item.batch));
         }
-        .place()
-        .await
+        runtime_handle.prepend_carried_route_items(
+            CarriedRouteKey {
+                domain: domain.clone(),
+                owner: template.owner.clone(),
+                root_relay: template.root_relay.clone(),
+            },
+            carried,
+        );
+    }
+
+    fn refuse_enforced_inputs(
+        lanes: &mut BranchDispatchLanes,
+        first: AdmittedBranchDispatch,
+        rest: std::vec::IntoIter<AdmittedBranchDispatch>,
+    ) {
+        for refused in std::iter::once(first).chain(rest) {
+            refuse_batch_for_stop(&refused.batch);
+            lanes.release(refused.admission);
+        }
     }
 
     #[cfg_attr(
@@ -1485,25 +1607,44 @@ impl BranchExecutionRuntime {
         };
 
         let mut inputs = inputs.into_iter();
-        while let Some(message) = inputs.next() {
+        while let Some(mut message) = inputs.next() {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
             let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
                 (Some(parametrizer), Some(branch_key)) => {
-                    match Self::dispatch_branch(context, parametrizer, branch_key, accepted_at)
-                        .await
+                    match Self::dispatch_branch(
+                        context,
+                        parametrizer,
+                        branch_key,
+                        accepted_at,
+                        &mut message.batch.acks,
+                    )
+                    .await
                     {
-                        RouteBranch::Held(incarnation) => Some(incarnation),
+                        RouteBranch::Held(hold) => Some(hold.branch().incarnation()),
                         RouteBranch::Unnamed(error) => {
                             refuse_unnamed_batch(domain, ingestor, &message.batch, &error);
                             lanes.release(message.admission);
                             continue;
                         }
+                        RouteBranch::Carry => {
+                            nervix_primitives::expect_lint!(
+                                nervix::lifecycle_call,
+                                "RouteBranch::Carry runs once as the branch lane stops for a \
+                                 local in-place swap",
+                                Self::carry_prepared_inputs(
+                                    runtime_handle,
+                                    domain,
+                                    template,
+                                    lanes,
+                                    message,
+                                    inputs,
+                                )
+                            );
+                            return;
+                        }
                         RouteBranch::Enforced => {
-                            for refused in std::iter::once(message).chain(inputs) {
-                                refuse_batch_for_stop(&refused.batch);
-                                lanes.release(refused.admission);
-                            }
+                            Self::refuse_enforced_inputs(lanes, message, inputs);
                             return;
                         }
                     }
@@ -1532,7 +1673,7 @@ impl BranchExecutionRuntime {
                     .is_some_and(|transition| transition.needs_key_lookup()))
                 && instances
                     .stored_key(&key)
-                    .is_some_and(|stored| !BranchKey::same_origin(stored, &key))
+                    .is_some_and(|stored| BranchKey::replaces_origin(stored, &key))
             {
                 instances.replace_key(key.clone());
             }
@@ -1715,17 +1856,17 @@ impl BranchExecutionRuntime {
     async fn end_route(
         context: BranchExecutionDispatchContext<'_>,
         stop: RouteStop,
-        input: &mut mpsc::Receiver<BranchHandOver>,
+        input: &mut mpsc::Receiver<Box<BranchHandOver>>,
         instances: &mut EntrypointBranches,
         lanes: &mut BranchDispatchLanes,
         next_deadline: &mut Option<Timestamp>,
     ) {
         input.close();
         match stop {
-            RouteStop::Finish | RouteStop::FinishWithDomain => {
+            RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain => {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
-                    let admitted = lanes.admit(message);
+                    let admitted = lanes.admit(*message);
                     Self::enqueue_prepared_inputs(context, instances, vec![admitted], lanes).await;
                 }
             }
@@ -1896,12 +2037,19 @@ impl BranchExecutionRuntime {
         // input from ingestor/re-ingestor
         let (sender, mut input) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
         let (checkpoints, mut checkpoint_requests) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
+        let list_saves = match template.parametrizer {
+            Some(_) => None,
+            None => Some(UnitSaves::default()),
+        };
+        // The task takes part before a sync can find the entry point, so no sync asks it in vain.
+        let mut list_share = list_saves.as_ref().map(UnitSaves::join);
         let (ending, mut ending_rx) = watch::channel(RouteEnding::Running);
         let runtime = Arc::new(Self {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
             sender,
             checkpoints,
+            list_saves,
             ending,
             task: nervix_primitives::sync::blocking::Mutex::new(None),
         });
@@ -2153,6 +2301,16 @@ impl BranchExecutionRuntime {
                             );
                         }
                     }
+                    asked = wait_for_asked_list_save(&mut list_share) => {
+                        Self::answer_asked_list_save(
+                            &runtime_handle,
+                            &domain,
+                            &template,
+                            &instances,
+                            &mut last_persisted_lru_lsm,
+                            asked,
+                        );
+                    }
                     completion = lanes.pending.next(), if !lanes.is_empty() => {
                         let Some(completion) = completion else {
                             continue;
@@ -2195,7 +2353,7 @@ impl BranchExecutionRuntime {
                             }
                             break;
                         };
-                        let admitted = lanes.admit(message);
+                        let admitted = lanes.admit(*message);
                         Self::enqueue_prepared_inputs(
                             BranchExecutionDispatchContext {
                                 runtime_handle: &runtime_handle,
@@ -2258,25 +2416,15 @@ impl BranchExecutionRuntime {
                 }
             }
 
-            if template.parametrizer.is_none()
-                && let Err(error) = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "explicit checkpoint cadence or terminal teardown captures one branch \
-                     lifecycle generation; the record path does not invoke it",
-                    persist_branch_lru_snapshot(
-                        &runtime_handle,
-                        &domain,
-                        &template,
-                        &instances,
-                        &mut last_persisted_lru_lsm,
-                    )
-                )
-            {
-                warn!(
-                    domain = domain.as_str(),
-                    ingestor = ingestor.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "failed to persist final branch lru snapshot"
+            // An entry point with a share in the saves of a branch list keeps that list itself.
+            if let Some(list_share) = list_share {
+                Self::leave_list_saves(
+                    &runtime_handle,
+                    &domain,
+                    &template,
+                    &instances,
+                    &mut last_persisted_lru_lsm,
+                    list_share,
                 );
             }
             nervix_primitives::expect_lint!(
@@ -2340,7 +2488,7 @@ impl BranchExecutionRuntime {
         })?
     }
 
-    pub(super) fn sender(&self) -> mpsc::Sender<BranchHandOver> {
+    pub(super) fn sender(&self) -> mpsc::Sender<Box<BranchHandOver>> {
         self.sender.clone()
     }
 
@@ -2424,6 +2572,13 @@ impl BranchLaneRuntime {
 
     pub(super) fn into_inner(self) -> BranchRuntime {
         self.state.into_inner()
+    }
+}
+
+impl ListedBranch for BranchLaneRuntime {
+    /// An entry point keeps no state for its branches, so no claim brings it a copy.
+    fn claimed_copy(&self) -> Option<&ClaimedCopy> {
+        None
     }
 }
 
@@ -2560,221 +2715,6 @@ pub(super) async fn shutdown_all_entrypoint_branches(
             "stopped branch runtime"
         );
     }
-}
-
-/// Where the run of a unit on this node keeps its lifecycle: under the identity the committed
-/// schedule publishes for the unit, in the history that run forms its state in.
-pub(super) fn branch_lru_placement(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-    runtime.run_state_placement_for_unit(
-        domain,
-        RuntimeStateKind::BranchLru,
-        template.owner.node.kind,
-        &template.owner.node.identifier,
-        template.owner.unit,
-        None,
-    )
-}
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "this operation installs, snapshots or retires retained execution state at an \
-                  explicit lifetime boundary"
-    )
-)]
-pub(super) async fn restore_branch_lru_snapshot(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &mut EntrypointBranches,
-) -> error_stack::Result<u64, BranchLruSnapshotError> {
-    /// One branch the lifecycle names, built and not installed yet.
-    struct RestoredBranch {
-        lifetime: BranchSnapshotEntry<Option<BranchKey>>,
-        state: BranchLaneRuntime,
-    }
-
-    let placement = branch_lru_placement(runtime, domain, template)
-        .change_context(BranchLruSnapshotError::Unplaced)?;
-    let lifecycle = runtime
-        .restorable_branch_lru_snapshot(&placement)
-        .change_context(BranchLruSnapshotError::Read)?;
-    let Some(lifecycle) = lifecycle else {
-        return Ok(0);
-    };
-    // Every branch is built before any is installed, and the lifecycle is released only once all
-    // of them are, so a failed restore leaves both as they were.
-    let lifetimes = lifecycle.branches()?;
-    let mut restored = Vec::with_capacity(lifetimes.len());
-    for (entry, lifetime) in lifetimes.into_iter().enumerate() {
-        nervix_primitives::task::consume_budget().await;
-        if let (Some(parametrizer), Some(branch_key)) =
-            (template.parametrizer.as_ref(), lifetime.key.as_ref())
-            && runtime
-                .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-                .is_ok_and(|owner| owner != Some(lifetime.incarnation))
-        {
-            continue;
-        }
-        let state = template
-            .instantiate(
-                runtime,
-                domain,
-                lifetime.key.clone(),
-                lifetime.incarnation,
-                &RetainedStateOpening::OnNodeExecutor,
-            )
-            .await
-            .change_context(BranchLruSnapshotError::Restore { entry })?;
-        restored.push(RestoredBranch { lifetime, state });
-    }
-    for branch in restored {
-        let lifetime = branch.lifetime;
-        if template.parametrizer.is_none() {
-            runtime.observe_branch_created(domain, None, &lifetime.key);
-        }
-        instances.insert_restored(
-            lifetime.key,
-            lifetime.last_ingestion,
-            lifetime.incarnation,
-            branch.state,
-        );
-    }
-    let lsm = lifecycle.lsm();
-    instances.set_version(lsm);
-    runtime.release_restored_branch_lru_snapshot(lifecycle);
-    Ok(lsm)
-}
-
-/// Persist the branch lifecycle checkpoint `instances` form now and hand it to the ownership
-/// handoff that asked for it.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "this operation installs, snapshots or retires retained execution state at an \
-                  explicit lifetime boundary"
-    )
-)]
-fn checkpoint_branch_lru_snapshot<V>(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
-) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
-    let placement = branch_lru_placement(runtime, domain, template).change_context_lazy(|| {
-        OwnershipHandoffError::StatePlacement {
-            kind: template.owner.node.kind,
-            identifier: ModelName::from(&template.owner.node.identifier),
-        }
-    })?;
-    let _publication = runtime.backup_publication(domain);
-    let mut snapshot = branch_lru_snapshot(instances)
-        .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
-    snapshot.lineage = placement.checkpoint_lineage.current();
-    runtime
-        .persist_branch_lru_snapshot(placement, snapshot.clone())
-        .change_context(OwnershipHandoffError::Persistence)?;
-    Ok(snapshot)
-}
-
-/// Stores the branch lifecycle of a unit where it changed since `last_persisted_lsm`, for the
-/// unit's next start to restore. A released ingestor has no next start: it only answers its hostname
-/// until the next owner does, so it stores nothing.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "this operation installs, snapshots or retires retained execution state at an \
-                  explicit lifetime boundary"
-    )
-)]
-pub(super) fn persist_branch_lru_snapshot<V>(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
-    last_persisted_lsm: &mut u64,
-) -> error_stack::Result<(), BranchLruSnapshotError> {
-    let lsm = instances.version();
-    if lsm <= *last_persisted_lsm || runtime.is_released_ingestor(domain, &template.owner.node) {
-        return Ok(());
-    }
-    let placement = branch_lru_placement(runtime, domain, template)
-        .change_context(BranchLruSnapshotError::Unplaced)?;
-    let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)?;
-    runtime.persist_branch_lru_snapshot(placement, snapshot)?;
-    *last_persisted_lsm = lsm;
-    Ok(())
-}
-
-/// Keeps the outgoing lifecycle available for rollback and makes it readable by the successor.
-/// A unit still restoring already has its lifecycle at the previous identity.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "an outgoing processor keeps the lifecycle for rollback and for its successor"
-    )
-)]
-pub(super) fn handoff_branch_lru_snapshot<V>(
-    runtime: &Runtime,
-    previous: RuntimeStatePlacement,
-    replacement: RuntimeStatePlacement,
-    live_branches: Option<&BranchRegistry<Option<BranchKey>, V>>,
-) -> error_stack::Result<(), BranchLruSnapshotError> {
-    let Some(instances) = live_branches else {
-        return runtime
-            .copy_branch_lru_snapshot(&previous, replacement)
-            .change_context(BranchLruSnapshotError::Handoff);
-    };
-    if instances.version() == 0 {
-        return Ok(());
-    }
-    let _publication = runtime.backup_publication(&previous.domain);
-    let snapshot = branch_lru_snapshot(instances)?;
-    runtime.persist_branch_lru_snapshot(previous, snapshot.clone())?;
-    runtime.persist_branch_lru_snapshot(replacement, snapshot)
-}
-
-fn branch_lru_snapshot<V>(
-    instances: &BranchRegistry<Option<BranchKey>, V>,
-) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
-    Ok(PersistedRuntimeStateEntry {
-        lineage: nervix_models::CheckpointLineage::new(0),
-        lsm: instances.version(),
-        payload: encode_branch_lru_snapshot(&instances.snapshot_entries())?,
-    })
-}
-
-/// Offer the branch lifecycle of `instances` to the node's replicas at once, without writing it to
-/// storage: the periodic lifecycle snapshot persists it.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "a branch that appears offers the entity's lifecycle to its replicas once, as \
-                  one branch lifetime begins"
-    )
-)]
-pub(super) fn publish_branch_lru_snapshot<V>(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
-) -> error_stack::Result<(), BranchLruSnapshotError> {
-    let placement = branch_lru_placement(runtime, domain, template)
-        .change_context(BranchLruSnapshotError::Unplaced)?;
-    let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)?;
-    runtime.publish_branch_lru_snapshot(placement, snapshot);
-    Ok(())
 }
 
 #[cfg_attr(

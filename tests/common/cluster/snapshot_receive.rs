@@ -24,12 +24,32 @@ use crate::common::{
     snapshot_receive_memory::try_hold_snapshot_receive_memory,
 };
 
-/// The list of branches a parametrizer partition kept at a backup's cut, as the archive names it.
+mod new_replica;
+
+/// The list of branches a parametrizer partition, or a processor's own unit, kept at a backup's
+/// cut, as the archive names it.
+#[derive(Debug)]
 pub(crate) struct ArchivedBranchList {
-    /// Where the partition's units keep the list.
+    /// Where the partition or the unit keeps the list.
     pub(crate) placement: StatePlacementEnvelope,
     /// The revision of the list the cut holds.
     pub(crate) revision: u64,
+}
+
+/// The branch checkpoints a scenario expects a processor's owner to keep.
+pub(crate) struct ExpectedBranchCheckpoints {
+    /// Where the processor's unit keeps the list of its branches.
+    pub(crate) lifecycle: StatePlacementEnvelope,
+    /// The state the processor keeps for a branch.
+    pub(crate) kind: RuntimeStateKind,
+    /// How many of the unit's branches have published that state.
+    pub(crate) branches: usize,
+}
+
+/// The checkpoint of one branch, as its owner stored it.
+struct StoredBranchCheckpoint {
+    placement: StatePlacementEnvelope,
+    snapshot: StateSnapshotEnvelope,
 }
 
 /// How long a probe waits for one thing a running node does, so a node that never does it fails the
@@ -61,6 +81,7 @@ impl fmt::Display for FollowedCopy<'_> {
 
 struct SnapshotProbe {
     transport: Transport,
+    executor: Executor,
     end: oneshot::Sender<()>,
     cleanup: JoinHandle<()>,
 }
@@ -98,6 +119,7 @@ impl Cluster {
         .await
         .map_err(|error| io::Error::other(format!("{error:#}")))?;
         let port = SnapshotProbePort(next_port()?);
+        let executor = Executor::default();
         let (transport, _incoming) = Transport::bind(
             std::net::SocketAddr::from(([127, 0, 0, 1], port.0)),
             TransportIdentity {
@@ -108,7 +130,7 @@ impl Cluster {
             },
             tls,
             TransportOptions::default(),
-            Executor::default(),
+            executor.clone(),
             PeerResolver::new(dns),
         )
         .await
@@ -134,6 +156,7 @@ impl Cluster {
         });
         let probe = SnapshotProbe {
             transport,
+            executor,
             end,
             cleanup,
         };
@@ -185,25 +208,29 @@ impl Cluster {
                 read: StateCheckpointRead::Published,
             };
             let baseline = probe.fetch(node, request.clone(), &snapshot).await?;
-            let executor = self.fault_injection.executor_on(&node_name(node));
+            let executor = &probe.executor;
+            let data = executor
+                .reserve(
+                    nervix_execution::DataKind::Source,
+                    executor.data_limits().data.as_u64(),
+                )
+                .await
+                .assured("the probe fills Data");
             let hold = PhaseDeadline::after(std::time::Duration::from_secs(60))
                 .poll_until(
                     std::time::Duration::from_millis(10),
-                    |_| async { try_hold_snapshot_receive_memory(&executor, 0) },
+                    |_| async { try_hold_snapshot_receive_memory(executor, 0) },
                     |_| true,
                 )
                 .await
-                .assured("the snapshot probe admits its bounded bulk hold");
-            // A receive charges exactly what its body and decoding take, which a small checkpoint
-            // keeps to a few hundred bytes, so the probe holds the whole class: every charge the
-            // receive takes waits for room, and a full class holds it back without refusing it.
+                .assured("the probe can hold the Transfer Extra too");
             let mut held = Box::pin(probe.fetch(node, request, &snapshot));
             if let Ok(ended) =
                 nervix_primitives::time::timeout(std::time::Duration::from_secs(2), held.as_mut())
                     .await
             {
                 panic!(
-                    "the receive waits while the bulk class is full, but it ended: {:?}",
+                    "the receive ended while Data and the Transfer Extra were full: {:?}",
                     ended.map(|bytes| bytes.len())
                 );
             }
@@ -212,12 +239,17 @@ impl Cluster {
                 nervix_primitives::time::timeout(std::time::Duration::from_secs(60), held)
                     .await
                     .map_err(|_| {
-                        io::Error::other("the held receive did not end once the class freed room")
+                        io::Error::other(
+                            "the receive did not end once the Transfer Extra freed room",
+                        )
                     })??;
             assert_eq!(
                 recovered, baseline,
-                "the exact complete checkpoint transfers once the class frees room"
+                "the complete checkpoint transfers through the Transfer Extra while Data stays \
+                 full"
             );
+            assert_eq!(executor.data_memory().total_bytes, data.bytes());
+            drop(data);
         }
         Ok(())
     }
@@ -262,6 +294,91 @@ impl SnapshotProbe {
         Ok((snapshot, bytes))
     }
 
+    /// The checkpoints `owner` lists of its branches, once it lists as many as `expected` names.
+    ///
+    /// The owner lists a branch once the branch published its state, which follows the rows the
+    /// scenario posted by up to the publication interval.
+    async fn listed_branch_checkpoints(
+        &self,
+        owner: &str,
+        expected: &ExpectedBranchCheckpoints,
+    ) -> io::Result<Vec<BranchCheckpointRevision>> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let page = self
+                .ask(
+                    owner,
+                    BranchCheckpointListingRequest {
+                        lifecycle: expected.lifecycle.clone(),
+                        after: None,
+                    },
+                )
+                .await?
+                .result
+                .map_err(io::Error::other)?;
+            let page = match page {
+                BranchCheckpointListing::Restarted(page)
+                | BranchCheckpointListing::Continued(page) => page,
+                BranchCheckpointListing::Absent => {
+                    return Err(io::Error::other(
+                        "the populated owner has no branch catalog",
+                    ));
+                }
+            };
+            if page.more {
+                return Err(io::Error::other(
+                    "the fixture must list its retained branches in one page",
+                ));
+            }
+            let revisions = page
+                .revised
+                .into_iter()
+                // The owner lists a branch from its start, at revision zero until it publishes.
+                .filter(|entry| entry.state.kind() == expected.kind && entry.lsm > 0)
+                .collect::<Vec<_>>();
+            if revisions.len() == expected.branches {
+                return Ok(revisions);
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// The checkpoint `owner` stored of the branch it listed at `revision`.
+    async fn stored_branch_checkpoint(
+        &self,
+        owner: &str,
+        lifecycle: &StatePlacementEnvelope,
+        revision: BranchCheckpointRevision,
+    ) -> io::Result<StoredBranchCheckpoint> {
+        let listed = nervix_models::CheckpointRevision::new(revision.lineage, revision.lsm);
+        let placement = StatePlacementEnvelope {
+            state: revision.state,
+            branch_key: revision.branch_key,
+            ..lifecycle.clone()
+        };
+        let snapshot = self
+            .ask(
+                owner,
+                StateSyncRequest {
+                    placement: placement.clone(),
+                    after: None,
+                },
+            )
+            .await?
+            .result
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("the owner has no populated branch checkpoint"))?;
+        if snapshot.revision() < listed {
+            return Err(io::Error::other(
+                "the owner checkpoint is behind its catalog",
+            ));
+        }
+        Ok(StoredBranchCheckpoint {
+            placement,
+            snapshot,
+        })
+    }
+
     /// What `node` answers to `request`. A request whose connection ends under it is sent again, as
     /// the nodes send theirs: a busy host drops connections that both of their ends still need.
     async fn ask<M>(&self, node: &str, request: M) -> io::Result<M::Response>
@@ -283,54 +400,6 @@ impl SnapshotProbe {
             ))
         })?
         .map_err(io::Error::other)
-    }
-
-    /// What `owner` lists as the newest checkpoint of each of the two branches of the entity whose
-    /// lifecycle `lifecycle` places. The owner lists a branch once the branch published its state,
-    /// which follows the rows the scenario posted by up to the publication interval.
-    async fn both_listed_branches(
-        &self,
-        owner: &str,
-        lifecycle: &StatePlacementEnvelope,
-        kind: RuntimeStateKind,
-    ) -> io::Result<Vec<BranchCheckpointRevision>> {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let listing = self
-                .ask(
-                    owner,
-                    BranchCheckpointListingRequest {
-                        lifecycle: lifecycle.clone(),
-                        after: None,
-                    },
-                )
-                .await?
-                .result
-                .map_err(io::Error::other)?;
-            let page = match listing {
-                BranchCheckpointListing::Restarted(page)
-                | BranchCheckpointListing::Continued(page) => page,
-                BranchCheckpointListing::Absent => {
-                    return Err(io::Error::other(
-                        "the populated owner has no branch catalog",
-                    ));
-                }
-            };
-            if page.more {
-                return Err(io::Error::other(
-                    "the fixture must list both retained branches in one page",
-                ));
-            }
-            let revisions = page
-                .revised
-                .into_iter()
-                .filter(|entry| entry.state.kind() == kind)
-                .collect::<Vec<_>>();
-            if revisions.len() == 2 {
-                return Ok(revisions);
-            }
-            nervix_primitives::time::sleep(Duration::from_millis(25)).await;
-        }
     }
 
     /// Ask the replica of `copy` which copy of the branch it stores now, and count it when it is
@@ -576,8 +645,7 @@ impl Cluster {
         &self,
         owner: &str,
         replica: &str,
-        lifecycle: StatePlacementEnvelope,
-        kind: RuntimeStateKind,
+        expected: ExpectedBranchCheckpoints,
     ) -> io::Result<()> {
         let probe = self.snapshot_probe(owner).await?;
         let target = self
@@ -589,34 +657,13 @@ impl Cluster {
             PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
         );
         let result = nervix_primitives::time::timeout(PROBE_WAIT, async {
-            let revisions = probe.both_listed_branches(owner, &lifecycle, kind).await?;
-            for revision in revisions {
-                let placement = StatePlacementEnvelope {
-                    state: revision.state,
-                    branch_key: revision.branch_key,
-                    ..lifecycle.clone()
-                };
-                let source = probe
-                    .ask(
-                        owner,
-                        StateSyncRequest {
-                            placement: placement.clone(),
-                            after: None,
-                        },
-                    )
-                    .await?
-                    .result
-                    .map_err(io::Error::other)?
-                    .ok_or_else(|| {
-                        io::Error::other("the owner has no populated branch checkpoint")
-                    })?;
-                if source.revision()
-                    < nervix_models::CheckpointRevision::new(revision.lineage, revision.lsm)
-                {
-                    return Err(io::Error::other(
-                        "the owner checkpoint is behind its catalog",
-                    ));
-                }
+            for revision in probe.listed_branch_checkpoints(owner, &expected).await? {
+                let StoredBranchCheckpoint {
+                    placement,
+                    snapshot: source,
+                } = probe
+                    .stored_branch_checkpoint(owner, &expected.lifecycle, revision)
+                    .await?;
                 let expected = probe
                     .fetch(
                         owner,
@@ -671,29 +718,55 @@ impl Cluster {
         .await
         .map_err(|_| {
             io::Error::other(format!(
-                "replica did not hold both current branch generations within {PROBE_WAIT:?}"
+                "replica did not hold every current branch generation within {PROBE_WAIT:?}"
             ))
         });
         probe.shutdown().await;
         result?
     }
 
-    /// Follow the copies each of `replicas` stores of both branches of the entity whose lifecycle
-    /// `lifecycle` places, while the branches go on on `owner`, until every replica took `copies`
-    /// newer ones of each branch, one after another.
+    /// Wait until `owner` stored the checkpoints `expected` describes on its own disk. An owner
+    /// stores a branch's newest generation before it answers a request for it.
+    pub(crate) async fn wait_for_stored_branch_checkpoints(
+        &self,
+        owner: &str,
+        expected: ExpectedBranchCheckpoints,
+    ) -> io::Result<()> {
+        let probe = self.snapshot_probe(owner).await?;
+        let result = nervix_primitives::time::timeout(PROBE_WAIT, async {
+            for revision in probe.listed_branch_checkpoints(owner, &expected).await? {
+                nervix_primitives::task::consume_budget().await;
+                probe
+                    .stored_branch_checkpoint(owner, &expected.lifecycle, revision)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "the owner did not store every current branch generation within {PROBE_WAIT:?}"
+            ))
+        });
+        probe.shutdown().await;
+        result?
+    }
+
+    /// Follow the copies each of `replicas` stores of the branches `expected` describes, while the
+    /// branches go on on `owner`, until every replica took `copies` newer ones of each branch, one
+    /// after another.
     pub(crate) async fn wait_for_newer_replica_copies(
         &self,
         owner: &str,
         replicas: &[String],
-        lifecycle: StatePlacementEnvelope,
-        kind: RuntimeStateKind,
+        expected: ExpectedBranchCheckpoints,
         copies: usize,
         within: Duration,
     ) -> io::Result<()> {
         let probe = self.probe_beside(owner).await?;
         let mut followed = Vec::new();
         let result = nervix_primitives::time::timeout(within, async {
-            let branches = probe.both_listed_branches(owner, &lifecycle, kind).await?;
+            let branches = probe.listed_branch_checkpoints(owner, &expected).await?;
             for replica in replicas {
                 for branch in &branches {
                     followed.push(FollowedCopy {
@@ -701,7 +774,7 @@ impl Cluster {
                         branch: StatePlacementEnvelope {
                             state: branch.state,
                             branch_key: branch.branch_key.clone(),
-                            ..lifecycle.clone()
+                            ..expected.lifecycle.clone()
                         },
                         held: None,
                         taken: 0,

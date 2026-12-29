@@ -146,13 +146,21 @@ class InventoryTests(unittest.TestCase):
             "kani-evidence-lossless",
             "kani-evidence-malformed",
             "client-wire-entity-labels",
+            "client-wire-user-inspection",
+            "client-wire-user-inspection-malformed",
             "client-wire-node-inspection",
             "client-wire-command-reports",
+            "client-wire-sync-report-malformed",
             "client-wire-state-change",
             "client-wire-state-change-malformed",
+            "client-wire-memory-plan",
+            "client-wire-memory-plan-malformed",
             "client-host-state-change",
             "client-python-state-change",
             "client-jvm-state-change",
+            "client-host-memory-warnings",
+            "client-python-memory-warnings",
+            "client-jvm-memory-warnings",
             "interconnect-state-change",
             "interconnect-state-change-malformed",
             "state-change-pages",
@@ -179,6 +187,11 @@ class InventoryTests(unittest.TestCase):
             "benchmark-metrics-report",
             "node-losses",
             "node-records",
+            "node-memory-room",
+            "planned-memory-arithmetic",
+            "byte-size-text",
+            "control-group-figures",
+            "control-group-figures-malformed",
             "crypto-p256-keys",
             "crypto-p256-signatures",
             "tls-algorithm-selections",
@@ -275,6 +288,8 @@ class InventoryTests(unittest.TestCase):
             "plexus-expression",
             "plexus-model",
             "plexus-archive-model",
+            "plexus-user-password-redaction",
+            "plexus-user-password-malformed",
             "backup-record-manifest",
             "backup-partition-topology",
             "backup-runtime-state-records",
@@ -316,6 +331,8 @@ class InventoryTests(unittest.TestCase):
             "runtime-error-event-wire",
             "backup-capture-wire",
             "domain-stop-wire",
+            "unit-sync-wire",
+            "unit-sync-wire-malformed",
             "entity-drop-report-wire",
             "backup-capture-wire-malformed",
             "backup-section-mapping",
@@ -514,8 +531,11 @@ class InventoryTests(unittest.TestCase):
             "runtime-window-result-failures",
             "runtime-window-collection",
             "runtime-window-totals",
+            "runtime-window-decimal-totals",
             "runtime-window-snapshots-malformed",
             "runtime-window-sealed-checkpoints",
+            "runtime-correlator-snapshots",
+            "runtime-correlator-snapshots-malformed",
             "runtime-arrow-bodies",
             "runtime-arrow-bodies-malformed",
             "resource-store-layout",
@@ -550,6 +570,7 @@ class InventoryTests(unittest.TestCase):
             "wasm-generated-pools-malformed",
             "expiry-map-operations",
             "relay-channel-operations",
+            "staging-room-decisions",
             "authentication-quota-clock",
             "rate-limit-capacity",
             "rate-limit-quota-bounds",
@@ -583,6 +604,7 @@ class InventoryTests(unittest.TestCase):
             "vm-list-integer-sums",
             "vm-list-float-sums",
             "vm-list-f32-means",
+            "vm-list-decimal-totals",
             "vm-list-arithmetic",
             "approx-into-rounding",
             "approx-into-exact",
@@ -690,11 +712,14 @@ class InventoryTests(unittest.TestCase):
             "ingestor-describe-envelope",
             "inferencer-describe-envelope",
             "dns-operation-budget",
-            "held-memory-wire",
+            "node-memory-wire",
+            "branch-counts-wire",
             "client-endpoints-awaited-wire",
-            "described-held-memory",
+            "described-node-memory",
             "prometheus-exposition-emitter",
             "prometheus-exposition-emitter-plan",
+            "snowflake-identifier-encoding",
+            "snowflake-timestamp-nanos-encoding",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
             "nervix-cli",
@@ -734,6 +759,7 @@ class InventoryTests(unittest.TestCase):
             "nervix-jaq",
             "nervix-expiry-map",
             "nervix-relay-channel",
+            "nervix-staging-room",
             "nervix-relay-slicing",
             "nervix-rate-limit",
             "nervix-vm",
@@ -763,10 +789,12 @@ class InventoryTests(unittest.TestCase):
             "nervix-crypto",
             "nervix-crypto-policy",
             "nervix-storage-keys",
+            "nervix-test-environment",
         })
         for target in inventory.targets:
             self.assertTrue(target.source.is_file())
             self.assertTrue(target.corpus.is_dir())
+            self.assertGreater(bolero.checked_in_seed_count(target.corpus), 0)
             self.assertIn(
                 target.test_target,
                 {
@@ -782,77 +810,80 @@ class InventoryTests(unittest.TestCase):
             target.id: target.domain_version for target in bolero.load_inventory().targets
         }
         for target, version in {
-            "client-wire-entity-labels": 11,
-            "client-wire-node-inspection": 21,
-            "client-wire-command-reports": 7,
-            "client-wire-cluster-status": 1,
-            "client-host-command-reports": 3,
-            "client-python-command-reports": 7,
-            "client-jvm-command-reports": 6,
-            "vm-node-tags": 2,
+            "client-wire-entity-labels": 12,
+            "client-wire-user-inspection": 1,
+            "client-wire-user-inspection-malformed": 1,
+            "client-wire-node-inspection": 23,
+            "client-wire-command-reports": 8,
+            "client-wire-cluster-status": 2,
+            "client-wire-sync-report-malformed": 1,
+            "client-host-command-reports": 4,
+            "client-python-command-reports": 8,
+            "client-jvm-command-reports": 7,
+            "vm-node-tags": 3,
             "columnar-json-rows": 3,
             "entity-label-decoding": 2,
             "entity-label-maps": 2,
             "entity-label-mutations": 2,
-            "backup-branch-state-descriptors": 35,
-            "backup-materialized-columns": 8,
-            "backup-materialized-identities": 35,
+            "backup-branch-state-descriptors": 36,
+            "backup-materialized-columns": 10,
+            "backup-materialized-identities": 37,
             "backup-native-lifecycle": 10,
-            "backup-runtime-state-records": 35,
-            "backup-streamed-state-records": 33,
-            "consensus-raft-records-malformed": 150,
-            "partition-transition-wire": 10,
+            "backup-runtime-state-records": 37,
+            "backup-streamed-state-records": 34,
+            "consensus-raft-records-malformed": 159,
+            "partition-transition-wire": 12,
             "branch-ownership-wire": 6,
-            "relay-wire-messages": 48,
-            "relay-wire-messages-malformed": 48,
-            "remote-relay-rows": 38,
-            "remote-relay-rows-malformed": 38,
+            "relay-wire-messages": 49,
+            "relay-wire-messages-malformed": 49,
+            "remote-relay-rows": 39,
+            "remote-relay-rows-malformed": 39,
             "restore-native-lifecycle": 9,
             "runtime-checkpoint-description-wire": 4,
-            "runtime-checkpoint-listing-malformed": 8,
-            "runtime-checkpoint-listing-owner": 8,
-            "runtime-state-store-checkpoints": 41,
-            "scheduled-units": 43,
-            "wasm-stored-checkpoints": 34,
+            "runtime-checkpoint-listing-malformed": 9,
+            "runtime-checkpoint-listing-owner": 9,
+            "runtime-state-store-checkpoints": 42,
+            "scheduled-units": 45,
+            "wasm-stored-checkpoints": 35,
             "wasm-stored-checkpoints-malformed": 7,
             "backup-partition-topology": 3,
             "benchmark-metrics-report": 1,
-            "ingestor-describe-envelope": 39,
-            "codec-schemaful-rows": 36,
-            "codec-schemaful-payload-groups": 36,
+            "ingestor-describe-envelope": 42,
+            "codec-schemaful-rows": 37,
+            "codec-schemaful-payload-groups": 37,
             "codec-native-decimals": 2,
-            "emitter-batch-packing": 36,
-            "codec-bounded-encodings": 36,
-            "plexus-model": 109,
-            "plexus-archive-model": 113,
-            "plexus-statement": 130,
-            "plexus-statement-text": 128,
-            "plexus-format-document": 127,
-            "plexus-format-text": 126,
-            "models-archived-models": 119,
-            "consensus-state-records": 171,
-            "consensus-state-corruption": 171,
-            "consensus-raft-records": 172,
-            "domain-writes": 8,
-            "client-config-schema": 36,
-            "console-client-drafts": 36,
+            "emitter-batch-packing": 37,
+            "codec-bounded-encodings": 37,
+            "plexus-model": 114,
+            "plexus-archive-model": 118,
+            "plexus-statement": 137,
+            "plexus-statement-text": 135,
+            "plexus-format-document": 133,
+            "plexus-format-text": 132,
+            "models-archived-models": 126,
+            "consensus-state-records": 180,
+            "consensus-state-corruption": 180,
+            "consensus-raft-records": 181,
+            "domain-writes": 10,
+            "client-config-schema": 37,
+            "console-client-drafts": 38,
             "cluster-identity-record-rkyv": 6,
-            "node-settings-command-line": 63,
-            "node-losses": 5,
-            "node-records": 58,
-            "runtime-state-replication-wire": 47,
-            "runtime-state-replication-malformed": 47,
-            "client-consumer-stream-frames": 37,
-            "client-consumer-stream-frames-malformed": 37,
+            "node-settings-command-line": 66,
+            "node-losses": 6,
+            "node-records": 63,
+            "runtime-state-replication-wire": 49,
+            "runtime-state-replication-malformed": 49,
+            "client-consumer-stream-frames": 38,
+            "client-consumer-stream-frames-malformed": 38,
             "inferencer-describe-envelope": 3,
             "inferencer-tensor-columns": 2,
             "inferencer-state-snapshots": 14,
-            "backup-inferencer-values": 8,
-            "backup-inferencer-malformed": 8,
-            "backup-record-manifest": 43,
-            "backup-complete-archives": 45,
-            "backup-malformed-records": 44,
-            "backup-corrupt-archives": 46,
+            "backup-inferencer-values": 9,
+            "backup-inferencer-malformed": 9,
+            "backup-record-manifest": 45,
+            "backup-complete-archives": 47,
+            "backup-malformed-records": 46,
+            "backup-corrupt-archives": 48,
             "backup-capture-wire": 6,
             "backup-capture-wire-malformed": 6,
             "backup-section-mapping": 5,
@@ -863,14 +894,14 @@ class InventoryTests(unittest.TestCase):
 
             "inferencer-state-snapshots-malformed": 15,
             "inferencer-native-snapshot-projection": 2,
-            "console-emitter-drafts": 38,
-            "console-processor-drafts": 36,
-            "console-placement-drafts": 22,
-            "client-requests": 42,
-            "client-producer-link-frames": 37,
-            "client-producer-link-frames-malformed": 37,
+            "console-emitter-drafts": 39,
+            "console-processor-drafts": 38,
+            "console-placement-drafts": 23,
+            "client-requests": 43,
+            "client-producer-link-frames": 38,
+            "client-producer-link-frames-malformed": 38,
             "restore-installation-wire": 7,
-            "wasm-state-descriptors": 33,
+            "wasm-state-descriptors": 34,
             "pulsar-message-metadata": 2,
         }.items():
             with self.subTest(target=target):
@@ -879,10 +910,10 @@ class InventoryTests(unittest.TestCase):
     def test_state_inspection_representations_are_bounded_pairs(self) -> None:
         targets = {target.id: target for target in bolero.load_inventory().targets}
         for name, version in (
-            ("client-state-inspection", 34),
-            ("state-inspection-cursor", 33),
-            ("interconnect-wasm-state-inspection", 27),
-            ("wasm-state-inspection-cursor", 22),
+            ("client-state-inspection", 35),
+            ("state-inspection-cursor", 34),
+            ("interconnect-wasm-state-inspection", 28),
+            ("wasm-state-inspection-cursor", 23),
             ("client-published-processor-sections", 8),
         ):
             with self.subTest(target=name):
@@ -965,6 +996,50 @@ class InventoryTests(unittest.TestCase):
             text.replace(source, 'source = "crates/plexus/src/missing.rs"', 1),
             "missing source",
         )
+
+    def test_missing_or_empty_corpus_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            source = root / "crates/demo/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("#[test] fn bolero_demo() {}\n")
+            manifest = root / "Cargo.toml"
+            manifest.write_text("[workspace]\n")
+            corpus_rel = "crates/demo/src/__fuzz__/tests__bolero_demo/corpus"
+            inventory = root / "inventory.toml"
+            inventory.write_text(
+                '[tool]\n'
+                'cargo_bolero = "0.13.4"\n'
+                'nightly = "nightly-2026-11-21"\n'
+                'sanitizer = "address"\n'
+                'pr_fuzz_seconds = 30\n'
+                'prepared_targets = ["demo-target"]\n\n'
+                '[[target]]\n'
+                'id = "demo-target"\n'
+                'package = "demo"\n'
+                'test_target = "lib"\n'
+                'test = "tests::bolero_demo"\n'
+                'source = "crates/demo/src/lib.rs"\n'
+                'features = []\n'
+                'domain_version = 1\n'
+                f'corpus = "{corpus_rel}"\n'
+                'random_iterations = 256\n'
+                'max_input_bytes = 256\n'
+                'case_timeout_seconds = 10\n'
+                'invariant = "demo invariant"\n'
+                'manifest = "Cargo.toml"\n'
+            )
+            with mock.patch.object(bolero, "ROOT", root):
+                with self.assertRaisesRegex(bolero.BoleroError, "missing corpus directory"):
+                    bolero.load_inventory(inventory)
+                corpus = root / corpus_rel
+                corpus.mkdir(parents=True)
+                (corpus / ".gitkeep").write_bytes(b"")
+                with self.assertRaisesRegex(bolero.BoleroError, "no checked-in seed files"):
+                    bolero.load_inventory(inventory)
+                (corpus / "boundary").write_bytes(b"\x00\xff")
+                loaded = bolero.load_inventory(inventory)
+                self.assertEqual(len(loaded.targets), 1)
 
     def test_inventory_sections_and_fields_are_closed(self) -> None:
         text = bolero.INVENTORY.read_text()

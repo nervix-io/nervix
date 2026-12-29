@@ -12,7 +12,9 @@
 //! silently truncating the walk.
 
 use ahash_compile_time::HashMap;
-use nervix_models::{ConnectorKind, EmitterEntityKind, defined_names};
+use nervix_models::{
+    ClientConfigKeyWrittenForm, ClientDeclaration, ConnectorKind, EmitterEntityKind, defined_names,
+};
 use nervix_plexus::{Token, lex};
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
@@ -48,13 +50,19 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("operation_number", "1"),
     ("partition_count", "4"),
     ("partition_index", "0"),
+    ("replica_count", "1"),
     ("request_window", "8"),
     ("resource_version", "1"),
     // Deliberately constant: a conflict target has to name a column the VALUES record already
     // maps, so a fresh name per occurrence would never match.
     ("column_name", "'nx_column'"),
+    ("adls_config_key", "'adls.nx_key'"),
+    ("client_config_key", "'client.nx_key'"),
     ("config_key", "'nx.key'"),
     ("config_value", "'nx_value'"),
+    ("gcs_config_key", "'gcs.nx_key'"),
+    ("header_config_key", "'header.nx_key'"),
+    ("s3_config_key", "'s3.nx_key'"),
     ("duration_literal", "100ms"),
     // The unit after a number in an expression makes the number a DURATION literal part.
     ("duration_unit", "s"),
@@ -118,6 +126,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("request_header_name", "'x-nx-header'"),
     ("client_secret_key", "'secret.nx_key'"),
     ("upgrade_header_name", "'x-nx-header'"),
+    ("user_limit", "10"),
     ("word", "nx_word"),
 ];
 
@@ -191,21 +200,32 @@ impl SuggestionClass {
     }
 }
 
-/// Whether `label` is a lower-case emitter `PROPERTIES` or closed `VALUES` name declared through
-/// the connector contract. Such names are literal keywords rather than placeholders to synthesize.
+/// Whether `label` is a lower-case declared option-block key (client configuration, protobuf
+/// `CONFIG`, emitter `PROPERTIES`, or closed `VALUES`). Such names are literal keywords rather
+/// than placeholders to synthesize.
 fn is_declared_option_name(label: &str) -> bool {
-    EmitterEntityKind::all().any(|entity| {
-        defined_names(entity.connector())
-            .property(entity, label)
-            .is_some()
-    }) || ConnectorKind::iter().any(|connector| {
-        defined_names(connector).values.iter().any(|values| {
-            values
-                .shapes
-                .iter()
-                .any(|shape| shape.fields.iter().any(|field| field.key == label))
+    nervix_models::ProtobufConfigKey::from_exact_name(label).is_some()
+        || ConnectorKind::iter().any(|connector| {
+            ClientDeclaration::of(connector).is_some_and(|declaration| {
+                declaration
+                    .config
+                    .key(label)
+                    .is_some_and(|key| key.written_form() == ClientConfigKeyWrittenForm::Keyword)
+            })
         })
-    })
+        || EmitterEntityKind::all().any(|entity| {
+            defined_names(entity.connector())
+                .property(entity, label)
+                .is_some()
+        })
+        || ConnectorKind::iter().any(|connector| {
+            defined_names(connector).values.iter().any(|values| {
+                values
+                    .shapes
+                    .iter()
+                    .any(|shape| shape.fields.iter().any(|field| field.key == label))
+            })
+        })
 }
 
 /// Text the walker will append for one suggestion.

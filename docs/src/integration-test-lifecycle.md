@@ -120,9 +120,9 @@ answers during retirement, observes occupied connector permits, delivers through
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
-whole-bulk-class case sends a small two-row batch and expands both strings in the emitter after
-relay transfer. Its one-byte collection threshold releases that whole batch, and its assertions
-retain the large staged-byte charge, blocked commit and exact rows after admission is released.
+large-commit case sends a small two-row batch and expands both strings in the emitter after relay
+transfer. The scenario holds Emitting room after staging, observes the pending admission, and
+checks the exact rows after releasing the hold.
 
 A scenario retaining a background command across a leadership transfer awaits its terminal
 outcome after releasing the held owner, while its peers can still answer it. The successor's
@@ -451,6 +451,14 @@ inspection and reference-kind refusal cases. It prepares the console, ONNX and g
 Plexus formatter, CLI and diagnostic report tool those cases use. The paced-driver steps own their
 Rust driver and Python package prerequisites in the full `tests-deps` path. Arguments after the
 focused recipe, including a quoted scenario name, reach the same scenario runner intact.
+
+`just test-prometheus-exposition` runs all three Prometheus exposition features together
+(`prometheus_exposition_endpoint.feature`, `prometheus_exposition_emitter.feature`, and
+`prometheus_exposition_lifecycle.feature`) through the ordinary in-process harness on one- and
+three-node clusters with zero retries, using the same build prerequisites and positional argument
+forwarding. It covers endpoint publication and TLS scrapes, counter/gauge/histogram families,
+`MAX SERIES` and label validation, and owner failover, drain, `ALTER`, `DROP`, `STOP`/`START`,
+restart, and `DESCRIBE EMITTER` series reporting.
 
 `just test-restore-codec-replies` prepares the server assets, CLI and diagnostic reporter and runs
 only the restore reply rejection feature with the ordinary scenario runner. It forwards caller
@@ -835,7 +843,7 @@ phase accounts for every retention example within the selection's workload budge
 
 The [diagnostic lane](#diagnostic-lane) also selects the ordinary `@restore_installation`,
 `@client_ingestor_alter_drain`, `@memory_pressure_pause`, `@client_io_03_consumer_restore`,
-`@client_io_03_generation`, `@udf_column_builder`, `@vhost_tls_rebinding` and
+`@client_io_03_generation`, `@udf_column_builder`, `@vhost_tls_rebinding`, `@staging_room` and
 `@inferencer_branch_batches` scenarios and the local `@deadlock_reports`
 inspection/export/triage workflow. They exercise
 the blocking applied-state guard through interrupted checkpoint staging, complete publication and
@@ -843,7 +851,8 @@ runtime handle clearing, including a delayed coordinator after leadership transf
 successor's START, the memory-pressure pause of starting and running ingestors, Rust client
 consumers restored after a cluster restart and closed by a domain stop, a Roto function's column
 builder, the HTTPS listener's TLS configuration as a VHOST's bundle is rebound under HTTPS
-ingestion, and a batched inferencer's ONNX session across interleaved branches. The report tool is
+ingestion, the staging area's locks as backups, restores and a node's last saves meet a full area,
+and a batched inferencer's ONNX session across interleaved branches. The report tool is
 an ordinary local executable, even when the scenario process
 selects order analysis. Potential findings remain recorded without ending the process; any
 unreviewed workload finding prevents diagnostic qualification. Real server children and the
@@ -863,16 +872,12 @@ then polls within the step's single deadline until the class can admit the 176-b
 call. It reports both last observations on timeout and allows the retirement reservation of a live
 Kafka consumer. This assertion preserves the ingestor's existing readiness and error deadlines.
 
-The measured restore and backup steps sample each node's public bulk and restore-metadata
-executor gauges every 20 milliseconds while the ordinary CLI runs. They also record the harness
-process's jemalloc allocated and resident bytes. The executor measurements separate the fixed
-checkpoint I/O and publication grant from retained archive descriptions, typed native values and
-planning allocations. Process measurements include every in-process node, dependency fixture and
-harness allocation; isolated one-node and three-node runs provide attributable comparisons.
-Sampled peaks are observations, not continuous maxima, and allocator resident bytes exclude
-mappings outside jemalloc. The scenarios also compare bulk refusal counters before and after each
-restore, and a measured backup's check compares them and every node's sampled bulk peak with that
-node's published bulk budget.
+Measured restore and backup steps sample each node's held graph memory, Data, the extras, and
+admission refusals every 20 milliseconds while the CLI runs. The sampler retains the baseline
+and sampled peak for each node and records the harness process's jemalloc allocated and resident
+bytes. Process measurements include the in-process nodes, fixtures and harness, so an isolated
+one-node or three-node run gives an attributable comparison. The sampler checks each node's
+refusal counter and compares its observed peak with its Data limit plus the extras.
 The large-native-metadata oracle stops the cluster after public restore and exact replay, then
 opens each node's database through the production snapshot reader. It compares every lifecycle
 key, timestamp, incarnation, revision and Kafka topic/partition/offset on primary and replica
@@ -899,7 +904,7 @@ reached 77 of 80 inputs at the former 30-second bound, while the exact same bina
 inputs and preserved every branch in the focused four-case replay. This condition ends as soon as
 the exact expected count is observed; it retains the complete output, state and branch assertions.
 
-The deduplicator keyspace and window fixture above the bulk budget posts its payments through an
+The fixture for a large deduplicator keyspace and window posts its payments through an
 acknowledged HTTP endpoint, `MODE ACK MAX 8 ACK TIMEOUT 60s` with `ON QUIESCE REJECT RETRY AFTER
 1s`, and repeats a payment the endpoint answers with 503 until it answers 200 with a completed
 outcome, for at most 300 seconds per payment. Under `MODE NO ACK` the endpoint answers 202 before
@@ -926,7 +931,7 @@ first. The slow busy relay outline uses it to post 20 metrics one at a time whil
 waits three seconds, so the relay needs a minute to deliver them. An unacknowledged post of the
 same rows finishes within seconds and leaves most of them queued past the console's wait.
 
-The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
+The fixture for large guest saves feeds its WASM processor from a Kafka ingestor in
 `MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
 writes and replica copies of earlier saves share the runner's CPU, memory and disk with the input
 that follows them, so every wait after published input is bounded at 300 seconds. A sent total
@@ -1577,8 +1582,9 @@ had not already published.
 
 ## Product Deadlines And Harness Deadlines
 
-TTL lifecycle scenarios account for the expiry scan as well as the idle duration. Relay and
-processor owners expire branches on scans; observing a branch neither scans nor refreshes it.
+TTL lifecycle scenarios account for the expiry scan as well as the idle duration. The owner of a
+parametrizer partition drains and removes idle branches on scans, and a branch is idle only once it
+has nothing in motion on any node; observing a branch neither scans nor refreshes it.
 The production scan cadence is 30 seconds, so a 30-second TTL and a 60-second observation leave
 almost no margin when the first scan precedes the branch's expiry and the next scan runs late.
 Focused TTL scenarios configure the existing branch expiration scan override to 100 milliseconds
@@ -1929,7 +1935,7 @@ The harness keeps these boundaries explicit.
   and complete report. A scenario whose subject is what a restore did, rather than how the
   protocol answered one stream, learns the restore's outcome through that probe: the deduplicator
   and window conversions refused for room, the idle lifetime of restored materialized branches,
-  and the resume of materialized generations larger than the bulk budget. In a cluster of more
+  and the resume of materialized generations larger than Data. In a cluster of more
   than one node a single stream can be answered `OutcomeUnknown` with cause `LeadershipLost`
   without any election, when a loaded runner delays the heartbeats that confirm the leader's lease
   as it records the outcome; a single-node leader is its own quorum, and its lease never lapses. A
@@ -2530,8 +2536,8 @@ expiration, and the exact recreated keys and payloads on one- and three-node clu
 belong to the fixture and its observations; product retention and deadline policies keep their own
 contracts.
 
-The remote materialized reuse scenario requires the generator node's relay memory to read zero while
-that node retains the generation it reuses. Relay memory is a node-wide class: a delivery the node
+The remote materialized reuse scenario requires the generator node's work in motion to read zero
+while that node retains the generation it reuses. The node's total is node-wide: a delivery the node
 sends keeps its encoded body charged until the receiving owner admits it and its record storage
 until the outcomes of its records return, and a fan-out grant the node issues for one of its
 sessions' subscriptions reserves the body, the largest decoded batch and decode scratch. While the
@@ -2539,9 +2545,9 @@ generator delivered each 100-millisecond occurrence to an output relay on anothe
 200-millisecond poll read zero only between two deliveries, and a loaded runner can stretch each
 delivery until no poll falls between them. The scenario therefore makes the node idle before it
 reads the gauge: the output relay is relocated onto the generator's node, its last subscription is
-deleted, and the source owner fills its relay memory so that it refuses every relay grant, which
-keeps any delivery the generator's node still sends charged. Zero is then the steady state unless
-something retains relay memory, and the scenario also requires the retained generation's charge in
+deleted, and the source owner fills its Data so that it refuses every relay grant, which keeps any
+delivery the generator's node still sends charged. Zero is then the steady state unless something
+retains work in motion, and the scenario also requires the retained generation's charge in
 `state_read_cache`. The 30-second waits and the five complete observations of each round are
 unchanged.
 
@@ -2858,7 +2864,9 @@ its leading dashes and the value is written as the command line reads it, for ex
 cluster's own from that node's next launch on, in the order the scenario named them, by rendering
 the node's settings as options, appending the named ones and reading the result with the server's
 own options groups, so a later setting of the same name replaces an earlier one and no setting
-needs a step of its own.
+needs a step of its own. A member of a real-process cluster takes its named settings as options of
+its command line, at its first launch and at every restart, so a scenario names them before the step
+that starts the cluster.
 
 A setting the node refuses fails its launch before the node is spawned, with the refusal's whole
 report, and that failure is terminal. A scenario whose subject is the refusal starts the node with
@@ -3428,7 +3436,7 @@ none ends the draw in about a second.
 A scenario draws its ZeroMQ ingest address, `{{zeromq_ingest_addr}}`, and its syslog ingest address,
 `{{syslog_ingest_addr}}`, with its identity, but a node binds them only once the ingestor that uses
 them starts after `START`, seconds later: a ZeroMQ PULL socket whose client declares
-`'bind' = 'true'`, and a syslog listener, which every node binds on its own loopback address. Until
+`bind = 'true'`, and a syslog listener, which every node binds on its own loopback address. Until
 then the port is free at the operating system, and a socket that took it would fail every bind the
 ingestor retries, while the ingestor's reconnect delay doubles from 250 milliseconds to 30 seconds
 and soon outgrows the step that waits for it. Two measures keep these addresses bindable.
@@ -3668,6 +3676,100 @@ it ends; `NERVIX_TESTCONTAINERS_MODE=reusable`, which `just test-scenarios-reuse
 for the next run instead. Scenarios still provision the topics, queues, tables, and other entities
 they use explicitly.
 
+### BigQuery
+
+`just test-environment --test bigquery_contract` runs the local BigQuery contract. It starts the
+containers on demand. Run the same command with `NERVIX_TESTCONTAINERS_MODE=reusable` to exercise
+reattachment to the same two containers. The [fixture image pins](https://github.com/nervix-io/nervix/blob/main/docker/bigquery/images.json)
+select BigQuery emulator 0.8.1 and its nginx proxy by digest. The proxy presents the test authority's
+certificate on two dynamic loopback ports. The private emulator serves REST on 9050 and Storage
+Write gRPC on 9060. The proxy wraps both in TLS. The harness publishes the
+verified origins after an authenticated datasets read and a completed `SELECT 1` within the shared
+startup budget. Each attempt gets a unique US dataset in `nervix-test`. Its scope owns provisioning
+and cleanup, including a failed setup or a cancelled test. A retry uses a fresh dataset. Setup,
+Storage Write requests and SQL observation use independent clients and synthetic credentials.
+
+The contract submits scalar-bound GoogleSQL jobs and follows a returned page token without
+interpreting it. It checks four ordered matches over two pages, including a missing device, and
+grouped counts. It also checks exact numeric, binary, timestamp and nested values. The emulator
+requires `GetWriteStream` to initialize a newly provisioned table's `_default` stream. That lookup
+returns the generated stream's name. The fixture retains that observation and sends each append to
+the requested `_default` resource. The repeated two-row append yields four rows. The second case
+sends the writer descriptor once across two requests and checks the exact stored rows by SQL.
+
+The contract records emulator-specific behavior. The pinned image reports an offset of two for
+each two-row append without a request offset and returns a null member inside a present empty record
+on the tested protobuf path. The SQL cases separately verify absent, empty and nonempty lists. A
+failed job's successful HTTP submission returns a terminal error. The image's subsequent job read
+reports `DONE` with that error omitted. For a `NUMERIC` column, the write case sends maximum `U64`
+as decimal text and checks all digits on readback.
+
+The separate TLS script peers check the request method, destination, synthetic authorization, and
+JSON or protobuf input. Their scripts can control when to release a response or close a connection.
+Use them for outcomes such as token renewal, permission and billing refusals, missing pages, a
+terminal job error, row errors, a schema update, and a write whose reply was lost after acceptance.
+The emulator exercises local data and transport behavior. IAM enforcement, billing, workload
+identity and production performance require their own evidence. The
+[packaged-image fixture](./cluster-chaos.md#bigquery-fixture) uses the same image pins and proxy
+configuration.
+
+### Elasticsearch
+
+`just test-environment --test elasticsearch_contract` runs the local Elasticsearch contract. It
+starts the pinned container lazily on demand. Run the same command with
+`NERVIX_TESTCONTAINERS_MODE=reusable` to exercise reattachment to the same container. The
+[fixture image pin](https://github.com/nervix-io/nervix/blob/main/docker/elasticsearch/images.json)
+selects `docker.elastic.co/elasticsearch/elasticsearch` `9.6.0` by digest
+(`sha256:af6b869f3145a0f58406a780a6a212e50f54ab52f7eee94b402790d45858cb17`) with its built-in Basic
+license, single-node discovery, a 1 GiB container limit (`-Xms512m -Xmx512m`), machine learning and
+the GeoIP downloader disabled, and explicit HTTP TLS and security enabled.
+
+The container runs on an isolated Docker network and publishes only HTTPS port `9200` on a random
+`127.0.0.1` loopback port. It presents the disposable test authority's certificate for `localhost`,
+and the contract checks both untrusted-root rejection and wrong-hostname rejection. Synthetic
+credentials are generated per run from AWS-LC randomness (`nervix-crypto`) and wrapped in a
+redacting type so passwords, API keys and private keys never appear in logs, traces or error
+messages. Under the shared startup budget, readiness requires three live checks together: an
+authenticated root response, healthy primary shards (`green` or `yellow` with active primary shards
+and zero initializing shards), and an active `basic` license (a cold start can report cluster
+health before license readiness). A startup budget failure tears down any ephemeral container before
+returning its diagnostic error.
+
+Each attempt runs inside a unique `Fixture::with_scope` prefix that provisions and tears down its
+own indices (strict mappings, stored `_source`, one primary, zero replicas), standard data streams
+and index templates (`date_nanos` `@timestamp`), explicit refreshes, and scoped API keys—including
+when a setup fails or a future is cancelled. The fixture administrator is used only for setup,
+admin-only observation (such as reading backing indices directly after a rollover), and cleanup.
+Application operations run under independent clients with separate limited roles: a writer role
+(`create_doc` + `view_index_metadata`) that can append and inspect mappings but cannot search or
+multi-get, and a reader role (`read` + `view_index_metadata`) that can read and inspect mappings
+but cannot append. Denied requests leave stored data unchanged, and concurrent scopes cannot read,
+overwrite or delete each other's indices.
+
+The contract verifies mixed newline-delimited `_bulk` creates (`201`, `400`, `201`, `409` inside
+HTTP `200`, exact `_source` shape and order across Unicode, escapes, binary octets, `u64::MAX`,
+`date_nanos`, triples, nested pairs, repeated tags, empty, missing and null values, plus distinct
+server-assigned IDs), the refresh visibility distinction (`_mget` returning `[5, 4, 2, 5]` in order
+with missing position and duplicate copies immediately while `_search` returns zero hits until
+explicit refresh), `_msearch` with `allow_partial_search_results: false` in each sub-request header
+(bounded stably sorted text hits, empty miss in position, exact match, and a `400` subresponse
+inside HTTP `200`), and standard data stream rollover (a missing `@timestamp` rejected between
+accepted writes, pre-rollover `409` conflict, fixture-triggered rollover, and a post-rollover `201`
+for the same ID verified across both backing indices).
+
+`DependencyEnvironment::start_elasticsearch_fault_proxy` places a local verified-HTTPS proxy in
+front of the real Elasticsearch node to exercise a lost connection after acceptance (verified by an
+independent reader before closing the writer, with `409` on supplied-ID replay and `201` on
+generated-ID replay), truncated bulk `items` arrays, deterministic delays, and injected service
+errors while recording sanitized original requests. The proxy never converts a real upstream failure
+into a synthetic success. Evidence limits: this single-node Basic-license fixture validates local
+transport, security-role, mapping, visibility, rollover and failure semantics; multi-node cluster
+distribution, Elastic Cloud features and production performance require their own evidence. The
+[packaged-image fixture](./cluster-chaos.md#elasticsearch-fixture) uses the same pinned image and
+settings.
+
+### Broker and store fixtures
+
 The RabbitMQ fixture publishes its management HTTP port beside the AMQP endpoints. Its AMQP TLS
 listener requires a client certificate the scenario certificate authority issued, so an `amqps`
 client that presents none is refused by the broker. The scenario server certificate also carries
@@ -3750,7 +3852,7 @@ The front also serves a second token endpoint, `{{kafka_unexplained_token_url}}`
 admitted clients. It issues an admitted client the same token, and refuses any other client with
 an error body whose first byte is a zero byte, so the refusal's text is empty. A scenario admits
 its client only after it has started against that endpoint, to show that a client reports a
-refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, once it is admitted.
+refusal that gives no reason and signs in by itself, without `ALTER KAFKA CLIENT`, once it is admitted.
 
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting
@@ -3804,6 +3906,63 @@ After the run, the suite stops its dependencies within 2 minutes. A stop that do
 abandoned and its containers are left to the runner, because waiting without a bound is how a run
 that already has its result loses it to the job's own timeout. Dropping the runtime then waits at
 most 60 seconds for blocking tasks a scenario left parked in a driver.
+
+### Local Snowflake SQL API Fixture
+
+Snowflake tests start a local SQL API v2 service lazily through
+`DependencyEnvironment::start_snowflake`: Fakesnow 0.15.0 pinned by digest
+(`ghcr.io/tekumara/fakesnow@sha256:e7eae30673b1d7090a4525f329ac367f973e9d6a8c9e028acc50bff5e6594ddb`)
+listening on HTTP port `64616` on a private container network behind a pinned nginx 1.27 Alpine TLS
+front (`docker.io/library/nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10`)
+listening on container port `8443` mapped to a dynamic loopback port (`https://localhost:<port>`).
+The proxy presents the test certificate authority's leaf certificate for `localhost` and
+`*.nervix.test`, disables request and response buffering (`proxy_buffering off` and
+`proxy_request_buffering off`), and forwards requests without rewriting or stripping bodies or
+parameters. Unrelated suites never start the fixture, and `scripts/chaos/tool-images.sh` pins the
+same image digests for downstream Snowflake chaos scenarios.
+
+Because Fakesnow logs nothing on startup and returns HTTP `404` on `/health`, startup readiness is
+verified through the TLS front by sending an authenticated HTTPS `POST /api/v2/statements` running
+`SELECT 1` and requiring HTTP `200`, `sqlState == "00000"`, and cell `[["1"]]` within the
+reusable readiness budget. The public SQL API v2 test client refuses non-local origins and trusts
+only the supplied test CA, keeping credentials and row values out of diagnostics. Each test scopes
+its objects to a per-run, per-attempt database and schema through `SnowflakeScope` and cleans up on
+every ending via `DROP SCHEMA IF EXISTS <db>.<schema> CASCADE`, because Fakesnow 0.15.0 does not
+implement `DROP DATABASE` (DuckDB returns SQLSTATE `42000`); ephemeral container teardown removes
+the entire in-memory catalog.
+
+Fakesnow 0.15.0 covers ordinary table writes, typed scalar values, ordered batch lookups,
+`requestId` + `retry=true` idempotency after a discarded reply, `NOT NULL` HTTP `422` refusals,
+column-metadata guards, async status polling (`202` to `200`), deterministic cancellation of an
+observable running `GENERATOR` + `SHA2` query (`code == "000604"` and `SQLSTATE 57014`; Fakesnow
+0.15.0 does not implement `SYSTEM$WAIT`), multi-partition gzip continuations
+(`Content-Encoding: gzip` on continuation partitions), and basic array values including `[2, 5]`,
+`[]`, and SQL `NULL` distinctness. Its verified gaps are kept out of product code and covered
+instead by the independent in-process scripted HTTPS peer (`ScriptedSnowflakeServer`):
+
+- **Statement parameters:** Fakesnow rejects any non-empty `parameters` object with HTTP `400`
+  (`code == "390000"`), even `MULTI_STATEMENT_COUNT = "1"`. The nginx proxy never strips
+  `parameters`; ordinary requests omit `parameters` because the SQL API defaults to one statement.
+- **Authentication, throttling, framing and outcomes:** Fakesnow accepts any bearer token and does
+  not emulate HTTP `401`/`403`, HTTP `429` with `Retry-After`, truncated response bodies, malformed
+  metadata, HTTP `408` statement timeouts, or HTTP `503` transient failures.
+- **Sub-microsecond timestamps:** Fakesnow truncates `TIMESTAMP_NTZ` values to microsecond
+  resolution (turning `1969-12-31 23:59:59.999999999` into `-0.000001000`). The scripted HTTPS peer
+  covers full nanosecond precision including pre-epoch `-1ns` (`-0.000000001`).
+- **Structured `ARRAY` metadata and decimal precision:** Fakesnow accepts `ARRAY(NUMBER(20,0))` in
+  DDL but reports `variant` in `resultSetMetaData.rowType` and `INFORMATION_SCHEMA.COLUMNS`,
+  rejects `ARRAY(NUMBER(20,0) NOT NULL)` with HTTP `422` (`001003`), lacks
+  `INFORMATION_SCHEMA.ELEMENT_TYPES`, and rounds exact decimals inside JSON arrays to `f64`
+  scientific notation. The scripted HTTPS peer supplies accurate structured `ARRAY` `rowType`
+  element fields, `INFORMATION_SCHEMA.ELEMENT_TYPES`, query-bound `DESCRIBE RESULT '<handle>'`,
+  and exact decimal JSON array tokens, alongside negative checks proving that `variant` metadata or
+  silently rounded decimals cannot qualify.
+
+Run the standalone contract suite with:
+
+```bash
+just test-environment --test snowflake_contract
+```
 
 A container that fails to stop or to be removed does not keep the others from being torn down. Its
 failure keeps a `ContainerTeardownError` report with the Docker or Testcontainers cause beneath it,
@@ -4692,7 +4851,7 @@ with the lane instrumenting workspace crates only and running 55 scenario exampl
 once. The first run in which both selections passed, on 2026-10-06 with 97 and 105 workloads and
 49 scenario runs, took 30m27s and 23m18s in the lane's step. The six scenario runs and seven
 conformance checks added between those runs fit inside their variation. A `deloxide-order` run
-that included the one-node restore of a deduplicator keyspace and a window above the bulk budget,
+that included the one-node restore of a deduplicator keyspace and a window above 32 MiB,
 together with its three-node example, took 21m47s in the lane's step with 107 workloads and 51
 scenario runs before those six scenario runs and seven conformance checks were added. The table
 predates the four remote ACK examples and the order-mode per-example process split, so its

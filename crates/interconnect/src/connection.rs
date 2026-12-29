@@ -40,7 +40,9 @@ use http::{Method, Request, StatusCode, Version};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::{LookupShare, OperationBudget};
-use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    BudgetedBuffer, ChargedBytes, DataKind, Executor, MemoryClass, Reservation,
+};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration,
 };
@@ -141,8 +143,15 @@ use relay_owner::{
     RelayPeerOwner,
 };
 pub(crate) use relay_watermarks::RelayChannelWatermarks;
-pub use stream::IncomingByteStream;
+
+/// What the node's total holds for each relay channel watermark it retains: the watermarks
+/// `nervix_interconnect_relay_channel_watermarks` counts stay in the total until their retention
+/// passes or their peer ends.
+pub fn relay_channel_watermark_bytes() -> u64 {
+    RelayChannelWatermarks::watermark_charge()
+}
 pub(crate) use stream::OutboundByteStreamRequest;
+pub use stream::{IncomingByteStream, ReceivedChunk};
 use stream_slots::{StreamSlotQuotas, configure_client_builder, configure_server_builder};
 
 #[cfg_attr(
@@ -507,6 +516,9 @@ struct ClientConnection {
     /// The first request the peer took no stream for signals this. The peer still finishes the
     /// streams the connection carries.
     refused: CancellationToken,
+    /// Signalled as soon as this connection begins draining so long-lived streams (such as the
+    /// relay acknowledgement stream) end cleanly and drop their leases without stalling the drain.
+    draining: CancellationToken,
     retiring: CancellationToken,
     cancel: CancellationToken,
     closed: CancellationToken,
@@ -736,9 +748,9 @@ struct RelayAdmissionProtocol {
     phase: RelayBodyPhase,
     rejection: Option<RelayAdmissionRejection>,
     capacity: Option<RelayAdmissionCapacity>,
-    /// The relay memory charge of the channel watermark this attempt's outcome records, reserved
-    /// with its grant. Recording the outcome hands it to the channel's watermarks, and ending the
-    /// attempt any other way returns it.
+    /// The charge in the node's total of the channel watermark this attempt's outcome records,
+    /// reserved with its grant. Recording the outcome hands it to the channel's watermarks, and
+    /// ending the attempt any other way returns it.
     note: Option<Reservation>,
     last_progress: Instant,
 }
@@ -1223,7 +1235,6 @@ impl TransportState {
                 reason: "peer receive bounds exceed the supplied executor".to_string(),
             })
         })?;
-        Self::validate_bulk_receive_window(&peer_receive, &executor)?;
         tls.validate_local_as(&cluster_id, &node_id, &advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
 
@@ -1858,6 +1869,7 @@ impl TransportState {
                 relay_owner: None,
                 relay_rebind: CancellationToken::new(),
                 refused: CancellationToken::new(),
+                draining: CancellationToken::new(),
                 retiring: slot_cancel.clone(),
                 cancel,
                 closed,
@@ -1874,7 +1886,7 @@ impl TransportState {
             };
             let body = wire::encode_rkyv(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.executor.limits().management_event_bytes.as_u64(),
                 hello,
             )
@@ -1934,6 +1946,7 @@ impl TransportState {
                 )?),
                 relay_rebind: connection.relay_rebind.clone(),
                 refused: connection.refused.clone(),
+                draining: connection.draining.clone(),
                 retiring: connection.retiring.clone(),
                 cancel: connection.cancel.clone(),
                 closed: connection.closed.clone(),
@@ -1983,10 +1996,48 @@ impl TransportState {
     ) -> Result<StreamLease, Report<TransportError>> {
         let mut lease = self.lease_slot(node_id, class, subquota, deadline).await?;
         if class.grants_bulk_receive_window() {
-            lease._receive_window =
-                Some(self.reserve_bulk_receive_window(node_id, deadline).await?);
+            lease._receive_window = Some(
+                self.reserve_transfer_receive(node_id, deadline, self.bulk_receive_window_bytes())
+                    .await?,
+            );
         }
         Ok(lease)
+    }
+
+    /// Reserve the window and the reader's simultaneous buffers before a byte stream opens.
+    pub(crate) async fn lease_byte_stream(
+        &self,
+        node_id: &ClusterNodeName,
+        class: PoolClass,
+        subquota: RequestSubquota,
+        deadline: Option<crate::ExchangeDeadline>,
+        buffer_bytes: u64,
+    ) -> Result<(StreamLease, Option<Reservation>, Reservation), Report<TransportError>> {
+        let mut lease = self.lease_slot(node_id, class, subquota, deadline).await?;
+        if !class.grants_bulk_receive_window() {
+            let buffer = self
+                .reserve_transfer_receive(node_id, deadline, buffer_bytes)
+                .await?;
+            return Ok((lease, None, buffer));
+        }
+        let chunk = self.local_receive_bounds().bulk_chunk_bytes.get();
+        let window = self.bulk_receive_window_bytes();
+        let too_large = || TransportError::BulkReceiveWindowRefused {
+            peer: node_id.clone(),
+        };
+        let receive = window.checked_add(chunk).ok_or_else(too_large)?;
+        let working = receive.checked_add(buffer_bytes).ok_or_else(too_large)?;
+        let reservation = self
+            .reserve_transfer_receive(node_id, deadline, working)
+            .await?;
+        let (window, scratch) = reservation
+            .split(window)
+            .verified("the admission included its window");
+        let (chunk, buffer) = scratch
+            .split(chunk)
+            .verified("the admission included both buffers");
+        lease._receive_window = Some(window);
+        Ok((lease, Some(chunk), buffer))
     }
 
     #[cfg_attr(
@@ -2071,7 +2122,13 @@ impl TransportState {
         let Some(target) = targets.get(node_id) else {
             return StreamLeaseAttempt::NoTarget;
         };
-        let requires_relay_owner = class == PoolClass::Relay;
+        let requires_relay_owner = class == PoolClass::Relay
+            || matches!(
+                subquota,
+                RequestSubquota::Admission
+                    | RequestSubquota::Cancellation
+                    | RequestSubquota::Acknowledgements
+            );
         let slots = target.slots(class);
         let start = self.next_connection.fetch_add(1, Ordering::Relaxed) % slots.len();
         let (before_start, from_start) = slots.split_at(start);
@@ -2085,6 +2142,7 @@ impl TransportState {
             };
             if connection.closed.is_cancelled()
                 || connection.retiring.is_cancelled()
+                || connection.draining.is_cancelled()
                 || connection.refused.is_cancelled()
             {
                 continue;
@@ -2339,7 +2397,7 @@ impl TransportState {
             )?;
             let hello = read_body_to_decode(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 declared,
                 request.into_body(),
             )
@@ -2384,7 +2442,7 @@ impl TransportState {
             // the wait: at its setup deadline it closes the connection, which ends this binding.
             let accepted = wire::encode_answer(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.executor.limits().management_event_bytes.as_u64(),
                 accepted,
                 exchange_reset(&mut respond),

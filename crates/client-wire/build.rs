@@ -33,6 +33,10 @@ const GENERATED_MODULE_HEADER: &str = "\
     clippy::extra_unused_lifetimes,
     reason = \"flatc declares a lifetime on verifier impls that do not use it\"
 )]
+#[expect(
+    clippy::unnecessary_cast,
+    reason = \"flatc casts a pointer to a one-byte struct field to a byte pointer\"
+)]
 #[allow(
     unused_imports,
     reason = \"some supported flatc releases emit imports used only by nested modules\"

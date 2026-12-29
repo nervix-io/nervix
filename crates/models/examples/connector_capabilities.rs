@@ -24,8 +24,8 @@ use nervix_models::{
     IngestorInstances, IngestorInstancingCapability, IngestorReferenceKind, LocatorDeclaration,
     LocatorName, LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports,
     OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PollIntakeBatch,
-    RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
-    defined_names,
+    RateLimitBehavior, RateLimitDeclaration, RateLimitReturn, SYSLOG_FRAME_LIMITS,
+    SyslogEmitterEntity, WaitBound, defined_names,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -224,27 +224,47 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         .map(|field| format!("metadata.{}: {} OPTIONAL", field.name(), field.ty()))
         .collect();
     let options: Vec<_> = declared_options.iter().map(option).collect();
-    let mut held = Vec::new();
-    let mut throttled = Vec::new();
+    let mut pause = Vec::new();
+    let mut skip = Vec::new();
     let mut refused = Vec::new();
     for declared in delivery {
-        match rate_limit.handling(declared.kind) {
-            Some(RateLimitHandling::Hold) => held.push(declared.kind.phrase()),
-            Some(RateLimitHandling::Throttle) => throttled.push(declared.kind.phrase()),
-            None => refused.push(declared.kind.phrase()),
+        let behaviors = rate_limit.allowed_behaviors(declared.kind);
+        if behaviors.is_empty() {
+            refused.push(declared.kind.phrase());
+            continue;
+        }
+        if behaviors.contains(&RateLimitBehavior::Pause) {
+            pause.push(declared.kind.phrase());
+        }
+        if behaviors.contains(&RateLimitBehavior::Skip) {
+            skip.push(declared.kind.phrase());
         }
     }
     let rate_limit = json!({
         "class": match rate_limit {
-            RateLimitDeclaration::Held => "held",
-            RateLimitDeclaration::HeldIn(_) => "held_or_throttled",
-            RateLimitDeclaration::Throttled => "throttled",
+            RateLimitDeclaration::PauseAndSkip {
+                returns: RateLimitReturn::Return { .. },
+            } => "pause_and_skip_return",
+            RateLimitDeclaration::PauseAndSkip {
+                returns: RateLimitReturn::BudgetedRead,
+            } => "pause_and_skip",
+            RateLimitDeclaration::PauseIn {
+                returns: RateLimitReturn::Return { .. },
+                ..
+            } => "pause_in_return",
+            RateLimitDeclaration::PauseIn {
+                returns: RateLimitReturn::BudgetedRead,
+                ..
+            } => "pause_in",
+            RateLimitDeclaration::SkipOnly { .. } => "skip_only",
             RateLimitDeclaration::Unheld => "unheld",
             RateLimitDeclaration::Paced => "paced",
         },
-        "held": held,
-        "throttled": throttled,
+        "pause": pause,
+        "skip": skip,
         "refused": refused,
+        "pause_refusal": rate_limit.pause_refusal().map(|reason| reason.reason()),
+        "return_guarantee": rate_limit.return_guarantee_in_some_mode(),
     });
     let mut payload_facts = Vec::new();
     for field in payload.fields() {
@@ -938,6 +958,7 @@ fn client_key(key: &ClientConfigKey) -> Value {
         ClientConfigValue::File(ClientConfigFile::MountedFile) => "driver file",
         _ => "none",
     };
-    json!({ "name": name, "presence": presence, "type": value, "owner": owner,
-        "confidential": confidential, "file": file, "block": block.keyword(), "readers": readers })
+    json!({ "name": name, "written": key.written_form().label(), "presence": presence,
+        "type": value, "owner": owner, "confidential": confidential, "file": file,
+        "block": block.keyword(), "readers": readers })
 }

@@ -397,6 +397,8 @@ impl ModelBranch {
             task: nervix_primitives::sync::blocking::Mutex::new(None),
             continued_copy: None,
             claimed: None,
+            claim_rest: None,
+            claimed_copy: None,
         });
         let (batches, batch_requests) = mpsc::channel(1);
         let (course, unit_course) = watch::channel(UnitCourse::RunsOn);

@@ -20,8 +20,8 @@ use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    Attempt, BudgetedBuffer, Cancellation, ChargeReturn, ChargedBytes, CpuForm, CpuSemaphore,
-    Executor, MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, Cancellation, Charge, ChargeReturn, ChargedBytes, CpuForm,
+    CpuSemaphore, Executor, Reservation,
 };
 use nervix_models::{
     ClusterNodeName, NodePrerequisites, PrerequisiteMismatch, WireContractFingerprint,
@@ -38,7 +38,7 @@ use rkyv::{
 
 use super::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RelayPayloadRoute, TransportError,
+    RelayPayloadBranch, RelayPayloadRoute, TransportError,
 };
 
 #[cfg_attr(
@@ -61,8 +61,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0xe2, 0x31, 0xcc, 0xd1, 0x72, 0x8a, 0x56, 0xe5, 0xc8, 0x50, 0x61, 0x33, 0x9c, 0x5b, 0x73, 0x5e,
-    0x66, 0x94, 0x28, 0x4d, 0xaf, 0x58, 0xc0, 0xa1, 0xe8, 0x73, 0xec, 0x57, 0xd0, 0xba, 0x03, 0xac,
+    0x1f, 0xf9, 0x4c, 0xa8, 0xd0, 0xf8, 0xa2, 0x6e, 0xd7, 0x48, 0xe0, 0xff, 0xd6, 0x90, 0x22, 0x6e,
+    0x0e, 0xe4, 0x9e, 0x30, 0x2f, 0xac, 0xfc, 0x13, 0x59, 0x36, 0xe9, 0x8f, 0x8a, 0xdf, 0xdf, 0xc6,
 ]);
 
 /// A request's place among the requests of its joint stream, by which its answer names it.
@@ -262,6 +262,7 @@ pub(crate) struct RelayMetadata {
     pub(crate) domain: nervix_models::DomainName,
     pub(crate) relay: nervix_models::RelayName,
     pub(crate) unit: nervix_models::Unit,
+    pub(crate) branch: Option<RelayPayloadBranch>,
     pub(crate) key: nervix_models::RemoteBranchKey,
     pub(crate) metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
     pub(crate) acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
@@ -277,6 +278,7 @@ impl RelayMetadata {
             domain: payload.domain.clone(),
             relay: payload.relay.clone(),
             unit: payload.unit,
+            branch: payload.branch,
             key: payload.key.clone(),
             metadata: payload.metadata.clone(),
             acks: payload.acks.clone(),
@@ -297,6 +299,7 @@ impl RelayMetadata {
             domain: self.domain,
             relay: self.relay,
             unit: self.unit,
+            branch: self.branch,
             key: self.key,
             batch_ipc,
             metadata: self.metadata,
@@ -417,7 +420,7 @@ const WIRE_SEMAPHORE: CpuSemaphore = CpuSemaphore::DataPath;
 /// output larger than its limit or its whole class fails.
 async fn encode_rkyv_buffer<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<BudgetedBuffer, Report<TransportError>>
@@ -452,7 +455,7 @@ async fn encode_rkyv_buffer_within<T>(
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let class = reservation.class();
+    let class = reservation.charge();
     let encoding = RkyvEncoding { value };
     let attempt = executor
         .run(
@@ -485,14 +488,14 @@ pub(crate) async fn encode_stream_request(
 ) -> Result<ChargedBytes, Report<TransportError>> {
     let class = envelope.request.class;
     let limit = class.control_body_limit(executor);
-    let buffer = encode_rkyv_buffer(executor, class.memory_class(), limit, envelope).await?;
+    let buffer = encode_rkyv_buffer(executor, class.charge(), limit, envelope).await?;
     Ok(ChargedBytes::from_buffer(buffer))
 }
 
 /// Serialize one typed value directly into a budgeted writer, in [`WIRE_FORM`].
 pub(crate) async fn encode_rkyv<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<ChargedBytes, Report<TransportError>>
@@ -540,7 +543,7 @@ pub(crate) async fn until_ended<T>(
 /// left to answer. A failure `ended` reports instead is returned as it is.
 pub(crate) async fn encode_answer<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
     ended: impl Future<Output = Result<(), Report<TransportError>>>,
@@ -558,7 +561,7 @@ where
 /// Serialize a nested typed-request value while retaining its charge beside the resulting Vec.
 pub(crate) async fn encode_rkyv_payload<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<EncodedPayload, Report<TransportError>>
@@ -749,7 +752,7 @@ where
 /// kind, its stream. A request it serves keeps its stream open until its handler answers.
 pub(crate) async fn decode_rkyv_payload<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     bytes: Vec<u8>,
 ) -> Result<Decoded<T>, Report<TransportError>>
 where
@@ -898,10 +901,14 @@ mod simulation_checks {
                             receiver_epoch: 41,
                             disposition: RelayGrantDisposition::BodyReceived,
                         };
-                        let bytes =
-                            encode_rkyv(&executor, MemoryClass::Management, 4096, response.clone())
-                                .await
-                                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+                        let bytes = encode_rkyv(
+                            &executor,
+                            MemoryClass::Management.into(),
+                            4096,
+                            response.clone(),
+                        )
+                        .await
+                        .map_err(|error| io::Error::other(format!("{error:?}")))?;
                         // A receiver reads an answer together with the room its decoding takes.
                         let decoding = executor
                             .try_reserve(

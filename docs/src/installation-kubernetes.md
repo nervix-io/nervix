@@ -42,6 +42,11 @@ manage Nervix clusters in any namespace.
 
 ## Create The Initial User Secret
 
+After bootstrap, rotate an existing cluster account with `ALTER USER … SET PASSWORD`. Update the
+deployments that use the account and open fresh client sessions. Each server ends the account's
+earlier sessions when it applies the change. Keeping a bootstrap secret on the deployment does not
+change an existing user's password on restart.
+
 Create a namespace and a Secret containing the initial password for the `default` user. Use a
 password file that contains the exact password without a trailing newline, and do not commit that
 file. The password needs at least 15 characters and at most 128 bytes
@@ -134,9 +139,10 @@ database path, shutdown timeout, node tags and bootstrap options. `spec.logFilte
 The node uses its detected capacity to size its execution budgets.
 `DESCRIBE CLUSTER` and `SHOW NODES` report each node's committed CPU count and memory.
 
-With the default 3 GiB limit, a node derives 1,435 MiB of execution budgets, 192 MiB of client
-credit and 64 MiB of database caches, 1,691 MiB that its startup check requires the limit to hold,
-and pauses its ingestors at 2,688 MiB of allocated memory. These are ceilings rather than
+With the default 3 GiB limit, a node derives 2,150.4 MiB for Data and the four extras together
+(1,720.32 MiB for Data and 107.52 MiB for each extra) and 64 MiB of database caches, 2,214.4 MiB
+that its startup check requires the limit to hold, and pauses its ingestors at 2,688 MiB of
+allocated memory. These are ceilings rather than
 allocations; leave room beside them for graph state, engine allocations and stacks. A memory limit
 that cannot hold a node's budgets refuses that pod's start.
 
@@ -168,7 +174,9 @@ Cluster parameters, such as the replica count, are policy the whole cluster shar
 passes no cluster parameter option to any node. Restarting a pod, recreating it on its persistent
 volume, rolling the StatefulSet and scaling it therefore change no parameter. The shipped
 three-node example requests two replicas, so each piece of runtime state is replicated to both
-other nodes. Parameters left out of the request keep the server's defaults.
+other nodes. Parameters left out of the request keep the server's defaults (`RUNTIME_STATE_REPLICA_COUNT`
+defaults to `1` on newly bootstrapped clusters; existing clusters keep whatever value they already
+committed).
 
 To start a new cluster with other values, request them in `spec.initialClusterParameters`:
 

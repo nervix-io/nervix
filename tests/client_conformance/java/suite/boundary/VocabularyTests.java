@@ -84,6 +84,55 @@ public final class VocabularyTests {
         assertEquals(3, Nervix.StateChangeFailure.INTERRUPTED.code());
         assertEquals(4, Nervix.StateChangeFailure.REFUSED.code());
         assertEquals(5, Nervix.StateChangeFailure.ASSIGNMENT_FAILED.code());
+        assertArrayEquals(new Nervix.SyncLevel[] { Nervix.SyncLevel.DURABLE_TO_OWNER, Nervix.SyncLevel.DURABLE_TO_REPLICAS, Nervix.SyncLevel.DURABLE_TO_ALL_REPLICAS, Nervix.SyncLevel.IN_MEMORY_TO_REPLICAS, Nervix.SyncLevel.IN_MEMORY_TO_ALL_REPLICAS }, Nervix.SyncLevel.values());
+        assertEquals(1, Nervix.SyncLevel.DURABLE_TO_OWNER.code());
+        assertEquals(2, Nervix.SyncLevel.DURABLE_TO_REPLICAS.code());
+        assertEquals(3, Nervix.SyncLevel.DURABLE_TO_ALL_REPLICAS.code());
+        assertEquals(4, Nervix.SyncLevel.IN_MEMORY_TO_REPLICAS.code());
+        assertEquals(5, Nervix.SyncLevel.IN_MEMORY_TO_ALL_REPLICAS.code());
+        assertArrayEquals(new Nervix.SyncEnding[] { Nervix.SyncEnding.REACHED, Nervix.SyncEnding.CANCELLED_BY_REQUEST, Nervix.SyncEnding.CANCELLED_BY_LIMIT, Nervix.SyncEnding.CANCELLED_BY_STOP, Nervix.SyncEnding.CANCELLED_BY_LEADERSHIP_LOSS, Nervix.SyncEnding.FAILED }, Nervix.SyncEnding.values());
+        assertEquals(1, Nervix.SyncEnding.REACHED.code());
+        assertEquals(2, Nervix.SyncEnding.CANCELLED_BY_REQUEST.code());
+        assertEquals(3, Nervix.SyncEnding.CANCELLED_BY_LIMIT.code());
+        assertEquals(4, Nervix.SyncEnding.CANCELLED_BY_STOP.code());
+        assertEquals(5, Nervix.SyncEnding.CANCELLED_BY_LEADERSHIP_LOSS.code());
+        assertEquals(6, Nervix.SyncEnding.FAILED.code());
+        assertArrayEquals(new Nervix.PartitionSyncOutcome[] { Nervix.PartitionSyncOutcome.REACHED, Nervix.PartitionSyncOutcome.CANCELLED, Nervix.PartitionSyncOutcome.FAILED }, Nervix.PartitionSyncOutcome.values());
+        assertEquals(1, Nervix.PartitionSyncOutcome.REACHED.code());
+        assertEquals(2, Nervix.PartitionSyncOutcome.CANCELLED.code());
+        assertEquals(3, Nervix.PartitionSyncOutcome.FAILED.code());
+        assertArrayEquals(new Nervix.SyncWaitKind[] { Nervix.SyncWaitKind.NO_OWNER, Nervix.SyncWaitKind.OWNER, Nervix.SyncWaitKind.SAVE, Nervix.SyncWaitKind.CAPACITY, Nervix.SyncWaitKind.SERVERS, Nervix.SyncWaitKind.REPLICAS }, Nervix.SyncWaitKind.values());
+        assertEquals(1, Nervix.SyncWaitKind.NO_OWNER.code());
+        assertEquals(2, Nervix.SyncWaitKind.OWNER.code());
+        assertEquals(3, Nervix.SyncWaitKind.SAVE.code());
+        assertEquals(4, Nervix.SyncWaitKind.CAPACITY.code());
+        assertEquals(5, Nervix.SyncWaitKind.SERVERS.code());
+        assertEquals(6, Nervix.SyncWaitKind.REPLICAS.code());
+        assertArrayEquals(new Nervix.SyncFailure[] { Nervix.SyncFailure.OWNER_LOST, Nervix.SyncFailure.SAVE_FAILED }, Nervix.SyncFailure.values());
+        assertEquals(1, Nervix.SyncFailure.OWNER_LOST.code());
+        assertEquals(2, Nervix.SyncFailure.SAVE_FAILED.code());
+        assertArrayEquals(new Nervix.OwnershipStateComponent[] { Nervix.OwnershipStateComponent.BRANCH_AGGREGATED, Nervix.OwnershipStateComponent.BRANCH_LIFECYCLE, Nervix.OwnershipStateComponent.DEDUPLICATOR, Nervix.OwnershipStateComponent.KAFKA_OFFSETS, Nervix.OwnershipStateComponent.MATERIALIZED_RELAY, Nervix.OwnershipStateComponent.WASM_PROCESSOR, Nervix.OwnershipStateComponent.WINDOW_PROCESSOR, Nervix.OwnershipStateComponent.INFERENCER, Nervix.OwnershipStateComponent.REORDERER_ROWS, Nervix.OwnershipStateComponent.CORRELATOR_RECORDS, Nervix.OwnershipStateComponent.REQUIRED_WAIT_MESSAGES, Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS, Nervix.OwnershipStateComponent.ICEBERG_STAGED_ROWS, Nervix.OwnershipStateComponent.RATE_LIMIT_ALLOWANCES }, Nervix.OwnershipStateComponent.values());
+        assertEquals(1, Nervix.OwnershipStateComponent.BRANCH_AGGREGATED.code());
+        assertEquals(2, Nervix.OwnershipStateComponent.BRANCH_LIFECYCLE.code());
+        assertEquals(3, Nervix.OwnershipStateComponent.DEDUPLICATOR.code());
+        assertEquals(4, Nervix.OwnershipStateComponent.KAFKA_OFFSETS.code());
+        assertEquals(5, Nervix.OwnershipStateComponent.MATERIALIZED_RELAY.code());
+        assertEquals(6, Nervix.OwnershipStateComponent.WASM_PROCESSOR.code());
+        assertEquals(7, Nervix.OwnershipStateComponent.WINDOW_PROCESSOR.code());
+        assertEquals(8, Nervix.OwnershipStateComponent.INFERENCER.code());
+        assertEquals(9, Nervix.OwnershipStateComponent.REORDERER_ROWS.code());
+        assertEquals(10, Nervix.OwnershipStateComponent.CORRELATOR_RECORDS.code());
+        assertEquals(11, Nervix.OwnershipStateComponent.REQUIRED_WAIT_MESSAGES.code());
+        assertEquals(12, Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS.code());
+        assertEquals(13, Nervix.OwnershipStateComponent.ICEBERG_STAGED_ROWS.code());
+        assertEquals(14, Nervix.OwnershipStateComponent.RATE_LIMIT_ALLOWANCES.code());
+        assertArrayEquals(new Nervix.PlanBasis[] { Nervix.PlanBasis.REQUEST, Nervix.PlanBasis.MAXIMUM }, Nervix.PlanBasis.values());
+        assertEquals(1, Nervix.PlanBasis.REQUEST.code());
+        assertEquals(2, Nervix.PlanBasis.MAXIMUM.code());
+        assertArrayEquals(new Nervix.MemoryRoomBound[] { Nervix.MemoryRoomBound.DATA, Nervix.MemoryRoomBound.AVAILABLE_RAM, Nervix.MemoryRoomBound.CONTROL_GROUP }, Nervix.MemoryRoomBound.values());
+        assertEquals(1, Nervix.MemoryRoomBound.DATA.code());
+        assertEquals(2, Nervix.MemoryRoomBound.AVAILABLE_RAM.code());
+        assertEquals(3, Nervix.MemoryRoomBound.CONTROL_GROUP.code());
         assertArrayEquals(new Nervix.CellState[] {
             Nervix.CellState.VALUE, Nervix.CellState.NULL, Nervix.CellState.REDACTED
         }, Nervix.CellState.values());
@@ -126,7 +175,7 @@ public final class VocabularyTests {
         assertEquals(2, Nervix.Part.BRANCH.code());
 
         assertArrayEquals(new Nervix.Disposition[] {
-            Nervix.Disposition.COMPLETED, Nervix.Disposition.FAILED, Nervix.Disposition.NOT_LEADER, Nervix.Disposition.TRANSACTION_DETACHED, Nervix.Disposition.TRANSACTION_TAKEN_OVER, Nervix.Disposition.OUTCOME_UNKNOWN, Nervix.Disposition.EXECUTION_REFERENCE_CONFLICT, Nervix.Disposition.EXECUTION_REFERENCE_EXPIRED, Nervix.Disposition.PREVIEW_STALE
+            Nervix.Disposition.COMPLETED, Nervix.Disposition.FAILED, Nervix.Disposition.NOT_LEADER, Nervix.Disposition.TRANSACTION_DETACHED, Nervix.Disposition.TRANSACTION_TAKEN_OVER, Nervix.Disposition.OUTCOME_UNKNOWN, Nervix.Disposition.EXECUTION_REFERENCE_CONFLICT, Nervix.Disposition.EXECUTION_REFERENCE_EXPIRED, Nervix.Disposition.PREVIEW_STALE, Nervix.Disposition.USER_NOT_FOUND, Nervix.Disposition.PASSWORD_TOO_SHORT, Nervix.Disposition.PASSWORD_TOO_LONG
         }, Nervix.Disposition.values());
         assertEquals(1, Nervix.Disposition.COMPLETED.code());
         assertEquals(2, Nervix.Disposition.FAILED.code());
@@ -137,6 +186,9 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.Disposition.EXECUTION_REFERENCE_CONFLICT.code());
         assertEquals(8, Nervix.Disposition.EXECUTION_REFERENCE_EXPIRED.code());
         assertEquals(9, Nervix.Disposition.PREVIEW_STALE.code());
+        assertEquals(10, Nervix.Disposition.USER_NOT_FOUND.code());
+        assertEquals(11, Nervix.Disposition.PASSWORD_TOO_SHORT.code());
+        assertEquals(12, Nervix.Disposition.PASSWORD_TOO_LONG.code());
 
         assertArrayEquals(new Nervix.UploadFailure[] {
             Nervix.UploadFailure.INVALID_STREAM, Nervix.UploadFailure.RESOURCE_NOT_DECLARED, Nervix.UploadFailure.SIZE_MISMATCH, Nervix.UploadFailure.QUOTA_EXCEEDED, Nervix.UploadFailure.INSTALLATION_FAILED, Nervix.UploadFailure.IDENTITY_CONFLICT
@@ -309,15 +361,26 @@ public final class VocabularyTests {
         assertEquals(8, Nervix.BatchDefect.INVALID_DATA.code());
 
         assertArrayEquals(new Nervix.SubmissionRowResult[] {
-            Nervix.SubmissionRowResult.ACK_TIMED_OUT, Nervix.SubmissionRowResult.REJECTED, Nervix.SubmissionRowResult.INTERRUPTED
+            Nervix.SubmissionRowResult.ACK_TIMED_OUT, Nervix.SubmissionRowResult.REJECTED,
+            Nervix.SubmissionRowResult.INTERRUPTED, Nervix.SubmissionRowResult.THROTTLED,
+            Nervix.SubmissionRowResult.NOT_TAKEN
         }, Nervix.SubmissionRowResult.values());
         assertEquals(1, Nervix.SubmissionRowResult.ACK_TIMED_OUT.code());
         assertEquals(2, Nervix.SubmissionRowResult.REJECTED.code());
         assertEquals(3, Nervix.SubmissionRowResult.INTERRUPTED.code());
-        var row = new Nervix.SubmissionRow(7, Nervix.SubmissionRowResult.REJECTED, "row rejected");
+        assertEquals(4, Nervix.SubmissionRowResult.THROTTLED.code());
+        assertEquals(5, Nervix.SubmissionRowResult.NOT_TAKEN.code());
+        var row = new Nervix.SubmissionRow(7, Nervix.SubmissionRowResult.REJECTED, "row rejected", null);
         assertEquals(7, row.row());
         assertEquals(Nervix.SubmissionRowResult.REJECTED, row.result());
         assertEquals("row rejected", row.message());
+        assertNull(row.retryAfterNanos());
+        var throttled = new Nervix.SubmissionRow(8, Nervix.SubmissionRowResult.THROTTLED, "", 250_000_000L);
+        assertEquals(Nervix.SubmissionRowResult.THROTTLED, throttled.result());
+        assertEquals(Long.valueOf(250_000_000L), throttled.retryAfterNanos());
+        var notTaken = new Nervix.SubmissionRow(9, Nervix.SubmissionRowResult.NOT_TAKEN, "", null);
+        assertEquals(Nervix.SubmissionRowResult.NOT_TAKEN, notTaken.result());
+        assertNull(notTaken.retryAfterNanos());
 
         assertArrayEquals(new Nervix.Uncertainty[] {
             Nervix.Uncertainty.OWNER_LOST, Nervix.Uncertainty.SESSION_LOST
@@ -340,7 +403,7 @@ public final class VocabularyTests {
         assertEquals(2, Nervix.CompletionKind.LOCAL_DIRECTORY_LOOKUP.code());
 
         assertArrayEquals(new Nervix.FailureKind[] {
-            Nervix.FailureKind.INVALID_ARGUMENT, Nervix.FailureKind.CONNECT, Nervix.FailureKind.TRANSPORT, Nervix.FailureKind.UNCERTAIN, Nervix.FailureKind.REJECTED, Nervix.FailureKind.DEADLINE, Nervix.FailureKind.CANCELLED, Nervix.FailureKind.OVERFLOW, Nervix.FailureKind.PROTOCOL, Nervix.FailureKind.TYPE, Nervix.FailureKind.CLOSED, Nervix.FailureKind.INTERRUPTED, Nervix.FailureKind.REOPEN_REQUIRED, Nervix.FailureKind.FATAL
+            Nervix.FailureKind.INVALID_ARGUMENT, Nervix.FailureKind.CONNECT, Nervix.FailureKind.TRANSPORT, Nervix.FailureKind.UNCERTAIN, Nervix.FailureKind.REJECTED, Nervix.FailureKind.DEADLINE, Nervix.FailureKind.CANCELLED, Nervix.FailureKind.OVERFLOW, Nervix.FailureKind.PROTOCOL, Nervix.FailureKind.TYPE, Nervix.FailureKind.CLOSED, Nervix.FailureKind.INTERRUPTED, Nervix.FailureKind.REOPEN_REQUIRED, Nervix.FailureKind.FATAL, Nervix.FailureKind.AUTHENTICATION_REVOKED
         }, Nervix.FailureKind.values());
         assertEquals(1, Nervix.FailureKind.INVALID_ARGUMENT.code());
         assertEquals(2, Nervix.FailureKind.CONNECT.code());
@@ -356,6 +419,8 @@ public final class VocabularyTests {
         assertEquals(12, Nervix.FailureKind.INTERRUPTED.code());
         assertEquals(13, Nervix.FailureKind.REOPEN_REQUIRED.code());
         assertEquals(14, Nervix.FailureKind.FATAL.code());
+        assertEquals(15, Nervix.FailureKind.AUTHENTICATION_REVOKED.code());
+        assertEquals(Nervix.ClientException.class, Nervix.AuthenticationRevokedException.class.getSuperclass());
 
     }
 
@@ -457,15 +522,96 @@ public final class VocabularyTests {
         assertEquals(List.of(changed), stateChange.partitions());
         assertEquals(List.of(failed), stateChange.failedBranches());
         assertEquals(7, stateChange.failedBranchesNotShown());
+        var requested = new Nervix.PlannedMemory(-1L, false);
+        assertEquals("18446744073709551615", Long.toUnsignedString(requested.bytes()));
+        assertFalse(requested.atLeast());
+        var most = new Nervix.PlannedMemory(4096, true);
+        var node = new Nervix.NodeShortfall("DEDUPLICATOR", "first_seen", 2, most, Nervix.PlanBasis.MAXIMUM, "node-2");
+        assertEquals("DEDUPLICATOR", node.entityKind());
+        assertEquals("first_seen", node.entity());
+        assertEquals(2, node.units());
+        assertSame(most, node.planned());
+        assertEquals(Nervix.PlanBasis.MAXIMUM, node.basis());
+        assertEquals("node-2", node.elsewhere());
+        var room = new Nervix.MemoryRoom(1024, Nervix.MemoryRoomBound.CONTROL_GROUP, "/orders/server", false);
+        assertEquals(1024, room.bytes());
+        assertEquals(Nervix.MemoryRoomBound.CONTROL_GROUP, room.bound());
+        assertEquals("/orders/server", room.controlGroup());
+        assertFalse(room.complete());
+        var shortBy = new Nervix.PlannedMemory(3072, true);
+        var shortfall = new Nervix.ServerShortfall("node-1", room, most, shortBy, List.of(node));
+        assertEquals("node-1", shortfall.server());
+        assertSame(room, shortfall.room());
+        assertSame(most, shortfall.planned());
+        assertSame(shortBy, shortfall.shortBy());
+        assertEquals(List.of(node), shortfall.nodes());
+        var awaiting = new Nervix.AwaitingMemory("INGESTOR", "orders_in", requested, Nervix.PlanBasis.REQUEST);
+        assertEquals("INGESTOR", awaiting.entityKind());
+        assertEquals("orders_in", awaiting.entity());
+        assertSame(requested, awaiting.planned());
+        assertEquals(Nervix.PlanBasis.REQUEST, awaiting.basis());
+        var crowded = new Nervix.CrowdedParametrizer("by_customer", 5, 3);
+        assertEquals("by_customer", crowded.parametrizer());
+        assertEquals(5, crowded.partitions());
+        assertEquals(3, crowded.maxBranches());
+        var warnings = new Nervix.MemoryWarnings(List.of(shortfall), List.of(awaiting), List.of(crowded));
+        assertEquals(List.of(shortfall), warnings.shortfalls());
+        assertEquals(List.of(awaiting), warnings.awaiting());
+        assertEquals(List.of(crowded), warnings.crowded());
         var refused = new Nervix.RefusedGraphs(43, "orders", "relay 'paid' names no schema");
         assertEquals(43, refused.revision());
         assertEquals("orders", refused.domain());
         assertEquals("relay 'paid' names no schema", refused.reason());
-        var status = new Nervix.ClusterStatus("node-3", null, refused, "{}");
+        var underReplicated = new Nervix.UnderReplicatedUnit("orders", "DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.SINGLE, null, 0L, 1L);
+        assertEquals("orders", underReplicated.domain());
+        assertEquals("DEDUPLICATOR", underReplicated.entityKind());
+        assertEquals("ledger", underReplicated.entity());
+        assertEquals(Nervix.InspectionUnitKind.SINGLE, underReplicated.unitKind());
+        assertNull(underReplicated.unitIndex());
+        assertEquals(0L, underReplicated.replicas());
+        assertEquals(1L, underReplicated.requestedReplicas());
+        var status = new Nervix.ClusterStatus("node-3", null, refused, List.of(underReplicated), "{}");
         assertEquals("node-3", status.node());
         assertNull(status.loadedRevision());
         assertEquals(refused, status.refused());
+        assertEquals(List.of(underReplicated), status.underReplicatedUnits());
         assertEquals("{}", status.json());
+        var levelled = new Nervix.PartitionSync("DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.INSTANCE, -1L, "node-1", 4294967295L, 4294967295L, Nervix.PartitionSyncOutcome.REACHED, null, null);
+        assertEquals("DEDUPLICATOR", levelled.entityKind());
+        assertEquals("ledger", levelled.entity());
+        assertEquals(Nervix.InspectionUnitKind.INSTANCE, levelled.unitKind());
+        assertEquals("18446744073709551615", Long.toUnsignedString(levelled.unitIndex()));
+        assertEquals("node-1", levelled.owner());
+        assertEquals(4294967295L, levelled.confirmed());
+        assertEquals(4294967295L, levelled.asked());
+        assertEquals(Nervix.PartitionSyncOutcome.REACHED, levelled.outcome());
+        assertNull(levelled.waitingFor());
+        assertNull(levelled.failure());
+        var saving = new Nervix.SyncWait(Nervix.SyncWaitKind.SAVE, List.of(Nervix.OwnershipStateComponent.DEDUPLICATOR), null, null);
+        assertEquals(Nervix.SyncWaitKind.SAVE, saving.kind());
+        assertEquals(List.of(Nervix.OwnershipStateComponent.DEDUPLICATOR), saving.states());
+        assertNull(saving.assigned());
+        assertNull(saving.nodes());
+        assertEquals(1L, new Nervix.SyncWait(Nervix.SyncWaitKind.SERVERS, null, 1L, null).assigned());
+        assertEquals(List.of("node-2"), new Nervix.SyncWait(Nervix.SyncWaitKind.REPLICAS, null, null, List.of("node-2")).nodes());
+        var called = new Nervix.PartitionSync("DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.SINGLE, null, null, 0, 2, Nervix.PartitionSyncOutcome.CANCELLED, saving, null);
+        assertNull(called.unitIndex());
+        assertNull(called.owner());
+        assertEquals(saving, called.waitingFor());
+        var lost = new Nervix.PartitionSync("DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.PARTITION, 3L, "node-1", 1, 2, Nervix.PartitionSyncOutcome.FAILED, null, Nervix.SyncFailure.OWNER_LOST);
+        assertEquals(Nervix.SyncFailure.OWNER_LOST, lost.failure());
+        var unsaved = new Nervix.UnsavedStates("EMITTER", "receipts", List.of(Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS));
+        assertEquals("EMITTER", unsaved.entityKind());
+        assertEquals("receipts", unsaved.entity());
+        assertEquals(List.of(Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS), unsaved.states());
+        var sync = new Nervix.SyncReport("tenant", Nervix.SyncLevel.DURABLE_TO_REPLICAS, 2L, Nervix.SyncEnding.CANCELLED_BY_LIMIT, -1L, List.of(levelled, called), List.of(unsaved));
+        assertEquals("tenant", sync.domain());
+        assertEquals(Nervix.SyncLevel.DURABLE_TO_REPLICAS, sync.level());
+        assertEquals(2L, sync.levelReplicas());
+        assertEquals(Nervix.SyncEnding.CANCELLED_BY_LIMIT, sync.ending());
+        assertEquals("18446744073709551615", Long.toUnsignedString(sync.cancelAfterNanos()));
+        assertEquals(List.of(levelled, called), sync.partitions());
+        assertEquals(List.of(unsaved), sync.unsaved());
         var mapping = new Nervix.PacedClock(1, 100, 10, 1000, 2000, 2.0);
         assertEquals(1, mapping.generation());
         assertEquals(100, mapping.periodNanos());

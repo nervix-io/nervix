@@ -88,17 +88,22 @@ pub use nervix_models::{
     ClientProcessingFailure, ClientProducerAdmission, ClientProducerDescription,
     ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
     ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionRefusal,
-    ClientSubmissionRows, ClusterStatus, CommandExecutionReference, DiscardedWorkKind,
-    DomainAdmissionWindow, DomainClockObservation, DomainClockObservedState,
+    ClientSubmissionRows, ClusterStatus, CommandExecutionReference, CurrentUserInspection,
+    DiscardedWorkKind, DomainAdmissionWindow, DomainClockObservation, DomainClockObservedState,
     DomainClockTickObservation, DomainName, DomainStopReport, DropReport, EmitterName,
     ExistingUserPolicy, ImpactPlanningBasis, IngestorName, NodeGraphs, NodeInspection,
-    NodeInspectionRecord, NodeInspectionRow, NodeLoss, NodeStopReport, PacedDomainClock,
-    RefusedGraphs, ResourceUploadIdentity, Restore, RestoreArchive, RestoreMode, RestoreReport,
-    RestoreScope, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
-    RestoredUsers, SchemaField, StopCut, StopCutKind, StopCutReason, StopCuts, StopEnding,
-    StopReport, StopRequestId, SubscriptionDeliveryBehavior, Timestamp, TransactionImpactReport,
-    TransactionInspection, TransactionLifecycle, TransactionOperationAdmission,
-    TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+    NodeInspectionRecord, NodeInspectionRow, NodeLoss, NodeStopReport, OwnershipStateComponent,
+    PacedDomainClock, PartitionSync, PartitionSyncOutcome, RefusedGraphs, ResourceUploadIdentity,
+    Restore, RestoreArchive, RestoreMode, RestoreReport, RestoreScope, RestoreStep,
+    RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopCut,
+    StopCutKind, StopCutReason, StopCuts, StopEnding, StopReport, StopRequestId,
+    SubscriptionDeliveryBehavior, SyncCancellation, SyncCounts, SyncEnding, SyncFailure, SyncLevel,
+    SyncReplicas, SyncReport, SyncTarget, SyncWait, SyncedPartition, Timestamp,
+    TransactionImpactReport, TransactionInspection, TransactionLifecycle,
+    TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
+    TransactionPreviewIdentity, TransactionStatus, UnderReplicatedUnit, UserAccessStatus,
+    UserCreateDeclaration, UserDescription, UserDirectoryEntry, UserDirectoryPage, UserInspection,
+    UserInspectionRefusal, UserInspectionRefused,
 };
 pub use outcome::{CommandOutcome, ResourceUploadOutcome};
 pub use producer::{
@@ -127,6 +132,12 @@ pub fn split_query_statements(query: &str) -> error_stack::Result<Vec<&str>, Que
         .collect())
 }
 
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod password_privacy_tests;
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,

@@ -15,7 +15,7 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{
     BinaryOperator, BuiltinFunctionName, FieldReference, FieldScope, IngestorEntityKind,
     KafkaIngestor, Literal, RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity,
-    RateLimit, RateLimits, RateQuantity,
+    RateLimit, RateLimitBehavior, RateLimits, RateQuantity,
 };
 
 use super::*;
@@ -29,11 +29,17 @@ fn quantity(text: &str) -> RateQuantity {
 }
 
 fn clause(count: &str, measure: Option<Expression>, period: &str) -> RateLimit {
+    let behavior = if measure.is_some() {
+        RateLimitBehavior::Skip
+    } else {
+        RateLimitBehavior::Pause
+    };
     RateLimit {
         count: quantity(count),
         measure,
         period: period.to_owned(),
         burst: quantity("10"),
+        behavior,
     }
 }
 
@@ -196,7 +202,7 @@ fn a_clause_that_declares_no_allowance_is_refused_by_its_position() {
 }
 
 #[test]
-fn a_rabbitmq_no_ack_ingestor_admits_a_clause_its_held_source_honors() {
+fn a_rabbitmq_no_ack_ingestor_accepts_skip_and_refuses_pause() {
     let bytes = vec![3; 1024];
     let kind = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);
@@ -207,6 +213,64 @@ fn a_rabbitmq_no_ack_ingestor_admits_a_clause_its_held_source_honors() {
         panic!("the generated ingestor reads a RabbitMQ queue");
     };
     entity.mode = RabbitMqIngestMode::NoAck;
-    entity.rate_limits = RateLimits::from(vec![clause("10", None, "1s")]);
-    clauses(&ingestor).assured("RABBITMQ QUEUE in MODE NO ACK accepts this rate limit");
+    entity.rate_limits = RateLimits::from(vec![RateLimit {
+        behavior: RateLimitBehavior::Skip,
+        ..clause("10", None, "1s")
+    }]);
+    clauses(&ingestor).assured("RABBITMQ QUEUE in MODE NO ACK accepts SKIP");
+
+    let IngestorInput::Transport(input) = &mut ingestor.input else {
+        panic!("a RabbitMQ ingestor reads a transport");
+    };
+    let IngestorEntity::RabbitMq(RabbitMqIngestor::Queue(entity)) = &mut input.source else {
+        panic!("the generated ingestor reads a RabbitMQ queue");
+    };
+    entity.rate_limits = RateLimits::from(vec![RateLimit {
+        behavior: RateLimitBehavior::Pause,
+        ..clause("10", None, "1s")
+    }]);
+    let error = clauses(&ingestor).expect_err("RABBITMQ QUEUE in MODE NO ACK refuses PAUSE");
+    assert!(
+        error
+            .to_string()
+            .contains("In NO ACK the broker deletes a delivery when it sends it"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_client_producer_accepts_pause_and_skip_and_refuses_batch_payload_measures() {
+    let bytes = vec![7; 1024];
+    let kind = IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer);
+    let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);
+    let IngestorInput::Client(input) = &mut ingestor.input else {
+        panic!("the generated ingestor reads a client producer");
+    };
+    input.rate_limits = RateLimits::from(vec![
+        RateLimit {
+            behavior: RateLimitBehavior::Pause,
+            ..clause("10", None, "1s")
+        },
+        RateLimit {
+            behavior: RateLimitBehavior::Skip,
+            ..clause("20", None, "1s")
+        },
+    ]);
+    clauses(&ingestor).assured("CLIENT PRODUCER accepts counting PAUSE and SKIP clauses");
+    measures(&ingestor).assured("counting clauses need no per-row measure");
+
+    for field in ["rows", "bytes"] {
+        let IngestorInput::Client(input) = &mut ingestor.input else {
+            panic!("the generated ingestor reads a client producer");
+        };
+        input.rate_limits = RateLimits::from(vec![RateLimit {
+            behavior: RateLimitBehavior::Skip,
+            ..clause("10", Some(payload(field)), "1s")
+        }]);
+        let issue = measure_issue(measures(&ingestor), 1);
+        assert!(
+            matches!(issue, RateLimitMeasureIssue::BatchPayloadField { .. }),
+            "CLIENT PRODUCER refuses OF payload.{field}: got {issue:?}"
+        );
+    }
 }

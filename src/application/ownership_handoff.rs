@@ -23,6 +23,7 @@ use std::{
 };
 
 use error_stack::{Report, ResultExt as _};
+use fingerprints::{HandoffFingerprints, ownership_fingerprints};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
@@ -38,7 +39,7 @@ use nervix_interconnect::{
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     PrepareOwnershipHandoffStateRequest as RemotePrepareOwnershipHandoffStateRequest,
     ReconcileOwnershipHandoffPreparationsRequest as RemoteReconcileOwnershipHandoffPreparationsRequest,
-    Transport,
+    RetryEnd, Transport,
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName,
@@ -60,6 +61,8 @@ use super::{
     entity_gate::{
         ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, HoldSettlement,
     },
+    owed_request::{self, CommittedMember, Owed},
+    prepared_takeovers::TakeoverRound,
     session_service::SessionServiceImpl,
     transaction::TransactionStepImpactRecorder,
 };
@@ -70,65 +73,6 @@ use crate::{
     },
     runtime::{OwnershipHandoffError, OwnershipHandoffResult, Runtime},
 };
-
-fn ownership_fingerprints(
-    scheduled: &ScheduledDomain,
-) -> OwnershipHandoffResult<OwnershipFingerprints<'_>> {
-    OwnershipFingerprints::of(scheduled)
-        .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))
-}
-
-/// What the preparation of one unit is fenced by: the unit's ownership before its move commits and
-/// after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UnitHandoffFingerprints {
-    base: [u8; 32],
-    target: [u8; 32],
-}
-
-/// What the preparation of every unit a handoff moves or reads is fenced by.
-#[derive(Debug, Clone)]
-struct HandoffFingerprints {
-    units: BTreeMap<NodeUnitRef, UnitHandoffFingerprints>,
-}
-
-impl HandoffFingerprints {
-    fn of(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-    ) -> OwnershipHandoffResult<Self> {
-        let current = ownership_fingerprints(current)?;
-        let planned = ownership_fingerprints(planned)?;
-        let mut units = BTreeMap::new();
-        for moved in moves {
-            let mut read = vec![NodeUnitRef::new(moved.entity.clone(), moved.unit)];
-            match &moved.input {
-                PlannedOwnershipInput::Unit => {}
-                PlannedOwnershipInput::IngestorUnits(layout) => {
-                    for (unit, _) in &layout.sources {
-                        read.push(NodeUnitRef::new(moved.entity.clone(), *unit));
-                    }
-                }
-            }
-            for unit in read {
-                let fingerprints = UnitHandoffFingerprints {
-                    base: current.base(&unit),
-                    target: planned.target(&unit),
-                };
-                units.insert(unit, fingerprints);
-            }
-        }
-        Ok(Self { units })
-    }
-
-    fn of_unit(&self, entity: &NodeRef, unit: Unit) -> UnitHandoffFingerprints {
-        *self
-            .units
-            .get(&NodeUnitRef::new(entity.clone(), unit))
-            .verified("a handoff fingerprints every unit its moves name before it prepares any")
-    }
-}
 
 pub(in crate::application) struct PlannedOwnershipHandoff {
     operation_id: String,
@@ -607,11 +551,15 @@ pub(in crate::application) struct ForcedOwnershipRecoveryCoordinator<'a> {
         &'a BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
 }
 
-/// Retains every request that might have reached a destination. A decision that is refused
+/// Retains every request that might have reached a participant. A decision that is refused
 /// before publication, or rejected by the commit fence, owns their cleanup.
 pub(super) struct ForcedRecoveryPreparations<'a> {
     service: &'a SessionServiceImpl,
+    tenure: LeaderTenure,
     round: ForcedOwnershipRecoveryRound,
+    /// Lists the units that move for whoever relies on their owners, until this decision is applied
+    /// or given up. A decision that moves none has no list.
+    listed: Option<TakeoverRound<'a>>,
     attempts: Vec<RemotePrepareForcedOwnershipRecoveryRequest>,
     source_attempts: Vec<(ClusterNodeName, RemotePrepareForcedOwnershipRecoveryRequest)>,
     publication_may_be_applied: bool,
@@ -621,16 +569,42 @@ pub(super) struct ForcedRecoveryPreparations<'a> {
 impl<'a> ForcedRecoveryPreparations<'a> {
     pub(super) fn new(
         service: &'a SessionServiceImpl,
+        tenure: LeaderTenure,
         round: ForcedOwnershipRecoveryRound,
     ) -> Self {
         Self {
             service,
+            tenure,
             round,
+            listed: None,
             attempts: Vec::new(),
             source_attempts: Vec::new(),
             publication_may_be_applied: false,
             publication_confirmed: false,
         }
+    }
+
+    /// Lists the units of `moves` as being taken over. A destination may choose the copy it goes on
+    /// from as soon as it is asked, so this precedes every request.
+    fn list_units(&mut self, domain: &DomainName, moves: &[PlannedOwnershipMove]) {
+        let mut units = BTreeSet::new();
+        for moved in moves {
+            units.insert(NodeUnitRef::new(moved.entity.clone(), moved.unit));
+            match &moved.input {
+                PlannedOwnershipInput::Unit => {}
+                PlannedOwnershipInput::IngestorUnits(layout) => {
+                    for (source, _) in &layout.sources {
+                        units.insert(NodeUnitRef::new(moved.entity.clone(), *source));
+                    }
+                }
+            }
+        }
+        if units.is_empty() {
+            return;
+        }
+        let takeovers = &self.service.inner.prepared_takeovers;
+        let round = self.round.coordination.clone();
+        self.listed = Some(takeovers.begin(round, domain.clone(), units));
     }
 
     pub(super) fn begin_publication(&mut self) {
@@ -654,99 +628,16 @@ impl Drop for ForcedRecoveryPreparations<'_> {
             return;
         }
         let service = self.service.clone();
-        let mut attempts = std::mem::take(&mut self.attempts)
+        let tenure = self.tenure.clone();
+        let attempts = std::mem::take(&mut self.attempts)
             .into_iter()
             .map(|request| (request.destination.clone(), request))
             .chain(std::mem::take(&mut self.source_attempts))
             .collect::<Vec<_>>();
         let publication_uncertain = self.publication_may_be_applied;
         self.service.inner.service_tasks.spawn(async move {
-            let retry_interval = service
-                .inner
-                .operational
-                .control_plane
-                .entity_gate_release_retry_interval();
-            if publication_uncertain {
-                // A failed publication can have committed before its answer was lost. An
-                // authoritative barrier settles it before any participant discards its copies.
-                let settled = service
-                    .inner
-                    .drain_support_shutdown
-                    .run_until_cancelled(async {
-                        loop {
-                            nervix_primitives::task::consume_budget().await;
-                            if service.inner.consensus.current_leader().await.as_ref()
-                                != Some(service.inner.consensus.local_node_id())
-                            {
-                                return false;
-                            }
-                            if let Ok(authority) =
-                                service.inner.interconnect.next_coordination_identity()
-                                && service
-                                    .inner
-                                    .consensus
-                                    .establish_ownership_handoff_reconciliation(authority)
-                                    .await
-                                    .is_ok()
-                            {
-                                return true;
-                            }
-                            nervix_primitives::declare_timer!(
-                                retry,
-                                "Retry an uncertain forced-recovery proposal barrier while this node leads",
-                                setting = "control-plane-entity-gate-release-retry-interval" => sleep(retry_interval)
-                            )
-                            .await;
-                        }
-                    })
-                    .await;
-                if settled != Some(true) {
-                    // The next leader's reconciliation discards this leader's unpublished holds.
-                    return;
-                }
-                let schedule = service.inner.consensus.current_schedule().await;
-                let plan = match PlannedClusterRevision::of(&schedule) {
-                    Ok(plan) => plan,
-                    Err(error) => {
-                        warn!(error = %format_args!("{error:#}"),
-                            "could not classify an uncertain forced-recovery publication");
-                        return;
-                    }
-                };
-                attempts.retain(|(_, request)| {
-                    !plan.domains.get(&request.domain).is_some_and(|change| {
-                        Runtime::forced_recovery_is_committed(request, &change.revision)
-                    })
-                });
-            }
-            let mut pending = FuturesUnordered::new();
-            for (participant, preparation) in attempts {
-                let service = &service;
-                pending.push(async move {
-                    loop {
-                        nervix_primitives::task::consume_budget().await;
-                        match service
-                            .discard_forced_recovery_on_node(&participant, &preparation)
-                            .await
-                        {
-                            Ok(()) => return,
-                            Err(error) => debug!(
-                                domain = preparation.domain.as_str(),
-                                participant = %participant,
-                                operation_id = preparation.operation_id,
-                                error = %format_args!("{error:#}"),
-                                "forced recovery preparation discard remains pending"
-                            ),
-                        }
-                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the discard of a forced-recovery preparation, with no end but node stop. https://app.clickup.com/t/86bd9gtwp", sleep(retry_interval)).await;
-                    }
-                });
-            }
-            let cleanup = async { while pending.next().await.is_some() {} };
             service
-                .inner
-                .drain_support_shutdown
-                .run_until_cancelled(cleanup)
+                .cleanup_forced_recovery_preparations(&tenure, publication_uncertain, attempts)
                 .await;
         });
     }
@@ -770,7 +661,8 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         attempts: &mut ForcedRecoveryPreparations<'_>,
     ) -> ForcedRecoveryReadiness {
         let moves = planned_ownership_moves(Some(current), Some(target));
-        let fingerprints = match HandoffFingerprints::of(current, target, &moves) {
+        attempts.list_units(current.domain(), &moves);
+        let fingerprints = match HandoffFingerprints::for_forced_recovery(current, target, &moves) {
             Ok(fingerprints) => fingerprints,
             Err(reason) => {
                 self.reset_every_move(current, target, OwnershipStateResetCause::InvalidCheckpoint);
@@ -1275,6 +1167,53 @@ pub(in crate::application) fn format_planned_ownership_move(
     )
 }
 
+/// Ingestor units that an `ALTER` layout change removes or moves off their current primary node
+/// (plus any ingestor units moved across nodes in the same batch). Disabling quiesce buffering on
+/// these units before pausing surviving units lets them cleanly unsubscribe and drain into the
+/// still-running graph while surviving units remain subscribed.
+pub(in crate::application) fn departing_ingestor_units(
+    current: Option<&ScheduledDomain>,
+    planned: Option<&ScheduledDomain>,
+) -> Vec<NodeUnitRef> {
+    let (Some(current), Some(planned)) = (current, planned) else {
+        return Vec::new();
+    };
+    let moves = planned_ownership_moves(Some(current), Some(planned));
+    let has_ingestor_layout_change = moves
+        .iter()
+        .any(|moved| matches!(moved.input, PlannedOwnershipInput::IngestorUnits(_)));
+    if !has_ingestor_layout_change {
+        return Vec::new();
+    }
+    let mut departing = BTreeSet::new();
+    for moved in &moves {
+        match &moved.input {
+            PlannedOwnershipInput::IngestorUnits(layout) => {
+                let planned_node = planned.node(&moved.entity);
+                for (unit, old_owner) in &layout.sources {
+                    let stays_on_same_node = match planned_node {
+                        Some(node) => match node.placement.unit(*unit) {
+                            Some(placement) => placement.primary_node.as_ref() == Some(old_owner),
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    if !stays_on_same_node {
+                        departing.insert(NodeUnitRef::new(moved.entity.clone(), *unit));
+                    }
+                }
+            }
+            PlannedOwnershipInput::Unit
+                if moved.entity.kind == nervix_models::ModelKind::Ingestor =>
+            {
+                departing.insert(NodeUnitRef::new(moved.entity.clone(), moved.unit));
+            }
+            PlannedOwnershipInput::Unit => {}
+        }
+    }
+    departing.into_iter().collect()
+}
+
 pub(in crate::application) fn planned_relocation_count(
     current: Option<&ScheduledDomain>,
     planned: Option<&ScheduledDomain>,
@@ -1337,50 +1276,27 @@ pub(in crate::application) fn planned_move_change(
     inputs.depending_on(change, &handoff)
 }
 
-impl SessionServiceImpl {
-    async fn discard_forced_recovery_on_node(
-        &self,
-        participant: &ClusterNodeName,
-        preparation: &RemotePrepareForcedOwnershipRecoveryRequest,
-    ) -> OwnershipHandoffResult<()> {
-        if participant == self.inner.consensus.local_node_id() {
-            return self
-                .discard_local_forced_ownership_recovery(preparation.clone())
-                .await;
-        }
-        self.inner
-            .interconnect
-            .request(
-                participant,
-                DiscardForcedOwnershipRecoveryRequest {
-                    preparation: preparation.clone(),
-                },
-            )
-            .await
-            .map_err(|error| {
-                error.change_context(OwnershipHandoffError::Transport(
-                    "forced-recovery discard".to_owned(),
-                ))
-            })?
-            .map_err(OwnershipHandoffError::of_remote_rejection)
+fn planned_ownership_handoff_gate_purpose(moves: &[PlannedOwnershipMove]) -> EntityGatePurpose {
+    // An ALTER that changes an ingestor's INSTANCES freezes unit state without overriding
+    // surviving instances' ON QUIESCE mode; departing instances are already suspended by the
+    // departing-units drain before surviving instances pause. Real node-to-node moves keep
+    // EntityGatePurpose::OwnershipHandoff and ignore ON QUIESCE.
+    if moves
+        .iter()
+        .any(|moved| matches!(moved.input, PlannedOwnershipInput::IngestorUnits(_)))
+    {
+        EntityGatePurpose::IngestorLayoutChange
+    } else {
+        EntityGatePurpose::OwnershipHandoff
     }
+}
 
+impl SessionServiceImpl {
     pub(super) async fn discard_local_forced_ownership_recovery(
         &self,
         preparation: RemotePrepareForcedOwnershipRecoveryRequest,
     ) -> OwnershipHandoffResult<()> {
-        let observed_tenure = self.inner.consensus.current_leader_tenure();
-        let origin = &preparation.round.coordination;
-        if !observed_tenure.is_some_and(|tenure| {
-            preparation.round.leader_term < tenure.term()
-                || (preparation.round.leader_term == tenure.term()
-                    && origin.coordinator() == tenure.leader_id())
-        }) {
-            return Err(OwnershipHandoffError::participant(
-                "forced recovery discard names a leadership term or leader the destination has \
-                 not observed",
-            ));
-        }
+        self.observe_forced_recovery_round(&preparation.round).await;
         if preparation.destination != *self.inner.consensus.local_node_id() {
             self.inner
                 .runtime
@@ -1401,6 +1317,30 @@ impl SessionServiceImpl {
             .fault_injection()
             .observe_forced_recovery_discard(&domain);
         Ok(())
+    }
+
+    /// Waits until this node observed the leadership of `round`, or a later one. A discard from a
+    /// leadership this node has not observed yet is held until it has, which only this node's own
+    /// consensus can announce, rather than refused and sent again.
+    async fn observe_forced_recovery_round(&self, round: &ForcedOwnershipRecoveryRound) {
+        // Subscribed before the read, so a leadership observed after it wakes the wait.
+        let mut leadership = self.inner.consensus.subscribe_topology();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observed = self.inner.consensus.current_leader_tenure();
+            let origin = &round.coordination;
+            if observed.is_some_and(|tenure| {
+                round.leader_term < tenure.term()
+                    || (round.leader_term == tenure.term()
+                        && origin.coordinator() == tenure.leader_id())
+            }) {
+                return;
+            }
+            if !leadership.changed().await {
+                // Consensus stopped with this node, whose stop ends the request.
+                return std::future::pending().await;
+            }
+        }
     }
 
     /// Validates the captured request policy before the runtime's installation wait.
@@ -1449,11 +1389,12 @@ impl SessionServiceImpl {
         preparation_deadline: nervix_primitives::time::Instant,
         recorder: Option<&TransactionStepImpactRecorder>,
     ) -> Result<(), Report<DomainAlterError>> {
+        let purpose = gate.purpose();
         self.wait_for_cluster_entity_drain(
             gate,
             relays,
             targets,
-            EntityGatePurpose::OwnershipHandoff,
+            purpose,
             former_owners,
             preparation_deadline,
         )
@@ -1821,6 +1762,7 @@ impl SessionServiceImpl {
         // A node that hands batches to the owner of a relay the hold fences engages before that
         // owner, so that the batches it still sends enter the relay.
         let engagement_order = gate_plan.engagement_order(Some(current));
+        let handoff_purpose = planned_ownership_handoff_gate_purpose(&moves);
         let engagement = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -1831,7 +1773,7 @@ impl SessionServiceImpl {
                         domain,
                         relays,
                         targets,
-                        purpose: EntityGatePurpose::OwnershipHandoff,
+                        purpose: handoff_purpose,
                         participants: EntityGateParticipants::AvailableAmong(&participants),
                         carriers: &carriers,
                         engagement_order: &engagement_order,
@@ -1850,7 +1792,7 @@ impl SessionServiceImpl {
             () = self.leadership_ended(&tenure) => {
                 return Err(Report::new(DomainAlterError::EntityGate {
                     domain: domain.clone(),
-                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                    operation: handoff_purpose.operation_name(),
                     reason: "this node stopped leading the cluster before every participant held \
                              the planned move"
                         .to_string(),
@@ -1860,7 +1802,7 @@ impl SessionServiceImpl {
         .map_err(|_| {
             Report::new(DomainAlterError::EntityGate {
                 domain: domain.clone(),
-                operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                operation: handoff_purpose.operation_name(),
                 reason: "timed out preparing the ownership-handoff gate".to_string(),
             })
         })??;
@@ -2253,28 +2195,32 @@ impl SessionServiceImpl {
             if node == self.inner.consensus.local_node_id() {
                 return self.confirm_local_ownership_handoff_state(request).await;
             }
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                match self.inner.interconnect.request(node, request.clone()).await {
-                    Ok(Ok(())) => return Ok(()),
-                    Ok(Err(failure)) => {
-                        return Err(OwnershipHandoffError::of_remote_rejection(failure));
-                    }
-                    Err(error) => {
-                        debug!(
-                            %node,
-                            error = %format_args!("{error:#}"),
-                            "ownership handoff participant confirmation is waiting for interconnect"
-                        );
-                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends a handoff confirmation after a transport failure, within the preparation deadline. https://app.clickup.com/t/86bd9gtwp", sleep(
-                            self.inner
-                                .operational
-                                .control_plane
-                                .entity_gate_release_retry_interval(),
-                        ))
-                        .await;
-                    }
+            // The confirmation goes again whenever the link to the participant can carry it. A
+            // participant out of the live set is waited for until it returns, and committed
+            // membership dropping it ends the confirmation; the preparation's deadline bounds both.
+            let presence = CommittedMember {
+                node,
+                transport: &self.inner.interconnect,
+                consensus: &self.inner.consensus,
+            };
+            let owed = owed_request::deliver(&presence, &self.inner.drain_support_shutdown, || {
+                self.send_ownership_handoff_confirmation_round(node, &request)
+            })
+            .await;
+            match owed {
+                Owed::Answered(answer) => {
+                    answer.map_err(OwnershipHandoffError::of_remote_rejection)
                 }
+                Owed::MemberLeft => Err(OwnershipHandoffError::participant(format!(
+                    "participant node '{node}' left the cluster before it confirmed the ownership \
+                     handoff"
+                ))),
+                Owed::Ended(error) => Err(error.change_context(OwnershipHandoffError::Transport(
+                    "ownership handoff confirmation".to_owned(),
+                ))),
+                Owed::Stopped => Err(OwnershipHandoffError::transport(
+                    "this node stopped while it confirmed the ownership handoff",
+                )),
             }
         };
         match nervix_primitives::declare_timer!(
@@ -2288,6 +2234,53 @@ impl SessionServiceImpl {
             Err(_) => Err(OwnershipHandoffError::deadline(format!(
                 "timed out confirming ownership handoff participant node '{node}'"
             ))),
+        }
+    }
+
+    /// One round of a confirmation: it goes again whenever the link to `node` can carry it, until
+    /// the participant answers it or the live set no longer lists it.
+    async fn send_ownership_handoff_confirmation_round(
+        &self,
+        node: &ClusterNodeName,
+        request: &RemoteConfirmOwnershipHandoffStateRequest,
+    ) -> owed_request::Sent<
+        nervix_interconnect::OwnershipHandoffResponse<()>,
+        Report<nervix_interconnect::RequestError>,
+    > {
+        let answer = self
+            .inner
+            .interconnect
+            .retry::<RemoteConfirmOwnershipHandoffStateRequest>(node)
+            .until_answered(|| {
+                #[cfg(feature = "testing")]
+                if let Some(broken) = self.inner.runtime.fault_injection().take_link_break(
+                    node,
+                    crate::fault_injection::LinkBreakRequest::OwnershipHandoffConfirmation,
+                ) {
+                    self.inner
+                        .interconnect
+                        .break_link_on_next_request_for_test::<RemoteConfirmOwnershipHandoffStateRequest>(
+                            node.clone(),
+                            broken,
+                        );
+                }
+                self.inner.interconnect.request(node, request.clone())
+            })
+            .await;
+        match answer {
+            Ok(answer) => owed_request::Sent::Answered(answer),
+            Err(error) => {
+                if let Some(RetryEnd::MemberLeft) = RetryEnd::of(&error) {
+                    debug!(
+                        %node,
+                        error = %format_args!("{error:#}"),
+                        "an ownership handoff confirmation waits for its participant to return to \
+                         the live set"
+                    );
+                    return owed_request::Sent::MemberOut;
+                }
+                owed_request::Sent::Ended(error)
+            }
         }
     }
 
@@ -2565,46 +2558,20 @@ impl SessionServiceImpl {
             cleanup.publication_may_be_in_flight = false;
         }
 
-        while !cleanup.attempts.is_empty() {
+        let mut discards = FuturesUnordered::new();
+        for attempt in cleanup.attempts.values() {
+            for node in attempt.moved.preparation_nodes() {
+                discards.push(self.discard_handoff_preparation(
+                    &cleanup.coordination,
+                    &cleanup.operation_id,
+                    &cleanup.domain,
+                    &attempt.moved,
+                    node,
+                ));
+            }
+        }
+        while discards.next().await.is_some() {
             nervix_primitives::task::consume_budget().await;
-            let attempts = cleanup.attempts.values().cloned().collect::<Vec<_>>();
-            for attempt in attempts {
-                nervix_primitives::task::consume_budget().await;
-                let moved = attempt.moved;
-                let result = nervix_primitives::select! {
-                    _ = self.inner.drain_support_shutdown.cancelled() => return,
-                    result = self.discard_ownership_handoff_preparation_on_node(
-                        &cleanup.coordination,
-                        &cleanup.operation_id,
-                        &cleanup.domain,
-                        &moved,
-                    ) => result,
-                };
-                match result {
-                    Ok(()) => {
-                        cleanup
-                            .attempts
-                            .remove(&NodeUnitRef::new(moved.entity.clone(), moved.unit));
-                    }
-                    Err(error) => {
-                        debug!(
-                            domain = cleanup.domain.as_str(),
-                            destination = %moved.destination,
-                            coordination = %cleanup.coordination,
-                            operation_id = cleanup.operation_id,
-                            error = %format_args!("{error:#}"),
-                            "durable ownership handoff preparation discard retry remains pending"
-                        );
-                    }
-                }
-            }
-            if cleanup.attempts.is_empty() {
-                return;
-            }
-            nervix_primitives::select! {
-                _ = self.inner.drain_support_shutdown.cancelled() => return,
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the discard of handoff preparations, with no end but node stop. https://app.clickup.com/t/86bd9gtwp", sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval())) => {}
-            }
         }
     }
 
@@ -2948,7 +2915,9 @@ impl SessionServiceImpl {
 }
 
 mod activation;
+mod fingerprints;
 mod preparation;
+mod preparation_discard;
 
 #[cfg(test)]
 #[path = "ownership_handoff_tests.rs"]

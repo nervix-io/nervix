@@ -653,12 +653,19 @@ fn creation_heads_beginning_pa_offer_the_paced_domain_and_the_parametrizer() {
 
 #[test]
 fn alter_client_config_patch_parses_completes_and_round_trips() {
-    let statement = "ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader' } EMITTER { \
-                     'linger.ms' = 15 };";
+    let statement = "ALTER KAFKA CLIENT broker SET CONFIG { 'client.id' = 'new-reader' } EMITTER \
+                     { 'linger.ms' = 15 };";
     for (prefix, expected) in [
-        ("ALTER CLIENT ", "ref:client"),
-        ("ALTER CLIENT broker ", "SET CONFIG"),
-        ("ALTER CLIENT broker SET CONFIG { ", "config_key"),
+        ("ALTER ", "KAFKA CLIENT"),
+        ("ALTER KAFKA CLIENT ", "ref:client"),
+        ("ALTER KAFKA CLIENT broker ", "SET CONFIG"),
+        ("ALTER KAFKA CLIENT broker ", "SET INGESTOR"),
+        ("ALTER KAFKA CLIENT broker ", "SET EMITTER"),
+        ("ALTER KAFKA CLIENT broker SET CONFIG { ", "\"client.id\""),
+        (
+            "ALTER KAFKA CLIENT broker SET CONFIG { ",
+            "\"bootstrap.servers\"",
+        ),
     ] {
         let suggestions = suggest_statement(prefix, prefix.len());
         assert!(
@@ -666,13 +673,31 @@ fn alter_client_config_patch_parses_completes_and_round_trips() {
             "{prefix:?} should offer {expected}, got {suggestions:?}",
         );
     }
+    let kafka_ops = suggest_statement(
+        "ALTER KAFKA CLIENT broker ",
+        "ALTER KAFKA CLIENT broker ".len(),
+    );
+    assert!(
+        !kafka_ops
+            .iter()
+            .any(|suggestion| suggestion == "SET MAX REQUESTS"),
+        "Kafka client alter must not offer SET MAX REQUESTS: {kafka_ops:?}"
+    );
+    assert!(
+        !kafka_ops.iter().any(|suggestion| suggestion == "SET QUERY"),
+        "Kafka client alter must not offer SET QUERY: {kafka_ops:?}"
+    );
     let parsed = parse_statement(statement).assured("a named client's config patch parses");
     let canonical = parsed
         .to_canonical_plexus()
         .assured("the client config patch has a canonical form");
     let reparsed = parse_statement(&canonical).assured("the canonical patch parses");
     assert_eq!(reparsed, parsed);
-    assert!(parse_statement("ALTER CLIENT broker SET CONFIG {};").is_err());
+    assert!(parse_statement("ALTER KAFKA CLIENT broker SET CONFIG {};").is_err());
+    assert!(parse_statement("ALTER KAFKA CLIENT broker SET MAX REQUESTS 2;").is_err());
+    assert!(
+        parse_statement("ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader' };").is_err()
+    );
     assert!(
         parse_statement("ALTER CLIENT PRODUCER INGESTOR staged SET CONFIG { 'a' = 'b' };").is_err()
     );
@@ -1655,8 +1680,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE HTTP CLIENT http_main
               CONFIG {
-                'endpoint' = 'https://api.example.com/events',
-                'timeout_ms' = 5000
+                endpoint = 'https://api.example.com/events',
+                timeout_ms = 5000
               };
         "#,
         None,
@@ -1666,11 +1691,11 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE OTEL CLIENT otel_main
               CONFIG {
-                'endpoint' = 'https://collector.example.com:4317',
-                'protocol' = 'grpc',
-                'headers' = 'authorization=Bearer token',
-                'compression' = 'gzip',
-                'timeout_ms' = 5000
+                endpoint = 'https://collector.example.com:4317',
+                protocol = 'grpc',
+                headers = 'authorization=Bearer token',
+                compression = 'gzip',
+                timeout_ms = 5000
               };
         "#,
         None,
@@ -1680,8 +1705,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE RABBITMQ CLIENT rabbit_main
               CONFIG {
-                'addr' = 'amqp://guest:guest@localhost:5672/%2f',
-                'connection_name' = 'nervix-rabbit'
+                addr = 'amqp://guest:guest@localhost:5672/%2f',
+                connect_timeout_ms = 5000
               };
         "#,
         None,
@@ -1691,8 +1716,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE WEBSOCKETS CLIENT ws_main
               CONFIG {
-                'endpoint' = 'wss://api.example.com/ws',
-                'subprotocol' = 'notifications'
+                endpoint = 'wss://api.example.com/ws',
+                ping_interval_ms = 5000
               };
         "#,
         None,
@@ -1703,8 +1728,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
             CREATE REDIS CLIENT redis_main
               POOL SIZE MIN 1 MAX 4
               CONFIG {
-                'addr' = 'redis://127.0.0.1:6379/',
-                'read_timeout_ms' = 5000
+                addr = 'redis://127.0.0.1:6379/',
+                connect_timeout_ms = 5000
               };
         "#,
         None,
@@ -1714,8 +1739,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE MQTT CLIENT mqtt_main
               CONFIG {
-                'addr' = 'mqtt://127.0.0.1:1883',
-                'client_id' = 'nervix-mqtt'
+                addr = 'mqtt://127.0.0.1:1883',
+                client_id = 'nervix-mqtt'
               };
         "#,
         None,
@@ -1725,7 +1750,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE PROMETHEUS CLIENT prom_main
               CONFIG {
-                'addr' = 'http://127.0.0.1:9090'
+                addr = 'http://127.0.0.1:9090'
               };
         "#,
         None,

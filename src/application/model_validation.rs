@@ -640,8 +640,8 @@ impl SessionServiceImpl {
                     permits = snapshot.control.permits,
                     running = snapshot.control.running,
                     waiting = snapshot.control.waiting,
-                    reserved_bytes = snapshot.bulk_memory.reserved_bytes,
-                    capacity_bytes = snapshot.bulk_memory.capacity_bytes,
+                    reserved_bytes = snapshot.commands_memory.reserved_bytes,
+                    capacity_bytes = snapshot.commands_memory.capacity_bytes,
                     "ONNX metadata inspection deadline expired"
                 );
                 return Err(Report::new(
@@ -698,13 +698,13 @@ impl SessionServiceImpl {
         tracing::debug!(
             node = %processor.name,
             model_file = %processor.file,
-            "ONNX metadata inspection waiting for bulk memory"
+            "ONNX metadata inspection waiting for Commands admission"
         );
         // The model's load, optimization and release stay on this admitted worker, in the ONNX
         // Runtime environment the node loaded when it started: the inspection loads no library.
         // ORT owns its heap, so the job is admitted with a token.
         let reservation = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(MemoryClass::Commands)
             .await
             .change_context_lazy(|| InferencerBindingValidationError::InspectionTask {
                 node: processor.name.clone(),
@@ -876,10 +876,10 @@ mod tests {
         )
         .await;
         let before = executor.snapshot();
-        let capacity = before.bulk_memory.capacity_bytes;
+        let capacity = before.commands_memory.capacity_bytes;
         let held = executor
-            .try_reserve(MemoryClass::Bulk, capacity)
-            .assured("the test occupies the untouched bulk budget");
+            .try_reserve(MemoryClass::Commands, capacity)
+            .assured("the test occupies the untouched Commands budget");
         let processor = inferencer();
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/onnx/matrix_identity.onnx");
@@ -904,9 +904,9 @@ mod tests {
             before.control.admitted
         );
         assert_eq!(executor.snapshot().control.waiting, 0);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, capacity);
+        assert_eq!(executor.snapshot().commands_memory.reserved_bytes, capacity);
         drop(held);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().commands_memory.reserved_bytes, 0);
         let _ = std::fs::remove_dir_all(&path);
     }
 
@@ -1066,7 +1066,7 @@ mod tests {
             nervix_primitives::task::consume_budget().await;
             let worker = executor.clone();
             let reservation = worker
-                .try_reserve(MemoryClass::Bulk, 0)
+                .try_reserve(MemoryClass::Commands, 0)
                 .assured("occupancy requires no memory charge");
             let (entered, entry) = nervix_primitives::sync::oneshot::channel();
             let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();
@@ -1094,7 +1094,7 @@ mod tests {
             nervix_primitives::task::consume_budget().await;
             let worker = executor.clone();
             let reservation = worker
-                .try_reserve(MemoryClass::Bulk, 0)
+                .try_reserve(MemoryClass::Commands, 0)
                 .assured("an empty waiting job requires no memory charge");
             empty_jobs.spawn(async move {
                 worker
@@ -1172,7 +1172,7 @@ mod tests {
         assert_eq!(after.control.completed - before.completed, completed);
         assert_eq!(after.control.running, 0);
         assert_eq!(after.control.waiting, 0);
-        assert_eq!(after.bulk_memory.reserved_bytes, 0);
+        assert_eq!(after.commands_memory.reserved_bytes, 0);
         std::fs::remove_dir_all(path).assured("the completed service fixture can be removed");
     }
 
@@ -1430,7 +1430,7 @@ mod tests {
         )
         .await;
         let reservation = executor
-            .try_reserve(MemoryClass::Bulk, 0)
+            .try_reserve(MemoryClass::Commands, 0)
             .assured("an empty occupying job requires no memory");
         let (entered, entry) = nervix_primitives::sync::oneshot::channel();
         let (release, held) = nervix_primitives::sync::blocking::mpsc::channel();
@@ -1473,7 +1473,7 @@ mod tests {
         let timed_out = executor.snapshot();
         assert_eq!(timed_out.control.running, 1);
         assert_eq!(timed_out.control.waiting, 0);
-        assert_eq!(timed_out.bulk_memory.reserved_bytes, 0);
+        assert_eq!(timed_out.commands_memory.reserved_bytes, 0);
         release
             .send(())
             .assured("the occupying job retains its release receiver");

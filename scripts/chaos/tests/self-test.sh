@@ -38,6 +38,8 @@ fi
 "${script_dir}/startup-status-self-test.sh"
 "${script_dir}/observation-helpers-self-test.sh"
 "${script_dir}/backup-fixture-self-test.sh"
+bash "${script_dir}/bigquery-fixture-self-test.sh"
+bash "${script_dir}/elasticsearch-fixture-self-test.sh"
 "${script_dir}/verifier-self-check-self-test.sh"
 bash "${script_dir}/binding-image-self-test.sh"
 
@@ -111,12 +113,20 @@ printf '%s\n' \
 "${restart_verifier}" started "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_started}"
 
-expect_restart_failure() {
-    local case_name="$1"
-    shift
+# Requires the restart verifier to refuse CASE with STATUS: 1 for evidence that is not the target's or
+# a phase that did not take effect, 3 for a target that ended, but not in order.
+expect_restart_refusal() {
+    local expected="$1"
+    local case_name="$2"
+    shift 2
     local status=0
     "${restart_verifier}" "$@" >"${tmp_dir}/restart-failure.txt" 2>&1 || status=$?
-    [[ "${status}" -eq 1 ]] || fail "${case_name} returned ${status}, expected failure 1"
+    [[ "${status}" -eq "${expected}" ]] \
+        || fail "${case_name} returned ${status}, expected failure ${expected}"
+}
+
+expect_restart_failure() {
+    expect_restart_refusal 1 "$@"
 }
 
 jq '.[0].Config.Labels["com.docker.compose.service"] = "nervix-2"' \
@@ -126,11 +136,46 @@ expect_restart_failure 'wrong target' before "${test_run_id}" "${test_project}" 
 expect_restart_failure 'ineffective stop' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_before}" "${shutdown_log}"
 jq '.[0].State.ExitCode = 137' "${inspection_stopped}" >"${tmp_dir}/forced.json"
-expect_restart_failure 'forced SIGKILL' stopped "${test_run_id}" "${test_project}" nervix-1 \
+expect_restart_refusal 3 'forced SIGKILL' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${tmp_dir}/forced.json" "${shutdown_log}"
+grep -Fxq 'nervix-1 did not exit cleanly: exit status 137' "${tmp_dir}/restart-failure.txt" \
+    || fail 'a forced stop did not name its exit status'
+grep -v 'shutdown save phase finished' "${shutdown_log}" >"${tmp_dir}/unsaved-shutdown.log"
+expect_restart_refusal 3 'missing save phase' stopped "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${tmp_dir}/unsaved-shutdown.log"
+# The ended check leaves the moves to its caller: it admits an exit with status 1 exactly when the
+# node reports that its moves were disrupted, and otherwise requires what the stopped check does.
+jq '.[0].State.ExitCode = 1' "${inspection_stopped}" >"${tmp_dir}/exited-with-1.json"
+disrupted_log="${tmp_dir}/disrupted-shutdown.log"
+sed 's/outcome=Moved/outcome=Disrupted/' "${shutdown_log}" >"${disrupted_log}"
+"${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${shutdown_log}"
+"${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${tmp_dir}/exited-with-1.json" "${disrupted_log}"
+# Expects the ended check to fail with STATUS for the CURRENT inspection and the shutdown LOG.
+expect_ended_refusal() {
+    local expected="$1"
+    local case_name="$2"
+    shift 2
+    expect_restart_refusal "${expected}" "${case_name}" ended "${test_run_id}" "${test_project}" nervix-1 \
+        "${test_image_id}" "${inspection_before}" "$1" "$2"
+}
+expect_ended_refusal 1 'an ineffective stop that a caller judges' "${inspection_before}" "${shutdown_log}"
+expect_ended_refusal 3 'a forced SIGKILL that a caller judges' "${tmp_dir}/forced.json" "${disrupted_log}"
+expect_ended_refusal 3 'status 1 after complete moves' "${tmp_dir}/exited-with-1.json" "${shutdown_log}"
+expect_ended_refusal 3 'status 0 after disrupted moves' "${inspection_stopped}" "${disrupted_log}"
+grep -v 'shutdown save phase' "${disrupted_log}" >"${tmp_dir}/unsaved-disrupted-shutdown.log"
+expect_ended_refusal 3 'a disrupted stop without its save phase' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/unsaved-disrupted-shutdown.log"
+{
+    cat "${disrupted_log}"
+    printf 'repeated termination signal received; abandoning graceful shutdown\n'
+} >"${tmp_dir}/abandoned-shutdown.log"
+expect_ended_refusal 3 'an abandoned stop that a caller judges' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/abandoned-shutdown.log"
 printf '%s\n' 'shutdown move phase finished outcome=Disrupted' \
     >>"${shutdown_log}"
-expect_restart_failure 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
+expect_restart_refusal 3 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${shutdown_log}"
 jq '.[0].Mounts[0].Name = "other-volume"' \
     "${inspection_started}" >"${tmp_dir}/wrong-volume.json"
@@ -637,8 +682,8 @@ done
 # Every tool image a run starts is pinned in tool-images.sh by a registry-qualified digest.
 qualified_digest_reference='^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$'
 mapfile -t pinned_image_variables < <(compgen -v chaos_ | grep -E '^chaos_[a-z_]+_image$' | LC_ALL=C sort)
-[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_name_server_image chaos_nettools_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_storage_image' ]] \
-    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, name server, nettools, object store, PostgreSQL, probe, Pumba, Python and storage images: ${pinned_image_variables[*]}"
+[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_name_server_image chaos_nettools_image chaos_nginx_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_snowflake_image chaos_storage_image' ]] \
+    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, name server, nettools, nginx, object store, PostgreSQL, probe, Pumba, Python, Snowflake and storage images: ${pinned_image_variables[*]}"
 for pinned_image_variable in "${pinned_image_variables[@]}"; do
     [[ "${!pinned_image_variable}" =~ ${qualified_digest_reference} ]] \
         || fail "${pinned_image_variable} is not a registry-qualified digest reference: ${!pinned_image_variable}"
@@ -680,7 +725,7 @@ CHAOS_NODE_1_ADDRESS="10.213.7.11" \
 CHAOS_NODE_2_ADDRESS="10.213.7.12" \
 CHAOS_NODE_3_ADDRESS="10.213.7.13" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile stateful --profile paced --profile endpoints --profile paused-endpoint \
+    --profile stateful --profile paced --profile endpoints --profile paused-endpoint --profile late-switch \
     --profile stopped-requests --profile kept-connections --profile hostname-handover \
     --profile lifetimes --profile paused-subscriber --profile events --profile stopped-poll --profile stopped-retry \
     --profile credential-renewal config --format json \
@@ -712,12 +757,15 @@ jq -e --arg image "${placeholder_image}" \
     and .services["endpoint-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["endpoint-websocket"].labels["io.nervix.chaos.role"] == "load"
     and .services["paused-endpoint-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["late-switch-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["late-switch-repeat"].labels["io.nervix.chaos.role"] == "load"
     and .services["stopped-requests-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["kept-connections-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["hostname-handover-held-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["hostname-handover-connected-load"].labels["io.nervix.chaos.role"] == "load"
     and .services.prometheus.labels["io.nervix.chaos.role"] == "load"
     and ([.services["endpoint-load"], .services["endpoint-websocket"], .services["paused-endpoint-load"],
+          .services["late-switch-load"], .services["late-switch-repeat"],
           .services["stopped-requests-load"], .services["kept-connections-load"],
           .services["hostname-handover-held-load"], .services["hostname-handover-connected-load"],
           .services.prometheus]
@@ -752,11 +800,12 @@ jq -e --arg nervix "${placeholder_image}" \
         == [$kcat, $kcat, $kcat, $kcat, $kcat, $kcat]
     and [.services.probe.image, .services.observer.image] == [$probe, $probe]
     and [.services["endpoint-load"].image, .services["endpoint-websocket"].image,
-         .services["paused-endpoint-load"].image, .services["stopped-requests-load"].image,
+         .services["paused-endpoint-load"].image, .services["late-switch-load"].image,
+         .services["late-switch-repeat"].image, .services["stopped-requests-load"].image,
          .services["kept-connections-load"].image, .services["hostname-handover-held-load"].image,
          .services["hostname-handover-connected-load"].image, .services.prometheus.image,
          .services["certificate-probe"].image]
-        == [$python, $python, $python, $python, $python, $python, $python, $python, $python]
+        == [$python, $python, $python, $python, $python, $python, $python, $python, $python, $python, $python]
     and .services.postgres.image == $postgres
     and ([.services[].image] | all(. == $nervix or . == $kafka or . == $kcat or . == $probe or . == $python or . == $postgres))
 ' "${compose_json}" >/dev/null || fail "Compose does not start every tool service from its pinned image"
@@ -881,7 +930,8 @@ CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
 CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
 CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile events -f "${chaos_dir}/compose.node-settings.yaml" config --format json \
+    --profile events -f "${chaos_dir}/compose.node-settings.yaml" \
+    -f "${chaos_dir}/compose.capability-roll.yaml" config --format json \
     >"${node_settings_compose_json}"
 jq -e --arg image "${placeholder_image}" --arg scripts "${chaos_dir}" --arg launch "${tmp_dir}/node-launch" '
     [.services | to_entries[] | select(.key | test("^nervix-[123]$"))] as $nodes
@@ -896,9 +946,10 @@ jq -e --arg image "${placeholder_image}" --arg scripts "${chaos_dir}" --arg laun
               | {source, target, read_only}]
              == [{source: ($scripts + "/node-launch.sh"), target: "/opt/chaos/node-launch.sh", read_only: true},
                  {source: ($launch + "/" + $service), target: "/opt/chaos/node-launch", read_only: true}])
-        and ([.value.volumes[] | select(.target == "/var/lib/nervix")] | length) == 1)
+        and ([.value.volumes[] | select(.target == "/var/lib/nervix")] | length) == 1
+        and (.value.mem_limit | tonumber) == 4 * 1024 * 1024 * 1024)
 ' "${node_settings_compose_json}" >/dev/null \
-    || fail "the node-settings overlay does not start each node through the launcher with its own read-only directory"
+    || fail "the overlays of the capability roll do not start each node through the launcher with its own read-only directory and a container memory limit"
 
 # A controller killed while Pumba owns the pause cannot run its EXIT trap.
 # The external cleanup path must unpause that exact labeled node before removal.
@@ -1085,6 +1136,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/rate-probe-self-test.sh"
 "${script_dir}/docker-events-self-test.sh"
 "${script_dir}/recovery-self-test.sh"
+"${script_dir}/node-stop-self-test.sh"
 "${script_dir}/node-settings-self-test.sh"
 "${script_dir}/name-server-self-test.sh"
 "${script_dir}/credential-renewal-self-test.sh"
@@ -1103,30 +1155,51 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/acknowledgements-self-test.sh"
 "${script_dir}/key-failures-self-test.sh"
 "${script_dir}/correlator-comparison-self-test.sh"
+"${script_dir}/correlator-takeover-self-test.sh"
 "${script_dir}/window-terminal-self-test.sh"
 "${script_dir}/returning-branch-self-test.sh"
+"${script_dir}/drained-expiry-self-test.sh"
 "${script_dir}/moved-branch-self-test.sh"
+"${script_dir}/full-staging-self-test.sh"
+"${script_dir}/missed-move-self-test.sh"
+"${script_dir}/missed-inherited-move-self-test.sh"
+"${script_dir}/missed-rows-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
 "${script_dir}/returned-replica-self-test.sh"
 "${script_dir}/restarted-replica-self-test.sh"
+"${script_dir}/blocked-replica-self-test.sh"
+"${script_dir}/stopped-owner-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
+"${script_dir}/surviving-copy-self-test.sh"
+"${script_dir}/missing-copy-self-test.sh"
+"${script_dir}/equal-copies-self-test.sh"
+"${script_dir}/replaced-replica-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
 "${script_dir}/resumed-owner-self-test.sh"
+"${script_dir}/lost-relay-owner-self-test.sh"
 "${script_dir}/moved-relay-order-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/moved-timers-self-test.sh"
+"${script_dir}/claimed-timers-self-test.sh"
 "${script_dir}/unplaced-reader-self-test.sh"
+"${script_dir}/prometheus-exposition-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/moved-partition-self-test.sh"
 "${script_dir}/moved-rows-self-test.sh"
 "${script_dir}/interrupted-copy-self-test.sh"
 "${script_dir}/stale-claim-self-test.sh"
 "${script_dir}/interrupted-takeover-self-test.sh"
+"${script_dir}/long-catalog-self-test.sh"
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
+"${script_dir}/late-switch-self-test.sh"
 "${script_dir}/grown-topic-self-test.sh"
+"${script_dir}/second-growth-self-test.sh"
+"${script_dir}/twice-grown-topic-self-test.sh"
+"${script_dir}/grown-timers-self-test.sh"
+"${script_dir}/restarted-partition-self-test.sh"
 "${script_dir}/reset-moving-keys-self-test.sh"
 "${script_dir}/backup-moving-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"
@@ -1140,9 +1213,11 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/slow-replica-self-test.sh"
 "${script_dir}/kept-connections-self-test.sh"
 "${script_dir}/kept-records-self-test.sh"
+"${script_dir}/altered-instances-self-test.sh"
 "${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/many-rows-self-test.sh"
 "${script_dir}/crowded-links-self-test.sh"
+"${script_dir}/binding-rate-limit-pause-self-test.sh"
 "${script_dir}/crowded-sender-self-test.sh"
 "${script_dir}/hostname-handover-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"

@@ -33,8 +33,8 @@ use crate::{
     OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter, PrometheusExpositionEmitter,
     PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestor, PulsarSubscription,
     PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqEmitter,
-    RabbitMqIngestor, RabbitMqQueueIngestor, RateLimitHandling, RedisEmitter, RedisIngestor,
-    RedisPubSubIngestor, SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
+    RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter, RedisIngestor, RedisPubSubIngestor,
+    SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
     SyslogListenerIngestor, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
     WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor, ZeroMqPullIngestor,
 };
@@ -153,7 +153,6 @@ pub struct EntityPresentation {
     /// The `RATE LIMIT` clauses an ingestor's body writes after its mode, in order. Rendering one
     /// can fail, so a presentation keeps the Models and renders them where it is written out.
     rate_limits: crate::RateLimits,
-    rate_limit_handling: Option<RateLimitHandling>,
     quiesce: Option<String>,
     conflict: Option<String>,
     /// The envelope section an emitter writes, as one line of canonical Plexus. Absent for an
@@ -172,9 +171,6 @@ impl EntityPresentation {
             options: BTreeMap::new(),
             mode: Some(entity.acknowledgement().to_canonical_plexus()),
             rate_limits: entity.rate_limits().clone(),
-            rate_limit_handling: crate::IngestorEntityCapabilities::of(T::KIND)
-                .rate_limit
-                .handling(entity.acknowledgement().kind()),
             quiesce: Some(ingest_quiesce_to_plexus(entity.quiesce())),
             conflict: None,
             envelope: None,
@@ -309,14 +305,7 @@ impl EntityPresentation {
             format!("mode: {}", self.mode.as_deref().unwrap_or("none")),
         ];
         for clause in self.rate_limits.clauses() {
-            let handling = self.rate_limit_handling.assured(
-                "creation validates each written rate limit against the entity's delivery mode",
-            );
-            lines.push(format!(
-                "rate limit: {} ({})",
-                clause.to_canonical_plexus()?,
-                handling.description()
-            ));
+            lines.push(format!("rate limit: {}", clause.to_canonical_plexus()?));
         }
         lines.push(format!("quiesce: {quiesce}"));
         lines.push(format!(
@@ -431,9 +420,6 @@ impl IngestorPresentationModel for ClientProducerIngestor {
             options: BTreeMap::new(),
             mode: Some(self.mode.to_canonical_plexus()),
             rate_limits: self.rate_limits.clone(),
-            rate_limit_handling: crate::IngestorEntityCapabilities::of(Self::KIND)
-                .rate_limit
-                .handling(self.mode.kind()),
             quiesce: Some(ingest_quiesce_to_plexus(&IngestQuiesceMode::Suspend)),
             conflict: None,
             envelope: None,
@@ -695,7 +681,6 @@ impl EmitterEntity {
             options: BTreeMap::new(),
             mode: self.publishing().to_canonical_plexus_opt(),
             rate_limits: crate::RateLimits::NONE,
-            rate_limit_handling: None,
             quiesce: None,
             conflict: None,
             envelope: None,

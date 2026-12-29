@@ -62,21 +62,21 @@ impl CheckpointsWithoutLiveState {
     pub(super) fn of(kind: nervix_models::ModelKind) -> Self {
         use nervix_models::ModelKind;
         match kind {
-            // These publish nothing for a checkpoint of either purpose.
-            ModelKind::Junction | ModelKind::Correlator => Self {
+            // A junction publishes nothing for a checkpoint of either purpose.
+            ModelKind::Junction => Self {
                 backup_cut: true,
                 ownership_handoff: true,
             },
-            // An archive leaves out the rows a reorderer holds, so a backup's cut needs nothing of
-            // them. A handoff publishes that the branch holds nothing more, which has to follow
-            // everything the running event publishes.
-            ModelKind::Reorderer => Self {
+            // An archive leaves out the rows a reorderer holds and the records a correlator keeps
+            // waiting, so a backup's cut needs nothing of them. A handoff publishes that the branch
+            // holds nothing more, which has to follow everything the running event publishes.
+            ModelKind::Reorderer | ModelKind::Correlator => Self {
                 backup_cut: true,
                 ownership_handoff: false,
             },
-            // An inferencer can emit a result before publishing the updated carried state.
-            // A backup cut must wait for that event to finish so it saves the state that
-            // produced the result. A handoff likewise waits for live state.
+            // An inferencer publishes the state a batch carried on before the batch's results
+            // leave. A backup cut waits for that event to finish, so the results are on their way
+            // once it saves the state that produced them. A handoff likewise waits for live state.
             ModelKind::Inferencer => Self {
                 backup_cut: false,
                 ownership_handoff: false,
@@ -96,10 +96,10 @@ impl CheckpointsWithoutLiveState {
         }
     }
 
-    fn answer(self, purpose: ProcessorCheckpointPurpose) -> bool {
+    fn answer(self, purpose: &ProcessorCheckpointPurpose) -> bool {
         match purpose {
             ProcessorCheckpointPurpose::BackupCut => self.backup_cut,
-            ProcessorCheckpointPurpose::OwnershipHandoff => self.ownership_handoff,
+            ProcessorCheckpointPurpose::OwnershipHandoff(_) => self.ownership_handoff,
         }
     }
 }
@@ -252,7 +252,10 @@ pub(super) async fn run_beside_commands<F: Future>(
                 answer_branch_state(response, boundary.held.clone());
             }
             Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
-                if boundary.checkpoints.answer(purpose) {
+                if boundary.checkpoints.answer(&purpose) {
+                    // The branch's part of a hand-over ends before its answer, so a requester that
+                    // has every answer finds nothing of the hand-over left.
+                    drop(purpose);
                     response
                         .send(Ok(()))
                         .means_peer_left("processor branch checkpoint requester");
@@ -322,9 +325,9 @@ macro_rules! beside_commands {
     ($commands:ident, $branch:ident, $now:expr, |$node:ident| $event:expr) => {{
         let mut taken = $commands.take_processor(&mut $branch);
         let now = $now;
-        let boundary = $commands.boundary(taken.as_mut(), now);
+        let boundary = $commands.boundary(taken.as_deref_mut(), now);
         let output = {
-            let $node = taken.as_mut();
+            let $node = taken.as_deref_mut();
             $commands.beside(::std::pin::pin!($event), &boundary).await
         };
         $commands.put_back(&mut $branch, taken, now);
@@ -537,7 +540,10 @@ impl BranchCommands {
     /// none: the event then refuses a batch and finds nothing to tick, retry, flush or checkpoint.
     /// [`beside_commands!`] runs an event over it and hands it back with [`Self::put_back`].
     #[inline]
-    pub(super) fn take_processor(&self, branch: &mut BranchRuntime) -> Option<RelayProcessorNode> {
+    pub(super) fn take_processor(
+        &self,
+        branch: &mut BranchRuntime,
+    ) -> Option<Box<RelayProcessorNode>> {
         branch.processors.remove(&self.processor)
     }
 
@@ -566,7 +572,7 @@ impl BranchCommands {
     pub(super) fn put_back(
         &mut self,
         branch: &mut BranchRuntime,
-        node: Option<RelayProcessorNode>,
+        node: Option<Box<RelayProcessorNode>>,
         now: Timestamp,
     ) {
         if let Some(mut node) = node {
@@ -659,9 +665,9 @@ impl BranchCommands {
         };
         let now = clock.now();
         let mut node = self.take_processor(branch);
-        let boundary = self.boundary(node.as_mut(), now);
+        let boundary = self.boundary(node.as_deref_mut(), now);
         let result = {
-            let checkpointed = node.as_mut();
+            let checkpointed = node.as_deref_mut();
             let running = &mut *branch;
             let checkpoint = std::pin::pin!(async move {
                 match checkpointed {
@@ -684,9 +690,9 @@ impl BranchCommands {
         };
         let now = clock.now();
         let mut node = self.take_processor(branch);
-        let boundary = self.boundary(node.as_mut(), now);
+        let boundary = self.boundary(node.as_deref_mut(), now);
         {
-            let changed = node.as_mut();
+            let changed = node.as_deref_mut();
             let change = std::pin::pin!(async move {
                 if let Some(node) = changed {
                     node.change_state(now, *change).await;

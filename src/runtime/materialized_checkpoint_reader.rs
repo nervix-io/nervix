@@ -22,7 +22,7 @@
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, Reservation};
 use nervix_models::RemoteRuntimeRecordMetadata;
 
 use super::{
@@ -66,7 +66,7 @@ impl CapturedMaterializedCheckpoint {
     ) -> Result<MaterializedCheckpointReader, Report<MaterializedSnapshotError>> {
         let working = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 crate::runtime::RESTORE_STATE_WORKING_BYTES,
             )
             .await
@@ -77,7 +77,7 @@ impl CapturedMaterializedCheckpoint {
         let header = source.take_header(executor).await?;
         let _layout = header.metadata_layout(
             super::RestoredRows::Relay,
-            executor.memory(MemoryClass::Relay).capacity_bytes,
+            executor.data_limits().data.as_u64(),
         )?;
         Ok(MaterializedCheckpointReader {
             source,
@@ -93,7 +93,6 @@ impl MaterializedCheckpointReader {
     pub(crate) fn summary(&self) -> SealedSnapshotSummary {
         SealedSnapshotSummary {
             revision: self.header.revision,
-            fence: self.header.fence,
             branch_generation: self.header.branch_generation,
             records: self.header.records,
             groups: self.header.groups,
@@ -123,7 +122,7 @@ impl MaterializedCheckpointReader {
         // The group keeps its remote identities, which the section's own representation bounds.
         let metadata_bytes = identity_decoded_bound(length)?;
         let metadata = executor
-            .reserve(MemoryClass::Bulk, metadata_bytes.max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, metadata_bytes.max(1))
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         let (identities, scratch) = decode_rkyv::<SealedRecordIdentities>(
@@ -200,12 +199,16 @@ mod tests {
 
     use super::*;
     use crate::runtime::{
-        BranchKey, materialized_columns_frame, materialized_container_header,
-        materialized_identity_section, state_store::checkpoint_reader::CheckpointReader,
+        BranchKey,
+        materialized_snapshot::{
+            materialized_columns_frame, materialized_container_header,
+            materialized_identity_section,
+        },
+        state_store::checkpoint_reader::CheckpointReader,
     };
 
     fn container(groups: u32) -> Vec<u8> {
-        let mut bytes = materialized_container_header(123, 7, u64::MAX, u64::from(groups), groups)
+        let mut bytes = materialized_container_header(123, u64::MAX, u64::from(groups), groups)
             .assured("the current native header encodes");
         for group in 0..groups {
             let branch = crate::runtime::string_branch_key("tenant", &format!("tenant-{group}"));
@@ -243,7 +246,7 @@ mod tests {
         let executor = Executor::default();
         let room = crate::runtime::RESTORE_STATE_WORKING_BYTES + 1024;
         let share = executor
-            .reserve_allowance(MemoryClass::Bulk, room)
+            .reserve_allowance(nervix_execution::DataKind::Quiesce, room)
             .await
             .assured("the untouched class grants the share");
         let result = open(&share, container(1)).now_or_never();
@@ -262,7 +265,7 @@ mod tests {
             "the capture needs more than its share, found {needed}"
         );
         drop(share);
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     }
 
     /// A group read within a share without room for it fails at once with the share it needs,
@@ -275,7 +278,7 @@ mod tests {
             .await
             .assured("the header opens");
         let share = executor
-            .reserve_allowance(MemoryClass::Bulk, 1)
+            .reserve_allowance(nervix_execution::DataKind::Quiesce, 1)
             .await
             .assured("the class grants a one-byte share");
         // The read takes its section through a storage job, so it ends after that job rather than at
@@ -294,7 +297,7 @@ mod tests {
         );
         drop(share);
         drop(reader);
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     }
 
     #[nervix_primitives::test]
@@ -308,7 +311,6 @@ mod tests {
                 reader.summary(),
                 SealedSnapshotSummary {
                     revision: 123,
-                    fence: 7,
                     branch_generation: u64::MAX,
                     records: u64::from(groups),
                     groups,
@@ -384,9 +386,9 @@ mod tests {
                 .is_err()
         );
         let mut bytes =
-            materialized_container_header(1, 2, 3, 2, 1).assured("a current header encodes");
+            materialized_container_header(1, 3, 2, 1).assured("a current header encodes");
         let group = container(1);
-        let header = materialized_container_header(123, 7, u64::MAX, 1, 1)
+        let header = materialized_container_header(123, u64::MAX, 1, 1)
             .assured("the current header encodes");
         bytes.extend_from_slice(&group[header.len()..]);
         let mut reader = open(&executor, bytes)

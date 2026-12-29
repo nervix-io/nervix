@@ -152,12 +152,13 @@ impl StateReplicationBenchmark {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
+                claimed_in: None,
             });
         }
         let lifecycle = PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(1),
             lsm: 1,
-            payload: encode_branch_lru_snapshot(&entries)
+            payload: encode_branch_lru_snapshot(&entries, None)
                 .assured("the benchmark branch lifecycle encodes"),
         };
         let replicated = runtime.replicated_branch_lifecycle(&branch_lru);
@@ -250,15 +251,20 @@ pub struct ReplicaCatchUpBenchmark {
 /// An owner runtime that a replica reaches in the same process, counting the requests it answers.
 struct InProcessStateOwner {
     runtime: Runtime,
+    node: ClusterNodeName,
     /// The replica whose store a fetched checkpoint is received into.
     replica: Runtime,
-    node: ClusterNodeName,
+    replica_node: ClusterNodeName,
     requests: AtomicUsize,
 }
 
 impl StateOwner for InProcessStateOwner {
     fn node(&self) -> &ClusterNodeName {
         &self.node
+    }
+
+    fn replica(&self) -> &ClusterNodeName {
+        &self.replica_node
     }
 
     async fn checkpoint_after(
@@ -330,6 +336,8 @@ impl ReplicaCatchUpBenchmark {
         let domain = DomainName::parse("benchmark").assured("the benchmark domain name is valid");
         let owner_node =
             ClusterNodeName::parse("node-1").assured("the benchmark node name is valid");
+        let replica_node =
+            ClusterNodeName::parse("node-2").assured("the benchmark node name is valid");
         let deduplicator =
             ModelName::parse("dedup").assured("the benchmark deduplicator name is valid");
         let owner = Runtime::new();
@@ -393,12 +401,13 @@ impl ReplicaCatchUpBenchmark {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
+                claimed_in: None,
             });
         }
         let lifecycle_snapshot = PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(1),
             lsm: 1,
-            payload: encode_branch_lru_snapshot(&entries)
+            payload: encode_branch_lru_snapshot(&entries, None)
                 .assured("the benchmark branch lifecycle encodes"),
         };
         owner
@@ -410,9 +419,10 @@ impl ReplicaCatchUpBenchmark {
         Self {
             replica: replica.clone(),
             owner: InProcessStateOwner {
-                replica,
                 runtime: owner,
                 node: owner_node,
+                replica,
+                replica_node,
                 requests: AtomicUsize::new(0),
             },
             branch_lru,

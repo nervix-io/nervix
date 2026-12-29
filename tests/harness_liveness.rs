@@ -267,7 +267,7 @@ mod tests {
         ServerNotice, SessionLimits, VerifiedFrame,
         grpc::{EXCHANGE_PATH, SERVICE_NAME, ServerExchangeCodec},
     };
-    use nervix_models::{ClusterNodeName, CommandExecutionReference};
+    use nervix_models::{ClusterNodeName, CommandExecutionReference, CredentialRevision};
     use nervix_primitives::{
         net::{TcpListener, TcpSocket},
         stream::wrappers::{ReceiverStream, TcpListenerStream},
@@ -1874,6 +1874,10 @@ mod tests {
                     response.metadata_mut(),
                     SessionLimits::DEFAULT,
                 );
+                nervix_client_wire::grpc::authentication::write(
+                    response.metadata_mut(),
+                    CredentialRevision::at_revision(1),
+                );
                 Ok(response)
             })
         }
@@ -2108,6 +2112,7 @@ mod tests {
             inspection: None,
             entity_labels: None,
             node_inspection: None,
+            user_inspection: None,
             state: None,
             resource: None,
             backup: None,
@@ -2115,7 +2120,9 @@ mod tests {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
             cluster_status: None,
+            sync_report: None,
         }
     }
 

@@ -575,9 +575,16 @@ impl IngestorDeclaration for KafkaTopicIngestor {
             DeclaredDelivery::ACK_PARALLEL,
         ],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // The broker keeps every record until the consumer fetches it, so the host reads only what
-        // its allowance admits.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        // Each returned partition seeks back to its earliest returned record and pauses fetching
+        // until the pause ends; no offset at or past the stop is stored or committed.
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "each assigned returned partition has been paused and sought back to \
+                            its earliest returned record, consumer-group return floors hold that \
+                            position across reassignments until a commit passes it, and no offset \
+                            at or past the stop is stored or committed",
+            },
+        },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(KafkaTopicName::DECLARATION),

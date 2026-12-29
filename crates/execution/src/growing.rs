@@ -13,7 +13,7 @@ use meticulous::OptionExt as _;
 use nervix_recovery::Discarded as _;
 
 use crate::{
-    Cancellation, CpuForm, ExecutionFailure, Executor, INLINE_JOB_BYTES, MemoryClass, Reservation,
+    Cancellation, Charge, CpuForm, ExecutionFailure, Executor, INLINE_JOB_BYTES, Reservation,
     Shortfall, memory::GrowthCeiling,
 };
 
@@ -22,7 +22,7 @@ use crate::{
 pub enum Attempt<T, I> {
     /// The job ran to its end and produced its outcome, which may itself be a failure of the job.
     Finished(T),
-    /// The job's class had no room for the growth it needed. The job hands back its input, which
+    /// The job's budget had no room for the growth it needed. The job hands back its input, which
     /// the attempt left as it found it, and the whole charge it needs, at least, to get further.
     Short { input: I, needed: u64 },
 }
@@ -49,18 +49,18 @@ struct RanAttempt<T, I, J> {
 }
 
 impl Executor {
-    /// Run `operation` within an allowance of `class` ([`Self::reserve_allowance`]), starting from
+    /// Run `operation` within an allowance of `charge` ([`Self::reserve_allowance`]), starting from
     /// a share of `initial` bytes.
     ///
     /// An operation that runs short of its share gives everything back, and runs again within a
     /// share of everything it needed and at least twice its last share, which it waits for while
-    /// holding nothing. So the operation never waits behind its own charges, a full class only
+    /// holding nothing. So the operation never waits behind its own charges, a full budget only
     /// holds it back, and an operation that grows step by step runs a few times rather than once
     /// per step. It returns the operation's own outcome, or the refusal of a share larger than the
-    /// whole class.
+    /// whole budget.
     pub async fn within_allowance<T, C, F, Fut>(
         &self,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
         initial: u64,
         mut operation: F,
     ) -> Result<Result<T, Report<C>>, Report<crate::AdmissionError>>
@@ -68,16 +68,17 @@ impl Executor {
         F: FnMut(Executor) -> Fut,
         Fut: std::future::Future<Output = Result<T, Report<C>>>,
     {
+        let charge = charge.into();
         let mut share = initial;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let allowance = self.reserve_allowance(class, share).await?;
+            let allowance = self.reserve_allowance(charge, share).await?;
             let watch = allowance.clone();
             let outcome = operation(allowance).await;
             // A charge the operation needed and its share had no room for means the attempt ran
             // short, however the operation reported it: a degraded answer is not the operation's
-            // answer. Only a shortfall of the allowance's own class is one a larger share can end.
-            let needed = match watch.allowance_shortfall(class) {
+            // answer. Only a shortfall of the allowance's own kind is one a larger share can end.
+            let needed = match watch.allowance_shortfall(charge) {
                 Some(needed) => needed,
                 None => {
                     let Err(failure) = &outcome else {
@@ -86,7 +87,7 @@ impl Executor {
                     let Some(shortfall) = Shortfall::beneath(failure) else {
                         return Ok(outcome);
                     };
-                    if shortfall.class != class {
+                    if shortfall.charge != charge {
                         return Ok(outcome);
                     }
                     shortfall.needed
@@ -97,37 +98,37 @@ impl Executor {
                  not the operation's answer",
             );
             drop(watch);
-            share = next_charge(share, needed, self.budget_capacity(class));
+            share = next_charge(share, needed, self.budget_capacity(charge));
         }
     }
 
-    /// The share of `class` an operation that ran short of `current` bytes, and was found to need
-    /// `needed`, runs again within: everything it needed and at least twice what it had, up to the
-    /// whole class. It is [`Self::within_allowance`]'s own rule, for an owner that runs its attempts
-    /// itself.
-    pub fn next_share(&self, class: MemoryClass, current: u64, needed: u64) -> u64 {
-        next_charge(current, needed, self.budget_capacity(class))
+    /// The charge of `charge` an operation that ran short of `current` bytes, and was found to
+    /// need `needed`, runs again under: everything it needed and at least twice what it had, up to
+    /// the most its budget can grant. It is [`Self::within_allowance`]'s own rule, for an owner that
+    /// runs its attempts itself.
+    pub fn next_share(&self, charge: impl Into<Charge>, current: u64, needed: u64) -> u64 {
+        next_charge(current, needed, self.budget_capacity(charge))
     }
 
     /// Run a CPU job whose charge grows while it runs, without ever waiting for room while holding
     /// any.
     ///
-    /// The first attempt runs under a charge of `initial` bytes of `memory`. When the job's class
+    /// The first attempt runs under a charge of `initial` bytes of `memory`. When the job's budget
     /// has no room for the growth it needs, the job returns [`Attempt::Short`] with its input and
-    /// the charge it needs: everything the attempt held goes back to the class, the executor waits
-    /// for the larger charge while holding nothing, and runs the job again under it. A class that
+    /// the charge it needs: everything the attempt held goes back to the budget, the executor waits
+    /// for the larger charge while holding nothing, and runs the job again under it. A budget that
     /// is full is backpressure for the job, never its failure.
     ///
     /// Under [`CpuForm::BySize`], an attempt whose charge is no larger than an inline job runs
     /// inline, and may not grow beyond [`INLINE_JOB_BYTES`] while it runs: a job that needs more
     /// is short, and its next attempt, under the larger charge, runs behind the semaphore.
     ///
-    /// It fails only for a charge larger than the whole class, which no wait could grant, and once
+    /// It fails only for a charge larger than its whole budget, which no wait could grant, and once
     /// the executor admits no more work. The caller bounds the waits by dropping the future.
     pub async fn run_growing<I, T, J>(
         &self,
         form: CpuForm,
-        memory: MemoryClass,
+        memory: impl Into<Charge>,
         initial: u64,
         input: I,
         job: J,
@@ -137,6 +138,7 @@ impl Executor {
         T: Send + 'static,
         J: FnMut(I, Reservation, &Cancellation) -> Attempt<T, I> + Send + 'static,
     {
+        let memory = memory.into();
         let mut charge = initial;
         let mut input = input;
         let mut job = job;
@@ -194,8 +196,8 @@ fn next_charge(current: u64, needed: u64, capacity: u64) -> u64 {
         Some(doubled) => doubled.min(capacity),
         None => capacity,
     };
-    let more = current
-        .checked_add(1)
-        .assured("a granted charge fits the u32 class capacity, so one more byte fits u64");
+    let more = current.checked_add(1).assured(
+        "a granted charge is at most its budget, which a node's memory bounds far below u64::MAX",
+    );
     needed.max(doubled).max(more)
 }

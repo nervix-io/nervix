@@ -37,8 +37,9 @@ use crate::{
         model_mutation::{command_error, command_ok},
         session_service::SessionServiceImpl,
     },
-    runtime::state_table_filter::{
-        CompiledStateTableFilter, StateTableScopes, StateTableWhereError,
+    runtime::{
+        state_table_filter::{CompiledStateTableFilter, StateTableScopes, StateTableWhereError},
+        state_table_read::StateTableReply,
     },
 };
 
@@ -176,17 +177,13 @@ pub(super) fn grow_inspection(
     ))
 }
 
-/// Runs one owner page `read` within allowances of the state-read, restore metadata and bulk
-/// classes, passing it the bulk allowance's executor, through which the page and its reply take
-/// every charge. The bulk share starts at `bulk` bytes. A read whose share has no room for a
-/// charge it requires gives everything back and runs again within the share it needed, which it
-/// waits for while it holds nothing, so a full class holds the read back and never refuses it. A
-/// row after a page's first joins only while the share has room for it now, so it never makes the
-/// read run again. It returns the read's own outcome, or the refusal of a share larger than the
-/// whole class.
+/// Run the owner page within its bounded scratch, including the encoding of its response. Stored
+/// state the page opens uses State Read and Completion allowances. A required charge that exceeds
+/// its share makes the attempt return its shares before trying again. Later rows join while the
+/// page's scratch has room.
 pub(super) async fn within_owner_page_shares<T, F, Fut>(
     executor: &Executor,
-    bulk: u64,
+    page_bytes: u64,
     read: F,
 ) -> Result<T, Report<AdmissionError>>
 where
@@ -197,13 +194,25 @@ where
     executor
         .within_allowance(MemoryClass::StateRead, 0, |state_read| async move {
             state_read
-                .within_allowance(MemoryClass::RestoreMetadata, 0, |metadata| async move {
-                    metadata
-                        .within_allowance(MemoryClass::Bulk, bulk, |share| async move {
-                            Ok::<_, Report<AdmissionError>>(read(share).await)
-                        })
-                        .await?
-                })
+                .within_allowance(
+                    nervix_execution::DataKind::Completion,
+                    0,
+                    |metadata| async move {
+                        let bounded = metadata.within_bounded_scratch(
+                            MemoryClass::Commands,
+                            StateTableReply::scratch_limit(&metadata),
+                        );
+                        bounded
+                            .within_allowance(
+                                MemoryClass::Commands,
+                                page_bytes,
+                                |share| async move {
+                                    Ok::<_, Report<AdmissionError>>(read(share).await)
+                                },
+                            )
+                            .await?
+                    },
+                )
                 .await?
         })
         .await?
@@ -250,10 +259,8 @@ pub(super) enum ReadAttempt<T> {
 /// Runs one whole read of an entity's state within the memory it keeps from one unit's page to the
 /// next.
 ///
-/// An operation that holds several classes takes state-read first, then restore metadata, then
-/// bulk. What a read keeps while its pages wait for memory, the census of an entity whose
-/// partitions move, is charged to the state-read class. So it may keep the census while its pages
-/// wait for the other two classes, and it keeps nothing of those.
+/// A read of moving partitions keeps its census in State Read while it prepares and presents
+/// pages. Its page buffers are bounded by the page and response limits.
 ///
 /// A page this node serves may need state-read memory of its own, which it must not wait for while
 /// the read holds part of that class. So a read that keeps a census admits it together with one

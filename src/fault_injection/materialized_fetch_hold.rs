@@ -44,17 +44,15 @@ impl FaultInjection {
             .await;
     }
 
-    /// Holds the next materialized snapshot fetch `node_id` makes once its first received chunk is
-    /// charged to the node's bulk memory, until the node's restore checkpoint maintenance next asks
-    /// bulk memory for its working set. Fetches after the held one are not held.
+    /// Holds the next materialized snapshot fetch `node_id` makes after its first chunk arrives,
+    /// until the node completes a round of restore checkpoint maintenance.
     pub fn hold_materialized_snapshot_fetch_on(&self, node_id: ClusterNodeName) {
         self.inner
             .materialized_snapshot_fetch_holds
             .insert(node_id, Arc::new(TestPause::default()));
     }
 
-    /// Waits until the held fetch of `node_id` went on after the node's maintenance asked for bulk
-    /// memory while the fetch held its chunk.
+    /// Waits until the held fetch of `node_id` resumed after restore maintenance completed.
     pub async fn wait_for_materialized_snapshot_fetch_resumption(&self, node_id: &ClusterNodeName) {
         let Some(hold) = self.materialized_snapshot_fetch_hold(node_id) else {
             panic!("no materialized snapshot fetch hold is armed on '{node_id}'");
@@ -72,9 +70,17 @@ impl FaultInjection {
             bound = "one keyed read; its guard ends before the test-controlled wait"
         )
     )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the snapshot receiver signals one restore maintenance sweep before the test \
+                      waits for that sweep to finish"
+        )
+    )]
     pub(crate) async fn hold_materialized_snapshot_fetch_if_armed(
         &self,
         node_id: &ClusterNodeName,
+        request_maintenance: impl FnOnce(),
     ) {
         let Some(hold) = self.materialized_snapshot_fetch_hold(node_id) else {
             return;
@@ -83,14 +89,13 @@ impl FaultInjection {
             return;
         }
         hold.reach();
+        request_maintenance();
         hold.wait_until_released().await;
         hold.mark_delivered();
     }
 
-    /// Releases a fetch of `node_id` that holds its chunk, once the node's restore checkpoint
-    /// maintenance has asked bulk memory for its working set, whether it was charged, deferred or
-    /// left waiting.
-    pub(crate) fn restore_maintenance_asked_for_bulk_memory(&self, node_id: &ClusterNodeName) {
+    /// Releases a fetch that holds its first chunk once restore maintenance has completed.
+    pub(crate) fn restore_maintenance_completed(&self, node_id: &ClusterNodeName) {
         let Some(hold) = self.materialized_snapshot_fetch_hold(node_id) else {
             return;
         };

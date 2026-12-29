@@ -309,19 +309,19 @@ provides.
 | Connectors that resolve through a driver's DNS hook | `DnsLookupError::find_in` over the causes the driver wraps around the lookup | Keep the typed lookup failure beneath the connection failure |
 | Emitter host | The back-off hint an emitter attached to a transient publish failure | Extend the retry delay up to the configured `MAX` |
 | WASM runtime | The saved-state verdict of the guest-call failure, an invalid emission, or an exhausted execution limit | The stage the failure is reported under, whether rejected-state recovery starts, and whether the instance is discarded |
-| Restore conversion | An execution admission or staging refusal among the report's contexts | Release what the conversion holds and convert again within its wait for room |
+| Backup | `SnapshotStagingError::NoRoomNow` among the report's contexts | Give back what the backup staged on every node, ask for the room it needs and start over, in place of failing the backup |
 
 Emitter opening performs only local configuration and TLS preparation. `EmitterLifecycleError`
 names suspend, resume and close separately and retains the underlying typed report. A failed resume
 is transient and keeps the emitter instance for its next policy attempt. Readiness changes do not
 clear pending-work failures; only a successful publish or commit clears the host's task failure.
 
-A materialized snapshot's open takes each section's bytes and its decoder's scratch as one bulk
-charge, which it waits for while it holds nothing else of the class. The decoded columns and row
+A materialized snapshot's open takes each section's bytes and its decoder's scratch together
+against the node's total. The decoded columns and row
 metadata the snapshot keeps are drawn from one state-read share, which the open waits for while it
 holds nothing of that class; an open that outgrows its share gives everything back and opens the
 container again within the share it needed. A container another node transferred is written to disk
-as it arrives and opened from there in the same way, and no open holds bulk memory while it waits
+as it arrives and opened from there in the same way. An open holds no section working memory while it waits
 for state-read memory. A stored window's input and argument sections declare their shares, and the
 window takes both as one charge before it opens either section. Memory pressure therefore delays a
 snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
@@ -2011,8 +2011,12 @@ in memory, applies backpressure, and restarts resolution from the first dependen
 These are successful *resolution outcomes*, not error reports. A missing record during an ownership
 handoff may take the same declared policy when a remote description says rejected, absent, or not
 ready. A transport failure or an executed remote failure does not become absence. A remote read
-has no deadline of its own: a busy owner delays the message rather than failing it. When the
-interconnect's liveness ends the owner or its connection, the read ends as a transport failure.
+has no deadline of its own: a busy owner delays the message rather than failing it. When a
+connection to a live owner breaks while describing or transferring a snapshot, the read waits
+for a replacement connection and asks again from the start; if an installed routing revision
+moves the unit to another owner before the read completes, that handoff becomes absence so the
+reader follows the new owner. When the owner leaves cluster membership, the domain stops, or an
+executed remote read fails, the read ends as a failure.
 
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner
@@ -2024,16 +2028,16 @@ by the fingerprint of its key, as described under
 `unparametrized`. [Data Plane](./data-plane.md) owns branch execution and
 [Cluster Interconnect](./interconnect.md) owns snapshot exchange.
 
-The materialized installation owner refuses a lower snapshot revision with
-`RuntimeStateOperationError::MaterializedSnapshotRevision { received, current }`, a snapshot from an
-earlier branch lifecycle with `MaterializedSnapshotBranchGeneration { received, current }`, and one
-sealed under a superseded ownership fence with `MaterializedSnapshotFence { received, current }`,
-preserving both values in each diagnostic. It checks these before publishing any restored row,
-alongside assignment validation. An assignment that no longer grants the installation fails as
-`RuntimeStateOperationError::Authority` with the assignment's `StateAuthorityError` beneath, and the
-snapshot exchange keeps the refusal beneath its own install failure. A cached snapshot from another
-assignment is rebuilt under the current fence rather than reported as current; a fence change during
-encoding remains the snapshot owner's typed `OwnershipChanged` failure.
+The materialized installation owner refuses a snapshot of an earlier owner history or a lower
+revision with `RuntimeStateOperationError::MaterializedSnapshotRevision { received, current }`, and
+one from an earlier branch lifecycle with
+`MaterializedSnapshotBranchGeneration { received, current }`, preserving both values in each
+diagnostic. It checks these before publishing any restored row, alongside assignment validation. An
+assignment that no longer grants the installation fails as `RuntimeStateOperationError::Authority`
+with the assignment's `StateAuthorityError` beneath, and the snapshot exchange keeps the refusal
+beneath its own install failure. A snapshot names no assignment, so a cached one still answers after
+the node was assigned the relay again; an assignment that ends during encoding remains the snapshot
+owner's typed `OwnershipChanged` failure.
 
 ```mermaid
 sequenceDiagram
@@ -2295,13 +2299,13 @@ failure beneath. None of these failures silently selects another resource versio
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
 failure, execution refusal and inspection timeout. Execution refusal
 retains the bounded executor's report beneath the inferencer context; it does not classify an uninspected model as
-malformed. The thirty-second inspection bound begins before the bulk-memory reservation and ends
+malformed. The thirty-second inspection bound begins before the Commands reservation and ends
 after release of the temporary session. A cancelled image read preserves the executor's ordinary
 `Cancelled` outcome beneath its inspection context; the awaiting request still receives its timeout
 or ends with its caller. Advisory image-read failures leave native image selection and load errors
 to ONNX Runtime. Debug events record memory admission, submission, job entry, native-image
-preparation, builder initialization, model loading and session release. A timeout also records bulk
-memory capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
+preparation, builder initialization, model loading and session release. A timeout also records
+Commands capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
 jobs, so an operator can distinguish memory waiting, permit waiting and dependency work. These are
 observations of the run; a successful later inspection does not identify the cause of an earlier
 timeout.
@@ -2476,15 +2480,11 @@ names the staging file and that failure. Cleanup failures for a new staging file
 failed, for an append that could not be cut back off, or for a rejected data file are logged with
 their paths or noted on the report without replacing the original publish or commit failure.
 
-An Iceberg commit charges the bulk memory class for the staged batches it reads back. A class
-with no room for the charge now holds the commit back until it has: the commit holds nothing of the
-class while it waits, and the emitter shows the wait as its transient status until the charge is
-granted, `Iceberg commit waits for room in the bulk memory class for <bytes> staged bytes`, or
-`Iceberg commit waits for the whole bulk memory class of <capacity> bytes for a staged batch of
-<bytes> bytes` when one staged batch is larger than the class, which charges the whole class and so
-waits until all of it is free. Waiting releases no staged record's acknowledgement. Only a closed
-class, while the node stops, fails the commit: the typed `AdmissionError` stays beneath
-`EmitterWriteError::Commit`, and the emitter retries with its policy.
+An Iceberg commit admits the staged bytes it reads back against Data and the Emitting Extra. While
+it waits, the emitter reports `Iceberg commit waits for emitting memory for <bytes> staged bytes`
+and keeps its staged rows and acknowledgements. A single staged batch larger than the Emitting
+ceiling reports its size and the available ceiling. A refusal retains its typed `AdmissionError`
+beneath `EmitterWriteError::Commit`, and the emitter retries with its policy.
 
 Starting an emitter on a node returns an `EmitterStartError` report. `EmitterStartError::Start`
 names the emitter and its domain, and the step that failed stays beneath it: an input relay the
@@ -3281,37 +3281,37 @@ state, a subscription interest or a unit that is moving away from the node that 
 each means for a requester.
 
 A bulk stream that cannot back its receive window sends nothing. Waiting for a window past the
-request's deadline reports `RequestTimeout`, like waiting for a stream slot. A `bulk_window` budget
+request's deadline reports `RequestTimeout`, like waiting for a stream slot. A Transfer budget
 that refuses the reservation reports `BulkReceiveWindowRefused` naming the peer, with the typed
 `AdmissionError` beneath it. A transport whose budget cannot back even one window refuses to bind
 with `BulkReceiveWindowUnbacked`, which carries the window and the budget as numbers.
 
 The interconnect validates and bounds the wire request before its operation handler runs. A delivery
 correlation that has no free position reports `CorrelationCapacity`; an exhausted generation reports
-`CorrelationIdentityExhausted`. A delivery the sender's relay budget has no room for waits for room
-before its body is encoded, or sends fewer of its rows first, because that lack of room is
-temporary. It reports `AdmissionTotalTimeout`, with the budget's typed `AdmissionError` beneath it,
-once its five-minute bound has passed. A batch that takes more than the whole budget is not refused
-either: it goes in parts that fit. When the parts that are out get no answer for as long as that
-bound, the rows after them report `PartsUnanswered`, naming a node that owes answers and the bound.
-`CorrelationMemory`, with the `AdmissionError` beneath it as well, is left for a budget that closed
-because the node stops. A receiver that cannot issue a relay grant answers with a typed
+`CorrelationIdentityExhausted`. A delivery the sender's total has no room for waits for room, as
+transfer work, before its body is encoded, or sends fewer of its rows first, because that lack of
+room is temporary. It reports `AdmissionTotalTimeout`, with the typed `AdmissionError` beneath it,
+once its five-minute bound has passed. A batch that takes more than transfer work may ever hold is
+not refused either: it goes in parts that fit. When the parts that are out get no answer for as long
+as that bound, the rows after them report `PartsUnanswered`, naming a node that owes answers and the
+bound. `CorrelationMemory`, with the `AdmissionError` beneath it as well, is left for a total that
+closed because the node stops. A receiver that cannot issue a relay grant answers with a typed
 `RelayGrantRefusal`, never an HTTP status, and the sender decides from the refusal's class, a method
-of the refusal, without reading any text. A grant request waits for
-the relay memory its reading, decoding and operation need, as one charge taken while the grant holds
-nothing of the budget, for as long as its sender declared it may be held: half the delivery's
-dispatch timeout. A grant still without room when that wait ends is answered with the memory
-refusal, a capacity refusal the delivery is held back on, and so is a budget closed because the node
-stops. A delivery with more rows than the receiver's relay budget has room for is refused with
-`RowDescriptions` before it waits, and its sender goes on with fewer rows at a time. The sender's
-transport reports the refusal as `TransportError::RelayGrantRefused`. A capacity refusal is
-temporary: the delivery is held back, the refusal counts as the receiver's progress, and the sender
-asks for the grant again. A permanent refusal fails the delivery at once with
-`RemoteDispatchError::GrantRefused`, which names the target and the refusal and keeps the transport
-report beneath it. A delivery still held when its bound passes fails with `AdmissionTotalTimeout`,
-with the last capacity refusal beneath it. These refusals judge no payload and preserve ingestor
-retry ownership. Ending a registered delivery before admission or shutting its owner down resolves
-its held shares negatively once. Stale generations and registrar runs are ordinary unmatched reports
+of the refusal, without reading any text. A grant request waits for the room in Data its reading,
+decoding and operation need, as one charge taken while the grant holds nothing of the node's total,
+for as long as its sender declared it may be held: half the delivery's dispatch timeout. A grant
+still without room when that wait ends is answered with the memory refusal, a capacity refusal the
+delivery is held back on, and so is a total closed because the node stops. A delivery with more rows
+than the receiver's Data has room for is refused with `RowDescriptions` before it waits, and its
+sender goes on with fewer rows at a time. The sender's transport reports the refusal as
+`TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
+refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
+refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
+and the refusal and keeps the transport report beneath it. A delivery still held when its bound
+passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. These refusals
+judge no payload and preserve ingestor retry ownership. Ending a registered delivery before
+admission or shutting its owner down resolves its held shares negatively once. Stale generations and
+registrar runs are ordinary unmatched reports
 logged at `debug`, and never resolve current work.
 
 A transport error describes connection, admission, framing, deadline, or delivery failure. A remote
@@ -4004,8 +4004,13 @@ the manifest. Each names the section path and the check as typed fields, and non
 bytes. The control plane's backup execution reports a `BackupError`: no configuration yet, no
 selected or no existing domain, models that are not a valid graph or do not render or parse back to
 themselves, a clock mapping that cannot be projected, a resource version that is missing on the
-leader or differs from its catalog entry, a record that does not encode, and an archive the
-staging area cannot hold. A quiesced capture also names its domain when the mutation lease, pause,
+leader or differs from its catalog entry, a record that does not encode, and an archive that could
+not be staged. A backup that waits for [staging
+room](./backup-and-restore-architecture.md#how-a-backup-takes-room) is refused as
+`LargerThanStagingArea`, with the node, the room it needs there and the size of the whole area, or
+as `StagingRoomWaitExpired` once its retry validity ended; `StagingRoomRefused` names a node that
+could not answer and keeps the request's cause beneath it. A quiesced capture also names its domain
+when the mutation lease, pause,
 drain, owner capture, or resume fails or times out, or when its coordinator loses the leader tenure
 under which it acquired the cut. `CaptureTimeout` carries a typed active phase, its elapsed time,
 the elapsed cut time and the ordered durations of completed phases. Lease admission and alteration
@@ -4013,10 +4018,12 @@ guard waits have their own phases; a capture held after the drain names `capture
 completed `drain` duration. These are measurements of the same cut budget, never fresh timeouts.
 An owner request remains a terminal operation: a coordinator waiting for owners names that phase,
 and owner-local administrative logs distinguish revision catch-up, cluster-state application,
-lifecycle checkpoints, storage capture and staging. No remote progress is inferred from elapsed
+lifecycle checkpoints, the wait for files that borrowed the capture's promised staging room, storage
+capture and staging. No remote progress is inferred from elapsed
 time. The command boundary reads a preserved `ConsensusError::LeadershipLost` beneath a capture or
-lifecycle context, or the cut's explicit `CoordinatorChanged`, as
-`OutcomeUnknown(LeadershipLost)`. The execution stays applying under its original reference,
+lifecycle context, the cut's explicit `CoordinatorChanged`, or `TenureLostBeforeCapture` from a wait
+for staging room, as `OutcomeUnknown(LeadershipLost)`. The execution stays applying under its
+original reference,
 including when the same leader could not confirm its lease during pause, resume or mutation lease
 release. A `CaptureTimeout` remains a definitive refusal even when its last lease-admission cause
 was leadership loss; storage failures likewise retain their definitive failure and full chain.
@@ -4039,9 +4046,9 @@ fields, and names no state. A cut whose schedule places an entity whose state it
 node is refused as `StateUnplaced`, which carries the domain and the entity. Owner capture failures are classified at the
 interconnect boundary without guest bytes in the failure. A branch lifecycle or Kafka offset
 section names its entity when its checkpoint does not decode, its serializer scratch or conversion
-cannot be admitted to `restore_metadata`, or its record cannot be written; the failure renders every
+cannot be admitted to Data, or its record cannot be written; the failure renders every
 context of its report. A selected WASM guest section likewise names its processor when its
-checkpoint read, `restore_metadata` admission, or staged write fails or is interrupted; no failure
+checkpoint read, Data admission, or staged write fails or is interrupted; no failure
 includes guest bytes. Stored materialized capture refuses
 malformed headers, inconsistent group or row counts, oversized identity or column frames,
 truncated checkpoints and failed stored chunk digests. These
@@ -4132,10 +4139,10 @@ transport closes a call whose client broke its framing with the codec's close co
 download request with `1008`, an answer that does not fit a frame with `1011`, and every call when
 the node stops with `1001`.
 
-A captured-section opening refused only for Snapshot request capacity retains its inventory and
-retries within one 30-second opening deadline. The typed capacity classification determines this
-retry; other request failures end the fetch. Deadline expiry remains a capture failure, and an
-admitted or partially consumed response is never reopened by this admission retry.
+The opening of a captured section waits for its stream for as long as the section's owner lives. A
+failed transfer ends the backup and is never opened again: the failure names the domain and keeps
+the request's cause beneath it. A section whose length or digest differs from its inventory ends the
+backup the same way.
 
 Stored branch capture keeps storage and admission failures beneath `BackupStateCaptureError`,
 with `Keyspace` or `Window` naming the entity at native conversion. Mapping admission is decided
@@ -4149,8 +4156,11 @@ staged files and reservations, and the capture owner discards the incomplete sec
 A restore's failures are owned where they are decided, in the order the restore meets them. The
 restore stream refuses what its frames get wrong with a typed `RestoreUploadFailure`:
 `InvalidStream`, `InvalidStatement`, `SizeMismatch`, `DigestMismatch`, `QuotaExceeded`, or
-`StagingFailed`, and a call without valid credentials ends with `UNAUTHENTICATED`. The control
-plane's `RestoreRefusal` then names an archive the leader could not read, an unavailable or
+`StagingFailed`, and a call without valid credentials ends with `UNAUTHENTICATED`. `QuotaExceeded`
+is decided before a chunk is read: the archive is larger than the leader's whole staging area, or
+found no room there before the restore's retry validity ended. The control plane's `RestoreRefusal`
+then names an archive the leader could not read, one that holds state to convert and leaves no
+staging room beside it (`NoRoomBesideArchive`), an unavailable or
 unaddressable retained preparation reservation (`MetadataAdmission`, with the executor's typed
 admission failure beneath it), one that does not verify, with the archive format's
 `ArchiveReadError` beneath it, a domain whose `models.plexus` does not parse, with the line and the
@@ -4214,13 +4224,19 @@ mutation. The runtime store reports a stale or competing published generation as
 `RuntimePersistenceError::RestoreGeneration`.
 
 Native conversion keeps its codec failure beneath `SnapshotStagingError::Encode` and the restore
-step; cancellation and encoding beyond admitted disk quota discard the temporary artifact while
-retaining its memory and quota until the job actually exits. `NativeEncoding` identifies the native
+step. A cancelled conversion, and one that writes more than the room it took (`BeyondClaim`),
+discard what they wrote, and keep their memory and their staging room until the job actually exits.
+`Unrepeatable` refuses a checkpoint written [in
+pieces](./backup-and-restore-architecture.md#checkpoints-in-pieces) whose later run wrote other
+bytes than its first. `NativeEncoding` identifies the native
 state kind and retains the serializer's typed cause. Staging `Create`, `Write` and `Read` also
 retain the underlying I/O cause beneath a semantic context. `Window` reports the requested position
 and length and the artifact's exact length without overflowing a diagnostic sum or exposing
 checkpoint contents. `InvalidCheckpointChunks` covers a missing, misordered, truncated or
-digest-mismatched current chunk set or a conflicting publication inventory. `RestoreRead`,
+digest-mismatched current chunk set or a conflicting publication inventory. It also refuses an
+uploaded chunk that does not continue its checkpoint and an upload that ends short of its declared
+length or with another digest. `RestoredUploadNotInProgress` refuses a step of an upload that has
+ended on the node. `RestoreRead`,
 `Cancelled`, `Synchronize` and storage admission preserve their owning failure boundary.
 `CheckpointPlacementTooLarge` rejects an encoding beyond the bounded storage key allowance.
 `InvalidStorageFormat` requires recreation of the node state directory when the required current
@@ -4248,7 +4264,8 @@ Branches](shutdown.md#restoring-processor-branches)). No diagnostic includes a h
 order key.
 
 `RestoreStagingQuota` carries the node's unpublished checkpoint limit, current usage and incoming
-checkpoint footprint; `RestoreStagingSize` rejects an unrepresentable accounting sum. A quota
+checkpoint footprint, and is decided before a chunk of the checkpoint is taken; `RestoreStagingSize`
+rejects an unrepresentable accounting sum. A quota
 failure remains a storage failure beneath the admitted restore step and leaves its activation gate
 closed.
 

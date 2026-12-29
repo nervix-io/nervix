@@ -60,12 +60,12 @@ Feature: An emitter's error route reads the source row its route built the recor
         TO settings INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT push_out CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_invoices FROM orders
         USING MATERIALIZED STATE settings REQUIRED WAIT
@@ -172,7 +172,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_down CONFIG {
-        'protocol' = 'tcp', 'addr' = '127.0.0.1:1', 'connect_timeout_ms' = '1000'
+        protocol = 'tcp', addr = '127.0.0.1:1', connect_timeout_ms = '1000'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_stranded FROM orders
         TO syslog_down
@@ -250,10 +250,10 @@ Feature: An emitter's error route reads the source row its route built the recor
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_out CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER sqs_invoices FROM orders
         TO sqs_out QUEUE 'invoices_{{test_id}}'

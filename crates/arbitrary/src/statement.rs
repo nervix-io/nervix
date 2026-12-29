@@ -29,10 +29,10 @@ use nervix_models::{
     RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
     RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
     RelocationPreferenceStrategy, RelocationSelection, ResetWasmState, ResolveOperation, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, ShowClusterStatus, ShowCreate,
-    ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState,
-    ShowRelayMaterializedState, ShowTransactions, ShowUdfs, ShowWasmProcessorState,
-    SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SetUserPassword, ShowClusterStatus,
+    ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements,
+    ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
+    ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
     StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
     SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
     TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WasmStateInspectionFormat,
@@ -114,6 +114,7 @@ pub enum StatementVariant {
     CreateDomain,
 
     CreateUser,
+    SetUserPassword,
     CreateResource,
     RebindResource,
     ResetWasmState,
@@ -194,6 +195,11 @@ pub enum StatementVariant {
     AlterClient,
     RotateContinuationSecret,
     ChangeState,
+    SyncDomain,
+    ShowUsers,
+    ShowCurrentUser,
+    DescribeUser,
+    ShowCreateUser,
 }
 
 impl StatementVariant {
@@ -203,9 +209,14 @@ impl StatementVariant {
         match statement {
             Statement::MutateEntityLabels(_) => Self::MutateEntityLabels,
             Statement::ShowLabels(_) => Self::ShowLabels,
+            Statement::ShowUsers(_) => Self::ShowUsers,
+            Statement::ShowCurrentUser(_) => Self::ShowCurrentUser,
+            Statement::DescribeUser(_) => Self::DescribeUser,
+            Statement::ShowCreateUser(_) => Self::ShowCreateUser,
             Statement::AlterCluster(_) => Self::AlterCluster,
             Statement::CreateDomain(_) => Self::CreateDomain,
             Statement::CreateUser(_) => Self::CreateUser,
+            Statement::SetUserPassword(_) => Self::SetUserPassword,
             Statement::CreateResource(_) => Self::CreateResource,
             Statement::RebindResource(_) => Self::RebindResource,
             Statement::ResetWasmState(_) => Self::ResetWasmState,
@@ -214,6 +225,7 @@ impl StatementVariant {
             Statement::Restore(_) => Self::Restore,
             Statement::StartDomain(_) => Self::StartDomain,
             Statement::StopDomain(_) => Self::StopDomain,
+            Statement::SyncDomain(_) => Self::SyncDomain,
             Statement::ResolveOperation(_) => Self::ResolveOperation,
             Statement::ShowOperations(_) => Self::ShowOperations,
             Statement::Create(_) => Self::Create,
@@ -314,6 +326,7 @@ enum EmitterOperationForm {
     Envelope,
     SetInstances,
     SetLostInFlight,
+    MemoryRequest,
 }
 
 /// One targeted change an emitter's envelope takes.
@@ -465,6 +478,10 @@ impl Arbitrary<'_> {
                     if_not_exists,
                 ))
             }
+            StatementVariant::SetUserPassword => Statement::SetUserPassword(SetUserPassword {
+                name: self.name(),
+                password: self.string(),
+            }),
             StatementVariant::CreateResource => {
                 let if_not_exists = self.entropy.flag();
                 Statement::CreateResource(CreateStatement::new(
@@ -567,6 +584,7 @@ impl Arbitrary<'_> {
             StatementVariant::StopDomain => Statement::StopDomain(StopDomain {
                 wait_limit: self.wait_limit(),
             }),
+            StatementVariant::SyncDomain => Statement::SyncDomain(self.sync_domain()),
             StatementVariant::ResolveOperation => Statement::ResolveOperation(ResolveOperation {
                 resolution: self
                     .entropy
@@ -693,29 +711,65 @@ impl Arbitrary<'_> {
                 })
             }
             StatementVariant::AlterClient => {
+                let mut connectors = Vec::new();
+                for candidate in nervix_models::ConnectorKind::iter() {
+                    if let Some(declaration) = nervix_models::ClientDeclaration::of(candidate) {
+                        connectors.push((candidate, declaration));
+                    }
+                }
+                let chosen = self.entropy.index(
+                    NonZeroUsize::new(connectors.len())
+                        .assured("the connector vocabulary declares client connectors"),
+                );
+                let (connector, declaration) = connectors[chosen];
                 let client = self.name();
-                let operation = if self.entropy.flag() {
+                let operation = if declaration.supports_request_limit() && self.entropy.flag() {
                     AlterClientOperation::SetMaxRequests(self.client_request_count())
                 } else {
-                    let mut config = self.config_entries();
+                    let blocks: Vec<_> = nervix_models::ClientConfigBlock::ALL
+                        .into_iter()
+                        .filter(|block| {
+                            declaration.config.supports_block(*block)
+                                || *block == nervix_models::ClientConfigBlock::Query
+                        })
+                        .collect();
+                    let block = blocks[self.entropy.index(
+                        NonZeroUsize::new(blocks.len())
+                            .assured("every client supports at least CONFIG"),
+                    )];
+                    let mut config = self.client_config_entries(declaration.config, block);
                     if config.is_empty() {
+                        let key = if let Some(declared) = declaration
+                            .config
+                            .keys()
+                            .iter()
+                            .find(|key| key.block == block)
+                        {
+                            declared.name.to_string()
+                        } else if block == nervix_models::ClientConfigBlock::Query {
+                            self.string()
+                        } else {
+                            match declaration.config.namespaces().first() {
+                                Some(nervix_models::ClientConfigNamespace::Prefix(prefix)) => {
+                                    format!("{prefix}opt")
+                                }
+                                _ => "driver.opt".to_string(),
+                            }
+                        };
                         config.push(nervix_models::ClientConfigEntry {
-                            key: self.string(),
+                            key,
                             value: self.string(),
                         });
                     }
-                    let block = if self.entropy.flag() {
-                        nervix_models::ClientConfigBlock::Ingestor
-                    } else if self.entropy.flag() {
-                        nervix_models::ClientConfigBlock::Emitter
-                    } else {
-                        nervix_models::ClientConfigBlock::Global
-                    };
                     let mut patch = nervix_models::ClientConfig::default();
                     *patch.block_mut(block) = config;
                     AlterClientOperation::SetConfig(patch)
                 };
-                Statement::AlterClient(AlterClient { client, operation })
+                Statement::AlterClient(AlterClient {
+                    connector,
+                    client,
+                    operation,
+                })
             }
             StatementVariant::AlterGenerator => {
                 let operations = self.operations(Self::alter_generator_operation);
@@ -727,13 +781,13 @@ impl Arbitrary<'_> {
             StatementVariant::AlterWindowProcessor => {
                 Statement::AlterWindowProcessor(nervix_models::AlterWindowProcessor {
                     window_processor: self.name(),
-                    operations: self.operations(Self::alter_error_arms_operation),
+                    operations: self.operations(Self::alter_host_processor_operation),
                 })
             }
             StatementVariant::AlterCorrelator => {
                 Statement::AlterCorrelator(nervix_models::AlterCorrelator {
                     correlator: self.name(),
-                    operations: self.operations(Self::alter_error_arms_operation),
+                    operations: self.operations(Self::alter_host_processor_operation),
                 })
             }
             StatementVariant::AlterInferencer => {
@@ -745,7 +799,7 @@ impl Arbitrary<'_> {
             StatementVariant::AlterWasmProcessor => {
                 Statement::AlterWasmProcessor(nervix_models::AlterWasmProcessor {
                     wasm_processor: self.name(),
-                    operations: self.operations(Self::alter_error_arms_operation),
+                    operations: self.operations(Self::alter_host_processor_operation),
                 })
             }
             StatementVariant::AlterPlacement => {
@@ -869,6 +923,37 @@ impl Arbitrary<'_> {
                 entity: self.entity_label_target(),
                 format: self.inspection_format(),
             }),
+            StatementVariant::ShowUsers => {
+                let page = if self.entropy.flag() {
+                    let limit = std::num::NonZeroU64::new(self.entropy.between(1..=256))
+                        .assured("bounded positive limit is non-zero");
+                    let after = self.entropy.flag().then(|| self.name());
+                    Some(nervix_models::UserDirectoryPageRequest { limit, after })
+                } else {
+                    None
+                };
+                Statement::ShowUsers(nervix_models::ShowUsers {
+                    page,
+                    format: self.inspection_format(),
+                })
+            }
+            StatementVariant::ShowCurrentUser => {
+                Statement::ShowCurrentUser(nervix_models::ShowCurrentUser {
+                    format: self.inspection_format(),
+                })
+            }
+            StatementVariant::DescribeUser => {
+                Statement::DescribeUser(nervix_models::DescribeUser {
+                    name: self.name(),
+                    format: self.inspection_format(),
+                })
+            }
+            StatementVariant::ShowCreateUser => {
+                Statement::ShowCreateUser(nervix_models::ShowCreateUser {
+                    name: self.name(),
+                    format: self.inspection_format(),
+                })
+            }
             StatementVariant::ShowCreate => {
                 let kind = self.model_kind();
                 Statement::ShowCreate(ShowCreate {
@@ -1469,7 +1554,7 @@ impl Arbitrary<'_> {
 
     fn alter_relay_operation(&mut self) -> AlterRelayOperation {
         let relay = self.create_relay();
-        match self.entropy.byte() % 5 {
+        match self.entropy.byte() % 6 {
             0 => AlterRelayOperation::SetCapacity {
                 capacity: relay.buffer,
             },
@@ -1486,6 +1571,9 @@ impl Arbitrary<'_> {
                 },
             },
             3 => AlterRelayOperation::SetMaterializedState,
+            4 => AlterRelayOperation::AlterMemoryRequest {
+                alteration: self.memory_request_alteration(),
+            },
             _ => AlterRelayOperation::DropMaterializedState,
         }
     }
@@ -1503,7 +1591,7 @@ impl Arbitrary<'_> {
         } else {
             ParametrizationScope::PerRoute
         };
-        let choices = if parametrization { 18 } else { 17 };
+        let choices = if parametrization { 19 } else { 18 };
         match self.entropy.byte() % choices {
             0 => AlterProcessorOperation::AddFrom {
                 relay: self.name(),
@@ -1555,13 +1643,28 @@ impl Arbitrary<'_> {
             16 => AlterProcessorOperation::AlterErrorArms {
                 alteration: self.error_arms_alteration(),
             },
+            17 => AlterProcessorOperation::AlterMemoryRequest {
+                alteration: self.memory_request_alteration(),
+            },
             _ => AlterProcessorOperation::SetParametrization {
                 parametrization: self.node_parametrization(),
             },
         }
     }
 
-    /// One operation of an `ALTER` that changes only a processor's error arms.
+    /// One operation of an `ALTER` of a processor that uses host memory alone and whose
+    /// construction no `ALTER` changes.
+    fn alter_host_processor_operation(&mut self) -> nervix_models::AlterHostProcessorOperation {
+        if self.entropy.flag() {
+            nervix_models::AlterHostProcessorOperation::ErrorArms(self.alter_error_arms_operation())
+        } else {
+            nervix_models::AlterHostProcessorOperation::AlterMemoryRequest {
+                alteration: self.memory_request_alteration(),
+            }
+        }
+    }
+
+    /// One change to the error arms of a processor whose construction no `ALTER` changes.
     fn alter_error_arms_operation(&mut self) -> nervix_models::AlterErrorArmsOperation {
         if self.entropy.flag() {
             nervix_models::AlterErrorArmsOperation::AlterErrorArms {
@@ -1604,6 +1707,7 @@ impl Arbitrary<'_> {
             EmitterOperationForm::SetAttachment,
             EmitterOperationForm::SetFlush,
             EmitterOperationForm::ErrorArms,
+            EmitterOperationForm::MemoryRequest,
         ];
         let capabilities = EmitterEntityCapabilities::of(kind);
         let properties = defined_names(kind.connector()).properties_for(kind);
@@ -1715,6 +1819,9 @@ impl Arbitrary<'_> {
             },
             EmitterOperationForm::SetLostInFlight => AlterEmitterOperation::SetLostInFlight {
                 action: self.entropy.pick(nervix_models::LostInFlightAction::ALL),
+            },
+            EmitterOperationForm::MemoryRequest => AlterEmitterOperation::AlterMemoryRequest {
+                alteration: self.memory_request_alteration(),
             },
         }
     }
@@ -1884,7 +1991,7 @@ impl Arbitrary<'_> {
         let accepts_rate_limit = IngestorEntityCapabilities::of(Source::KIND)
             .rate_limit
             .accepts_in_some_mode();
-        match self.entropy.byte() % 16 {
+        match self.entropy.byte() % 17 {
             0 => AlterIngestorOperation::SetSource {
                 source: source(self),
             },
@@ -1931,8 +2038,11 @@ impl Arbitrary<'_> {
                 alteration: self.construction_alteration(RouteShape::Transforming),
             },
             12 if accepts_rate_limit || self.domain != Domain::Plexus => {
+                let allowed = nervix_models::IngestorEntityCapabilities::of(Source::KIND)
+                    .rate_limit
+                    .allowed_behaviors_in_any_mode();
                 AlterIngestorOperation::SetRateLimit {
-                    limits: self.written_rate_limits(),
+                    limits: self.written_rate_limits_for(allowed),
                 }
             }
             13 if accepts_rate_limit || self.domain != Domain::Plexus => {
@@ -1942,6 +2052,9 @@ impl Arbitrary<'_> {
                 relay: self.name(),
                 alteration: self.error_arms_alteration(),
             },
+            15 => AlterIngestorOperation::AlterMemoryRequest {
+                alteration: self.memory_request_alteration(),
+            },
             _ => AlterIngestorOperation::AlterErrorArms {
                 alteration: self.error_arms_alteration(),
             },
@@ -1949,7 +2062,7 @@ impl Arbitrary<'_> {
     }
 
     fn alter_generator_operation(&mut self) -> AlterGeneratorOperation {
-        match self.entropy.byte() % 7 {
+        match self.entropy.byte() % 8 {
             0 => AlterGeneratorOperation::SetMaterializedState { relay: self.name() },
             1 => AlterGeneratorOperation::SetEach {
                 each: self.clock_period(),
@@ -1968,6 +2081,9 @@ impl Arbitrary<'_> {
             5 => AlterGeneratorOperation::AlterRouteErrorArms {
                 relay: self.name(),
                 alteration: self.error_arms_alteration(),
+            },
+            6 => AlterGeneratorOperation::AlterMemoryRequest {
+                alteration: self.memory_request_alteration(),
             },
             _ => AlterGeneratorOperation::ReplaceRoute {
                 route: self.single_route(

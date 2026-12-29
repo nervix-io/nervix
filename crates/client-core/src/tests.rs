@@ -170,6 +170,7 @@ fn wire_outcome(
         inspection: None,
         entity_labels: None,
         node_inspection: None,
+        user_inspection: None,
         state: None,
         resource: None,
         backup: None,
@@ -177,7 +178,9 @@ fn wire_outcome(
         drop_report: None,
         stop_report: None,
         state_change: None,
+        memory_warnings: None,
         cluster_status: None,
+        sync_report: None,
     }
 }
 

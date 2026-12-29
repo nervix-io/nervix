@@ -3,7 +3,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use error_stack::ResultExt as _;
 use nervix_models::{
     BranchShares, ExternalPartition, InheritedPartitionOrigin, InheritedRemoteBranchKey,
-    RemoteBranchKey, SchemaField,
+    PartitionEpochNumber, RemoteBranchKey, SchemaField,
 };
 use nervix_primitives::sync::{ArcUnion, ArcUnionBorrow};
 use serde::{
@@ -411,6 +411,12 @@ impl RelayPartitioning {
         }
     }
 
+    /// Whether the declared partition count gives `key` to another unit than `unit`. The external
+    /// producer of an inherited parametrizer places its keys, so no count declares their unit.
+    pub(super) fn declares_outside(self, unit: Unit, key: &Option<BranchKey>) -> bool {
+        !self.is_inherited() && self.places_outside(unit, key)
+    }
+
     /// The unit that owns the branch `key` names. A relay divided into partitions has a concrete
     /// key on every batch, so an absent key there is refused rather than given a unit.
     pub(crate) fn unit_of(
@@ -587,10 +593,19 @@ impl BranchKey {
     }
 
     pub(crate) fn to_remote_key(key: &Option<Self>) -> RemoteBranchKey {
-        let Some(key) = key else {
-            return RemoteBranchKey::Unparametrized;
-        };
-        let fields = key
+        match key {
+            Some(key) => key.to_remote_key_of(key.inherited_origin()),
+            None => RemoteBranchKey::Unparametrized,
+        }
+    }
+
+    /// The remote form of this key as a record from `origin` has it, whatever origin this handle of
+    /// the key names.
+    pub(super) fn to_remote_key_of(
+        &self,
+        origin: Option<InheritedPartitionOrigin>,
+    ) -> RemoteBranchKey {
+        let fields = self
             .inner()
             .fields
             .iter()
@@ -599,12 +614,7 @@ impl BranchKey {
                 value: field.value.to_remote(),
             })
             .collect::<Box<[_]>>();
-        match key.inherited_origin() {
-            None => RemoteBranchKey::Direct(fields),
-            Some(origin) => {
-                RemoteBranchKey::Inherited(Box::new(InheritedRemoteBranchKey { fields, origin }))
-            }
-        }
+        RemoteBranchKey::parametrized(fields, origin)
     }
 
     /// What a branch key converted from its remote form keeps at most for each part of that form,
@@ -786,6 +796,48 @@ impl BranchKey {
     pub(super) fn same_origin(left: &Option<Self>, right: &Option<Self>) -> bool {
         left.as_ref().and_then(Self::inherited_origin)
             == right.as_ref().and_then(Self::inherited_origin)
+    }
+
+    /// Whether `self` carries an inherited origin from `epoch`.
+    ///
+    /// Under inherited partitioning, only a record or report bearing the partition's current epoch
+    /// confirms where a key belongs. Output a branch emitted on its own timer after a topic grew
+    /// still carries its earlier epoch's origin.
+    pub(super) fn is_of_epoch(&self, epoch: PartitionEpochNumber) -> bool {
+        self.inherited_origin()
+            .is_some_and(|origin| origin.epoch == epoch)
+    }
+
+    /// Whether `incoming` carries an inherited origin that may replace `self`'s stored origin.
+    ///
+    /// An origin from an earlier partition epoch never replaces a newer epoch's origin.
+    pub(super) fn origin_replaced_by(&self, incoming: &Self) -> bool {
+        let stored_origin = self.inherited_origin();
+        let incoming_origin = incoming.inherited_origin();
+        if stored_origin == incoming_origin {
+            return false;
+        }
+        match (stored_origin, incoming_origin) {
+            (Some(stored), Some(incoming)) => incoming.epoch >= stored.epoch,
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        }
+    }
+
+    /// Whether `incoming` carries an inherited origin that may replace `stored`'s origin.
+    ///
+    /// An origin from an earlier partition epoch never replaces a newer epoch's origin.
+    pub(super) fn replaces_origin(stored: &Option<Self>, incoming: &Option<Self>) -> bool {
+        let stored_origin = stored.as_ref().and_then(Self::inherited_origin);
+        let incoming_origin = incoming.as_ref().and_then(Self::inherited_origin);
+        if stored_origin == incoming_origin {
+            return false;
+        }
+        match (stored_origin, incoming_origin) {
+            (Some(stored), Some(incoming)) => incoming.epoch >= stored.epoch,
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str {

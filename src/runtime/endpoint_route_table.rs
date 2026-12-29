@@ -424,7 +424,9 @@ impl<T> EndpointIntakeRoute<T> {
     }
 
     /// The domain's measurements are served from the registry retained by the resolved route.
-    pub(crate) fn prometheus_registry(&self) -> Option<&prometheus::Registry> {
+    pub(crate) fn prometheus_registry(
+        &self,
+    ) -> Option<&nervix_connector_prometheus::PrometheusExpositionRegistry> {
         self.declaration
             .definition
             .prometheus_registry()

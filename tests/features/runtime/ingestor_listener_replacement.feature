@@ -79,15 +79,15 @@ Feature: An ingestor keeps listening while an alteration replaces its running co
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | nodes | broker | kind         | client                                                                                                                                  | input                                                                       | message           | address | mode   | pause                                        | during              | received | dropped |
-      | 1     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }                                                    | SUBJECT 'replace_{{test_id}}' QUEUE GROUP 'replace_{{test_id}}' INSTANCES 1 | One NATS message  | subject | BUFFER | BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST | buffered_records: 1 | 2 3      | 0       |
-      | 3     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }                                                    | SUBJECT 'replace_{{test_id}}' QUEUE GROUP 'replace_{{test_id}}' INSTANCES 1 | One NATS message  | subject | BUFFER | BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST | buffered_records: 1 | 2 3      | 0       |
-      | 1     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }                                                    | SUBJECT 'replace_{{test_id}}' QUEUE GROUP 'replace_{{test_id}}' INSTANCES 1 | One NATS message  | subject | DROP   | DROP                                         | dropped_total: 1    | 3        | 1       |
-      | 3     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }                                                    | SUBJECT 'replace_{{test_id}}' QUEUE GROUP 'replace_{{test_id}}' INSTANCES 1 | One NATS message  | subject | DROP   | DROP                                         | dropped_total: 1    | 3        | 1       |
-      | 1     | Redis  | REDIS PUBSUB | REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG { 'addr' = '{{redis_addr}}', 'max_message_size' = 1048576, 'idle_timeout_ms' = 30000 } | CHANNEL 'replace_{{test_id}}'                                               | One Redis message | channel | BUFFER | BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST | buffered_records: 1 | 2 3      | 0       |
-      | 3     | Redis  | REDIS PUBSUB | REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG { 'addr' = '{{redis_addr}}', 'max_message_size' = 1048576, 'idle_timeout_ms' = 30000 } | CHANNEL 'replace_{{test_id}}'                                               | One Redis message | channel | BUFFER | BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST | buffered_records: 1 | 2 3      | 0       |
-      | 1     | Redis  | REDIS PUBSUB | REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG { 'addr' = '{{redis_addr}}', 'max_message_size' = 1048576, 'idle_timeout_ms' = 30000 } | CHANNEL 'replace_{{test_id}}'                                               | One Redis message | channel | DROP   | DROP                                         | dropped_total: 1    | 3        | 1       |
-      | 3     | Redis  | REDIS PUBSUB | REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG { 'addr' = '{{redis_addr}}', 'max_message_size' = 1048576, 'idle_timeout_ms' = 30000 } | CHANNEL 'replace_{{test_id}}'                                               | One Redis message | channel | DROP   | DROP                                         | dropped_total: 1    | 3        | 1       |
+      | nodes | broker | kind         | client                                                                                                                            | input                                                                       | message           | address | mode   | pause                                        | during              | received | dropped |
+      | 1     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }                                                  | SUBJECT 'replace_{{test_id}}' QUEUE GROUP 'replace_{{test_id}}' INSTANCES 1 | One NATS message  | subject | BUFFER | BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST | buffered_records: 1 | 2 3      | 0       |
+      | 3     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }                                                  | SUBJECT 'replace_{{test_id}}' QUEUE GROUP 'replace_{{test_id}}' INSTANCES 1 | One NATS message  | subject | BUFFER | BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST | buffered_records: 1 | 2 3      | 0       |
+      | 1     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }                                                  | SUBJECT 'replace_{{test_id}}' QUEUE GROUP 'replace_{{test_id}}' INSTANCES 1 | One NATS message  | subject | DROP   | DROP                                         | dropped_total: 1    | 3        | 1       |
+      | 3     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }                                                  | SUBJECT 'replace_{{test_id}}' QUEUE GROUP 'replace_{{test_id}}' INSTANCES 1 | One NATS message  | subject | DROP   | DROP                                         | dropped_total: 1    | 3        | 1       |
+      | 1     | Redis  | REDIS PUBSUB | REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG { addr = '{{redis_addr}}', max_message_size = 1048576, idle_timeout_ms = 30000 } | CHANNEL 'replace_{{test_id}}'                                               | One Redis message | channel | BUFFER | BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST | buffered_records: 1 | 2 3      | 0       |
+      | 3     | Redis  | REDIS PUBSUB | REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG { addr = '{{redis_addr}}', max_message_size = 1048576, idle_timeout_ms = 30000 } | CHANNEL 'replace_{{test_id}}'                                               | One Redis message | channel | BUFFER | BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST | buffered_records: 1 | 2 3      | 0       |
+      | 1     | Redis  | REDIS PUBSUB | REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG { addr = '{{redis_addr}}', max_message_size = 1048576, idle_timeout_ms = 30000 } | CHANNEL 'replace_{{test_id}}'                                               | One Redis message | channel | DROP   | DROP                                         | dropped_total: 1    | 3        | 1       |
+      | 3     | Redis  | REDIS PUBSUB | REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG { addr = '{{redis_addr}}', max_message_size = 1048576, idle_timeout_ms = 30000 } | CHANNEL 'replace_{{test_id}}'                                               | One Redis message | channel | DROP   | DROP                                         | dropped_total: 1    | 3        | 1       |
 
   Scenario Outline: Redis closes the previous subscription before restarting on <nodes> nodes when <change>
     Given Redis is running
@@ -101,7 +101,7 @@ Feature: An ingestor keeps listening while an alteration replaces its running co
       CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{redis_addr}}', 'max_message_size' = 1048576, 'idle_timeout_ms' = 30000
+        addr = '{{redis_addr}}', max_message_size = 1048576, idle_timeout_ms = 30000
       };
       CREATE REDIS PUBSUB INGESTOR source FROM broker CHANNEL 'switch_{{test_id}}_sensor'
         MODE NO ACK <allowance> ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST
@@ -146,7 +146,7 @@ Feature: An ingestor keeps listening while an alteration replaces its running co
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | nodes | change                                    | allowance                     | alteration                     |
-      | 1     | the subscription changes                  |                               | PATTERN 'switch_{{test_id}}_*' |
-      | 3     | the subscription changes                  |                               | PATTERN 'switch_{{test_id}}_*' |
-      | 1     | the original copy has an input rate limit | RATE LIMIT 10 PER 1s BURST 10 | DECODE USING next_codec        |
+      | nodes | change                                    | allowance                          | alteration                     |
+      | 1     | the subscription changes                  |                                    | PATTERN 'switch_{{test_id}}_*' |
+      | 3     | the subscription changes                  |                                    | PATTERN 'switch_{{test_id}}_*' |
+      | 1     | the original copy has an input rate limit | RATE LIMIT 10 PER 1s BURST 10 SKIP | DECODE USING next_codec        |

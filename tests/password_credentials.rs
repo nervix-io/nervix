@@ -5,13 +5,406 @@
 //! - **Depends on.** Public HTTP/WebSocket clients and the scenario cluster.
 //! - **Must not know.** Password derivation or stored credential representations.
 
+use anyhow::Context as _;
 use nervix_client_core::ClientError;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use nervix_client_wire::{
+    ServerEvent, ServerMessage, SessionEndReason, SessionOpened,
+    websocket::{ClientWebSocketCodec, WebSocketData},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest as _},
+};
 
 use super::*;
 
 const BASIC_CHALLENGE: &str = "Basic realm=\"Nervix\"";
 const AUTHENTICATION_FAILURE: &str = "authentication failed";
+const UNREAD_WINDOW_BYTES: u32 = 16 * 1024;
+
+#[given(
+    expr = "user {string} keeps a native session with a full reply queue on the leader with \
+            password {string}"
+)]
+async fn keep_native_session_backpressured(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+) -> anyhow::Result<()> {
+    let leader = current_leader_node(world).await;
+    let uri = world.cluster().grpc_uri(&leader)?;
+    let authorization = crate::common::cluster::basic_authorization_as(&user, &password);
+    let mut blocked = world
+        .fault_injection
+        .observe_session_backpressure_on(crate::common::cluster::node_name(&leader));
+    let peer = nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        crate::common::unread_session::UnreadSession::open_with_window(
+            &uri,
+            &authorization,
+            UNREAD_WINDOW_BYTES,
+        ),
+    )
+    .await
+    .context("the unread native session did not open")??;
+    let waiting = nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        blocked.wait_for(Option::is_some),
+    )
+    .await
+    .context("the unread native session never filled the server's reply queue")??;
+    assert!(waiting.is_some());
+    world.credential_backpressure = Some(peer);
+    Ok(())
+}
+
+#[then("the native session with a full reply queue ends because authentication was revoked")]
+async fn backpressured_credential_ends(world: &mut ScenarioWorld) -> anyhow::Result<()> {
+    let peer = world
+        .credential_backpressure
+        .take()
+        .context("the scenario held a backpressured session")?;
+    let ending =
+        nervix_primitives::time::timeout(Duration::from_secs(30), peer.ending_after_drain())
+            .await
+            .context("the backpressured session did not end when it could read again")??;
+    assert_eq!(ending, SessionEndReason::AuthenticationRevoked);
+    Ok(())
+}
+
+pub(crate) struct HeldCredentialConsole {
+    socket: WebSocketStream<MaybeTlsStream<nervix_primitives::net::TcpStream>>,
+    codec: ClientWebSocketCodec,
+}
+
+#[given(expr = "user {string} keeps a console session open on the leader with password {string}")]
+async fn keep_console_session(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+) -> anyhow::Result<()> {
+    let leader = current_leader_node(world).await;
+    let mut address = console_url(world, &leader, &user, &password)?;
+    address.set_path("/console/ws");
+    address
+        .set_scheme("ws")
+        .map_err(|()| anyhow::anyhow!("the console URL cannot select WebSocket"))?;
+    let (mut socket, _) = tokio_tungstenite::connect_async(address.as_str()).await?;
+    let opening = nervix_primitives::time::timeout(Duration::from_secs(30), socket.next())
+        .await?
+        .context("the console closed before its opening")??;
+    let Message::Binary(opening) = opening else {
+        anyhow::bail!("the console did not start with its binary opening");
+    };
+    let limits = SessionOpened::verify(opening.into())
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?
+        .limits;
+    let console = HeldCredentialConsole {
+        socket,
+        codec: ClientWebSocketCodec::new(limits),
+    };
+    world.credential_consoles.insert(user, console);
+    Ok(())
+}
+
+#[then(expr = "the held console for user {string} ends because authentication was revoked")]
+async fn held_console_ends(world: &mut ScenarioWorld, user: String) -> anyhow::Result<()> {
+    let HeldCredentialConsole { mut socket, codec } = world
+        .credential_consoles
+        .remove(&user)
+        .with_context(|| format!("no held console session for {user}"))?;
+    nervix_primitives::time::timeout(Duration::from_secs(30), async {
+        while let Some(message) = socket.next().await {
+            nervix_primitives::task::consume_budget().await;
+            let Message::Binary(payload) = message? else {
+                continue;
+            };
+            let frame = codec
+                .decode(WebSocketData::Binary(payload.into()))
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let message =
+                ServerMessage::decode(&frame).map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            if let ServerMessage::Event(ServerEvent::SessionEnding(ending)) = message {
+                assert_eq!(ending.reason, SessionEndReason::AuthenticationRevoked);
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the console ended before it reported revoked authentication");
+    })
+    .await
+    .context("the console stayed open after the credential change")?
+}
+
+#[given(expr = "user {string} keeps native sessions open on every node with password {string}")]
+async fn keep_native_sessions(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+) -> anyhow::Result<()> {
+    let authorization = crate::common::cluster::basic_authorization_as(&user, &password);
+    let mut sessions = BTreeMap::new();
+    for node in world.cluster().node_ids() {
+        let uri = world.cluster().grpc_uri(&node)?;
+        let session = crate::common::raw_session::open_session_as(&uri, "", &authorization)
+            .await?
+            .map_err(|status| anyhow::anyhow!("{user} could not sign in on {node}: {status}"))?;
+        sessions.insert(node, session);
+    }
+    world.credential_sessions.insert(user, sessions);
+    Ok(())
+}
+
+#[when(
+    expr = "the held leader session for user {string} runs this command under reference {string}"
+)]
+async fn run_credential_command(
+    world: &mut ScenarioWorld,
+    user: String,
+    alias: String,
+    #[step] step: &Step,
+) -> anyhow::Result<()> {
+    let outcome = held_credential_command(world, &user, alias, docstring(step)).await?;
+    assert!(
+        outcome.succeeded(),
+        "the credential command failed: {}",
+        outcome.message
+    );
+    Ok(())
+}
+
+#[when(
+    expr = "the held leader session for user {string} runs this command under reference {string} \
+            and receives {string}"
+)]
+async fn refused_credential_command(
+    world: &mut ScenarioWorld,
+    user: String,
+    alias: String,
+    refusal: String,
+    #[step] step: &Step,
+) -> anyhow::Result<()> {
+    use nervix_client_wire::{
+        CommandDisposition, ExecutionReferenceConflict, PasswordProfileRefusal,
+    };
+
+    let outcome = held_credential_command(world, &user, alias, docstring(step)).await?;
+    match refusal.as_str() {
+        "password too short" => assert_eq!(
+            outcome.disposition,
+            CommandDisposition::PasswordProfileRefused(PasswordProfileRefusal::TooShort)
+        ),
+        "password too long" => assert_eq!(
+            outcome.disposition,
+            CommandDisposition::PasswordProfileRefused(PasswordProfileRefusal::TooLong)
+        ),
+        "user not found" => assert!(
+            matches!(outcome.disposition, CommandDisposition::UserNotFound(name) if name.as_str() == "missing_user")
+        ),
+        "changed command" => assert_eq!(
+            outcome.disposition,
+            CommandDisposition::ExecutionReferenceConflict(ExecutionReferenceConflict::Content)
+        ),
+        _ => anyhow::bail!("unexpected credential refusal in scenario: {refusal}"),
+    }
+    Ok(())
+}
+
+#[when(
+    expr = "the held leader session for user {string} loses the reply to this command under \
+            reference {string}"
+)]
+async fn lose_credential_reply(
+    world: &mut ScenarioWorld,
+    user: String,
+    alias: String,
+    #[step] step: &Step,
+) -> anyhow::Result<()> {
+    let leader = current_leader_node(world).await;
+    let node = crate::common::cluster::node_name(&leader);
+    let reference = world
+        .placeholders
+        .entry(alias)
+        .or_insert_with(fresh_execution_reference)
+        .clone();
+    let mut session = world
+        .credential_sessions
+        .get_mut(&user)
+        .and_then(|sessions| sessions.remove(&leader))
+        .with_context(|| format!("no held session for {user} on {leader}"))?;
+    world
+        .fault_injection
+        .pause_command_response_delivery_on(node.clone());
+    let sent = session
+        .send_command_request_with_reference(docstring(step), &reference)
+        .await;
+    if let Err(error) = sent {
+        world
+            .fault_injection
+            .release_command_response_delivery_pause(&node);
+        return Err(error.into());
+    }
+    let paused = nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world
+            .fault_injection
+            .wait_for_command_response_delivery_pause(&node),
+    )
+    .await;
+    drop(session);
+    world
+        .fault_injection
+        .release_command_response_delivery_pause(&node);
+    paused.context("execution must finish before the reply is lost")
+}
+
+#[when(
+    expr = "the held leader session for user {string} recovers this command under reference \
+            {string}"
+)]
+async fn recover_credential_reply(
+    world: &mut ScenarioWorld,
+    user: String,
+    alias: String,
+    #[step] step: &Step,
+) -> anyhow::Result<()> {
+    let outcome = held_credential_command(world, &user, alias, docstring(step)).await?;
+    assert!(outcome.succeeded(), "recovery failed: {}", outcome.message);
+    assert_eq!(outcome.origin, nervix_client_wire::OutcomeOrigin::Recovered);
+    Ok(())
+}
+
+async fn held_credential_command(
+    world: &mut ScenarioWorld,
+    user: &str,
+    alias: String,
+    query: &str,
+) -> anyhow::Result<nervix_client_wire::CommandOutcome> {
+    let leader = current_leader_node(world).await;
+    let reference = world
+        .placeholders
+        .entry(alias)
+        .or_insert_with(fresh_execution_reference)
+        .clone();
+    let session = world
+        .credential_sessions
+        .get_mut(user)
+        .and_then(|sessions| sessions.get_mut(&leader))
+        .with_context(|| format!("no held session for {user} on {leader}"))?;
+    Ok(session
+        .run_command_result_with_reference(query, &reference)
+        .await?)
+}
+
+#[then(expr = "the held sessions for user {string} end with a session-ending notice")]
+async fn held_native_sessions_end(world: &mut ScenarioWorld, user: String) -> anyhow::Result<()> {
+    let sessions = world
+        .credential_sessions
+        .remove(&user)
+        .with_context(|| format!("no held sessions for {user}"))?;
+    for (node, mut session) in sessions {
+        session
+            .wait_until_ended(Duration::from_secs(30))
+            .await
+            .with_context(|| format!("the held session for {user} remained open on {node}"))?;
+        assert_eq!(
+            session.ending(),
+            Some(&nervix_client_wire::SessionEndReason::AuthenticationRevoked),
+            "expected a credential revocation on {node}"
+        );
+    }
+    Ok(())
+}
+
+#[then(expr = "the held sessions for user {string} remain usable")]
+async fn held_native_sessions_are_usable(
+    world: &mut ScenarioWorld,
+    user: String,
+) -> anyhow::Result<()> {
+    let sessions = world
+        .credential_sessions
+        .get_mut(&user)
+        .with_context(|| format!("no held sessions for {user}"))?;
+    for (node, session) in sessions {
+        session
+            .run_command("SHOW CLUSTER STATUS;")
+            .await
+            .with_context(|| format!("the held session for {user} failed on {node}"))?;
+    }
+    Ok(())
+}
+
+#[when(
+    expr = "user {string} restores {string} as a replacement with password {string} and recovers \
+            the result after signing in again"
+)]
+async fn recover_self_restore(
+    world: &mut ScenarioWorld,
+    user: String,
+    file: String,
+    password: String,
+) -> anyhow::Result<()> {
+    use nervix_models::{
+        CommandExecutionReference, ExistingUserPolicy, Restore, RestoreLifecycle, RestoreMode,
+        RestoreScope, RestoreState,
+    };
+
+    let archive = crate::backup::archive_path(world, &file);
+    let restore = Restore {
+        scope: RestoreScope::Cluster {
+            existing_users: ExistingUserPolicy::Replace,
+        },
+        source: archive
+            .to_str()
+            .context("the archive path is Unicode")?
+            .to_owned(),
+        mode: RestoreMode::Apply,
+        state: RestoreState::All,
+        lifecycle: RestoreLifecycle::Stopped,
+    };
+    let reference = CommandExecutionReference::parse(fresh_execution_reference())
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    let leader = current_leader_node(world).await;
+    let uri = world.cluster().grpc_uri(&leader)?;
+    let options = client_connect_options(&uri)?.with_basic_auth(&user, &password);
+    let original = Client::connect_with_options(&uri, None, options.clone())
+        .await
+        .map_err(|error| anyhow::anyhow!("the original sign-in failed: {error:#}"))?;
+    let Err(uncertain) = original
+        .restore_with_reference(&restore, &reference, |_| {})
+        .await
+    else {
+        anyhow::bail!("the restore should end its own sign-in before delivering its outcome");
+    };
+    assert!(
+        matches!(uncertain.current_context(), ClientError::UncertainCommand { reference: original } if original == &reference),
+        "the ended restore must keep its execution reference: {uncertain:#}"
+    );
+    assert!(uncertain.frames().any(|frame| matches!(
+        frame.downcast_ref::<ClientError>(),
+        Some(ClientError::AuthenticationRevoked)
+    )));
+
+    let fresh = Client::connect_with_options(&uri, None, options)
+        .await
+        .map_err(|error| anyhow::anyhow!("the fresh sign-in failed: {error:#}"))?;
+    let recovered = fresh
+        .restore_with_reference(&restore, &reference, |_| {})
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("the fresh sign-in could not recover the restore: {error:#}")
+        })?;
+    assert_eq!(
+        recovered.origin,
+        Some(nervix_client_wire::OutcomeOrigin::Recovered)
+    );
+    assert_eq!(recovered.execution_reference, Some(reference));
+    assert!(
+        recovered.succeeded(),
+        "the retained restore failed: {}",
+        recovered.message
+    );
+    Ok(())
+}
 
 fn console_url(
     world: &ScenarioWorld,
@@ -150,5 +543,282 @@ async fn console_authenticates_user(
     open_web_console_page(world, address.as_str())
         .await
         .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+/// Checks that `haystack` never contains `secret_marker`, reporting only `location` on failure so
+/// synthetic secret markers never appear in failure output.
+fn assert_no_secret_leak(haystack: &str, secret_marker: &str, location: &str) {
+    assert!(
+        !haystack.contains(secret_marker),
+        "secret marker leaked in {location}"
+    );
+}
+
+#[then(expr = "the CLI REPL history file contains {string}")]
+fn cli_repl_history_contains(world: &mut ScenarioWorld, expected: String) -> anyhow::Result<()> {
+    let expected = expand_placeholders(world, &expected);
+    let terminal = world
+        .cli_terminal
+        .as_ref()
+        .verified("a preceding step started the CLI REPL");
+    let path = terminal.working_directory().join(".nervix_client_history");
+    let contents = std::fs::read_to_string(&path).map_err(|error| {
+        anyhow::anyhow!("cannot read CLI history file {}: {error}", path.display())
+    })?;
+    assert!(
+        contents.contains(&expected),
+        "CLI history file did not contain expected non-secret entry {expected:?}"
+    );
+    Ok(())
+}
+
+#[then(expr = "the CLI REPL history file keeps secret marker {string} private")]
+fn cli_repl_history_keeps_secret_private(
+    world: &mut ScenarioWorld,
+    secret_marker: String,
+) -> anyhow::Result<()> {
+    let terminal = world
+        .cli_terminal
+        .as_ref()
+        .verified("a preceding step started the CLI REPL");
+    let path = terminal.working_directory().join(".nervix_client_history");
+    if path.exists() {
+        let contents = std::fs::read_to_string(&path).map_err(|error| {
+            anyhow::anyhow!("cannot read CLI history file {}: {error}", path.display())
+        })?;
+        assert_no_secret_leak(
+            &contents,
+            &secret_marker,
+            "CLI history file .nervix_client_history",
+        );
+    }
+    Ok(())
+}
+
+#[when(expr = "the CLI runs password-checked command {string} on node {string}")]
+async fn cli_runs_password_checked_command(
+    world: &mut ScenarioWorld,
+    command: String,
+    node: String,
+) -> anyhow::Result<()> {
+    let command = expand_placeholders(world, &command);
+    let node = expand_placeholders(world, &node);
+    let grpc_uri = world.cluster().grpc_uri(&node)?;
+    let mut process = tokio::process::Command::new(scenario_cli_binary());
+    process
+        .args([
+            "--server",
+            &grpc_uri,
+            "--domain",
+            &world.domain,
+            "--username",
+            TEST_AUTH_USERNAME,
+            "--password",
+            TEST_AUTH_PASSWORD,
+            "--command",
+            &command,
+        ])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = nervix_primitives::time::timeout(Duration::from_secs(60), process.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("nervix-cli --command timed out"))??;
+    world.last_cli_output = Some(output);
+    Ok(())
+}
+
+#[when(expr = "the CLI suggests password-checked input {string} on node {string}")]
+async fn cli_suggests_password_checked_input(
+    world: &mut ScenarioWorld,
+    input: String,
+    node: String,
+) -> anyhow::Result<()> {
+    let input = expand_placeholders(world, &input);
+    let node = expand_placeholders(world, &node);
+    let grpc_uri = world.cluster().grpc_uri(&node)?;
+    let mut process = tokio::process::Command::new(scenario_cli_binary());
+    process
+        .args([
+            "--server",
+            &grpc_uri,
+            "--domain",
+            &world.domain,
+            "--username",
+            TEST_AUTH_USERNAME,
+            "--password",
+            TEST_AUTH_PASSWORD,
+            "--suggest",
+            &input,
+        ])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = nervix_primitives::time::timeout(Duration::from_secs(60), process.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("nervix-cli --suggest timed out"))??;
+    world.last_cli_output = Some(output);
+    Ok(())
+}
+
+#[then(expr = "the last CLI output reports {string} and keeps secret marker {string} private")]
+fn last_cli_output_reports_and_keeps_secret_private(
+    world: &mut ScenarioWorld,
+    expected: String,
+    secret_marker: String,
+) {
+    let output = world
+        .last_cli_output
+        .as_ref()
+        .verified("a preceding step ran nervix-cli");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_no_secret_leak(&stdout, &secret_marker, "CLI stdout");
+    assert_no_secret_leak(&stderr, &secret_marker, "CLI stderr");
+    assert!(
+        stdout.contains(&expected) || stderr.contains(&expected),
+        "CLI output did not report expected diagnostic {expected:?}"
+    );
+}
+
+#[then(expr = "the last CLI output keeps secret marker {string} private")]
+fn last_cli_output_keeps_secret_private(world: &mut ScenarioWorld, secret_marker: String) {
+    let output = world
+        .last_cli_output
+        .as_ref()
+        .verified("a preceding step ran nervix-cli");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_no_secret_leak(&stdout, &secret_marker, "CLI stdout");
+    assert_no_secret_leak(&stderr, &secret_marker, "CLI stderr");
+}
+
+#[when(expr = "the web console REPL submits {string}")]
+async fn web_console_repl_submits(
+    world: &mut ScenarioWorld,
+    command: String,
+) -> anyhow::Result<()> {
+    let command = expand_placeholders(world, &command);
+    let page = world
+        .browser_page
+        .as_ref()
+        .verified("a preceding step opened the web console");
+    let input = page.locator(".prompt-row input");
+    input.fill(&command, None).await?;
+    input.press("Enter", None).await?;
+    Ok(())
+}
+
+#[then(
+    expr = "the web console keeps secret marker {string} private across terminal, recall, and \
+            storage"
+)]
+async fn web_console_keeps_secret_private(
+    world: &mut ScenarioWorld,
+    secret_marker: String,
+) -> anyhow::Result<()> {
+    let page = world
+        .browser_page
+        .as_ref()
+        .verified("a preceding step opened the web console");
+    let terminal_text = page.locator(".terminal").inner_text().await?;
+    assert_no_secret_leak(&terminal_text, &secret_marker, "web console terminal");
+
+    let input = page.locator(".prompt-row input");
+    let current_input: String = input.evaluate::<String>("el => el.value", ()).await?;
+    assert_no_secret_leak(&current_input, &secret_marker, "web console REPL input");
+
+    // Walk ArrowUp through REPL history and ensure no recalled entry reveals the secret marker.
+    for step_index in 0..6 {
+        input.press("ArrowUp", None).await?;
+        let recalled: String = input.evaluate::<String>("el => el.value", ()).await?;
+        assert_no_secret_leak(
+            &recalled,
+            &secret_marker,
+            &format!("web console REPL ArrowUp recall step {step_index}"),
+        );
+    }
+
+    let session_dump: String = page
+        .evaluate::<String>(
+            "() => JSON.stringify(Object.entries(window.sessionStorage))",
+            (),
+        )
+        .await?;
+    assert_no_secret_leak(&session_dump, &secret_marker, "web console sessionStorage");
+
+    let local_dump: String = page
+        .evaluate::<String>(
+            "() => JSON.stringify(Object.entries(window.localStorage))",
+            (),
+        )
+        .await?;
+    assert_no_secret_leak(&local_dump, &secret_marker, "web console localStorage");
+    Ok(())
+}
+
+#[then(
+    expr = "retrying CREATE USER {string} with password {string} joins its execution while \
+            password {string} conflicts"
+)]
+async fn retrying_create_user_joins_and_different_password_conflicts(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+    different_password: String,
+) -> anyhow::Result<()> {
+    let leader = current_leader_node(world).await;
+    let uri = world.cluster().grpc_uri(&leader)?;
+    let options =
+        client_connect_options(&uri)?.with_basic_auth(TEST_AUTH_USERNAME, TEST_AUTH_PASSWORD);
+    let client = Client::connect_with_options(&uri, client_domain(&world.domain), options)
+        .await
+        .map_err(|error| anyhow::anyhow!("cannot connect to leader: {error:#}"))?;
+
+    let original_query = format!("CREATE USER {user} WITH PASSWORD '{password}';");
+    let handle = client.prepare_execution(original_query.clone()).await;
+    let reference = handle.reference().clone();
+
+    let first = client
+        .execute_prepared(&handle)
+        .await
+        .map_err(|error| anyhow::anyhow!("first CREATE USER failed: {error:#}"))?;
+    assert!(
+        first.succeeded(),
+        "first CREATE USER must succeed, got {:?}",
+        first.disposition
+    );
+
+    let repeat_handle = client
+        .prepare_execution(original_query)
+        .await
+        .with_reference(reference.clone());
+    let repeat = client
+        .execute_prepared(&repeat_handle)
+        .await
+        .map_err(|error| anyhow::anyhow!("repeated CREATE USER failed: {error:#}"))?;
+    assert!(
+        repeat.succeeded(),
+        "repeating the same CREATE USER on the same execution reference must join it, got {:?}",
+        repeat.disposition
+    );
+
+    let conflict_handle = client
+        .prepare_execution(format!(
+            "CREATE USER {user} WITH PASSWORD '{different_password}';"
+        ))
+        .await
+        .with_reference(reference);
+    let conflict = client
+        .execute_prepared(&conflict_handle)
+        .await
+        .map_err(|error| anyhow::anyhow!("conflicting retry call failed: {error:#}"))?;
+    assert!(
+        matches!(
+            conflict.disposition,
+            nervix_client_core::CommandDisposition::ExecutionReferenceConflict(_)
+        ),
+        "a different password on the same execution reference must conflict, got {:?}",
+        conflict.disposition
+    );
     Ok(())
 }

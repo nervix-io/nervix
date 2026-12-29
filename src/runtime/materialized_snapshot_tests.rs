@@ -12,13 +12,16 @@ use std::num::NonZeroU32;
 
 use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
-use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{ExecutionConfig, OperationLimits};
 use nervix_models::FieldName;
 use ubyte::ByteUnit;
 
 use super::*;
 use crate::{
-    runtime::snapshot_staging::{SnapshotStaging, SnapshotStagingLimits},
+    runtime::{
+        arrow_column_cases::{generated_columns, generated_schema_type},
+        snapshot_staging::{SnapshotStaging, SnapshotStagingLimits},
+    },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
@@ -42,15 +45,16 @@ async fn sealed_payload(
         SnapshotStagingLimits::default(),
     );
     let schema = records[0].row.arrow_schema();
-    let sealed = MaterializedGeneration::new(7, 3, 5, schema.clone(), records)
+    let sealed = MaterializedGeneration::new(7, 5, schema.clone(), records)
         .seal(executor, &staging)
         .await
         .assured("the bounded generation seals");
-    let entry = sealed
-        .into_persisted_entry(executor)
-        .await
-        .assured("the sealed generation admits its resident entry");
-    (schema, entry.payload)
+    (schema, sealed_bytes(&sealed))
+}
+
+/// Every byte of the file a generation was sealed into.
+fn sealed_bytes(sealed: &SealedMaterializedSnapshot) -> Vec<u8> {
+    std::fs::read(sealed.artifact.path()).assured("the sealed file reads")
 }
 
 /// One record per tenant, whose one column is its index.
@@ -64,6 +68,7 @@ fn indexed_records(
             _identity: None,
             branch: Some(tenant_branch(&tenant(index))),
             row: test_runtime_row([("index".to_string(), RuntimeValue::I64(test_index(index)))]),
+            standing: Default::default(),
         });
     }
     records
@@ -164,16 +169,12 @@ async fn an_open_waits_for_state_read_room_while_it_holds_no_bulk_charge() {
             .assured("the sealed container frames its header");
     let metadata_bytes = SealedSnapshotHeader {
         revision: summary.revision,
-        fence: summary.fence,
         branch_generation: summary.branch_generation,
         records: summary.records,
         groups: summary.groups,
     }
-    .metadata_layout(
-        RestoredRows::Relay,
-        executor.memory(MemoryClass::Relay).capacity_bytes,
-    )
-    .assured("the header's records fit the relay budget")
+    .metadata_layout(RestoredRows::Relay, executor.data_limits().data.as_u64())
+    .assured("the header's records fit Data")
     .metadata_bytes
     .max(1);
     let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
@@ -199,7 +200,7 @@ async fn an_open_waits_for_state_read_room_while_it_holds_no_bulk_charge() {
         .await
         .assured("the open waits for state-read room");
     assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
+        executor.reserved(nervix_execution::DataKind::Quiesce),
         0,
         "an open waits for state-read room while it holds nothing of the bulk class"
     );
@@ -223,11 +224,11 @@ async fn an_open_waits_for_bulk_room_while_it_holds_none_of_the_class() {
         indexed_records(4, |index| format!("tenant-{index}")),
     )
     .await;
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
     // Room for the container's framing and header, none for the header's decoder.
     let held = executor
         .try_reserve(
-            MemoryClass::Bulk,
+            nervix_execution::DataKind::Quiesce,
             capacity
                 .checked_sub(1024)
                 .assured("the bulk class holds more than a kibibyte"),
@@ -269,10 +270,11 @@ async fn a_container_in_memory_declares_what_its_opening_keeps() {
                 "payload".to_string(),
                 RuntimeValue::String("p".repeat(200 * 1024)),
             )]),
+            standing: Default::default(),
         });
     }
     let schema = records[0].row.arrow_schema();
-    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+    let container = MaterializedGeneration::new(7, 5, StdArc::clone(&schema), records)
         .encode_resident_container(&executor)
         .await
         .assured("a bounded generation encodes");
@@ -305,57 +307,54 @@ async fn a_container_in_memory_declares_what_its_opening_keeps() {
 }
 
 #[nervix_primitives::test]
-async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input() {
+async fn snapshot_decoder_refuses_quiesce_wait_while_retaining_its_metadata_input() {
     let config = ExecutionConfig::default();
-    let bulk_bytes = config.budgets.bulk.as_u64();
     let limit = config.limits.snapshot_header_bytes.as_u64();
     let executor = Executor::new(config).assured("the default executor is valid");
     let expected = SealedSnapshotHeader {
         revision: 7,
-        fence: 9,
         branch_generation: 11,
         records: 0,
         groups: 0,
     };
     let charge = executor
-        .reserve(MemoryClass::Bulk, header_bytes())
+        .reserve(nervix_execution::DataKind::Quiesce, header_bytes())
         .await
         .assured("an idle pool admits the header's encoding");
     let input = encode_header_within(&executor, expected.clone(), charge)
         .await
         .assured("the current snapshot header encodes");
-    let input_bytes: u64 = input.len().arch_into();
-    let occupied_bytes = bulk_bytes
-        .checked_sub(input_bytes)
-        .assured("the header is smaller than the bulk budget");
+    let occupied_bytes = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Quiesce);
     let occupied = executor
-        .try_reserve(MemoryClass::Bulk, occupied_bytes)
+        .try_reserve(nervix_execution::DataKind::Quiesce, occupied_bytes)
         .assured("the test occupies the memory outside the decoder's input");
 
     let result = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit).now_or_never();
     assert!(
         result.is_some(),
-        "a snapshot decoder must refuse rather than wait while its input holds bulk memory"
+        "the decoder returns immediately while its input holds quiesce memory"
     );
     let error = result
         .verified("the decoder returned without waiting for its own input to be released")
-        .expect_err("the full bulk budget cannot admit metadata decoding");
+        .expect_err("the full quiesce budget cannot admit metadata decoding");
     assert_eq!(
         error.downcast_ref::<AdmissionError>(),
         Some(&AdmissionError::BudgetExhausted {
-            class: "bulk",
+            class: "data (quiesce)",
             requested: limit,
         })
     );
     assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
+        executor.reserved(nervix_execution::DataKind::Quiesce),
         occupied.bytes(),
         "refusal releases the complete input charge"
     );
     drop(occupied);
 
     let charge = executor
-        .reserve(MemoryClass::Bulk, header_bytes())
+        .reserve(nervix_execution::DataKind::Quiesce, header_bytes())
         .await
         .assured("an idle pool admits the header's encoding");
     let input = encode_header_within(&executor, expected.clone(), charge)
@@ -363,169 +362,10 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
         .assured("the current snapshot header encodes after contention ends");
     let (decoded, scratch) = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit)
         .await
-        .assured("the complete header remains readable once bulk room is available");
+        .assured("the complete header remains readable once quiesce room is available");
     drop(scratch);
     assert_eq!(decoded, expected);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
-}
-
-/// A schema type of any scalar kind, or, while `depth` remains, a list of one.
-fn generated_schema_type(
-    arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
-    depth: u8,
-) -> nervix_models::ParseAsType {
-    use nervix_models::{ParseAsType, ScalarKind};
-
-    let Some(element_depth) = depth.checked_sub(1) else {
-        return arbitrary.scalar_type();
-    };
-    // Each of the two lists is drawn about as often as one scalar kind.
-    let choice = usize::from(arbitrary.entropy().byte()) % (ScalarKind::ALL.len() + 2);
-    match choice {
-        0 => ParseAsType::Vec {
-            element: Box::new(generated_schema_type(arbitrary, element_depth)),
-        },
-        1 => ParseAsType::Array {
-            element: Box::new(generated_schema_type(arbitrary, element_depth)),
-            len: NonZeroU32::new(u32::from(arbitrary.entropy().byte() % 4) + 1)
-                .assured("generated fixed-size lists contain one to four elements"),
-        },
-        _ => arbitrary.scalar_type(),
-    }
-}
-
-fn generated_columns(
-    arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
-    ty: &nervix_models::ParseAsType,
-    valid: &[bool],
-) -> arrow_array::ArrayRef {
-    use arrow_array::*;
-    use nervix_models::ParseAsType as T;
-    macro_rules! primitive {
-        ($array:ty, $value:expr) => {
-            StdArc::new(<$array>::from(
-                valid
-                    .iter()
-                    .map(|valid| valid.then(|| $value))
-                    .collect::<Vec<_>>(),
-            ))
-        };
-    }
-    match ty {
-        T::U8 => primitive!(UInt8Array, arbitrary.entropy().byte()),
-        T::I8 => primitive!(Int8Array, i8::from_le_bytes([arbitrary.entropy().byte()])),
-        T::U16 => primitive!(
-            UInt16Array,
-            u16::from_le_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
-        ),
-        T::I16 => primitive!(
-            Int16Array,
-            i16::from_le_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
-        ),
-        T::U32 => primitive!(
-            UInt32Array,
-            u32::from_le_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
-        ),
-        T::I32 => primitive!(
-            Int32Array,
-            i32::from_le_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
-        ),
-        T::U64 => primitive!(UInt64Array, arbitrary.entropy().any_u64()),
-        T::I64 => primitive!(Int64Array, arbitrary.entropy().any_i64()),
-        T::Bool => primitive!(BooleanArray, arbitrary.entropy().flag()),
-        T::String => StdArc::new(StringArray::from_iter(
-            valid.iter().map(|valid| valid.then(|| arbitrary.string())),
-        )),
-        T::Datetime => StdArc::new(
-            TimestampNanosecondArray::from(
-                valid
-                    .iter()
-                    .map(|valid| valid.then(|| arbitrary.entropy().any_i64()))
-                    .collect::<Vec<_>>(),
-            )
-            .with_timezone("+00:00"),
-        ),
-        T::F32 => primitive!(
-            Float32Array,
-            f32::from_bits(u32::from_le_bytes(std::array::from_fn(|_| arbitrary
-                .entropy()
-                .byte())))
-        ),
-        T::F64 => primitive!(Float64Array, f64::from_bits(arbitrary.entropy().any_u64())),
-        T::Duration => primitive!(DurationNanosecondArray, arbitrary.entropy().any_i64()),
-        T::Decimal(decimal) => {
-            let values = valid
-                .iter()
-                .map(|valid| valid.then(|| arbitrary.decimal_value(*decimal).unscaled()))
-                .collect::<Vec<_>>();
-            match decimal.width() {
-                nervix_models::DecimalWidth::Bits128 => StdArc::new(
-                    Decimal128Array::from(
-                        values
-                            .into_iter()
-                            .map(|value| value.map(|value| value.as_i128()))
-                            .collect::<Vec<_>>(),
-                    )
-                    .with_data_type(decimal.arrow_data_type()),
-                ),
-                nervix_models::DecimalWidth::Bits256 => StdArc::new(
-                    Decimal256Array::from(values).with_data_type(decimal.arrow_data_type()),
-                ),
-            }
-        }
-        T::Bytes => {
-            StdArc::new(BinaryArray::from_iter(valid.iter().map(|valid| {
-                valid.then(|| arbitrary.entropy().any_u64().to_le_bytes())
-            })))
-        }
-        T::Array { element, len } => {
-            let child_count = valid
-                .len()
-                .checked_mul(usize::try_from(len.get()).verified("generated array length fits"))
-                .assured("bounded generated array fits");
-            let child = generated_columns(arbitrary, element, &vec![true; child_count]);
-            let arrow_schema::DataType::FixedSizeList(field, length) = ty.arrow_data_type() else {
-                unreachable!("a fixed-array type has a fixed-list carrier")
-            };
-            StdArc::new(
-                FixedSizeListArray::try_new(
-                    field,
-                    length,
-                    child,
-                    Some(arrow_buffer::NullBuffer::from(valid.to_vec())),
-                )
-                .assured("generated fixed-list columns match their type"),
-            )
-        }
-        T::Vec { element } => {
-            let mut offsets = vec![0_i32];
-            let mut count = 0_usize;
-            for present in valid {
-                let length = if *present {
-                    usize::from(arbitrary.entropy().byte() % 4)
-                } else {
-                    0
-                };
-                count = count
-                    .checked_add(length)
-                    .assured("bounded vector count fits");
-                offsets.push(i32::try_from(count).verified("bounded vector offsets fit"));
-            }
-            let child = generated_columns(arbitrary, element, &vec![true; count]);
-            let arrow_schema::DataType::List(field) = ty.arrow_data_type() else {
-                unreachable!("a vector type has a list carrier")
-            };
-            StdArc::new(
-                ListArray::try_new(
-                    field,
-                    arrow_buffer::OffsetBuffer::new(offsets.into()),
-                    child,
-                    Some(arrow_buffer::NullBuffer::from(valid.to_vec())),
-                )
-                .assured("generated list columns match their type"),
-            )
-        }
-    }
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
 }
 
 #[test]
@@ -609,16 +449,21 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                     low.max(high),
                 ),
             });
+            let standings = [
+                nervix_models::InheritedCopyStanding::Retained,
+                nervix_models::InheritedCopyStanding::Begun,
+                nervix_models::InheritedCopyStanding::Claimed,
+            ];
             let records = (0..2)
                 .map(|index| MaterializedGenerationRecord {
                     _identity: None,
                     branch: Some(tenant_branch(if index == 0 { "alpha" } else { "beta" })),
                     row: RuntimeRow::new(batch.clone(), index, metadata.clone())
                         .assured("row exists"),
+                    standing: standings[arbitrary.entropy().index(nonzero_ext::nonzero!(3usize))],
                 })
                 .collect();
             let generation = MaterializedGeneration::new(
-                arbitrary.entropy().any_u64(),
                 arbitrary.entropy().any_u64(),
                 arbitrary.entropy().any_u64(),
                 batch.schema(),
@@ -632,7 +477,6 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                     arbitrary.entropy().byte()
                 })),
                 revision: generation.revision(),
-                fence: generation.fence(),
                 branch_generation: generation.branch_generation(),
                 record_count: 2,
                 groups: 1,
@@ -685,7 +529,6 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                 );
                 let mut bytes = materialized_container_header(
                     descriptor.revision,
-                    descriptor.fence,
                     descriptor.branch_generation,
                     descriptor.record_count,
                     descriptor.groups,
@@ -722,7 +565,6 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                     archived.summary(),
                     SealedSnapshotSummary {
                         revision: descriptor.revision,
-                        fence: descriptor.fence,
                         branch_generation: descriptor.branch_generation,
                         records: descriptor.record_count,
                         groups: descriptor.groups,
@@ -761,17 +603,30 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                 .await
                 .assured("native generation opens");
                 assert_eq!(
-                    (
-                        restored.revision,
-                        restored.fence,
-                        restored.branch_generation
-                    ),
-                    (
-                        descriptor.revision,
-                        descriptor.fence,
-                        descriptor.branch_generation
-                    )
+                    (restored.revision, restored.branch_generation),
+                    (descriptor.revision, descriptor.branch_generation)
                 );
+                // A node that keeps a copy for another one saves it from the rows it restored. Its
+                // bytes are the ones it was given, so all the copies of one revision agree.
+                let kept = MaterializedGeneration::new(
+                    restored.revision,
+                    restored.branch_generation,
+                    batch.schema(),
+                    restored
+                        .records
+                        .iter()
+                        .map(|record| MaterializedGenerationRecord {
+                            _identity: None,
+                            branch: record.branch.clone(),
+                            row: record.row.clone(),
+                            standing: record.standing,
+                        })
+                        .collect(),
+                )
+                .encode_resident_container(&executor)
+                .await
+                .assured("a restored generation encodes");
+                assert_eq!(kept.as_ref(), bytes.as_slice());
                 assert_eq!(restored.records.len(), generation.records().len());
                 for (expected, actual) in generation.records().iter().zip(restored.records) {
                     assert_eq!(actual.branch, expected.branch);
@@ -802,11 +657,15 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
 /// rather than as one large one.
 fn narrow_executor() -> Executor {
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            bulk: ByteUnit::Mebibyte(32),
-            ..MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Byte((ByteUnit::Mebibyte(32)).as_u64() / 2),
+            quiesce_extra: ubyte::ByteUnit::Byte((ByteUnit::Mebibyte(32)).as_u64().div_ceil(2)),
+            ..nervix_execution::ExecutionConfig::default().data
         },
         limits: OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
             snapshot_section_bytes: ByteUnit::Mebibyte(1),
             snapshot_record_bytes: ByteUnit::Kibibyte(256),
             snapshot_header_bytes: ByteUnit::Kibibyte(64),
@@ -846,15 +705,16 @@ fn wide_generation() -> MaterializedGeneration {
                 _identity: None,
                 branch: Some(tenant_branch(&format!("tenant-{index:02}"))),
                 row,
+                standing: Default::default(),
             }
         })
         .collect::<Vec<_>>();
     let schema = records[0].row.arrow_schema();
-    MaterializedGeneration::new(7, 3, 5, schema, records)
+    MaterializedGeneration::new(7, 5, schema, records)
 }
 
 #[nervix_primitives::test]
-async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
+async fn a_sealed_container_preserves_the_generation_and_validates_its_frames() {
     let executor = narrow_executor();
     let root = tempfile::tempdir().assured("handoff staging directory opens");
     let staging = SnapshotStaging::new(
@@ -868,37 +728,33 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
     let branch = Some(tenant_branch("alpha"));
     let sealed = MaterializedGeneration::new(
         7,
-        3,
         5,
         schema.clone(),
         vec![MaterializedGenerationRecord {
             _identity: None,
             branch: branch.clone(),
             row,
+            standing: nervix_models::InheritedCopyStanding::Claimed,
         }],
     )
     .seal(&executor, &staging)
     .await
     .assured("the bounded generation seals");
     let descriptor = sealed.descriptor;
-    let entry = sealed
-        .into_persisted_entry(&executor)
-        .await
-        .assured("the handoff admits its resident entry");
-    assert_eq!(entry.lsm, 7);
+    let payload = sealed_bytes(&sealed);
+    assert_eq!(descriptor.revision, 7);
     assert_eq!(
-        u64::try_from(entry.payload.len()).verified("the admitted payload length fits"),
+        u64::try_from(payload.len()).verified("the sealed length fits"),
         descriptor.length
     );
-    assert_eq!(*blake3::hash(&entry.payload).as_bytes(), descriptor.digest);
+    assert_eq!(*blake3::hash(&payload).as_bytes(), descriptor.digest);
     let header_limit = executor.limits().snapshot_header_bytes.as_u64();
-    let summary = inspect_sealed_container(&entry.payload, header_limit)
+    let summary = inspect_sealed_container(&payload, header_limit)
         .assured("the complete handoff frame validates without decoding columns");
     assert_eq!(
         summary,
         SealedSnapshotSummary {
             revision: 7,
-            fence: 3,
             branch_generation: 5,
             records: 1,
             groups: 1,
@@ -907,25 +763,29 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
     let restored = RestoredMaterializedSnapshot::open_relay(
         &executor,
         &schema,
-        SealedSource::borrowed(&executor, &entry.payload),
+        SealedSource::borrowed(&executor, &payload),
     )
     .await
     .assured("the handoff opens against the installed schema");
     assert_eq!(restored.records[0].branch, branch);
+    assert_eq!(
+        restored.records[0].standing,
+        nervix_models::InheritedCopyStanding::Claimed
+    );
     assert_eq!(restored.records[0].row.metadata().to_remote(), metadata);
     assert_eq!(
         restored.records[0].row.value_at(0).assured("value loads"),
         Some(RuntimeValue::I64(42))
     );
-    for length in [0, 8, 11, 12, entry.payload.len() - 1] {
-        let error = inspect_sealed_container(&entry.payload[..length], header_limit)
+    for length in [0, 8, 11, 12, payload.len() - 1] {
+        let error = inspect_sealed_container(&payload[..length], header_limit)
             .expect_err("a truncated frame cannot be admitted for handoff");
         assert!(matches!(
             error.current_context(),
             MaterializedSnapshotError::Truncated { .. }
         ));
     }
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes[0] ^= 1;
     assert!(matches!(
         inspect_sealed_container(&bytes, header_limit)
@@ -933,7 +793,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
             .current_context(),
         MaterializedSnapshotError::NotASnapshot
     ));
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         inspect_sealed_container(&bytes, header_limit)
@@ -942,13 +802,13 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
         MaterializedSnapshotError::HeaderTooLarge { .. }
     ));
     let header_length: usize = u32::from_le_bytes(
-        entry.payload[8..12]
+        payload[8..12]
             .try_into()
             .assured("the header length is four bytes"),
     )
     .arch_into();
     let first_section = CONTAINER_FRAME_BYTES + header_length;
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes[first_section] = u8::from(SealedSectionKind::RecordColumns);
     assert!(matches!(
         inspect_sealed_container(&bytes, header_limit)
@@ -956,7 +816,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
             .current_context(),
         MaterializedSnapshotError::UnexpectedSection { .. }
     ));
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes[first_section + 1..first_section + SECTION_FRAME_BYTES]
         .copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
@@ -965,7 +825,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
             .current_context(),
         MaterializedSnapshotError::Truncated { .. }
     ));
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes.push(17);
     assert!(matches!(
         inspect_sealed_container(&bytes, header_limit)
@@ -1008,7 +868,7 @@ async fn current_materialized_containers_validate_counts_keys_and_full_consumpti
         (3, 1, vec![alpha.clone(), beta.clone()], false, "describes"),
         (2, 1, vec![alpha, beta], true, "trailing"),
     ] {
-        let mut bytes = materialized_container_header(7, 3, 5, records, groups)
+        let mut bytes = materialized_container_header(7, 5, records, groups)
             .assured("a current header encodes");
         if !keys.is_empty() {
             bytes.extend(
@@ -1040,7 +900,7 @@ async fn current_materialized_containers_validate_counts_keys_and_full_consumpti
         assert!(format!("{error:?}").contains(reason), "{error:?}");
     }
     let empty =
-        materialized_container_header(0, 0, 0, 0, 0).assured("an empty current generation encodes");
+        materialized_container_header(0, 0, 0, 0).assured("an empty current generation encodes");
     let restored = RestoredMaterializedSnapshot::open_relay(
         &executor,
         &schema,
@@ -1081,16 +941,6 @@ async fn a_snapshot_larger_than_the_transfer_budget_moves_through_bounded_chunks
         sealed.descriptor.length > four_sections,
         "a snapshot that fits a few sections does not exercise a sectioned transfer"
     );
-    let error = sealed
-        .clone()
-        .into_persisted_entry(&executor)
-        .await
-        .expect_err("resident handoff refuses a generation above its memory budget");
-    assert!(matches!(
-        error.current_context(),
-        MaterializedSnapshotError::Admission
-    ));
-
     // Move it exactly as a transfer does: bounded chunks into staging, then a length and
     // digest check, then one bounded section read at a time.
     let mut writer = staging
@@ -1117,13 +967,22 @@ async fn a_snapshot_larger_than_the_transfer_budget_moves_through_bounded_chunks
         .await
         .assured("a complete transfer matches the length and digest it declared");
 
-    let restored =
-        RestoredMaterializedSnapshot::open_relay(&executor, &schema, SealedSource::staged(staged))
-            .await
-            .assured("a staged snapshot opens one bounded section at a time");
+    let data = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Source);
+    let held_data = executor
+        .try_reserve(nervix_execution::DataKind::Source, data)
+        .assured("the test holds the rest of normal Data memory");
+    let restored = nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(30),
+        RestoredMaterializedSnapshot::open_relay(&executor, &schema, SealedSource::staged(staged)),
+    )
+    .await
+    .assured("a staged snapshot opens while normal Data memory is full")
+    .assured("a staged snapshot opens one bounded section at a time");
+    drop(held_data);
 
     assert_eq!(restored.revision, 7);
-    assert_eq!(restored.fence, 3);
     assert_eq!(restored.branch_generation, 5);
     assert_eq!(restored.records.len(), RECORDS);
     for (index, record) in restored.records.iter().enumerate() {
@@ -1231,6 +1090,7 @@ fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_hol
                 ("value".to_string(), RuntimeValue::I64(test_index(index))),
                 ("message".to_string(), RuntimeValue::String("m".repeat(16))),
             ]),
+            standing: Default::default(),
         })
         .collect::<Vec<_>>();
     let schema = records[0].row.arrow_schema();
@@ -1290,9 +1150,10 @@ async fn opening_a_container_takes_less_than_four_times_its_bytes() {
             "payload".to_string(),
             RuntimeValue::String("p".repeat(1024 * 1024)),
         )]),
+        standing: Default::default(),
     }];
     let schema = records[0].row.arrow_schema();
-    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+    let container = MaterializedGeneration::new(7, 5, StdArc::clone(&schema), records)
         .encode_resident_container(&executor)
         .await
         .assured("one record of a mebibyte encodes");
@@ -1311,7 +1172,7 @@ async fn opening_a_one_record_container_takes_less_than_one_identity_record_boun
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     let records = indexed_records(1, |_| "north".to_string());
     let schema = records[0].row.arrow_schema();
-    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+    let container = MaterializedGeneration::new(7, 5, StdArc::clone(&schema), records)
         .encode_resident_container(&executor)
         .await
         .assured("one small record encodes");
@@ -1347,7 +1208,7 @@ mod shuttle_checks {
                 Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
             let records = indexed_records(2, |index| format!("tenant-{index}"));
             let schema = records[0].row.arrow_schema();
-            let container = MaterializedGeneration::new(7, 3, 5, schema.clone(), records)
+            let container = MaterializedGeneration::new(7, 5, schema.clone(), records)
                 .encode_resident_container(&executor)
                 .await
                 .assured("a bounded generation encodes");
@@ -1373,7 +1234,10 @@ mod shuttle_checks {
                         .await
                         .assured("a class grants a charge of its whole capacity");
                     let bulk = executor
-                        .reserve(MemoryClass::Bulk, capacity(MemoryClass::Bulk))
+                        .reserve(
+                            nervix_execution::DataKind::Quiesce,
+                            executor.budget_capacity(nervix_execution::DataKind::Quiesce),
+                        )
                         .await
                         .assured("a class grants a charge of its whole capacity");
                     drop(bulk);
@@ -1392,7 +1256,7 @@ mod shuttle_checks {
                 .await
                 .assured("a failing model participant fails the entire execution");
             assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+            assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
         });
     }
 

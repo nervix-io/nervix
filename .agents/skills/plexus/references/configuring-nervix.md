@@ -28,6 +28,9 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
+| How much more memory a node can take now and which limit leaves the least, in `DESCRIBE CLUSTER`, `SHOW NODES` and the `nervix_physical_memory_*` metrics | `Sizing A Node` → `How Much Room A Server Has` |
+| What each graph node can hold by its declared limits, `MEMORY REQUEST`, how a server is chosen by it, the warnings of a `COMMIT` that does not fit, and the `memory plan:` of `DESCRIBE TRANSACTION` and `DESCRIBE DOMAIN` | `Planning Memory For A Graph` |
+| Which memories a server has, how two equal GPUs are told apart, GPU partitions and GPUs that use the server's RAM | `Node Settings` → `Physical Memory` |
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
@@ -61,6 +64,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
+| Domain `PROMETHEUS ENDPOINT` scraping, `PROMETHEUS EXPOSITION EMITTER` (`COUNTER`, `GAUGE`, `HISTOGRAM BUCKETS`), `MAX SERIES`, unquoted `VALUES { value = ... }`, `LABELS`, failover counter resets and `DESCRIBE EMITTER` `exposition_series` | `Metrics And Observability` → `Domain Prometheus Endpoints`, `Emitters` → `Prometheus`, then `Connector Capabilities` → `PROMETHEUS EXPOSITION` |
 | Partition declarations, execution units, ingestor and emitter instances, hop classes and repartitioning | `Partitioned Branches` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
 | Hash maps and lookup expressions | `Lookups` |
@@ -166,7 +170,7 @@ Use separate execution phases so transaction and active-domain rules stay clear.
    mixed `CREATE`, supported model `ALTER`, and `DROP`. Each statement is preflighted against the
    queued prefix without applying its effect; a rejection can be corrected before commit. Queued
    model mutations report their own preflighted quiesce levels, and `COMMIT` reports only the
-   maximum level actually executed. `CREATE DOMAIN`, `CREATE USER`, `START`, `STOP`, other
+   maximum level actually executed. `CREATE DOMAIN`, `CREATE USER`, `START`, `STOP`, `SYNC`, other
    read-only statements, subscriptions, domain clock attachment, uploads, backups, restores, and
    node administration remain outside the transaction.
    `DESCRIBE TRANSACTION;` and `SHOW TRANSACTIONS;` run on their own beside an open transaction;
@@ -247,10 +251,10 @@ keep that pair in its ALTER head. A client head names its connector. Follow the 
 declared reference kind and body; inspection and addressing use the Model kind and name. Read
 `Plexus Overview` → `Statement catalog` for the forms.
 
-Client CONFIG keys follow the generated schema: lowercase, case-sensitive, present once, required keys supplied and TLS identity files paired. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
+Client CONFIG keys follow the generated schema: Nervix-owned Plexus-word keys are written without quotes in exact lower case, while driver-owned keys, delegated driver namespaces, `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`) stay quoted. Unknown, wrong-case, misplaced-block, repeated unquoted, and disallowed quoted keys are syntax errors at the key. Declare each key at most once, supply required keys and pair TLS identity files. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
 
-For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'` on a
-socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
+For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `bind = 'true'` on a
+socket that listens for peers and `bind = 'false'` on a socket that connects; omission also
 selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
 set `max_connections`, without a default: its socket holds at most that many peer connections and
 closes one more at once, before its handshake. It must also set `handshake_timeout_ms`, without a
@@ -323,6 +327,10 @@ connection, retry and deadline limits.
   unfolds into several messages is acknowledged and redelivered as a whole; a `JAQ JSON` or
   `JAQ CBOR` payload's messages move on while the rest of it is read, and a failure ends it there,
   keeping the messages before it.
+- Protobuf codecs (`CREATE PROTOBUF CODEC`) and protobuf signaling protocols (`FORMAT PROTOBUF`)
+  write their `CONFIG { ... }` keys unquoted in lower case using only `file`, `files`, `include`,
+  and `includes`; quoted keys, other letter cases, and unknown names fail at parse time. See
+  [Schemas And Codecs](../../../../docs/src/schemas-and-codecs.md#codecs).
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
   use only `MODE NO ACK` on a `SYSLOG LISTENER` ingestor and a `SYSLOG COLLECTOR` emitter,
@@ -506,7 +514,7 @@ connection, retry and deadline limits.
   emitter retries it without end; a table whose properties declare `encryption.key-id` does the
   same, because the emitter writes no encrypted files. The emitter only appends Parquet data files with the Parquet library's
   default writer properties: it writes no deletes or upserts, never changes the table's schema and
-  commits only through an `ICEBERG_REST` catalog client. Set `'path_style_access' = true` on an
+  commits only through an `ICEBERG_REST` catalog client. Set `path_style_access = true` on an
   `S3` client whose S3-compatible store serves buckets as paths, or whose bucket name contains a
   dot; requests otherwise address the bucket as a virtual host. Read `Emitters` → `Iceberg data
   files` and `Iceberg object storage`.
@@ -805,7 +813,11 @@ connection, retry and deadline limits.
   restart, move or backup loses no state. Losing the owner loses the changes since the last copy,
   and a process crash without a replica those since the last disk write, although their sources
   were answered and send nothing again; say so when a user picks the replica count or the interval
-  of a processor that must not lose state. A failed callback, a failed save included, negatively
+  of a processor that must not lose state. Newly bootstrapped clusters default
+  `RUNTIME_STATE_REPLICA_COUNT` to `1` (`0` remains valid to disable replicas, and existing
+  clusters keep their committed value); any stateful unit assigned fewer replicas than requested
+  shows `requested_replicas=<n>` in `SHOW CLUSTER STATUS` (and in `ClusterStatus.under_replicated_units`
+  and `nervix_placement_under_replicated_units{domain}`). A failed callback, a failed save included, negatively
   acknowledges its inputs, and the guest continues from its newest save. Output leaves before that
   save, so a redelivered input can emit again: the path stays at least once, and a guest that must
   not double-count redelivered input has to recognize it.
@@ -896,7 +908,8 @@ Choose checks relevant to the configured graph:
   including batch-size resolution for tuning collection and flush boundaries. Read `Metrics And
   Observability` for the current histogram buckets. The endpoint also reports
   `nervix_branches` per domain, parametrizer, and physical node, plus
-  `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`.
+  `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`, and
+  `nervix_window_dropped_rows_total` for the rows that went with a removed branch's window.
 - A server error, negative acknowledgement or log names a branch as `branch <fingerprint>`
   or `unparametrized`, never by key values. Match the fingerprint to the one
   `SHOW WASM PROCESSOR <processor> STATE` and `DESCRIBE BACKUP` print, and read key values from a
@@ -960,15 +973,13 @@ Choose checks relevant to the configured graph:
   `nervix_restore_staging_limit_bytes` and `nervix_restore_staging_reclaimed_bytes_total` at
   `/metrics`, and the staged restore archives a node still retains as
   `nervix_restore_archive_bytes`; the backup chapter distinguishes logical usage from SST allocation
-  and says when a node releases a restore's archive. Recover an uncertain applying restore by
-  sending it again under its exact execution reference, as the Rust client's
-  `restore_with_reference` does; `nervix-cli restore` starts every run under a fresh reference,
-  while a `RESTORE` statement the CLI reported as not known yet is sent again under its reference
-  when it runs again at the prompt or with `--execution-reference`. After a terminal failed restore,
-  restore into a fresh target name.
+  and says when a node releases a restore's archive. Recover an uncertain restore under its
+  original execution reference. Read [Backup And Restore](https://docs.nervix.io/backup-and-restore.html)
+  for recovery through the CLI or a fresh sign-in after an account's password was replaced.
+  After a terminal failed restore, restore into a fresh target name.
   Restore metadata preparation has a separate per-node `restore_metadata` memory grant, defaulting
   to 2 GiB and admitted before decoding or planning. Native lifecycle, Kafka, deduplicator and
-  window checkpoints stream through quota-owned files and 64 KiB windows with a fixed 2 MiB bulk
+  window checkpoints are converted on disk and sent in 64 KiB chunks with a fixed 2 MiB bulk
   I/O grant per operation, so a keyspace or window larger than the 32 MiB bulk budget restores; a
   deduplicator conversion also charges its resident keyspace to `restore_metadata` while it runs.
   Observe `nervix_execution_memory_reserved_bytes` by class; database and runtime `START` memory
@@ -1023,19 +1034,19 @@ Choose checks relevant to the configured graph:
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)
   before using a backup's source UUID to interpret recovery or cloning.
 - `DESCRIBE CLUSTER;` lists the prerequisites every live node brings and the nodes whose Raft
-  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, each live node's
-  held memory as that node reports it when asked, then each node's committed record: its detected
-  properties and its tags. Read
+  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, what each live node's
+  graphs hold and how much room is left as that node reads it when asked, then each node's committed
+  record: the memories of its server, its detected properties and its tags. Read
   [The Node Record](../../../../docs/src/node-settings.md#the-node-record) for what each property
   means and how tags are given. A node refused as it
   joins, or by its startup checks, names the setting and both values; read
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
-- `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
-  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by. A `DELETE ... STATE` or `UPDATE ... STATE` that
-  waits is not listed: Ctrl-C in the CLI, the end of its session or its `CANCEL AFTER <duration>` ends
-  it. Write one when a host library or the web console sends the statement, which cannot end it
-  otherwise.
+- `SHOW OPERATIONS;` lists every operation that waits with no time limit, a `STOP` or a `SYNC`, with
+  the id that ends it: `CANCEL '<id>';` calls either off, and `ENFORCE '<id>';` forces a `STOP`
+  through. A `DELETE ... STATE` or `UPDATE ... STATE` that waits is not listed: Ctrl-C in the CLI,
+  the end of its session or its `CANCEL AFTER <duration>` ends it. Write one when a host library or
+  the web console sends the statement, which cannot end it otherwise.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state

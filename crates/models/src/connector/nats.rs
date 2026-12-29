@@ -312,7 +312,9 @@ impl IngestorDeclaration for NatsSubjectIngestor {
         quiesce: &[DeclaredQuiesce::BUFFER, DeclaredQuiesce::DROP],
         // Core NATS sends every message to its subscribers the moment it is published and keeps
         // none for a subscriber that has not read it.
-        rate_limit: crate::RateLimitDeclaration::Throttled,
+        rate_limit: crate::RateLimitDeclaration::SkipOnly {
+            pause_refusal: crate::RateLimitPauseRefusal::ServerPushesWithoutKeeping,
+        },
         locator: Some(LocatorDeclaration {
             keywords: "SUBJECT",
             name: LocatorName::External(NatsSubjectName::DECLARATION),
@@ -570,7 +572,9 @@ impl IngestorDeclaration for NatsStreamIngestor {
         ],
         // The stream keeps what the pull consumer has not asked for yet, within the operator's
         // retention limits, so the ingestor can hold its reads back.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
+            returns: crate::RateLimitReturn::BudgetedRead,
+        },
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
             name: LocatorName::External(NatsStreamName::DECLARATION),

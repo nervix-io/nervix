@@ -25,7 +25,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_interleavings;
 
 use super::{
-    super::tests::{at, ordered, tenant},
+    super::{
+        expiry::tests::{drain_idle, remove_drained},
+        tests::{at, ordered, tenant},
+    },
     tests::{Stored, TENANTS, Table, complete_table, node, owner_from, owning, service},
     *,
 };
@@ -77,7 +80,7 @@ impl FollowerNews for Way<'_> {
         }
         self.nodes
             .follower
-            .take_news(&owning(), news, |version| {
+            .take_news(&owning(), &news, FormerViews::default, |version| {
                 std::future::ready(complete_table(&self.nodes.home, version))
             })
             .await
@@ -109,7 +112,10 @@ impl Nodes {
             nodes: self,
             loses: news == News::GetsLost,
         };
-        let told = self.home.publish_table(owner, change.as_ref(), &way).await;
+        let told = self
+            .home
+            .publish_table(owner, change.as_ref(), &FormerViews::default(), &way)
+            .await;
         assert_eq!(
             told.is_err(),
             way.loses,
@@ -231,7 +237,9 @@ fn pages_while_branches_come_and_go() {
         nodes.begin(&mut owner, "acme", 2, News::Arrives).await;
         nodes.begin(&mut owner, "gamma", 3, News::GetsLost).await;
         Nodes::keep_lasting(&mut owner, 10);
-        let expired = owner.expire(at(10));
+        let drained = drain_idle(&mut owner, at(10));
+        nodes.publish(&mut owner, drained, News::Arrives).await;
+        let expired = remove_drained(&mut owner);
         nodes.publish(&mut owner, expired, News::Arrives).await;
         nodes.begin(&mut owner, "acme", 11, News::Arrives).await;
 

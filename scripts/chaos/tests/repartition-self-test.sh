@@ -735,6 +735,14 @@ scenario_checks inherited-group
         "${tmp_dir}/described-unavailable.json" >/dev/null || fail 'an unavailable unit was misread'
     printf 'parametrizer: chaos_state_branch\npartitions: 8\npartition epoch: 2\nlabels: {}\n' >"${describe_answer}"
     repartition_retired "${tmp_dir}/retired-now" || fail 'a transition without previous partitions did not count as retired'
+    # The SYNC between the change and its fault asks for the copies that take over from the killed
+    # node, and for the owner's own where the cluster keeps none.
+    CHAOS_REPLICA_COUNT=1
+    [[ "$(repartition_change_level)" == 'IN MEMORY TO ALL REPLICAS' ]] \
+        || fail "with a replica the change asked for $(repartition_change_level)"
+    CHAOS_REPLICA_COUNT=0
+    [[ "$(repartition_change_level)" == 'DURABLE TO OWNER' ]] \
+        || fail "without replicas the change asked for $(repartition_change_level)"
 )
 
 printf 'repartition self-test passed\n'

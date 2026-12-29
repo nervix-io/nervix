@@ -341,6 +341,8 @@ neutral_kind!(
     EndpointState => Closed,
     SubmissionResult => OutcomeUnknown,
     StopEnding => Completed,
+    SyncLevel => InMemoryToReplicas,
+    SyncEnding => Failed,
     NoticeLevel => Error,
     NoticeKind => Runtime,
     EventKind => Interrupted,
@@ -351,4 +353,7 @@ neutral_kind!(
     ClockEventKind => Interrupted,
     Admission => Suspended,
     StateChangeOperation => Delete,
+    UserInspectionKind => Refused,
+    UserAccessStatus => Enabled,
+    UserInspectionRefusal => ReplyTooLarge,
 );

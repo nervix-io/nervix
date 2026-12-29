@@ -37,9 +37,10 @@ CREATE RELAY orders_by_tenant SCHEMA order_record PARAMETRIZED BY by_tenant;
   branches](branch-owned-runtime.md#the-branch-table): by the first field, then by the second, and
   so on. A state read returns its rows in that order. With the key `(tenant STRING, user_id I64)` it
   finds all users of one tenant side by side, so put the field you ask for most often first.
-- `TTL` sets the idle lifetime of a branch. The clock is wall time in an unpaced domain and
-  domain logical time in a paced domain. [Relay TTL](relay.md#ttl) specifies when an owner
-  refreshes the lifetime and how expiry interacts with work it still holds.
+- `TTL` sets the idle lifetime of a branch: how long the branch stays after the last record it
+  accepted is finished. A branch that still holds a record on its way does not expire. The clock is
+  wall time in an unpaced domain and domain logical time in a paced domain. [Relay
+  TTL](relay.md#ttl) specifies what counts as unfinished and how a branch ends.
 - `PARTITIONS n` divides the work among `n` partitions of one parametrizer. Omit it for one
   direct partition. For direct partitioning, read the first eight bytes of the key's
   fingerprint as a little-endian integer and take its remainder modulo `n`. The fingerprint
@@ -97,8 +98,8 @@ transition and how to inspect it.
    identity through collection and delivery. A successfully emitted record leaves the graph.
 4. **Retire a branch's state.** Idle expiry and eviction retire the runtime parts for the affected
    key under their lifecycle rules. A later record for that key can create those parts again, and
-   they start empty: a deduplicator's keys, a window's rows and an inferencer's tensors ended with
-   their branch. WASM guest state is the exception:
+   they start empty: a deduplicator's keys, a window's rows, an inferencer's tensors and the records a
+   correlator held ended with their branch. WASM guest state is the exception:
    [a returning key finds it](wasm-state.md#branch-ownership).
    Sending an individual record through a reingestor boundary or out of an emitter ends that
    record's path. Other records can still use the branch while it is live.

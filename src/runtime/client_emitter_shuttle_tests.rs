@@ -1,11 +1,10 @@
 //! Retained delivery races under Shuttle.
 //!
 //! Layer: test harness.
-//! - **Owns.** The release of each retained delivery, and of the bulk charge it holds, exactly once
+//! - **Owns.** The release of each retained delivery exactly once
 //!   while consumers acknowledge, detach and publishers cancel, and the end of a consumer at its
 //!   ACK TIMEOUT racing its reader's request for the next attempt.
-//! - **Depends on.** The production delivery owner, the executor's bulk pool and the server's
-//!   Shuttle runner.
+//! - **Depends on.** The production delivery owner and the server's Shuttle runner.
 //! - **Must not know.** Session frames, scheduling decisions, or an emitter's Arrow contents.
 
 #![cfg_attr(
@@ -17,7 +16,6 @@ use std::{num::NonZeroU64, time::Duration};
 
 use bytes::Bytes;
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
     AckWindow, DomainName, EmitterName, FieldName, ParseAsType, RelayName, SchemaField, Timestamp,
@@ -61,7 +59,6 @@ fn shuttle_consumer_loss_and_ack_race_release_one_retained_delivery() {
             let mut next_reference = 1_u128;
             let endpoint = Arc::new(ClientEmitterEndpoint::new_with_references(
                 description(fields.clone()),
-                Executor::default(),
                 series.clone(),
                 move || {
                     next_reference += 1;
@@ -143,7 +140,7 @@ fn shuttle_consumer_loss_and_ack_race_release_one_retained_delivery() {
 }
 
 #[test]
-fn shuttle_publish_cancellation_and_ack_race_release_one_reservation() {
+fn shuttle_publish_cancellation_and_ack_race_release_one_retained_delivery() {
     check_interleavings(|| {
         shuttle::future::block_on(async {
             let fields = vec![SchemaField {
@@ -156,11 +153,9 @@ fn shuttle_publish_cancellation_and_ack_race_release_one_reservation() {
                 &DomainName::parse("test").expect("literal domain"),
                 &EmitterName::parse("output").expect("literal emitter"),
             );
-            let executor = Executor::default();
             let mut next_reference = 1_u128;
             let endpoint = Arc::new(ClientEmitterEndpoint::new_with_references(
                 description(fields.clone()),
-                executor.clone(),
                 series.clone(),
                 move || {
                     next_reference += 1;
@@ -215,11 +210,6 @@ fn shuttle_publish_cancellation_and_ack_race_release_one_reservation() {
                 .expect("owner processes cancellation before the next attach");
             drop(barrier);
             assert_eq!(
-                executor.memory(MemoryClass::Bulk).reserved_bytes,
-                0,
-                "cancellation releases the retained delivery's bulk charge"
-            );
-            assert_eq!(
                 series
                     .describe_lines()
                     .iter()
@@ -235,8 +225,8 @@ fn shuttle_publish_cancellation_and_ack_race_release_one_reservation() {
 /// A consumer whose attempt passes its ACK TIMEOUT ends while its reader asks for the next attempt:
 /// whichever the owner handles first, the reader takes at most the one attempt handed to it before
 /// the end and then reads the end, and that attempt was taken back. The delivery stays retained for
-/// the next consumer, neither lost nor finished, until its publisher cancels it, which releases its
-/// bulk charge once and leaves its bytes in no line or reader.
+/// the next consumer, neither lost nor finished, until its publisher cancels it, which releases
+/// the delivery and leaves its bytes in no line or reader.
 ///
 /// `ACK TIMEOUT 0s` puts the deadline of every attempt at its assignment, so the owner ends the
 /// consumer at the first command it handles after the assignment, which the reader's own request
@@ -255,14 +245,12 @@ fn shuttle_a_consumer_ended_at_its_ack_timeout_hands_its_reader_nothing_after_th
                 &DomainName::parse("test").expect("literal domain"),
                 &EmitterName::parse("output").expect("literal emitter"),
             );
-            let executor = Executor::default();
             let mut next_reference = 1_u128;
             let endpoint = Arc::new(ClientEmitterEndpoint::new_with_references(
                 ClientEmitterDescription {
                     ack_timeout: Duration::ZERO,
                     ..description(fields.clone())
                 },
-                executor.clone(),
                 series.clone(),
                 move || {
                     next_reference += 1;
@@ -341,11 +329,6 @@ fn shuttle_a_consumer_ended_at_its_ack_timeout_hands_its_reader_nothing_after_th
                 .await
                 .expect("owner processes cancellation before the next attach");
             drop(barrier);
-            assert_eq!(
-                executor.memory(MemoryClass::Bulk).reserved_bytes,
-                0,
-                "cancellation releases the retained delivery's bulk charge"
-            );
             assert_eq!(
                 series
                     .describe_lines()

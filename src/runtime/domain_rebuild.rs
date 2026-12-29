@@ -500,6 +500,10 @@ impl Runtime {
         self.clear_parametrizer_partitions(domain).await;
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;
+        self.clear_carried_route_items_for_domain(
+            domain,
+            branch_runtime::UNNAMED_BRANCH_AT_ROUTE_STOP,
+        );
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);

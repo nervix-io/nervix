@@ -26,7 +26,7 @@ use std::{convert::Infallible, num::NonZeroU64};
 use error_stack::ResultExt as _;
 use nervix_execution::Reservation;
 #[cfg(test)]
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{DataKind, Executor};
 use nervix_interconnect::RelayPartsHold;
 use nervix_models::RemoteAckTiming;
 use nervix_primitives::{
@@ -614,8 +614,8 @@ impl RemoteDispatchRegistry {
         }
     }
 
-    /// Stores the record of `acks` at once, charged to `executor`'s relay class, or refuses it when
-    /// the class has no room.
+    /// Stores the record of `acks` at once, charged to `executor`'s total as transfer work, or
+    /// refuses it when transfer work has no room.
     #[cfg(test)]
     pub(super) fn register_ack(
         &self,
@@ -642,8 +642,8 @@ impl RemoteDispatchRegistry {
             .assured("the fixture registers a nonempty record acknowledgement"))
     }
 
-    /// The relay memory the records of `acks` take while they wait for `receiver`, or `None` when
-    /// no row carries an acknowledgement to store.
+    /// The memory the records of `acks` take while they wait for `receiver`, or `None` when no row
+    /// carries an acknowledgement to store.
     pub(super) fn record_storage_bytes(
         receiver: &ClusterNodeName,
         acks: &[AckSet],
@@ -722,8 +722,8 @@ impl RemoteDispatchRegistry {
         self.register_charged_acks(receiver, acks, memory, in_parts, timing, Instant::now)
     }
 
-    /// Stores the records of `acks` at once, charged to `executor`'s relay class, or refuses them
-    /// when the class has no room.
+    /// Stores the records of `acks` at once, charged to `executor`'s total as transfer work, or
+    /// refuses them when transfer work has no room.
     #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
     pub(super) fn register_acks(
         &self,
@@ -746,7 +746,7 @@ impl RemoteDispatchRegistry {
             return Ok(vec![None; acks.len()]);
         };
         let memory = executor
-            .try_reserve(MemoryClass::Relay, bytes)
+            .try_reserve(DataKind::Transfer, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
         self.register_charged_acks(receiver, acks, memory, None, self.timing(), now)
     }

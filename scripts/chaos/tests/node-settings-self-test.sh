@@ -271,6 +271,128 @@ expect_rejected 'answering nodes that disagree on an incarnation' 'disagree on t
     "${verify}" claims --expect node-1=33554432 --expect node-2=33554432 --expect node-3=33554432 \
     --output "${tmp_dir}/claims.json" "${tmp_dir}/settled-node-1.json" "${tmp_dir}/mixed-node-2.json"
 
+# The memory of three nodes, each in a container of 4 GiB on a server of 16,384,000 KiB. The kernel
+# gives a container's usage and the two halves of its file cache.
+kernel_report() {
+    local limit="$1" used="$2" cache="$3"
+    printf '=== memory.max\n%s\n=== memory.current\n%s\n' "${limit}" "${used}"
+    printf '=== memory.stat\nanon %s\nfile %s\nshmem 4096\ninactive_file %s\nactive_file %s\nslab 1048576\n' \
+        "$((used - cache))" "${cache}" "$((cache / 4))" "$((cache - cache / 4))"
+    printf '=== meminfo\nMemTotal:       16384000 kB\nMemFree:         1024000 kB\nMemAvailable:    8192000 kB\n'
+}
+kernel_report 4294967296 1073741824 268435456 >"${tmp_dir}/kernel-before.txt"
+kernel_report 4294967296 1090519040 285212672 >"${tmp_dir}/kernel-after.txt"
+jq -n '
+    {nodes: [range(1; 4) as $ordinal
+        | {name: "node-\($ordinal)", live: true, voter: true, cordoned: false, terminating: false, lost: null,
+           record: {revision: 7, incarnation: $ordinal, cpu_count: 4, memory_limit: 4294967296,
+                    physical_memory: [{id: "host", class: "host", total_bytes: 16777216000}],
+                    properties: {}, tags: {}},
+           memory: {Reported: {
+               incarnation: $ordinal, observed_at: "2026-12-27T18:08:58.153Z",
+               room: {bytes: 2147483648, bound: "Data", missing: []},
+               data: {limit_bytes: 2405181685, room_bytes: 2147483648},
+               held: {total_bytes: 257698037, lines: []},
+               available_ram_bytes: {Value: 8388608000},
+               control_groups: {Value: [{group: {hierarchy: "Unified", path: "/"},
+                                         limit_bytes: {Value: 4294967296}, used_bytes: {Value: 1077936128},
+                                         file_cache_bytes: {Value: 272629760}, room_bytes: 3489660928}]}}}}]}
+' >"${tmp_dir}/nodes.json"
+# Judges the answers of three nodes, node-2's changed by the jq FILTER, and with the kernel's report
+# of node-2 read from KERNEL when one is named.
+judge_memory() {
+    local filter="$1" kernel="${2:-${tmp_dir}/kernel-before.txt}"
+    jq "${filter}" "${tmp_dir}/nodes.json" >"${tmp_dir}/nodes-node-2.json"
+    "${verify}" memory --output "${tmp_dir}/memory.json" \
+        --kernel-before "node-1=${tmp_dir}/kernel-before.txt" --kernel-after "node-1=${tmp_dir}/kernel-after.txt" \
+        --kernel-before "node-2=${kernel}" --kernel-after "node-2=${tmp_dir}/kernel-after.txt" \
+        --kernel-before "node-3=${tmp_dir}/kernel-before.txt" --kernel-after "node-3=${tmp_dir}/kernel-after.txt" \
+        --answer "node-1=${tmp_dir}/nodes.json" --answer "node-2=${tmp_dir}/nodes-node-2.json" \
+        --answer "node-3=${tmp_dir}/nodes.json"
+}
+expect_accepted 'containers shown as the kernel gives them' judge_memory .
+jq -e '.verdict == "agrees" and (.readings | length) == 9
+    and .kernel["node-2"].before == {limit_bytes: 4294967296, used_bytes: 1073741824, file_cache_bytes: 268435456,
+                                     ram_bytes: 16777216000, available_ram_bytes: 8388608000}
+    and .readings[4].node == "node-2" and .readings[4].container.room_bytes == 3489660928' \
+    "${tmp_dir}/memory.json" >/dev/null || fail 'the memory verdict did not keep the figures it compared'
+second='.nodes[1].memory.Reported'
+container="${second}.control_groups.Value[0]"
+expect_rejected 'a usage the kernel did not give' 'node-2 shows 2147483648 bytes used in the container of node-2' \
+    judge_memory "${container}.used_bytes.Value = 2147483648"
+expect_rejected 'a file cache the kernel did not give' 'node-2 shows 0 bytes of file cache in the container of node-2' \
+    judge_memory "${container}.file_cache_bytes.Value = 0"
+expect_rejected 'a room that counts the file cache as used' 'not the 3489660928 its figures leave' \
+    judge_memory "${container}.room_bytes = 3217031168"
+expect_rejected 'a reading of a former run' 'shows a reading of incarnation 99 of node-2, whose record is of incarnation 2' \
+    judge_memory "${second}.incarnation = 99"
+expect_rejected 'a figure that was not read' 'misses a figure of node-2: [{"figure":"AvailableRam","reason":"Unreadable"}]' \
+    judge_memory "${second}.room.missing = [{figure: \"AvailableRam\", reason: \"Unreadable\"}]"
+expect_rejected 'a container whose limit is not shown' 'shows no control group of node-2 with the limit of its container' \
+    judge_memory "${container}.limit_bytes.Value = 8589934592"
+expect_rejected 'control groups that were not read' 'shows no control group of node-2 with the limit of its container' \
+    judge_memory "${second}.control_groups = {Unmeasured: \"NotReported\"}"
+expect_rejected 'a node without a reading' 'shows no memory reading of node-2: {"Unavailable":{"reason":"it left"}}' \
+    judge_memory '.nodes[1].memory = {Unavailable: {reason: "it left"}}'
+expect_rejected 'a node that nobody asked' 'shows no memory reading of node-2: null' \
+    judge_memory '.nodes[1].memory = null'
+expect_rejected 'RAM of another size' 'as the first memory of node-2, not the 16777216000 bytes of its server' \
+    judge_memory '.nodes[1].record.physical_memory[0].total_bytes = 4294967296'
+expect_rejected 'a node sized from its server' 'shows node-2 sized for 16777216000 bytes, not for its container of 4294967296' \
+    judge_memory '.nodes[1].record.memory_limit = 16777216000'
+expect_rejected 'available RAM in another unit' 'shows 8192000 bytes of available RAM on the server of node-2' \
+    judge_memory "${second}.available_ram_bytes.Value = 8192000 | ${second}.room.bytes = 8192000"
+expect_rejected 'a room that is not the smallest' 'shows 3489660928 bytes of room on node-2, not the smallest it leaves, 2147483648' \
+    judge_memory "${second}.room.bytes = 3489660928"
+expect_rejected 'a node that is not listed' 'does not list node-2' judge_memory 'del(.nodes[1])'
+expect_rejected 'a node without a record' 'lists no committed record of node-2' judge_memory '.nodes[1].record = null'
+kernel_report max 1073741824 268435456 >"${tmp_dir}/kernel-unlimited.txt"
+expect_setup_rejection 'a container without a limit' 'the container has no memory limit' \
+    judge_memory . "${tmp_dir}/kernel-unlimited.txt"
+printf '=== memory.max\n4294967296\n' >"${tmp_dir}/kernel-cut.txt"
+expect_setup_rejection 'a kernel report without its figures' 'kernel-cut.txt could not be read' \
+    judge_memory . "${tmp_dir}/kernel-cut.txt"
+
+# A survivor's own answers while node-1 restarts from incarnation 1 to 11: a reading of each run
+# under that run, and none while the node is away or has not answered.
+runs_answer() {
+    local at="$1" named="$2" read="$3"
+    printf '=== description nervix-2 %s\nnode: node-1\n  incarnation: %s\n' "${at}" "${named}"
+    if [[ -n "${read}" ]]; then
+        printf '    read: incarnation %s at 2026-12-27T18:08:58.153Z\n' "${read}"
+    else
+        printf '  memory room: not available: the node left while the nodes were asked\n'
+    fi
+    printf 'node: node-2 (leader)\n  incarnation: 2\n    read: incarnation 2 at 2026-12-27T18:08:58.153Z\n'
+}
+judge_runs() {
+    "${verify}" memory-runs --transcript "$1" --node node-1 --former 1 --current 11 --output "${tmp_dir}/runs.json"
+}
+{
+    runs_answer 1800000000000000000 1 1
+    runs_answer 1800000000200000000 1 ''
+    printf '=== description nervix-2 1800000000400000000\n\n'
+    printf '=== description nervix-2 1800000000600000000\nnode: node-1 (departed)\n'
+    runs_answer 1800000000800000000 11 ''
+    runs_answer 1800000001000000000 11 11
+    # The sampler was stopped partway through this answer.
+    printf '=== description nervix-2 1800000001200000000\nnode: node-1\n  incarnation: 1'
+} >"${tmp_dir}/runs.log"
+expect_accepted 'readings shown for the runs that took them' judge_runs "${tmp_dir}/runs.log"
+jq -e '.verdict == "matched" and .answers == 7 and .foreign_readings == 0
+    and .answers_with_a_reading_of_the_former_run == 1 and .answers_with_a_reading_of_the_current_run == 1
+    and .answers_without_a_reading == 4' "${tmp_dir}/runs.json" >/dev/null \
+    || fail 'the verdict on the runs did not count the answers'
+{ cat "${tmp_dir}/runs.log"; printf '\n'; runs_answer 1800000001400000000 11 1; } >"${tmp_dir}/foreign-runs.log"
+expect_rejected 'a reading of the former run shown for the new one' \
+    'showed a reading of incarnation 1 for node-1, which it named at incarnation 11' judge_runs "${tmp_dir}/foreign-runs.log"
+runs_answer 1800000000000000000 1 1 >"${tmp_dir}/former-only.log"
+expect_rejected 'a new run whose memory nobody showed' 'no answer showed a memory reading of node-1 at its incarnation 11' \
+    judge_runs "${tmp_dir}/former-only.log"
+runs_answer 1800000000000000000 11 11 >"${tmp_dir}/current-only.log"
+expect_rejected 'a former run whose memory nobody showed' \
+    'no answer showed a memory reading of node-1 at its former incarnation 1' judge_runs "${tmp_dir}/current-only.log"
+
 # A committed change: revision 3 raises the unavailability timeout and the remote delivery bound, and
 # every node runs it with the liveness that timeout derives.
 changed_spec="$(jq -c '.revision = 3

@@ -35,13 +35,10 @@ use nervix_models::{MaterializedStateDependency, RelayName, Timestamp};
 
 use super::{
     MaterializedDependencyResolution, MaterializedDomainHandles, NodeDrop, NodeQuiesceWorkGuard,
-    RelayRecordBatch, Runtime, materialized_read::MaterializedReadError,
+    RelayRecordBatch, RowAcks, Runtime, materialized_read::MaterializedReadError,
     materialized_wait::MaterializedStateWait,
 };
-use crate::{
-    runtime_ack::{AckRequiredWait, AckSet},
-    runtime_schema::RuntimeValue,
-};
+use crate::{runtime_ack::AckRequiredWait, runtime_schema::RuntimeValue};
 
 /// One batch parked behind a missing `REQUIRED WAIT` dependency.
 struct ParkedRequiredWaitBatch {
@@ -141,7 +138,7 @@ pub(in crate::runtime) enum RequiredWaitResolution {
     /// Dependency resolution failed; the caller reports the error for `error_acks`.
     Failed {
         error: Report<MaterializedReadError>,
-        error_acks: Vec<AckSet>,
+        error_acks: RowAcks,
     },
 }
 

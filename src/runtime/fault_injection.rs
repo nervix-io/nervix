@@ -179,6 +179,7 @@ impl ConfiguredFaultInjection {
     pub(in crate::runtime) async fn hold_materialized_snapshot_fetch_if_armed(
         &self,
         _node_id: &ClusterNodeName,
+        _request_maintenance: impl FnOnce(),
     ) {
     }
 
@@ -350,21 +351,21 @@ impl ConfiguredFaultInjection {
         None
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_decoding_if_armed(
+    pub(in crate::runtime) fn fill_transfer_room_before_decoding_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,
     ) {
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_record_storage_if_armed(
+    pub(in crate::runtime) fn fill_transfer_room_before_record_storage_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,
     ) {
     }
 
-    pub(in crate::runtime) fn register_relay_memory_owner(
+    pub(in crate::runtime) fn register_room_fill_executor(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,

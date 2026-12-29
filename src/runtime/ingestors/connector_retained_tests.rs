@@ -475,3 +475,127 @@ async fn a_stop_leaves_an_unacknowledged_batch_that_waits_for_its_permit_to_the_
         fixture.finish().await;
     }
 }
+
+/// A suspension (`OwnershipHandoff`, `Shutdown`, `DomainStop`) that begins while an earlier pause
+/// still retains payloads must never let input already in hand jump ahead of those retained
+/// payloads. Under a buffering mode the in-hand input joins the buffer behind them so a cancelled
+/// operation replays everything in arrival order.
+#[nervix_primitives::test]
+async fn a_suspension_retains_input_in_hand_behind_what_an_earlier_pause_retained() {
+    for cause in [
+        IngestorQuiesceCause::OwnershipHandoff,
+        IngestorQuiesceCause::Shutdown,
+        IngestorQuiesceCause::DomainStop,
+    ] {
+        for (input, intake) in [
+            (InHand::Unacknowledged, WAITING_INTAKE),
+            (InHand::Acknowledged, WAITING_INTAKE),
+            (InHand::Polled, PACED_INTAKE),
+            (InHand::Arriving, arriving_intake("1KiB")),
+        ] {
+            let mut waiting = WaitingBehind::holding(input, intake).await;
+            waiting.quiesce.engage(cause);
+            let taken = waiting.intake_ends().await;
+            assert!(matches!(taken, Ok(())), "{cause:?} {input:?}: {taken:?}");
+            assert_eq!(
+                waiting.quiesce.counters().dropped_total,
+                0,
+                "{cause:?} {input:?}"
+            );
+            waiting.quiesce.release(cause);
+            waiting.the_next_copy_delivers(intake, 1..=4).await;
+        }
+    }
+}
+
+/// A departing unit (`DepartingUnit`) drains while the graph's relays are still open, so it
+/// replays any records an earlier pause kept ahead of input already in hand, leaving zero retained
+/// records behind when the unit retires.
+#[nervix_primitives::test]
+async fn a_departing_unit_replays_retained_records_ahead_of_input_in_hand() {
+    for (input, intake) in [
+        (InHand::Unacknowledged, WAITING_INTAKE),
+        (InHand::Acknowledged, WAITING_INTAKE),
+        (InHand::Polled, PACED_INTAKE),
+        (InHand::Arriving, arriving_intake("1KiB")),
+    ] {
+        let mut fixture = UnfoldingDomain::start().await;
+        let quiesce = buffering(&fixture, "1MiB");
+        let (_running, shutdown) = watch::channel(false);
+        let mut host = fixture.host(quiesce.clone(), shutdown, intake).await;
+        retain_two_rows(&mut host, &quiesce).await;
+        quiesce.engage(IngestorQuiesceCause::DepartingUnit);
+
+        let acknowledgement = input
+            .take_in(&mut host)
+            .await
+            .expect("the departing unit drains retained records and input in hand");
+        host.flush().await.expect("the open group flushes");
+        assert_eq!(
+            fixture.delivered_user_ids(4).await,
+            user_ids(1..=4),
+            "{input:?}"
+        );
+        acknowledged(acknowledgement).await;
+        assert_eq!(
+            quiesce.counters(),
+            IngestorQuiesceCounters::default(),
+            "{input:?}: nothing remains buffered or dropped"
+        );
+        fixture.finish().await;
+    }
+}
+
+/// When a copy has already been told to stop before a batch or poll slice begins to decode, it
+/// must not start decoding it even when a schemaful codec could finish synchronously: unacknowledged
+/// input goes to the pause buffer for the next copy, and acknowledged input ends as stopped so its
+/// transport presents it again.
+#[nervix_primitives::test]
+async fn a_stop_already_in_effect_leaves_unstarted_input_to_the_next_copy() {
+    use crate::runtime::ingestors::endpoint::tests::event_wire_format;
+
+    for (input, intake, expected_buffered) in [
+        (InHand::Unacknowledged, WAITING_INTAKE, 1),
+        (InHand::Polled, PACED_INTAKE, 2),
+    ] {
+        let mut fixture = UnfoldingDomain::start_with_format(event_wire_format()).await;
+        let quiesce = buffering(&fixture, "1MiB");
+        let (stop, shutdown) = watch::channel(true);
+        let mut host = fixture.host(quiesce.clone(), shutdown, intake).await;
+
+        let taken = input.take_in(&mut host).await;
+        assert!(matches!(taken, Ok(None)), "{input:?}: {:?}", taken.err());
+        drop(host);
+        drop(stop);
+        assert_eq!(
+            quiesce.counters().buffered_records,
+            expected_buffered,
+            "{input:?}: unstarted input must be buffered for the next copy"
+        );
+        assert_eq!(fixture.admitted_work(), 0, "{input:?}");
+
+        let (_running, shutdown) = watch::channel(false);
+        let mut next = fixture.host(quiesce.clone(), shutdown, intake).await;
+        replay_everything(&mut next, &quiesce).await;
+        assert_eq!(
+            fixture.delivered_user_ids(2).await,
+            user_ids(3..=4),
+            "{input:?}"
+        );
+        fixture.finish().await;
+    }
+
+    let mut fixture = UnfoldingDomain::start_with_format(event_wire_format()).await;
+    let quiesce = buffering(&fixture, "1MiB");
+    let (_stop, shutdown) = watch::channel(true);
+    let mut host = fixture
+        .host(quiesce.clone(), shutdown, WAITING_INTAKE)
+        .await;
+    let Err(stopped) = InHand::Acknowledged.take_in(&mut host).await else {
+        panic!("an already-stopped copy refuses unstarted acknowledged input");
+    };
+    assert!(stopped.current_context().stopped(), "{stopped:#}");
+    assert_eq!(quiesce.counters().buffered_records, 0);
+    assert_eq!(fixture.admitted_work(), 0);
+    fixture.finish().await;
+}

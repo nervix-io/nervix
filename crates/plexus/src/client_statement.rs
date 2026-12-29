@@ -150,7 +150,14 @@ impl ClientStatement {
         self.inspects_transaction()
             || matches!(
                 self,
-                Self::Server(Statement::ShowTransactions(_) | Statement::ShowLabels(_))
+                Self::Server(
+                    Statement::ShowTransactions(_)
+                        | Statement::ShowLabels(_)
+                        | Statement::ShowUsers(_)
+                        | Statement::ShowCurrentUser(_)
+                        | Statement::DescribeUser(_)
+                        | Statement::ShowCreateUser(_)
+                )
             )
     }
 
@@ -303,6 +310,7 @@ impl CompletionExpectation {
             "ref:session_subscription" => Self::Semantic(SemanticReference::SessionSubscription),
             "ref:runtime_node" => Self::Semantic(SemanticReference::RuntimeNode),
             "ref:domain" => Self::Semantic(SemanticReference::Domain),
+            "ref:user" => Self::Semantic(SemanticReference::User),
             "ref:schema_field" => {
                 return match schema {
                     Some(SchemaFieldContext::Schema(name)) => {
@@ -1670,8 +1678,8 @@ mod tests {
     #[test]
     fn client_statement_batch_ignores_semicolon_inside_strings() {
         let parsed = parse_client_statements(
-            "CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://localhost/a;b', \
-             'timeout_ms' = 5000 }; CREATE DOMAIN prod;",
+            "CREATE HTTP CLIENT http_main CONFIG { endpoint = 'http://localhost/a;b', timeout_ms \
+             = 5000 }; CREATE DOMAIN prod;",
         )
         .expect("parse should succeed");
         assert_eq!(parsed.len(), 2);
@@ -1964,6 +1972,26 @@ mod tests {
             .any(|candidate| matches!(candidate, CompletionExpectation::Literal(value) if value == "schema_name")));
     }
 
+    #[test]
+    fn protobuf_config_completion_offers_declared_lower_case_keys() {
+        for source in [
+            "CREATE PROTOBUF CODEC c USING RESOURCE r VERSION 1 CONFIG { ",
+            "CREATE SIGNALING PROTOCOL s FORMAT PROTOBUF USING RESOURCE r VERSION 1 CONFIG { ",
+        ] {
+            let expectations = suggest_client_expectations(source, source.len());
+            for expected in ["file", "files", "include", "includes", "}"] {
+                assert!(
+                    expectations.contains(&CompletionExpectation::Literal(expected.to_string())),
+                    "missing '{expected}' in {expectations:?} for {source:?}"
+                );
+            }
+            assert!(
+                !expectations.contains(&CompletionExpectation::Literal("config_key".to_string())),
+                "unexpected placeholder in {expectations:?}"
+            );
+        }
+    }
+
     fn fragment_at_marker(input: &str) -> (String, Option<(String, Range<usize>)>) {
         let cursor = input
             .find('|')
@@ -2034,7 +2062,7 @@ mod tests {
             "BACKUP CLUSTER TO '/tmp/c.nvxb' |",
             "DESCRIBE RESOURCE proto VERSION |",
             "CREATE USER alice WITH PASSWORD 'sec|",
-            "CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://lo|",
+            "CREATE HTTP CLIENT http_main CONFIG { endpoint = 'http://lo|",
             "DESCRIBE TRANSACTION 'tx|",
             "BACKUP CLUSTER |",
             "RESTORE CLUSTER FROM '/tmp/c.nvxb' |",

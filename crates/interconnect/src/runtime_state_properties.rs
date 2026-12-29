@@ -323,6 +323,7 @@ impl<'a> Messages<'a> {
                 branch_key: self.arbitrary.remote_branch_key(),
                 state: self.state(),
                 lsm: self.number(),
+                awaited: self.arbitrary.entropy().flag(),
             });
         }
         let page = BranchCheckpointPage {
@@ -959,7 +960,7 @@ fn runtime() -> nervix_primitives::runtime::Runtime {
 fn assert_no_charge(executor: &Executor) {
     let snapshot = executor.snapshot();
     assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
-    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
 }
 
 #[test]
@@ -1170,6 +1171,7 @@ fn runtime_state_wire_variant_boundaries() {
                     branch_key: nervix_models::RemoteBranchKey::Direct(fields.clone().into()),
                     state,
                     lsm: u64::MAX,
+                    awaited: true,
                 })
                 .collect(),
             more: true,

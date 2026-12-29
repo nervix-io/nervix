@@ -23,6 +23,7 @@ use arch_into::ArchInto as _;
 use blake3::Hasher;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_client_wire::PasswordProfileRefusal;
 use nervix_consensus::{
     CommandExecution, CommandExecutionAdmissionError, CommandExecutionAdmissionPolicy,
     CommandExecutionDiagnostic, CommandExecutionDisposition, CommandExecutionEffect,
@@ -34,10 +35,10 @@ use nervix_consensus::{
 };
 use nervix_models::{
     AdministrativeLabelTarget, Backup, BackupCapture, BackupResources, BackupScope,
-    ClusterNodeIdentity, CommandExecutionReference, CreateDomain, CreateStatement, DomainName,
-    DomainStartPoint, DomainState, DomainStatus, EntityLabelTarget, MutateEntityLabels, Restore,
-    RestoreArchive, Setting, Statement, Timestamp, TransactionPosition, TransactionStatus,
-    UserName, UserPassword,
+    ClusterNodeIdentity, CommandExecutionReference, CreateDomain, CreateStatement,
+    CredentialRevision, DomainName, DomainStartPoint, DomainState, DomainStatus, EntityLabelTarget,
+    MutateEntityLabels, PasswordProfileError, Restore, RestoreArchive, SetUserPassword, Setting,
+    Statement, Timestamp, TransactionPosition, TransactionStatus, UserName, UserPassword,
 };
 pub use nervix_models::{CommandExecutionCapacity, CommandRetryValidity};
 use nervix_plexus::client_statement::ClientStatement;
@@ -46,10 +47,10 @@ use nervix_primitives::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, StdArc, StdWeak},
 };
 use thiserror::Error;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{
-    authentication::{prepare_user_record, verify_password_credential},
+    authentication::{hash_password, prepare_user_record, verify_password_credential},
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult, OutcomeUnknownCause},
     domain_clock::{current_timestamp, subtract_timestamp_duration},
     maintenance::{LeaderPass, LeaderWork, StepFailure},
@@ -253,6 +254,32 @@ pub(in crate::application) enum PersistentCommandRequestError {
 }
 
 impl PersistentCommandRequest {
+    pub(in crate::application) fn record_password_change(
+        &self,
+        actor: &UserName,
+        reference: &CommandExecutionReference,
+        outcome: &CommandDisposition,
+    ) {
+        if let PersistentCommandRequestBody::Statement {
+            statement: Statement::SetUserPassword(change),
+            ..
+        } = &self.body
+        {
+            info!(%actor, target_user = %change.name, %reference, ?outcome, "cluster user password change");
+        }
+    }
+
+    fn password_argument(&self) -> Option<&str> {
+        let PersistentCommandRequestBody::Statement { statement, .. } = &self.body else {
+            return None;
+        };
+        match statement {
+            Statement::CreateUser(create) => Some(&create.body.password),
+            Statement::SetUserPassword(change) => Some(&change.password),
+            _ => None,
+        }
+    }
+
     /// Whether the command decides from the cluster's licensing state.
     fn decides_licensing(&self) -> bool {
         matches!(
@@ -307,6 +334,9 @@ impl PersistentCommandRequest {
         if let Statement::CreateUser(create) = &mut digest_statement {
             zeroize::Zeroize::zeroize(&mut create.body.password);
         }
+        if let Statement::SetUserPassword(change) = &mut digest_statement {
+            zeroize::Zeroize::zeroize(&mut change.password);
+        }
         let encoded = match &digest_statement {
             Statement::Backup(backup) => {
                 hasher.update(b"BACKUP");
@@ -324,11 +354,22 @@ impl PersistentCommandRequest {
             .map_err(|_| Report::new(PersistentCommandRequestError::SemanticsTooLarge))?;
         hasher.update(&encoded_length.to_le_bytes());
         hasher.update(encoded_bytes);
+        let retained_source = match &statement {
+            Statement::CreateUser(_) | Statement::SetUserPassword(_) => {
+                nervix_plexus::user::redact_user_passwords(&source)
+                    .text()
+                    .to_string()
+            }
+            _ => source,
+        };
         Ok(Some(Self {
             domain,
             expected_transaction_position: None,
             digest: *hasher.finalize().as_bytes(),
-            body: PersistentCommandRequestBody::Statement { source, statement },
+            body: PersistentCommandRequestBody::Statement {
+                source: retained_source,
+                statement,
+            },
         }))
     }
 
@@ -711,17 +752,12 @@ impl SessionServiceImpl {
                 CommandExecutionRequestConflict::Position,
             )));
         }
-        if let (
-            Some(password_credential),
-            PersistentCommandRequestBody::Statement {
-                statement: Statement::CreateUser(create),
-                ..
-            },
-        ) = (existing.password_credential(), &request.body)
+        if let (Some(password_credential), Some(argument)) =
+            (existing.password_credential(), request.password_argument())
         {
             // The admitted command's password was inside the password profile, so a retried
             // password outside it cannot be the same and costs no password work.
-            let password = match UserPassword::try_from(create.body.password.clone()) {
+            let password = match UserPassword::try_from(argument.to_owned()) {
                 Ok(password) => password,
                 Err(error) => {
                     debug!(
@@ -812,6 +848,7 @@ impl SessionServiceImpl {
         &self,
         reference: &CommandExecutionReference,
         request: &PersistentCommandRequest,
+        authenticated_at: Option<CredentialRevision>,
     ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
         let effect = match &request.body {
             PersistentCommandRequestBody::Statement {
@@ -866,6 +903,13 @@ impl SessionServiceImpl {
                     password_credential: user.password_credential,
                     labels: user.labels,
                 }
+            }
+            PersistentCommandRequestBody::Statement {
+                statement: Statement::SetUserPassword(change),
+                ..
+            } => {
+                self.prepare_password_change(change, authenticated_at)
+                    .await?
             }
             PersistentCommandRequestBody::Statement {
                 statement:
@@ -968,11 +1012,57 @@ impl SessionServiceImpl {
         Ok(effect)
     }
 
+    async fn prepare_password_change(
+        &self,
+        change: &SetUserPassword,
+        authenticated_at: Option<CredentialRevision>,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        let Some(authenticated_at) = authenticated_at else {
+            return Err(Box::new(command_error(
+                "sign in to change a password".to_owned(),
+            )));
+        };
+        let password = match UserPassword::try_from(change.password.clone()) {
+            Ok(password) => password,
+            Err(error) => {
+                let refusal = match error.current_context() {
+                    PasswordProfileError::TooShort { .. } => PasswordProfileRefusal::TooShort,
+                    PasswordProfileError::TooLong { .. } => PasswordProfileRefusal::TooLong,
+                };
+                let mut result = command_error(format!(
+                    "could not change the password for user '{}': {error:#}",
+                    change.name.as_str()
+                ));
+                result.disposition = CommandDisposition::PasswordProfileRefused(refusal);
+                return Err(Box::new(result));
+            }
+        };
+        if self
+            .inner
+            .consensus
+            .current_user(&change.name)
+            .await
+            .is_none()
+        {
+            return Err(Box::new(password_target_missing(change.name.clone())));
+        }
+        let cost = self.password_creation_cost();
+        let password_credential = hash_password(self.inner.runtime.executor(), password, cost)
+            .await
+            .map_err(|error| Box::new(command_error(format!("{error:#}"))))?;
+        Ok(CommandExecutionEffect::SetUserPassword {
+            name: change.name.clone(),
+            password_credential,
+            authenticated_at,
+        })
+    }
+
     pub(in crate::application) async fn admit_persistent_command(
         &self,
         reference: CommandExecutionReference,
         owner: UserName,
         request: &PersistentCommandRequest,
+        authenticated_at: Option<CredentialRevision>,
     ) -> Result<CommandAdmission, Box<CommandResult>> {
         if let Some(existing) = self
             .recorded_persistent_command(&reference, &owner, request)
@@ -998,26 +1088,42 @@ impl SessionServiceImpl {
                 return Ok(CommandAdmission::Existing(existing));
             }
         }
-        let effect = self.prepare_persistent_command(&reference, request).await?;
+        let effect = self
+            .prepare_persistent_command(&reference, request, authenticated_at)
+            .await?;
         let admitted_at = current_timestamp();
         let policy = self.command_execution_policy().admission_at(admitted_at);
         let execution = CommandExecution::applying_at_position(
             reference.clone(),
-            owner,
+            owner.clone(),
             request.domain.clone(),
             request.expected_transaction_position,
             request.digest,
             admitted_at,
             effect,
         );
+        let proposed_credential = execution.password_credential().cloned();
         match self
             .inner
             .consensus
             .admit_command_execution(execution, request.mutation_domains(), policy)
             .await
         {
-            Ok(execution) => Ok(CommandAdmission::Admitted(execution)),
+            Ok(execution) => {
+                if proposed_credential.as_ref() != execution.password_credential() {
+                    self.validate_persistent_command_retry(&reference, &owner, request, &execution)
+                        .await?;
+                    return Ok(CommandAdmission::Existing(execution));
+                }
+                Ok(CommandAdmission::Admitted(execution))
+            }
             Err(error) => {
+                if let ConsensusError::Conflict(ConsensusConflict::UserPasswordTargetMissing {
+                    name,
+                }) = error.current_context()
+                {
+                    return Err(Box::new(password_target_missing(name.clone())));
+                }
                 if let ConsensusError::Conflict(
                     ConsensusConflict::ExecutionReferenceAdmissionRefused { refusal, .. },
                 ) = error.current_context()
@@ -1256,6 +1362,9 @@ impl SessionServiceImpl {
                     },
                 ))
                 .await
+            }
+            CommandExecutionEffect::SetUserPassword { .. } => {
+                unreachable!("the admission write always finishes a password change")
             }
             CommandExecutionEffect::EditAdministrativeLabels { target, .. } => {
                 Box::pin(self.edit_administrative_labels(&execution.reference, &target)).await
@@ -1638,6 +1747,8 @@ fn durable_command_result(
             return Err(Box::new(result.clone()));
         }
         CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::ExecutionReferenceConflict(_)
         | CommandDisposition::ExecutionReferenceExpired => CommandExecutionDisposition::Failed,
@@ -1668,6 +1779,7 @@ fn durable_command_result(
         restore: result.restore.as_deref().cloned(),
         drop_report: result.drop_report.as_deref().cloned(),
         stop_report: result.stop_report.as_deref().cloned(),
+        memory_warnings: result.memory_warnings.as_deref().cloned(),
     })
 }
 
@@ -1679,6 +1791,12 @@ fn durable_transaction_status(status: &TransactionStatus) -> CommandExecutionTra
         accepted_operations: status.accepted_operations(),
         applied_operations: status.applied_operations(),
     }
+}
+
+fn password_target_missing(name: UserName) -> CommandResult {
+    let mut result = command_error(format!("user '{}' does not exist", name.as_str()));
+    result.disposition = CommandDisposition::UserNotFound(name);
+    result
 }
 
 fn command_result(result: CommandExecutionResult) -> CommandResult {
@@ -1728,6 +1846,7 @@ fn command_result(result: CommandExecutionResult) -> CommandResult {
         restore: result.restore.map(Box::new),
         drop_report: result.drop_report.map(Box::new),
         stop_report: result.stop_report.map(Box::new),
+        memory_warnings: result.memory_warnings.map(Box::new),
         ..CommandResult::new(disposition, result.message)
     }
 }
@@ -1778,12 +1897,12 @@ mod tests {
     #[cfg(feature = "testing")]
     use nervix_consensus::{ConsensusTestProbe, StorageBoundary};
     use nervix_models::{
-        ClusterNodeName, CreateStatement, CreateUser, DiscardedWork, DiscardedWorkKind,
-        DomainStopReport, DropReport, ImpactPlanningBasis, ModelKind, ModelName, NodeRef,
-        NodeStopReport, ResetWasmState, StateBranchSelection, StopCutKind, StopCuts, StopEnding,
-        StopReport, StopRequestId, TransactionLifecycle, TransactionOperationAdmission,
-        TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity,
-        WasmProcessorName,
+        AwaitingMemory, ClusterNodeName, CreateStatement, CreateUser, DiscardedWork,
+        DiscardedWorkKind, DomainStopReport, DropReport, ImpactPlanningBasis, MemoryWarnings,
+        ModelKind, ModelName, NodeRef, NodeStopReport, PlanBasis, PlannedMemory, ResetWasmState,
+        StateBranchSelection, StopCutKind, StopCuts, StopEnding, StopReport, StopRequestId,
+        TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
+        TransactionPosition, TransactionPreviewIdentity, WasmProcessorName,
     };
     use nervix_recovery::Discarded as _;
 
@@ -2375,7 +2494,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reports_of_a_drop_and_of_a_stop_survive_the_durable_record() {
+    fn the_reports_of_a_drop_and_a_stop_and_memory_warnings_survive_the_durable_record() {
         let reorderer = NodeRef::new(
             ModelKind::Reorderer,
             ModelName::parse("held").assured("the test entity name is valid"),
@@ -2402,12 +2521,20 @@ mod tests {
                         cuts: {
                             let mut cuts = StopCuts::default();
                             cuts.add(reorderer.clone(), StopCutKind::ReordererRows, 3);
-                            cuts.add(reorderer, StopCutKind::NodeWorkInMotion, 1);
+                            cuts.add(reorderer.clone(), StopCutKind::NodeWorkInMotion, 1);
                             cuts
                         },
                     },
                 )]),
             },
+        };
+        let memory_warnings = MemoryWarnings {
+            awaiting: vec![AwaitingMemory {
+                node: reorderer,
+                planned: PlannedMemory::AtLeast(12),
+                basis: PlanBasis::Maximum,
+            }],
+            ..MemoryWarnings::default()
         };
         let completed = || {
             CommandResult::new(
@@ -2426,6 +2553,10 @@ mod tests {
                 stop_report: Some(Box::new(stop_report)),
                 ..completed()
             },
+            CommandResult {
+                memory_warnings: Some(Box::new(memory_warnings)),
+                ..completed()
+            },
             completed(),
         ] {
             let durable = durable_command_result(&result, &holder())
@@ -2433,6 +2564,10 @@ mod tests {
 
             assert_eq!(durable.drop_report.as_ref(), result.drop_report.as_deref());
             assert_eq!(durable.stop_report.as_ref(), result.stop_report.as_deref());
+            assert_eq!(
+                durable.memory_warnings.as_ref(),
+                result.memory_warnings.as_deref()
+            );
             assert_eq!(command_result(durable), result);
         }
     }

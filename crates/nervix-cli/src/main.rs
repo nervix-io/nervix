@@ -22,7 +22,6 @@
 )]
 
 use std::{
-    collections::BTreeSet,
     io::Write as _,
     net::SocketAddr,
     ops::Range,
@@ -33,13 +32,13 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use error_stack::{Report as StackReport, ResultExt as _};
 use nervix_client_core::{
-    AutocompleteOutcome, AutocompleteSuggestion, Client, ClientError as CoreClientError,
-    CommandExecutionReference, ConnectDns, ConnectOptions, DomainClockAttachDisposition,
-    DomainClockAttachOutcome, DomainClockAttachRefusal, DomainClockDetachDisposition,
-    DomainClockDetachOutcome, DomainClockEvent, DomainName, NoticeKind, NoticeLevel,
-    ResourceUploadIdentity, ServerEvent, SubscriptionDeliveryBehavior, SubscriptionEvent,
-    SubscriptionRequest, SuggestionKind as ClientSuggestionKind, TlsRequirement,
-    TransactionLifecycle, TransactionStatus,
+    AutocompleteSuggestion, Client, ClientError as CoreClientError, CommandExecutionReference,
+    ConnectDns, ConnectOptions, DomainClockAttachDisposition, DomainClockAttachOutcome,
+    DomainClockAttachRefusal, DomainClockDetachDisposition, DomainClockDetachOutcome,
+    DomainClockEvent, DomainName, NoticeKind, NoticeLevel, ResourceUploadIdentity, ServerEvent,
+    SubscriptionDeliveryBehavior, SubscriptionEvent, SubscriptionRequest,
+    SuggestionKind as ClientSuggestionKind, TlsRequirement, TransactionLifecycle,
+    TransactionStatus,
 };
 use nervix_dns::{DnsConfiguration, NameServers};
 use nervix_models::{ClusterNodeName, InspectionFormat, Statement, WasmStateInspectionFormat};
@@ -53,18 +52,16 @@ use nervix_primitives::{
         atomic::{AtomicU64, Ordering},
         blocking::Mutex,
     },
-    task::{JoinHandle, block_in_place},
+    task::JoinHandle,
 };
 use nervix_recovery::Discarded as _;
-use reedline::{
-    Completer, CompletionResult, DefaultHinter, DefaultPrompt, DefaultPromptSegment, Emacs,
-    ExternalOutput, FileBackedHistory, KeyCode, KeyModifiers, ListMenu, MenuBuilder, Reedline,
-    ReedlineEvent, ReedlineMenu, Signal, Suggestion,
-};
+use reedline::{DefaultPrompt, DefaultPromptSegment, ExternalOutput, Signal, Suggestion};
 use thiserror::Error;
 
 mod backup;
+mod completion;
 mod crypto_module;
+mod history;
 mod interrupt;
 mod operation_wait;
 mod restore;
@@ -74,6 +71,8 @@ mod storage_keys;
 
 use self::{
     backup::{BackupRequest, CliBackupScope, CliReportFormat},
+    completion::{GrpcCompleter, collect_suggestions, map_completion_suggestions_back},
+    history::create_line_editor,
     interrupt::interrupted,
     restore::{CliExistingUsers, CliRestoreScope, RestoreRequest},
     statement::{
@@ -122,7 +121,7 @@ const _: () = assert!(EVENT_BUFFER_BYTES == 1024 * 1024);
 
 mod connection_args;
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Clone)]
 #[command(name = "nervix-cli")]
 #[command(about = "Interactive Nervix client")]
 struct Args {
@@ -179,6 +178,33 @@ struct Args {
     cursor: Option<usize>,
     #[command(subcommand)]
     subcommand: Option<Command>,
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_command = self.command.as_deref().map(|cmd| {
+            nervix_plexus::user::redact_user_passwords(cmd)
+                .text()
+                .to_string()
+        });
+        let redacted_suggest = self.suggest.as_deref().map(|input| {
+            nervix_plexus::user::redact_user_passwords(input)
+                .text()
+                .to_string()
+        });
+        formatter
+            .debug_struct("Args")
+            .field("server", &self.server)
+            .field("tls", &self.tls)
+            .field("domain", &self.domain)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("command", &redacted_command)
+            .field("suggest", &redacted_suggest)
+            .field("cursor", &self.cursor)
+            .field("subcommand", &self.subcommand)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -296,6 +322,9 @@ enum Command {
         /// Restore runtime state but leave source offsets empty
         #[arg(long)]
         without_source_offsets: bool,
+        /// Recover the same restore with its original archive and restore options
+        #[arg(long, value_parser = |value: &str| CommandExecutionReference::parse(value))]
+        execution_reference: Option<CommandExecutionReference>,
         /// How the restore's report is printed
         #[arg(long, value_enum, default_value_t = CliReportFormat::Text)]
         format: CliReportFormat,
@@ -307,13 +336,6 @@ enum Command {
 enum CliTlsRequirement {
     Preferred,
     Required,
-}
-
-#[derive(Clone)]
-struct GrpcCompleter {
-    runtime: Handle,
-    client: Client,
-    buffer_prefix: Arc<Mutex<String>>,
 }
 
 #[derive(Debug, Error)]
@@ -390,126 +412,6 @@ enum ClientError {
     RestoreArguments { reason: &'static str },
     #[error("the restore did not complete: {message}")]
     RestoreFailed { message: String },
-}
-
-async fn collect_suggestions(
-    client: &Client,
-    input: String,
-    cursor: usize,
-) -> Result<AutocompleteOutcome, StackReport<ClientError>> {
-    let mut continuation = None;
-    let mut seen = BTreeSet::new();
-    let mut suggestions = Vec::new();
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let page = client
-            .suggest(input.clone(), cursor, 100, continuation.take())
-            .await
-            .change_context(ClientError::Request)?;
-        if page.status != nervix_client_core::SuggestionStatus::Ready {
-            return Ok(page);
-        }
-        suggestions.extend(page.suggestions);
-        let Some(next) = page.continuation else {
-            return Ok(AutocompleteOutcome {
-                status: nervix_client_core::SuggestionStatus::Ready,
-                suggestions,
-                continuation: None,
-            });
-        };
-        if !seen.insert(next.clone()) {
-            return Err(StackReport::new(ClientError::RepeatedSuggestionPage));
-        }
-        continuation = Some(next);
-    }
-}
-
-impl Completer for GrpcCompleter {
-    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
-        let prefix = self.buffer_prefix.lock().clone();
-        let pos = line.floor_char_boundary(pos.min(line.len()));
-        let Some(cursor) = prefix.len().checked_add(pos) else {
-            return CompletionResult::fresh(Vec::<Suggestion>::new());
-        };
-        let combined = format!("{prefix}{line}");
-        let client = self.client.clone();
-        let runtime = self.runtime.clone();
-
-        let outcome =
-            block_in_place(|| runtime.block_on(collect_suggestions(&client, combined, cursor)));
-        let Ok(outcome) = outcome else {
-            return CompletionResult::fresh(Vec::<Suggestion>::new());
-        };
-        if outcome.status != nervix_client_core::SuggestionStatus::Ready {
-            return CompletionResult::fresh(Vec::<Suggestion>::new());
-        }
-        let suggestions = outcome.suggestions;
-
-        if suggestions
-            .iter()
-            .any(|suggestion| suggestion.kind == ClientSuggestionKind::LocalDirectoryLookup)
-        {
-            let lookup_hint = suggestions
-                .iter()
-                .find(|suggestion| suggestion.kind == ClientSuggestionKind::LocalDirectoryLookup);
-            if let Some(local) = complete_local_paths(line, pos, prefix.len(), lookup_hint) {
-                return CompletionResult::fresh(local);
-            }
-        }
-
-        CompletionResult::fresh(Self::text_suggestions(line, prefix.len(), suggestions))
-    }
-}
-
-impl GrpcCompleter {
-    fn text_suggestions(
-        line: &str,
-        buffer_prefix_len: usize,
-        suggestions: Vec<AutocompleteSuggestion>,
-    ) -> Vec<Suggestion> {
-        suggestions
-            .into_iter()
-            .filter(|suggestion| suggestion.kind == ClientSuggestionKind::Text)
-            .filter_map(|suggestion| {
-                let start = usize::try_from(suggestion.edit.start).ok()?;
-                let end = usize::try_from(suggestion.edit.end).ok()?;
-                let start = start.checked_sub(buffer_prefix_len)?;
-                let end = end.checked_sub(buffer_prefix_len)?;
-                if start > end || line.get(start..end).is_none() {
-                    return None;
-                }
-                Some(Suggestion {
-                    value: suggestion.edit.replacement,
-                    display_override: None,
-                    description: Some(suggestion.value),
-                    style: None,
-                    extra: None,
-                    span: reedline::Span::new(start, end),
-                    append_whitespace: end == line.len(),
-                    match_indices: None,
-                })
-            })
-            .collect()
-    }
-
-    fn local_path_range(
-        line: &str,
-        pos: usize,
-        buffer_prefix_len: usize,
-        hint: &AutocompleteSuggestion,
-    ) -> Option<std::ops::Range<usize>> {
-        let start = usize::try_from(hint.edit.start)
-            .ok()?
-            .checked_sub(buffer_prefix_len)?;
-        let end = usize::try_from(hint.edit.end)
-            .ok()?
-            .checked_sub(buffer_prefix_len)?;
-        line.get(start..end)?;
-        if end < pos || line.get(start..pos)? != hint.value {
-            return None;
-        }
-        Some(start..end)
-    }
 }
 
 #[nervix_primitives::main]
@@ -607,10 +509,11 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             resume,
             without_state,
             without_source_offsets,
+            execution_reference,
             format,
         }) => {
             let connect_options = connect_options_from_args(&args)?;
-            restore::run_restore(RestoreRequest {
+            return restore::run_restore(RestoreRequest {
                 server: args.server,
                 connect_options,
                 session_domain: args.domain,
@@ -623,10 +526,10 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
                 resume,
                 without_state,
                 without_source_offsets,
+                execution_reference,
                 format,
             })
-            .await?;
-            return Ok(RunEnd::Completed);
+            .await;
         }
         None => {}
     }
@@ -651,9 +554,22 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             .change_context(ClientError::Connect)?;
     if let Some(input) = args.suggest.as_deref() {
         let cursor = args.cursor.unwrap_or(input.len());
-        let outcome = collect_suggestions(&client, input.to_string(), cursor).await?;
-        let local_hint = outcome
-            .suggestions
+        let Some(prepared) =
+            nervix_plexus::user::redact_user_passwords_for_completion(input, cursor)
+        else {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "Ready",
+                    "suggestions": [],
+                })
+            );
+            return Ok(RunEnd::Completed);
+        };
+        let outcome =
+            collect_suggestions(&client, prepared.input().to_string(), prepared.cursor()).await?;
+        let mapped_suggestions = map_completion_suggestions_back(&prepared, outcome.suggestions);
+        let local_hint = mapped_suggestions
             .iter()
             .find(|suggestion| suggestion.kind == ClientSuggestionKind::LocalDirectoryLookup);
         let suggestions = if let Some(hint) = local_hint {
@@ -673,8 +589,7 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
                 })
                 .collect::<Vec<_>>()
         } else {
-            outcome
-                .suggestions
+            mapped_suggestions
                 .iter()
                 .map(|suggestion| {
                     serde_json::json!({
@@ -725,10 +640,11 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
     println!("Type 'exit' to quit. Trailing ';' is optional.");
     println!("[events] notifications are printed above the prompt");
 
-    let mut line_editor = create_line_editor(completer)?.with_external_printer(ReplEventOutput {
-        receiver: event_receiver,
-        sender: event_sender,
-    });
+    let mut line_editor = create_line_editor(completer, buffer_prefix.clone())?
+        .with_external_printer(ReplEventOutput {
+            receiver: event_receiver,
+            sender: event_sender,
+        });
 
     // A statement's outcome never ends the REPL: the runner prints it, whatever it is.
     let mut statements = StatementRunner::at_prompt();
@@ -774,8 +690,10 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
                 buffer.push('\n');
 
                 if command_buffer_is_complete(&buffer) {
-                    let payload = std::mem::take(&mut buffer);
-                    statements.run(&client, payload).await?;
+                    let mut payload = std::mem::take(&mut buffer);
+                    let run = statements.run(&client, payload.clone()).await;
+                    zeroize::Zeroize::zeroize(&mut payload);
+                    run?;
                 }
             }
             Ok(_) => break,
@@ -1001,33 +919,6 @@ fn print_json_inspection_error(code: &str, message: &str) {
         "{}",
         serde_json::json!({ "error": { "code": code, "message": message } })
     );
-}
-
-fn create_line_editor(completer: GrpcCompleter) -> Result<Reedline, StackReport<ClientError>> {
-    let history = Box::new(
-        FileBackedHistory::with_file(200, HISTORY_FILE.into())
-            .map_err(|cause| StackReport::new(cause).change_context(ClientError::InitHistory))?,
-    );
-    let completion_menu = ListMenu::default()
-        .with_name("completion_menu")
-        .with_only_buffer_difference(false);
-    let mut keybindings = reedline::default_emacs_keybindings();
-    keybindings.add_binding(
-        KeyModifiers::NONE,
-        KeyCode::Tab,
-        ReedlineEvent::UntilFound(vec![
-            ReedlineEvent::Menu("completion_menu".to_string()),
-            ReedlineEvent::MenuNext,
-        ]),
-    );
-    let edit_mode = Box::new(Emacs::new(keybindings));
-    let hinter = Box::new(DefaultHinter::default());
-    Ok(Reedline::create()
-        .with_history(history)
-        .with_hinter(hinter)
-        .with_completer(Box::new(completer))
-        .with_menu(ReedlineMenu::EngineCompleter(Box::new(completion_menu)))
-        .with_edit_mode(edit_mode))
 }
 
 /// The local path being completed at `pos` and the range of `line` a completion replaces. The
@@ -1642,6 +1533,13 @@ impl EventStream {
                 line: format!(
                     "[events] notice: {stream} stopped because the session closed and no known \
                      server can reopen it"
+                ),
+                ended: true,
+            },
+            CoreClientError::AuthenticationRevoked => StreamFailure {
+                line: format!(
+                    "[events] notice: {stream} stopped because authentication ended. Sign in \
+                     again."
                 ),
                 ended: true,
             },
@@ -2329,8 +2227,8 @@ mod tests {
             "CREATE DOMAIN default; CREATE SCHEMA notification ( user_id U32 )\n"
         ));
         assert!(command_buffer_is_complete(
-            "CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://example.com/a;b', \
-             'timeout_ms' = 5000 }\n"
+            "CREATE HTTP CLIENT http_main CONFIG { endpoint = 'http://example.com/a;b', \
+             timeout_ms = 5000 }\n"
         ));
     }
 
@@ -2996,5 +2894,21 @@ mod tests {
             "tenant"
         );
         assert_eq!(prompt_domain(None, None), "no domain");
+    }
+
+    #[test]
+    fn args_debug_redacts_password_and_command_passwords() {
+        let parsed = Args::try_parse_from([
+            "nervix-cli",
+            "--password",
+            "secret-login-arg-555",
+            "--command",
+            "CREATE USER sam WITH PASSWORD 'secret-cmd-arg-666';",
+        ])
+        .expect("args parse");
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains("secret-login-arg-555"));
+        assert!(!debug.contains("secret-cmd-arg-666"));
+        assert!(debug.contains("<redacted>"));
     }
 }

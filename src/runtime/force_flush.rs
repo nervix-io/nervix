@@ -35,6 +35,9 @@ struct ForceFlushParticipantState {
     counters: Option<Arc<NodeQuiesceCounters>>,
     pending_generation: Option<u64>,
     claimed_generation: Option<u64>,
+    /// The participant's unit held for the flush it owes, so the work the flush moves may go on
+    /// into the Quiesce Extra; present exactly while an obligation is pending.
+    quiesce: Option<nervix_execution::QuiesceEngagement>,
     /// Whether a drain of its unit asked for a flush while this participant was finishing the one it
     /// owes, which can have passed by what the unit took in since. It owes another once it finishes.
     flushes_again: bool,
@@ -114,6 +117,7 @@ impl ForceFlushParticipantState {
             && let Some(counters) = &self.counters
         {
             counters.begin_force_flush_obligation();
+            self.quiesce = Some(counters.engage_quiesce());
         }
         self.pending_generation = Some(generation);
         self.claimed_generation = None;
@@ -204,10 +208,12 @@ impl DomainForceFlush {
         } else {
             ForceFlushAvailability::Idle
         }));
+        let mut quiesce = None;
         if pending_generation.is_some()
             && let Some(counters) = &counters
         {
             counters.begin_force_flush_obligation();
+            quiesce = Some(counters.engage_quiesce());
         }
         state.participants.insert(
             participant,
@@ -216,6 +222,7 @@ impl DomainForceFlush {
                 counters,
                 pending_generation,
                 claimed_generation: None,
+                quiesce,
                 flushes_again: false,
                 began_through: 0,
                 flushed_through: 0,
@@ -502,6 +509,7 @@ impl DomainForceFlush {
             let held = counters.complete_force_flush_obligation();
             debug_assert!(held > 0, "force-flush obligation count underflow");
         }
+        participant.quiesce = None;
     }
 }
 

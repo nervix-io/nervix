@@ -89,6 +89,63 @@ module RubySuite
           NX::StateChangeFailure::REFUSED => 4,
           NX::StateChangeFailure::ASSIGNMENT_FAILED => 5,
         },
+        NX::SyncLevel => {
+          NX::SyncLevel::DURABLE_TO_OWNER => 1,
+          NX::SyncLevel::DURABLE_TO_REPLICAS => 2,
+          NX::SyncLevel::DURABLE_TO_ALL_REPLICAS => 3,
+          NX::SyncLevel::IN_MEMORY_TO_REPLICAS => 4,
+          NX::SyncLevel::IN_MEMORY_TO_ALL_REPLICAS => 5,
+        },
+        NX::SyncEnding => {
+          NX::SyncEnding::REACHED => 1,
+          NX::SyncEnding::CANCELLED_BY_REQUEST => 2,
+          NX::SyncEnding::CANCELLED_BY_LIMIT => 3,
+          NX::SyncEnding::CANCELLED_BY_STOP => 4,
+          NX::SyncEnding::CANCELLED_BY_LEADERSHIP_LOSS => 5,
+          NX::SyncEnding::FAILED => 6,
+        },
+        NX::PartitionSyncOutcome => {
+          NX::PartitionSyncOutcome::REACHED => 1,
+          NX::PartitionSyncOutcome::CANCELLED => 2,
+          NX::PartitionSyncOutcome::FAILED => 3,
+        },
+        NX::SyncWaitKind => {
+          NX::SyncWaitKind::NO_OWNER => 1,
+          NX::SyncWaitKind::OWNER => 2,
+          NX::SyncWaitKind::SAVE => 3,
+          NX::SyncWaitKind::CAPACITY => 4,
+          NX::SyncWaitKind::SERVERS => 5,
+          NX::SyncWaitKind::REPLICAS => 6,
+        },
+        NX::SyncFailure => {
+          NX::SyncFailure::OWNER_LOST => 1,
+          NX::SyncFailure::SAVE_FAILED => 2,
+        },
+        NX::OwnershipStateComponent => {
+          NX::OwnershipStateComponent::BRANCH_AGGREGATED => 1,
+          NX::OwnershipStateComponent::BRANCH_LIFECYCLE => 2,
+          NX::OwnershipStateComponent::DEDUPLICATOR => 3,
+          NX::OwnershipStateComponent::KAFKA_OFFSETS => 4,
+          NX::OwnershipStateComponent::MATERIALIZED_RELAY => 5,
+          NX::OwnershipStateComponent::WASM_PROCESSOR => 6,
+          NX::OwnershipStateComponent::WINDOW_PROCESSOR => 7,
+          NX::OwnershipStateComponent::INFERENCER => 8,
+          NX::OwnershipStateComponent::REORDERER_ROWS => 9,
+          NX::OwnershipStateComponent::CORRELATOR_RECORDS => 10,
+          NX::OwnershipStateComponent::REQUIRED_WAIT_MESSAGES => 11,
+          NX::OwnershipStateComponent::EMITTER_UNCOMMITTED_RECORDS => 12,
+          NX::OwnershipStateComponent::ICEBERG_STAGED_ROWS => 13,
+          NX::OwnershipStateComponent::RATE_LIMIT_ALLOWANCES => 14,
+        },
+        NX::PlanBasis => {
+          NX::PlanBasis::REQUEST => 1,
+          NX::PlanBasis::MAXIMUM => 2,
+        },
+        NX::MemoryRoomBound => {
+          NX::MemoryRoomBound::DATA => 1,
+          NX::MemoryRoomBound::AVAILABLE_RAM => 2,
+          NX::MemoryRoomBound::CONTROL_GROUP => 3,
+        },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,
           NX::FailureKind::CONNECT => 2,
@@ -104,6 +161,7 @@ module RubySuite
           NX::FailureKind::INTERRUPTED => 12,
           NX::FailureKind::REOPEN_REQUIRED => 13,
           NX::FailureKind::FATAL => 14,
+          NX::FailureKind::AUTHENTICATION_REVOKED => 15,
         },
         NX::Disposition => {
           NX::Disposition::COMPLETED => 1,
@@ -115,6 +173,9 @@ module RubySuite
           NX::Disposition::EXECUTION_REFERENCE_CONFLICT => 7,
           NX::Disposition::EXECUTION_REFERENCE_EXPIRED => 8,
           NX::Disposition::PREVIEW_STALE => 9,
+          NX::Disposition::USER_NOT_FOUND => 10,
+          NX::Disposition::PASSWORD_TOO_SHORT => 11,
+          NX::Disposition::PASSWORD_TOO_LONG => 12,
         },
         NX::UploadFailure => {
           NX::UploadFailure::INVALID_STREAM => 1,
@@ -281,6 +342,8 @@ module RubySuite
           NX::SubmissionRowResult::ACK_TIMED_OUT => 1,
           NX::SubmissionRowResult::REJECTED => 2,
           NX::SubmissionRowResult::INTERRUPTED => 3,
+          NX::SubmissionRowResult::THROTTLED => 4,
+          NX::SubmissionRowResult::NOT_TAKEN => 5,
         },
         NX::Uncertainty => {
           NX::Uncertainty::OWNER_LOST => 2,
@@ -329,6 +392,7 @@ module RubySuite
         NX::ConsumerInterruptedError,
         NX::ReopenRequiredError,
         NX::FatalError,
+        NX::AuthenticationRevokedError,
       ]
       classes.each { |klass| assert_operator klass, :<, NX::ClientError }
     end

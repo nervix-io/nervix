@@ -133,16 +133,14 @@ pub(super) async fn try_open_sealed_window(
         .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
     let length = u64::try_from(sealed.len()).assured("a resident window's length fits u64");
     let metadata = WindowCheckpointLayout::metadata_share(length).map_err(unopened_window)?;
-    let Ok(metadata) = node.try_reserve(MemoryClass::RestoreMetadata, metadata) else {
+    let Ok(metadata) = node.try_reserve(nervix_execution::DataKind::Completion, metadata) else {
         return Ok(None);
     };
-    let (generation, admitted) = WindowCheckpointLayout::open_owned(
-        &node.allowance_of(metadata),
-        generation,
-        sealed_publication,
-    )
-    .await
-    .map_err(unopened_window)?;
+    let metadata_allowance = node.allowance_of(metadata);
+    let (generation, admitted) =
+        WindowCheckpointLayout::open_owned(&metadata_allowance, generation, sealed_publication)
+            .await
+            .map_err(unopened_window)?;
     let admitted = admitted.ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
     let payload = sealed_publication(&generation)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
@@ -151,7 +149,7 @@ pub(super) async fn try_open_sealed_window(
     let Ok(kept) = node.try_reserve(MemoryClass::StateRead, need.kept) else {
         return Ok(None);
     };
-    let Ok(working) = node.try_reserve(MemoryClass::Bulk, need.working) else {
+    let Ok(working) = node.try_reserve(nervix_execution::DataKind::Completion, need.working) else {
         return Ok(None);
     };
     let within = node.allowance_of(kept).allowance_of(working);

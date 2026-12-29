@@ -1951,6 +1951,20 @@ impl EmitterHost {
             .record_payload_subdivisions(subdivisions);
     }
 
+    /// Reports the live series count against `MAX SERIES` for a Prometheus exposition emitter.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            metrics,
+            reason = "records the emitter's live exposition series count against MAX SERIES"
+        )
+    )]
+    pub fn record_exposition_series(&self, active: u64, max_series: std::num::NonZeroU64) {
+        self.inner
+            .services
+            .record_exposition_series(active, max_series);
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::host_service(status, reason = "reports an error event of the emitter")
