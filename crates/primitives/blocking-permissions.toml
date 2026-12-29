@@ -428,7 +428,7 @@ reason = "Test participants exercise this owner concurrently outside a node exec
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Ingestor quiesce and retained-payload Shuttle checks."
-path = "src/runtime/ingestor_quiesce.rs"
+path = "src/runtime/ingestor_quiesce_shuttle_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
@@ -549,6 +549,13 @@ items = ["thread::spawn"]
 owner = "The storage key provider's replacement-versus-use Shuttle check."
 path = "crates/storage-keys/src/shuttle_tests.rs"
 reason = "The participants race the production publication owner inside Shuttle; they run no node work admitted to the executor."
+
+[[permission]]
+bound = "Four modeled participants hold an idle wait, end one wait, race one sign-in and apply two replacements and one replay. All four join before the final assertions."
+items = ["thread::spawn"]
+owner = "The consensus credential publication Shuttle check."
+path = "crates/consensus/src/credential_sessions.rs"
+reason = "The participants exercise the applied publication and the local authentication notification under Shuttle, outside the production executor."
 
 [[permission]]
 bound = "Two modeled threads per execution, one applied publication writer and one metadata reader, both joined before final assertions and execution completion."

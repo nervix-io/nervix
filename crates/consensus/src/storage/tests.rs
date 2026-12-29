@@ -8,6 +8,7 @@ mod licensing_tests;
 mod local_database_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
+mod password_credentials_tests;
 mod placement_tests;
 mod schedule_record_tests;
 mod wasm_state_generation_tests;
@@ -23,8 +24,8 @@ use nervix_models::{
     AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
     DomainStatus, DomainWrites, Model, NodeParametrization, NodeSchedule, PasswordCredential,
-    PasswordIterations, ProcessorInputs, ProcessorOutputs, RelayName, ResourceName,
-    ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
+    ProcessorInputs, ProcessorOutputs, RelayName, ResourceName, ResourceNodeState,
+    ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
     WasmProcessorLimits, WasmProcessorName, WasmStateGeneration,
 };
 use openraft::{
@@ -41,66 +42,6 @@ use crate::{
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-#[nervix_primitives::test]
-async fn password_work_and_complete_credentials_survive_recovery() -> TestResult {
-    let mut harness = Harness::new().await?;
-    let parameters = nervix_models::ClusterParameterValues::resolve(
-        nervix_models::ClusterParameterSeedValues {
-            password_iterations: Some(PasswordIterations::MINIMUM),
-            ..Default::default()
-        },
-    )?;
-    harness
-        .apply(
-            1,
-            ConsensusCommand::SeedClusterParameters {
-                values: Box::new(parameters),
-            },
-        )
-        .await?;
-    let mut expected = BTreeMap::new();
-    for (index, name, iterations, seed) in [(2, "first", 1000, 1), (3, "second", 2000, 2)] {
-        let user = crate::UserRecord {
-            labels: nervix_models::EntityLabels::default(),
-            name: nervix_models::UserName::parse(name)?,
-            password_credential: PasswordCredential::from_parts(
-                iterations, [seed; 16], [seed; 64],
-            )?,
-        };
-        expected.insert(user.name.clone(), user.clone());
-        harness
-            .apply(
-                index,
-                ConsensusCommand::CreateUser {
-                    user: Box::new(user),
-                },
-            )
-            .await?;
-    }
-    let unchanged = crate::UserRecord {
-        labels: nervix_models::EntityLabels::default(),
-        name: nervix_models::UserName::parse("first")?,
-        password_credential: PasswordCredential::from_parts(3000, [3; 16], [3; 64])?,
-    };
-    harness
-        .apply(
-            4,
-            ConsensusCommand::CreateUser {
-                user: Box::new(unchanged),
-            },
-        )
-        .await?;
-    let harness = harness.reopen().await?;
-    let state = harness.store.inner.state();
-    assert_eq!(state.password_work.map(|cost| cost.get().get()), Some(2000));
-    assert_eq!(BTreeMap::from(&state.users), expected);
-    assert_eq!(
-        state.parameters.map(|record| record.values),
-        Some(parameters)
-    );
-    Ok(())
-}
 
 #[nervix_primitives::test]
 async fn restore_installation_authority_and_start_gate_survive_restart() -> TestResult {
@@ -1121,8 +1062,8 @@ async fn a_busy_consensus_storage_worker_holds_an_append_back_instead_of_failing
 async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> TestResult {
     let executor = Executor::default();
     let admission = WorkingSetAdmission::new(&executor)?;
-    let held = admission.admit(&executor, StorageCharge::Bulk).await?;
-    let waiting = admission.admit(&executor, StorageCharge::Bulk);
+    let held = admission.admit(&executor, StorageCharge::Snapshot).await?;
+    let waiting = admission.admit(&executor, StorageCharge::Snapshot);
     let mut waiting = std::pin::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     let commands = admission
@@ -1133,7 +1074,7 @@ async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> Test
     drop(held);
     drop(waiting.await?);
     assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     Ok(())
 }
 
@@ -1141,18 +1082,18 @@ async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> Test
 async fn a_bulk_working_set_waiter_leaves_room_for_snapshot_progress() -> TestResult {
     let executor = Executor::default();
     let admission = WorkingSetAdmission::new(&executor)?;
-    let held = admission.admit(&executor, StorageCharge::Bulk).await?;
-    let waiting = admission.admit(&executor, StorageCharge::Bulk);
+    let held = admission.admit(&executor, StorageCharge::Snapshot).await?;
+    let waiting = admission.admit(&executor, StorageCharge::Snapshot);
     let mut waiting = std::pin::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     let progress = executor
-        .try_reserve(MemoryClass::Bulk, 4096)
+        .try_reserve(nervix_execution::DataKind::Quiesce, 4096)
         .assured("a waiting storage working set leaves room for a snapshot chunk");
     drop(progress);
     drop(held);
     let next = waiting.await?;
     drop(next);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     Ok(())
 }
 
@@ -1715,9 +1656,9 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         ..OperationLimits::default()
     };
     let executor = Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            bulk: ByteUnit::Kibibyte(320),
-            ..MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            quiesce_extra: ByteUnit::Kibibyte(320),
+            ..ExecutionConfig::default().data
         },
         limits,
         ..ExecutionConfig::default()
@@ -1725,7 +1666,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
     let section_working_bytes = limits
         .snapshot_section_working_bytes()
         .ok_or("the fixture's snapshot working set must fit in u64")?;
-    let bulk_capacity = executor.snapshot().bulk_memory.capacity_bytes;
+    let bulk_capacity = executor.data_limits().quiesce_extra.as_u64();
     let mut source = Harness::with_executor(executor.clone()).await?;
     for index in 1..=RECORDS {
         source
@@ -1761,7 +1702,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
     .await
     .map_err(|_| "snapshot build did not reach its first storage boundary within 10 seconds")??;
     assert_eq!(
-        executor.snapshot().bulk_memory.reserved_bytes,
+        executor.data_memory().total_bytes,
         section_working_bytes,
         "one section write must hold exactly its configured working set"
     );
@@ -1863,7 +1804,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         concurrent_log_bytes,
         "entries appended while the generation seals must count toward the next snapshot"
     );
-    assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     Ok(())
 }
 
@@ -2367,6 +2308,7 @@ async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestR
                     restore: None,
                     drop_report: None,
                     stop_report: None,
+                    memory_warnings: None,
                 }),
             },
         )

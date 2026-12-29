@@ -130,15 +130,24 @@ enum EmptyingStep {
     Emptied,
     /// Something of the units moved.
     UnitsMoved,
-    /// The relay at this place among the relays further down handed a batch on.
-    RelayMoved(usize),
+    /// The relay at `relay` among the relays further down handed a batch on (via `observer`).
+    RelayMoved {
+        observer: usize,
+        relay: usize,
+        unread: bool,
+    },
 }
 
-/// Resolves with `place`, that of a relay among the relays further down, once the relay has handed
-/// on a batch after `announced` was registered with it.
-async fn handed_on(place: usize, announced: Notified<'_>) -> usize {
+/// Resolves with `(observer, relay, unread)` once the observed count of a relay further down has
+/// announced movement after `announced` was registered with it.
+async fn handed_on(
+    observer: usize,
+    relay: usize,
+    unread: bool,
+    announced: Notified<'_>,
+) -> (usize, usize, bool) {
     announced.await;
-    place
+    (observer, relay, unread)
 }
 
 /// The relays of the later stages in stage order, each as a whole and in each of its partitions
@@ -151,6 +160,9 @@ struct RelayFurtherDown {
     relay: RelayName,
     transit: Arc<RelayTransit>,
     standing: RelayStanding,
+    /// Unread batches waiting in local readers of this relay (present on the relay's whole entry).
+    unread: Option<Arc<crate::runtime_drain_count::DrainCount>>,
+    unread_count: usize,
     looked_at: Instant,
     /// Since when batches have waited there without one getting through, as far as the looks show:
     /// never earlier than it was. Nothing while none waits.
@@ -173,34 +185,69 @@ enum ReasonFurtherDown {
 
 impl RelayFurtherDown {
     fn new(relay: RelayName, transit: Arc<RelayTransit>, now: Instant) -> Self {
+        Self::with_unread(relay, transit, None, now)
+    }
+
+    fn with_unread(
+        relay: RelayName,
+        transit: Arc<RelayTransit>,
+        unread: Option<Arc<crate::runtime_drain_count::DrainCount>>,
+        now: Instant,
+    ) -> Self {
         let standing = transit.standing();
+        let unread_count = unread.as_ref().map_or(0, |count| count.read());
+        let waiting = standing.has_batches_waiting() || unread_count > 0;
         Self {
             relay,
             transit,
             standing,
+            unread,
+            unread_count,
             looked_at: now,
-            stands_since: standing.has_batches_waiting().then_some(now),
+            stands_since: waiting.then_some(now),
             moved_after: None,
         }
     }
 
     fn look_again(&mut self, now: Instant) {
+        self.look_again_with(now, false);
+    }
+
+    fn look_again_with(&mut self, now: Instant, unread_moved: bool) {
         let standing = self.transit.standing();
-        if standing.let_a_batch_through_since(self.standing) {
+        let unread_count = self.unread.as_ref().map_or(0, |count| count.read());
+        if standing.let_a_batch_through_since(self.standing)
+            || unread_moved
+            || unread_count < self.unread_count
+        {
             self.moved_after = Some(self.looked_at);
             self.stands_since = None;
         }
-        if !standing.has_batches_waiting() {
+        let waiting = standing.has_batches_waiting() || unread_count > 0;
+        if !waiting {
             self.stands_since = None;
         } else if self.stands_since.is_none() {
             self.stands_since = Some(now);
         }
         self.standing = standing;
+        self.unread_count = unread_count;
         self.looked_at = now;
     }
 }
 
 impl RelaysFurtherDown {
+    /// Returns `(relay_index, is_unread, count)` for every observable drain count across all relays
+    /// further down.
+    fn watched_counts(&self) -> Vec<(usize, bool, Arc<crate::runtime_drain_count::DrainCount>)> {
+        let mut counts = Vec::with_capacity(self.relays.len());
+        for (relay, further) in self.relays.iter().enumerate() {
+            if let Some(unread) = &further.unread {
+                counts.push((relay, true, unread.clone()));
+            }
+        }
+        counts
+    }
+
     fn transits(&self) -> Vec<Arc<RelayTransit>> {
         let mut transits = Vec::with_capacity(self.relays.len());
         for further in &self.relays {
@@ -218,8 +265,8 @@ impl RelaysFurtherDown {
     }
 
     /// Looks at the relay at `place` alone, which has announced that it handed a batch on.
-    fn look_again_at(&mut self, place: usize, now: Instant) {
-        self.relays[place].look_again(now);
+    fn look_again_at(&mut self, place: usize, unread_moved: bool, now: Instant) {
+        self.relays[place].look_again_with(now, unread_moved);
     }
 
     /// Whether one of these relays is why units have made no progress since `still_since`, as far
@@ -414,13 +461,22 @@ impl Runtime {
         // observes it. The question above must not cover these relays, because it has the units
         // flush again whenever something it covers moves.
         let transits = relays.transits();
-        let mut observers = Vec::with_capacity(transits.len());
-        for transit in &transits {
-            observers.push(transit.drain_count().observe());
+        let unread_counts = relays.watched_counts();
+        let mut observers = Vec::with_capacity(transits.len() + unread_counts.len());
+        for (relay, transit) in transits.iter().enumerate() {
+            observers.push((relay, false, transit.drain_count().observe()));
+        }
+        for (relay, is_unread, count) in &unread_counts {
+            observers.push((*relay, *is_unread, count.observe()));
         }
         let mut hand_ons = FuturesUnordered::new();
-        for (relay, observer) in observers.iter().enumerate() {
-            hand_ons.push(handed_on(relay, observer.signal().notified()));
+        for (observer_idx, (relay, is_unread, observer)) in observers.iter().enumerate() {
+            hand_ons.push(handed_on(
+                observer_idx,
+                *relay,
+                *is_unread,
+                observer.signal().notified(),
+            ));
             observer.synchronize();
         }
         relays.look_again(Instant::now());
@@ -445,8 +501,12 @@ impl Runtime {
                     biased;
                     _ = emptied.as_mut() => EmptyingStep::Emptied,
                     _ = movement.changed() => EmptyingStep::UnitsMoved,
-                    Some(relay) = hand_ons.next(), if !hand_ons.is_empty() => {
-                        EmptyingStep::RelayMoved(relay)
+                    Some((observer, relay, unread)) = hand_ons.next(), if !hand_ons.is_empty() => {
+                        EmptyingStep::RelayMoved {
+                            observer,
+                            relay,
+                            unread,
+                        }
                     }
                 }
             };
@@ -463,13 +523,22 @@ impl Runtime {
                     still_since = Instant::now();
                     relays.look_again(still_since);
                 }
-                Ok(EmptyingStep::RelayMoved(relay)) => {
+                Ok(EmptyingStep::RelayMoved {
+                    observer,
+                    relay,
+                    unread,
+                }) => {
                     // Registered before the relay is read, so a batch it hands on after that shows
                     // here again.
-                    let observer = &observers[relay];
-                    hand_ons.push(handed_on(relay, observer.signal().notified()));
-                    observer.synchronize();
-                    relays.look_again_at(relay, Instant::now());
+                    let (_, _, active) = &observers[observer];
+                    hand_ons.push(handed_on(
+                        observer,
+                        relay,
+                        unread,
+                        active.signal().notified(),
+                    ));
+                    active.synchronize();
+                    relays.look_again_at(relay, unread, Instant::now());
                 }
                 Err(_) => relays.look_again(Instant::now()),
             }
@@ -489,8 +558,14 @@ impl Runtime {
                 let Some(fanout) = self.inner.relay_boundary_fanouts.get(&node) else {
                     continue;
                 };
+                let mut unread = Some(fanout.shared().unread().clone());
                 for transit in fanout.every_transit() {
-                    relays.push(RelayFurtherDown::new(relay.clone(), transit, now));
+                    relays.push(RelayFurtherDown::with_unread(
+                        relay.clone(),
+                        transit,
+                        unread.take(),
+                        now,
+                    ));
                 }
             }
         }

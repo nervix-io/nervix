@@ -302,6 +302,10 @@ impl UnreadBatch {
     fn key(&self) -> Option<BranchKey> {
         self.0.as_ref()?.stored.batch.key.clone()
     }
+
+    fn work(&self) -> Option<BranchWork> {
+        self.0.as_ref()?.stored.batch.acks.branch().cloned()
+    }
 }
 
 impl Drop for UnreadBatch {
@@ -352,8 +356,8 @@ impl UnreadBatches {
         cx: &std::task::Context<'_>,
     ) -> std::task::Poll<Option<WaitingBatch>> {
         self.0
-            .poll_look(seen, cx, UnreadBatch::key)
-            .map(|found| found.map(|(ticket, key)| WaitingBatch { ticket, key }))
+            .poll_look(seen, cx, |unread| (unread.key(), unread.work()))
+            .map(|found| found.map(|(ticket, (key, work))| WaitingBatch { ticket, key, work }))
     }
 
     /// The batch that came last among those unread.

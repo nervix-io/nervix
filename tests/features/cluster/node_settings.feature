@@ -53,6 +53,22 @@ Feature: Node settings
       | 1            |
       | 3            |
 
+  Scenario Outline: A node without enough extra memory to receive a state copy while full refuses to start on a cluster of <cluster_size>
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-<cluster_size>" is stopped
+    And node-<cluster_size> starts with interconnect-bulk-receive-window = 1MiB
+    And node-<cluster_size> starts with execution-transfer-extra-bytes = 512KiB
+    When node "node-<cluster_size>" attempts to start
+    Then node "node-<cluster_size>" refused to start because "execution-transfer-extra-bytes (512KiB) cannot back"
+    Given node-<cluster_size> starts with execution-transfer-extra-bytes = 16MiB
+    When node "node-<cluster_size>" is started
+    Then node "node-<cluster_size>" eventually observes a stable leader
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Settings named for the service they configure seed, change and report under that name on a cluster of <cluster_size>
     Given node-1 starts with node-cpu-count = 3
     And node-1 starts with node-database-cache-bytes = 48MiB

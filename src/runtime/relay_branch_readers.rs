@@ -287,10 +287,11 @@ impl BranchReaders {
 }
 
 /// A batch that waits with a unit, because no task of its branch reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct WaitingBatch {
     pub(super) ticket: Ticket,
     pub(super) key: Option<BranchKey>,
+    pub(super) work: Option<BranchWork>,
 }
 
 /// A unit's end of a relay that each of the unit's branches reads for itself.

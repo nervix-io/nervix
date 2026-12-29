@@ -56,7 +56,7 @@ impl ParametrizerPartitionService {
         create: impl FnOnce(Option<RelayPart>, BranchStanding, u64) -> (RelayPart, PartUse),
     ) -> Result<PartUse, Superseded> {
         // A part that is there and in use stays there, whichever service holds its container.
-        if let Some(parts) = self.view.load().parts(key)
+        if let Some(parts) = self.view.load().branches.parts(key)
             && let Some(lifetime) = parts.lifetime(incarnation)
             && let Some(part) = lifetime.relay_part(relay)
             && let Some(used) = part.begin_use()
@@ -67,19 +67,20 @@ impl ParametrizerPartitionService {
         let mut retired: Option<RelayPart> = None;
         loop {
             let existing = {
-                let _structure = self.structure.lock();
+                let _updating = self.view_updates.hold();
                 if self.is_superseded() {
                     return Err(Superseded);
                 }
                 let known = self
                     .view
                     .load()
+                    .branches
                     .parts(key)
                     .and_then(|parts| parts.lifetime(incarnation));
                 let parts = match known {
                     Some(parts) => parts,
                     None => {
-                        let Some(parts) = self.hold_while_locked(key, incarnation) else {
+                        let Some(parts) = self.hold_under_lock(key, incarnation) else {
                             let create = create
                                 .take()
                                 .assured("a newly created relay part is created at most once");
@@ -123,7 +124,7 @@ impl ParametrizerPartitionService {
         if let Some(decision) = view.entry(key) {
             return Some(decision.incarnation);
         }
-        Some(view.parts(key)?.incarnation())
+        Some(view.branches.parts(key)?.incarnation())
     }
 
     /// Whether this node's view answers what became of `key`'s lifetime `incarnation`: it holds that
@@ -135,7 +136,8 @@ impl ParametrizerPartitionService {
         {
             return true;
         }
-        view.parts(key)
+        view.branches
+            .parts(key)
             .is_some_and(|parts| parts.lifetime(incarnation).is_some())
     }
 
@@ -158,8 +160,8 @@ impl ParametrizerPartitionService {
         part: &RelayPart,
     ) {
         {
-            let _structure = self.structure.lock();
-            let Some(parts) = self.view.load().parts(key) else {
+            let _updating = self.view_updates.hold();
+            let Some(parts) = self.view.load().branches.parts(key) else {
                 return;
             };
             parts.take_relay_part(relay, part);
@@ -192,7 +194,7 @@ impl ParametrizerPartitionService {
         mut visit: impl FnMut(&RelayPart),
     ) -> Result<(), Superseded> {
         let view = {
-            let _structure = self.structure.lock();
+            let _updating = self.view_updates.hold();
             if self.is_superseded() {
                 return Err(Superseded);
             }
@@ -217,7 +219,7 @@ impl ParametrizerPartitionService {
     )]
     pub(super) fn stop_relay_parts(&self) {
         let view = {
-            let _structure = self.structure.lock();
+            let _updating = self.view_updates.hold();
             self.supersede();
             self.view.load_full()
         };

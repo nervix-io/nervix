@@ -37,6 +37,88 @@ use super::{
 #[derive(Debug, Clone)]
 pub(super) struct BranchListing(CancellationToken);
 
+/// How a restored misplaced branch waits for its claimant's word before running its timers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchRestState {
+    /// Resting; the unit still needs to ask the claimant whether it took the key over.
+    Pending,
+    /// Resting until the claimant's forget drops the branch; no further question is needed.
+    Taken,
+    /// The claimant confirmed it does not hold the key, so the branch's timers run here.
+    Awake,
+}
+
+/// The unit's handle to a restored misplaced branch's rest.
+#[derive(Debug)]
+pub(super) struct BranchRestControl(watch::Sender<BranchRestState>);
+
+/// The branch task's wait for its unit to lift its misplaced-key rest.
+#[derive(Debug)]
+pub(super) struct BranchRestWait(watch::Receiver<BranchRestState>);
+
+/// Creates the paired control and wait handles for a restored misplaced branch that must not run
+/// its timers until its claimant confirms it did not take the key over.
+pub(super) fn branch_rest() -> (BranchRestControl, BranchRestWait) {
+    let (sender, receiver) = watch::channel(BranchRestState::Pending);
+    (BranchRestControl(sender), BranchRestWait(receiver))
+}
+
+impl BranchRestControl {
+    /// Whether the unit still needs to ask the claimant about this branch.
+    pub(super) fn needs_check(&self) -> bool {
+        *self.0.borrow() == BranchRestState::Pending
+    }
+
+    /// Whether the branch is still resting (either awaiting a check or confirmed taken).
+    pub(super) fn is_resting(&self) -> bool {
+        *self.0.borrow() != BranchRestState::Awake
+    }
+
+    /// The claimant holds the key, so this branch stays quiet until forgotten without re-asking.
+    pub(super) fn mark_taken(&self) {
+        self.0.send_if_modified(|state| {
+            if *state == BranchRestState::Pending {
+                *state = BranchRestState::Taken;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// No claimant holds the key, so this branch may run its timers here.
+    pub(super) fn wake(&self) {
+        self.0.send_if_modified(|state| {
+            if *state != BranchRestState::Awake {
+                *state = BranchRestState::Awake;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+impl BranchRestWait {
+    /// Whether the branch is still resting waiting for its claimant check.
+    pub(super) fn is_resting(&self) -> bool {
+        *self.0.borrow() != BranchRestState::Awake
+    }
+
+    /// Resolves once the unit wakes this branch. Never resolves if the unit stops without waking
+    /// it.
+    pub(super) async fn woken(&mut self) {
+        let awake = self
+            .0
+            .wait_for(|state| *state == BranchRestState::Awake)
+            .await
+            .is_ok();
+        if !awake {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 impl BranchListing {
     /// The signal of a branch nobody has found in the list yet.
     fn awaited() -> Self {
@@ -523,7 +605,8 @@ impl<'a> UnitBranchLists<'a> {
         }
         // While an activation starts this unit, the node still routes by the previous revision. A
         // key of the unit's own partition is compared with the table of the epoch the unit runs in
-        // all the same.
+        // all the same. A draining branch is still its partition's: it keeps its part here until
+        // everything it has in motion is finished and the partition removes it.
         let listed = match self.transition {
             Some(transition) if own_key => {
                 self.runtime
@@ -531,7 +614,7 @@ impl<'a> UnitBranchLists<'a> {
             }
             Some(_) | None => {
                 self.runtime
-                    .entrypoint_branch_incarnation(self.domain, self.parametrizer, branch)
+                    .kept_branch_incarnation(self.domain, self.parametrizer, branch)
             }
         };
         let Ok(listed) = listed else {
@@ -540,6 +623,9 @@ impl<'a> UnitBranchLists<'a> {
         if listed == Some(incarnation) {
             return ListedLifetime::Named;
         }
+        // The owner can move the lifetime to another partition before that partition's processor
+        // claims the state. The lifetime goes on while any published owner view still holds it,
+        // that of the partition which gave it away included. An eviction has no such owner.
         let Some(transition) = self.transition else {
             return ListedLifetime::Unnamed;
         };

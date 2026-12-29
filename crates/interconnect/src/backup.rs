@@ -1,9 +1,9 @@
 //! Typed node-to-node requests for a domain backup cut and restore state installation.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The capture, inventory, section fetch, and state install wire contracts and their
-//!   pool, quota, deadline, and coordination identity declarations, and the drain questions and
-//!   view the drain exchange carries for a cut.
+//! - **Owns.** The capture, staging room, inventory, section fetch, and state install wire
+//!   contracts and their pool, quota, deadline, and coordination identity declarations, and the
+//!   drain questions and view the drain exchange carries for a cut.
 //! - **Depends on.** The authenticated request surface and typed vocabulary identities.
 //! - **Must not know.** Archive encoding, owner staging, or how a restored graph runs.
 
@@ -17,6 +17,7 @@
 
 use nervix_models::{CoordinationIdentity, DomainName, RestoreStateAuthority};
 use rkyv::{Archive, Deserialize, Serialize};
+use thiserror::Error;
 
 /// The complete checkpoint set a receiving node must validate before replacing domain state.
 #[derive(Debug, Clone, Copy, Default, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub struct RestoreStateInventory {
 
 use crate::{
     InterconnectRequest, InterconnectStreamRequest, PoolClass, RemoteOperationFailure,
-    RequestSubquota, StatePlacementEnvelope,
+    RequestAnswer, RequestSubquota, StatePlacementEnvelope,
 };
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,6 +37,79 @@ pub struct CaptureDomainStateRequest {
     pub domain: DomainName,
     pub revision: u64,
     pub quiesced: bool,
+    pub purpose: CapturePurpose,
+}
+
+/// What a node does with its share of a cut.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CapturePurpose {
+    /// Stage its sections, which the coordinator then fetches.
+    Stage,
+    /// Only count them, so that the coordinator learns how much staging room they take. The
+    /// inventory names the counted sections, and none of them can be fetched.
+    Measure,
+}
+
+/// What came of a node's share of a cut.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DomainStateCapture {
+    /// The node staged the sections its inventory names.
+    Staged,
+    /// The node counted the sections its inventory names. Staging them takes `room`.
+    Measured { room: CaptureRoom },
+    /// The node's staging area has no room for the sections now. The node keeps none of them.
+    NoRoomNow,
+}
+
+/// The files a node's share of a cut stages, and how much the node's whole staging area holds.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaptureRoom {
+    /// The length of the one file that holds every section.
+    pub sections_bytes: u64,
+    /// The length of the largest stored checkpoint the node copies out of its store to read it,
+    /// absent when it reads none. One such copy exists at a time, beside the sections.
+    pub largest_copy_bytes: Option<u64>,
+    /// A share that needs more than this never fits on the node.
+    pub area_bytes: u64,
+}
+
+/// A backup's coordinator asks a node to keep `room_bytes` of its staging area for what
+/// `coordination` captures there. The node answers once the room is promised, however long whoever
+/// holds it now needs it, and keeps it until the coordinator releases it.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReserveCaptureRoom {
+    pub coordination: CoordinationIdentity,
+    pub room_bytes: u64,
+}
+
+impl InterconnectRequest for ReserveCaptureRoom {
+    type Response = Result<(), StagingRoomRefusal>;
+    const NAME: &'static str = "backup_reserve_capture_room";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::StagingRoom;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
+
+    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
+        Some(&self.coordination)
+    }
+}
+
+/// Why a node promises a backup no staging room. Waiting changes neither answer.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the fixed wire response says why a node promised no staging room"
+    )
+)]
+pub enum StagingRoomRefusal {
+    #[error("the asking node is not the current leader")]
+    NotLeader,
+    #[error("{asked_bytes} bytes are more than its whole staging area of {area_bytes} bytes")]
+    LargerThanArea { asked_bytes: u64, area_bytes: u64 },
+    #[error("the asking node has released what it reserves the room for")]
+    Released,
 }
 
 /// A node's complete admitted-work view during the backup's domain drain.
@@ -95,7 +169,7 @@ pub struct BackupCutDrainRequest {
 }
 
 impl InterconnectRequest for CaptureDomainStateRequest {
-    type Response = Result<(), RemoteOperationFailure>;
+    type Response = Result<DomainStateCapture, RemoteOperationFailure>;
     const NAME: &'static str = "backup_capture_domain_state";
     const CLASS: PoolClass = PoolClass::Management;
 
@@ -146,13 +220,22 @@ impl InterconnectRequest for CaptureInventoryRequest {
     }
 }
 
-/// A coordinator's backup of `domain` ended: the owner releases every section `coordination`
-/// staged there and still holds, so a backup that ended before fetching them gives their staging
-/// room back at once.
+/// A coordinator needs what `coordination` keeps on the node no longer, so the node gives its
+/// staging room back at once.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseCapturedSections {
     pub coordination: CoordinationIdentity,
-    pub domain: DomainName,
+    pub released: ReleasedCapture,
+}
+
+/// What a coordinator needs no longer.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ReleasedCapture {
+    /// The sections of one domain, which it fetched or no longer wants. The room reserved for the
+    /// coordination stays for the domains that follow.
+    Domain(DomainName),
+    /// The sections of every domain, and the room reserved for them.
+    Everything,
 }
 
 impl InterconnectRequest for ReleaseCapturedSections {

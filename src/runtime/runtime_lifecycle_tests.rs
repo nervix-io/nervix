@@ -17,7 +17,7 @@ use std::time::Duration;
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array};
 use fjall::Database;
-use nervix_execution::{CapacityWaits, Executor, MemoryClass};
+use nervix_execution::{CapacityWaits, Executor};
 use nervix_models::{
     DiscardedWorkKind, DomainName, DomainNodeRef, DomainNodeUnitRef, EmitterName, GeneratorName,
     ModelKind, NodeRef, ParseAsType, ReingestorName, RelayName, SchemaFingerprint, StopEnding,
@@ -891,9 +891,11 @@ impl PublishedWindow {
 /// Holds every byte of `executor`'s bulk memory until the returned charge is dropped, so a job
 /// that needs room there, such as encoding a published window, waits for the test to give it back.
 fn hold_bulk_memory(executor: &Executor) -> nervix_execution::Reservation {
-    let free = executor.memory(MemoryClass::Bulk).available_bytes();
+    let free = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Quiesce);
     executor
-        .try_reserve(MemoryClass::Bulk, free)
+        .try_reserve(nervix_execution::DataKind::Quiesce, free)
         .expect("the idle bulk class admits all its free room")
 }
 
@@ -908,8 +910,9 @@ async fn end_branch_at_once(window: &PublishedWindow) {
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            Some(snapshot_requests),
+            snapshot_requests,
             (),
+            &UnitSaves::default(),
         )
         .expect("a persisting runtime starts a snapshot task");
     drop(branch_requests);
@@ -1049,8 +1052,9 @@ async fn a_stopping_runtime_has_the_snapshot_task_of_a_silent_branch_write_and_e
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            Some(snapshot_requests),
+            snapshot_requests,
             (),
+            &UnitSaves::default(),
         )
         .expect("a persisting runtime starts a snapshot task");
     assert_eq!(window.persisted_revision(), None);
@@ -1131,8 +1135,9 @@ async fn a_stopping_domain_does_not_wait_for_another_domains_snapshot_task() {
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            Some(snapshot_requests),
+            snapshot_requests,
             (),
+            &UnitSaves::default(),
         )
         .expect("a persisting runtime starts a snapshot task");
     let other = domain("other");
@@ -1349,7 +1354,7 @@ fn relay_state_task_applying_as_it_stops(
         task,
         unit,
         commands,
-        change_turn: crate::runtime::state_change::ChangeTurn::default(),
+        change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
     }
 }
 

@@ -7113,6 +7113,7 @@ name = "nervix-checkpoint-replication"
 version = "0.1.0-dev"
 dependencies = [
  "bolero",
+ "futures-util",
  "meticulous",
  "nervix-models",
  "nervix-primitives",
@@ -8994,6 +8995,7 @@ dependencies = [
  "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
+ "nervix-staging-room",
  "nervix-storage-keys",
  "nervix-test-environment",
  "nervix-tls",
@@ -9076,6 +9078,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-staging-room"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "error-stack",
+ "meticulous",
+ "nervix-model-harness",
+ "nervix-primitives",
+ "nervix-recovery",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "nervix-storage-keys"
 version = "0.1.0-dev"
 dependencies = [
@@ -9128,12 +9143,15 @@ dependencies = [
  "arch-into",
  "base64 0.23.1",
  "blake3",
+ "bolero",
  "combine",
  "error-stack",
+ "flate2",
  "futures-util",
  "googleapis-tonic-google-cloud-bigquery-storage-v1",
  "googleapis-tonic-google-cloud-kms-v1",
  "hickory-proto 0.26.4",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -9160,6 +9178,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tonic-prost",
+ "url",
  "uuid",
 ]
 

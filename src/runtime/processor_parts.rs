@@ -594,21 +594,6 @@ impl ProcessorParts {
         Self::over_named_partition(runtime, domain, &parametrizer, owner)
     }
 
-    /// The parts of `owner` over the partition of `by_tenant` that a test installed on this node
-    /// before.
-    pub(super) fn following_test_partition(
-        runtime: &Runtime,
-        domain: &DomainName,
-        owner: &NodeUnitRef,
-    ) -> Self {
-        Self::over_named_partition(
-            runtime,
-            domain,
-            &named::<ParametrizerName>("by_tenant"),
-            owner,
-        )
-    }
-
     /// The slot of every branch the unit holds.
     pub(super) fn slots(&self) -> Vec<Arc<ProcessorBranchSlot>> {
         let read = self.read();

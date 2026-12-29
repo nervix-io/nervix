@@ -4,7 +4,7 @@
 
 # The scenarios whose client runs in the binding image. Each of them requires one, and no other
 # scenario takes one.
-binding_image_scenarios=(binding-endpoints crowded-links)
+binding_image_scenarios=(binding-endpoints crowded-links binding-rate-limit-pause)
 
 binding_image_used_by() {
     local scenario

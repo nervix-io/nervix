@@ -40,6 +40,7 @@ mod event;
 mod failure;
 mod fields;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notice;
 mod outcome;
@@ -49,6 +50,7 @@ mod session;
 mod state_change;
 mod submission;
 mod suggestions;
+mod user_inspection;
 
 pub use batch::{
     nx_batch_cells, nx_batch_fixed, nx_batch_ipc, nx_batch_offsets, nx_batch_release,
@@ -142,7 +144,8 @@ pub use submission::{
     nx_submission_outcome_defect, nx_submission_outcome_free,
     nx_submission_outcome_incomplete_count, nx_submission_outcome_message,
     nx_submission_outcome_refusal, nx_submission_outcome_result, nx_submission_outcome_row,
-    nx_submission_outcome_row_count, nx_submission_outcome_uncertainty,
+    nx_submission_outcome_row_count, nx_submission_outcome_row_retry_after,
+    nx_submission_outcome_uncertainty,
 };
 pub use suggestions::{
     nx_session_suggest, nx_suggestions_at, nx_suggestions_continuation, nx_suggestions_count,
@@ -162,10 +165,15 @@ pub use inspection::{
     nx_inspection_table_column, nx_inspection_table_row_frame, nx_inspection_table_schema,
     nx_outcome_inspection,
 };
+pub use memory_warnings::*;
 pub use nervix_client_host::{
     ClusterStatus, DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection,
-    Inspection, PartitionChangeOutcome, StateChangeCancellation, StateChangeFailure,
-    StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport,
+    Inspection, InspectionUnitKind, MemoryRoomBound, MemoryWarnings, OwnershipStateComponent,
+    PartitionChangeOutcome, PartitionSyncOutcome, PlanBasis, StateChangeCancellation,
+    StateChangeFailure, StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason,
+    StopEnding, StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWaitKind,
+    UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
 };
 pub use node_inspection::*;
 pub use state_change::*;
+pub use user_inspection::*;

@@ -51,6 +51,19 @@ use crate::runtime::{
     relay_readers::RelayTryRecv,
 };
 
+/// What happened when a unit tried to hand a waiting batch on to its branch's reading task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandOn {
+    /// The branch's reading task took the waiting batches over.
+    HandedOn,
+    /// The relay still has a part for that branch lifetime, but no reader is attached yet or it
+    /// just stopped.
+    NotReading,
+    /// The relay no longer has a part for that branch lifetime (for example, the partition moved on
+    /// to a renewed incarnation).
+    MissingPart,
+}
+
 /// The relays one processor unit reads. A unit that only holds keys its parametrizer's previous
 /// partition count placed there reads none.
 pub(in crate::runtime) struct UnitRelays {
@@ -99,6 +112,7 @@ pub(super) struct FoundInput {
     /// The round of the look that found it.
     round: u64,
     pub(super) key: Option<BranchKey>,
+    pub(super) work: Option<BranchWork>,
 }
 
 #[cfg_attr(
@@ -198,12 +212,13 @@ impl UnitRelays {
                 .readers
                 .poll_waiting(look.seen[relay], cx)
             {
-                Poll::Ready(Some(WaitingBatch { ticket, key })) => {
+                Poll::Ready(Some(WaitingBatch { ticket, key, work })) => {
                     return Poll::Ready(Some(FoundInput {
                         relay,
                         ticket,
                         round: look.round,
                         key,
+                        work,
                     }));
                 }
                 Poll::Ready(None) => {}
@@ -370,12 +385,14 @@ impl UnitRelays {
     }
 
     /// Hands the task that reads `found`'s branch in the lifetime `incarnation` every batch of the
-    /// branch that waits with the unit beside `found`, and says whether there is such a task.
-    pub(super) fn hand_on(&self, found: &FoundInput, incarnation: u64) -> bool {
+    /// branch that waits with the unit beside `found`, and says whether the branch's relay part
+    /// exists and has a live reader.
+    pub(super) fn hand_on(&self, found: &FoundInput, incarnation: u64) -> HandOn {
         let readers = &self.relays[found.relay].readers;
         match readers.part_of(&found.key, incarnation) {
-            Ok(part) => readers.hand_on(&part),
-            Err(_) => false,
+            Ok(part) if readers.hand_on(&part) => HandOn::HandedOn,
+            Ok(_) => HandOn::NotReading,
+            Err(_) => HandOn::MissingPart,
         }
     }
 
@@ -534,6 +551,7 @@ struct BranchInput {
 struct NextInput {
     input: usize,
     key: Option<BranchKey>,
+    work: Option<BranchWork>,
 }
 
 impl BranchInputs {
@@ -549,8 +567,12 @@ impl BranchInputs {
                 continue;
             }
             match input.reader.poll_unread(cx) {
-                Poll::Ready(Some(WaitingBatch { key, .. })) => {
-                    return Poll::Ready(Some(NextInput { input: index, key }));
+                Poll::Ready(Some(WaitingBatch { key, work, .. })) => {
+                    return Poll::Ready(Some(NextInput {
+                        input: index,
+                        key,
+                        work,
+                    }));
                 }
                 Poll::Ready(None) => {}
                 Poll::Pending => open = true,
@@ -754,8 +776,6 @@ impl BranchIntake {
                             };
                         }
                         OwnLifetime::Ended => self.let_go(),
-                        // The batch is still there. The branch asks again, as active with it from now.
-                        OwnLifetime::AskAgain => self.asked = Asked::Nothing,
                     }
                 }
                 Asked::Nothing => {
@@ -782,7 +802,7 @@ impl BranchIntake {
         let IntakeSource::Reading(reading) = &self.source else {
             return Poll::Ready(None);
         };
-        let Some(NextInput { input, key }) = ready!(reading.inputs.poll_unread(cx)) else {
+        let Some(NextInput { input, key, work }) = ready!(reading.inputs.poll_unread(cx)) else {
             return Poll::Ready(None);
         };
         // The branch became active with this batch now. Without the domain's clock it takes nothing,
@@ -799,7 +819,9 @@ impl BranchIntake {
             input,
             accepted_at,
             answer: Box::pin(async move {
-                question.lives_on_with(&key, incarnation, accepted_at).await
+                question
+                    .lives_on_with(&key, incarnation, work.as_ref())
+                    .await
             }),
         }))
     }

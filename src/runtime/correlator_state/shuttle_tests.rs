@@ -104,7 +104,7 @@ impl Batch {
             let message = RelayMessage {
                 key: None,
                 record: row,
-                acks: roots.start(),
+                acks: roots.start(WorkOrigin::Accepted),
             };
             let arriving = CorrelatorPendingMessage::arriving(
                 Timestamp::from_unix_nanos(1),
@@ -245,7 +245,7 @@ async fn snapshot_task(
             }
             SnapshotStep::Request => {
                 state
-                    .request_publication(Some(&requests))
+                    .request_publication(&requests)
                     .await
                     .discarded("a branch that ends answers no request, and stops this task next");
             }
@@ -275,7 +275,7 @@ fn saved_copies_racing_batches_and_an_orderly_end(correlator: &Correlator, batch
     ));
     let publisher = WaitingRecordsPublisher::new(publication.clone(), correlator.layout.clone(), 1);
     let tracker = Arc::new(AckRootTracker::default());
-    let roots = NewRowRoots::new(tracker.clone());
+    let roots = NewRowRoots::new(tracker.clone(), None);
     let mut state = CorrelatorBranchState::default();
     let mut batches = batches.iter().cloned().collect::<VecDeque<_>>();
     let first = batches.pop_front().assured("the model has three batches");

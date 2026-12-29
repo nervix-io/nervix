@@ -19,9 +19,71 @@ use super::{
     *,
 };
 use crate::runtime::{
-    branch_lru_state::BranchLruSnapshotError, branch_runtime::handoff_branch_lru_snapshot,
-    lifecycle_offers::LifecycleOffers, partition_key_offers::PartitionKeyOffers,
+    branch_lru_state::BranchLruSnapshotError,
+    branch_runtime::{handoff_branch_lru_snapshot, save_branch_list},
+    lifecycle_offers::LifecycleOffers,
+    partition_key_offers::PartitionKeyOffers,
 };
+
+/// The syncs that asked the unit to save what its branches keep and have no answer yet. The unit
+/// answers them together, once it holds every branch it restores and no reset of guest state
+/// changes its branches. A unit that ends drops them, which tells each sync to look the unit up
+/// again.
+#[derive(Default)]
+struct AskedBranchSyncs {
+    responses: Vec<BranchSavesResponse>,
+}
+
+impl AskedBranchSyncs {
+    /// Keep `response` until the unit can answer it. A sync that has ended meanwhile needs none.
+    fn keep(&mut self, response: BranchSavesResponse) {
+        self.responses.retain(|waiting| !waiting.is_closed());
+        self.responses.push(response);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.responses.is_empty()
+    }
+
+    /// Save the branch list of `parts` once for every waiting sync, then ask the writers of every
+    /// branch it names for a save on behalf of each. Answers whether the list was saved.
+    ///
+    /// The unit's loop starts and stops its branches, so the writers that take part at this moment
+    /// are the writers of exactly the branches the saved list names, and of those that are ending.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a sync has the unit save its branch list and ask its branches once"
+        )
+    )]
+    fn answer(
+        &mut self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        parts: &ProcessorParts,
+        last_persisted_lsm: &mut u64,
+    ) -> bool {
+        let mut saved = false;
+        for response in self.responses.drain(..) {
+            if response.is_closed() {
+                continue;
+            }
+            let list = save_branch_list(
+                &context.runtime_handle,
+                &context.domain,
+                template,
+                parts,
+                last_persisted_lsm,
+            );
+            saved |= list.is_ok();
+            response
+                .send(list.map(|()| context.saves.ask()))
+                .means_peer_left("processor branch save requester");
+        }
+        saved
+    }
+}
 
 /// Where an ending unit stores its lifecycle, and what its placement already holds of it.
 struct FinalLifecycle {
@@ -81,6 +143,48 @@ pub(in crate::runtime) struct ProcessorUnitStart {
     pub(in crate::runtime) parts: ProcessorParts,
 }
 
+/// The unit's input relays and quiesce counters, prepared synchronously before spawning so drains
+/// observe waiting relay inputs before the supervisor task is first polled.
+pub(super) struct PreparedUnitRelays {
+    quiesce_counters: Arc<NodeQuiesceCounters>,
+    relays: Arc<UnitRelays>,
+}
+
+impl PreparedUnitRelays {
+    pub(super) fn new(
+        runtime_handle: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        inputs: Vec<(RelayName, RelayBranchReaders)>,
+        shutdown_rx: &watch::Receiver<bool>,
+    ) -> Self {
+        let quiesce_counters = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "task startup installs and retains the exact node quiesce counters before processing \
+             input",
+            runtime_handle.unit_quiesce_counters(domain, template.owner.clone())
+        );
+        let question = template.parametrizer.as_ref().map(|parametrizer| {
+            Arc::new(BranchQuestion {
+                runtime: runtime_handle.clone(),
+                domain: domain.clone(),
+                parametrizer: parametrizer.clone(),
+                stop: shutdown_rx.clone(),
+                partition_transition: template.partition_transition.clone(),
+            })
+        });
+        let relays = Arc::new(nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a processor unit binds its relays once, as it starts",
+            UnitRelays::new(inputs, quiesce_counters.clone(), question)
+        ));
+        Self {
+            quiesce_counters,
+            relays,
+        }
+    }
+}
+
 /// Run one processor unit from `start`.
 #[cfg_attr(
     nervix_lint,
@@ -93,6 +197,42 @@ pub(in crate::runtime) async fn run_processor_unit(
     context: ProcessorRuntimeContext,
     start: ProcessorUnitStart,
     inputs: Vec<(RelayName, RelayBranchReaders)>,
+    shutdown_rx: watch::Receiver<bool>,
+    channels: ProcessorNodeChannels,
+    restored_handoffs: Vec<ProcessorBranchHandoff>,
+    expiration_scan_interval: Duration,
+) {
+    let prepared_relays = PreparedUnitRelays::new(
+        &context.runtime_handle,
+        &context.domain,
+        &start.template,
+        inputs,
+        &shutdown_rx,
+    );
+    run_processor_unit_with_relays(
+        context,
+        start,
+        prepared_relays,
+        shutdown_rx,
+        channels,
+        restored_handoffs,
+        expiration_scan_interval,
+    )
+    .await;
+}
+
+/// Run one processor unit from `start` with synchronously prepared input relays.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the installed processor supervisor dispatches every batch and maintenance poll"
+    )
+)]
+pub(super) async fn run_processor_unit_with_relays(
+    context: ProcessorRuntimeContext,
+    start: ProcessorUnitStart,
+    prepared_relays: PreparedUnitRelays,
     mut shutdown_rx: watch::Receiver<bool>,
     channels: ProcessorNodeChannels,
     restored_handoffs: Vec<ProcessorBranchHandoff>,
@@ -108,6 +248,7 @@ pub(in crate::runtime) async fn run_processor_unit(
         runtime_handle,
         domain,
         course,
+        saves,
         tenure,
     } = context;
     let ProcessorUnitStart {
@@ -164,32 +305,17 @@ pub(in crate::runtime) async fn run_processor_unit(
         runtime_handle: runtime_handle.clone(),
         domain: domain.clone(),
         course,
+        saves,
         tenure,
     };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
     let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
-    let quiesce_counters = nervix_primitives::expect_lint!(
-        nervix::lifecycle_call,
-        "task startup installs and retains the exact node quiesce counters before processing input",
-        runtime_handle.unit_quiesce_counters(&domain, template.owner.clone())
-    );
-    let question = match template.parametrizer.as_ref() {
-        Some(parametrizer) => Some(Arc::new(BranchQuestion {
-            runtime: runtime_handle.clone(),
-            domain: domain.clone(),
-            parametrizer: parametrizer.clone(),
-            stop: shutdown_rx.clone(),
-            tenure: restore_context.tenure.clone(),
-        })),
-        None => None,
-    };
     // Each branch reads its relays for itself. The unit looks only after batches whose branch does
     // not read yet, or not any more.
-    let relays = Arc::new(nervix_primitives::expect_lint!(
-        nervix::lifecycle_call,
-        "a processor unit binds its relays once, as it starts",
-        UnitRelays::new(inputs, quiesce_counters.clone(), question)
-    ));
+    let PreparedUnitRelays {
+        quiesce_counters,
+        relays,
+    } = prepared_relays;
     let mut look = relays.look();
     let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
     let mut next_lru_snapshot = Instant::now() + runtime_handle.state_snapshot_interval();
@@ -233,6 +359,7 @@ pub(in crate::runtime) async fn run_processor_unit(
     // The offers of the unit's lifecycle that its new branches ask for. An unparametrized processor
     // offers its one branch as that is installed instead.
     let mut lifecycle_offers = LifecycleOffers::new();
+    let mut asked_syncs = AskedBranchSyncs::default();
     // The save of the unit's lifecycle that its installed claims and its forgets wait for, beside
     // this loop.
     let mut claimed_lifecycle_save = ClaimedLifecycleSave::default();
@@ -392,8 +519,10 @@ pub(in crate::runtime) async fn run_processor_unit(
                         );
                         // The holder of a key the unit had claimed may not have heard that it can
                         // forget the key. The unit tells it once its partition's table names the
-                        // branch here, which this comparison finds out.
-                        if begun.may_owe_forgets() {
+                        // branch here, which this comparison finds out. A unit that restored
+                        // misplaced branches resting for a takeover check also runs this comparison
+                        // at once so unclaimed keys wake without waiting for a record.
+                        if begun.may_owe_forgets() || restored.has_resting_misplaced {
                             owner_removal_due = true;
                         }
                         if begun.holds_misplaced() {
@@ -547,6 +676,15 @@ pub(in crate::runtime) async fn run_processor_unit(
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&parts);
                     moves.settle_owed_forgets(&runtime_handle, &domain, &mut parts, &confirmation);
+                    if confirmation.every_list_decides() {
+                        moves.check_resting_misplaced(
+                            &runtime_handle,
+                            &domain,
+                            &template,
+                            &parts,
+                            &lists,
+                        );
+                    }
                 }
             }
             owner_removal_due = false;
@@ -597,6 +735,30 @@ pub(in crate::runtime) async fn run_processor_unit(
                 ),
             }
             next_lru_snapshot = Instant::now() + runtime_handle.state_snapshot_interval();
+            did_scheduled_work = true;
+        }
+        if snapshots_lifecycle
+            && prepared_reset.is_none()
+            && steps.reset_scope().is_none()
+            && !asked_syncs.is_empty()
+        {
+            let saved = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a sync has the unit save its branch list and ask its branches once; the record \
+                 path does not invoke it",
+                asked_syncs.answer(
+                    &restore_context,
+                    &template,
+                    &parts,
+                    &mut last_persisted_lru_lsm,
+                )
+            );
+            if saved {
+                lifecycle_offers.published(
+                    parts.appearances(),
+                    *runtime_handle.inner.state_publication_interval.value(),
+                );
+            }
             did_scheduled_work = true;
         }
         if snapshots_lifecycle
@@ -785,6 +947,26 @@ pub(in crate::runtime) async fn run_processor_unit(
             }
             UnitEvent::Read(Some(ProcessorUnitRead::LocateBranches(lookup))) => {
                 locating = Some(lookup);
+                continue;
+            }
+            UnitEvent::Read(Some(ProcessorUnitRead::CheckTakenOver {
+                epoch,
+                fingerprint,
+                response,
+            })) => {
+                answer_taken_over_check(
+                    TakenOverView {
+                        domain: &domain,
+                        template: &template,
+                        restoring: pending_restore.is_some(),
+                        parts: &parts,
+                        moves: moves.as_ref(),
+                        opening: opening.as_ref(),
+                    },
+                    epoch,
+                    fingerprint,
+                    response,
+                );
                 continue;
             }
             UnitEvent::Read(Some(ProcessorUnitRead::PartitionOfBranch(question))) => {
@@ -989,8 +1171,6 @@ pub(in crate::runtime) async fn run_processor_unit(
                 match turn {
                     OpeningTurn::GoesOn(next) => opening = Some(next),
                     OpeningTurn::Over(found) => look.pass(&found),
-                    // The look finds the batch again at once.
-                    OpeningTurn::AskAgain => {}
                     OpeningTurn::Superseded(found) => {
                         // The lifetime the unit still holds ends before the one its owner named
                         // begins. A running step that changes single branches or visits all of them
@@ -1018,6 +1198,9 @@ pub(in crate::runtime) async fn run_processor_unit(
                             look.pass(&found);
                         }
                     }
+                }
+                if let Some(moves) = moves.as_ref() {
+                    moves.publish();
                 }
                 continue;
             }
@@ -1149,11 +1332,12 @@ pub(in crate::runtime) async fn run_processor_unit(
                     nervix::lifecycle_call,
                     "the explicit checkpoint command captures the retained branch generations",
                     start_checkpoint(
-                        &ModelName::from(&processor),
+                        &template.owner.node,
                         &parts,
                         &mut steps,
+                        &ownership_freeze,
                         purpose,
-                        response
+                        response,
                     )
                 );
                 continue;
@@ -1170,6 +1354,10 @@ pub(in crate::runtime) async fn run_processor_unit(
                     response,
                     cut: relays.cut(),
                 });
+                continue;
+            }
+            ProcessorNodeCommand::SaveBranches { response } => {
+                asked_syncs.keep(response);
                 continue;
             }
             ProcessorNodeCommand::Discard { response } => {
@@ -1218,6 +1406,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                 // begins its key here, in arrival order. A claimant still in the transition
                 // elsewhere is told this unit is not ready until it retires too.
                 let retired = Arc::make_mut(&mut template).partition_transition.take();
+                wake_all_resting_branches(&parts);
                 if retired.is_some() {
                     // The unit's lifecycle named the transition, so it says something else now.
                     parts.advance_version();
@@ -1530,6 +1719,8 @@ pub(in crate::runtime) async fn run_processor_unit(
         }
     }
 
+    // The unit ends, so a sync still waiting here looks it up again where it runs next.
+    drop(asked_syncs);
     let mut handoff_response = None;
     let mut discard_response = None;
     match ending {
@@ -1703,4 +1894,60 @@ pub(in crate::runtime) async fn run_processor_unit(
                 template.owner.unit,
             )
     );
+}
+
+struct TakenOverView<'a> {
+    domain: &'a DomainName,
+    template: &'a BranchTemplate,
+    restoring: bool,
+    parts: &'a ProcessorParts,
+    moves: Option<&'a ProcessorPartitionMoves>,
+    opening: Option<&'a BranchOpening>,
+}
+
+/// Answers a moved holding unit's `CheckTakenOver` read immediately from this claimant unit's
+/// current state without waiting for lifecycle steps, checkpoints, resets, or input.
+fn answer_taken_over_check(
+    view: TakenOverView<'_>,
+    epoch: PartitionEpochNumber,
+    fingerprint: BranchKeyFingerprint,
+    response: oneshot::Sender<
+        Result<nervix_interconnect::PartitionKeyTakeover, RemoteOperationFailure>,
+    >,
+) {
+    let subject = RemoteOperationSubject::entity(
+        view.domain,
+        view.template.owner.node.kind,
+        ModelName::from(&view.template.owner.node.identifier),
+    );
+    let Some(moves) = view
+        .moves
+        .filter(|moves| !view.restoring && moves.epoch() == epoch)
+    else {
+        response
+            .send(Err(RemoteOperationFailure::not_ready(subject)))
+            .means_peer_left("partition takeover check requester");
+        return;
+    };
+    let read = view.parts.read();
+    let taken = read.held(view.parts.node()).any(|branch| {
+        branch
+            .key
+            .as_ref()
+            .is_some_and(|concrete| concrete.fingerprint() == fingerprint)
+    });
+    let status = if taken {
+        nervix_interconnect::PartitionKeyTakeover::Taken
+    } else if moves.is_moving_fingerprint(fingerprint)
+        || view
+            .opening
+            .is_some_and(|opening| opening.matches_fingerprint(fingerprint))
+    {
+        nervix_interconnect::PartitionKeyTakeover::Claiming
+    } else {
+        nervix_interconnect::PartitionKeyTakeover::Absent
+    };
+    response
+        .send(Ok(status))
+        .means_peer_left("partition takeover check requester");
 }

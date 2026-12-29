@@ -37,8 +37,8 @@ use super::{
 };
 use crate::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayMessagePosition,
-    RelayPayload, RelayPayloadBranch, RelayPayloadRoute, RoutedReader, RoutedRelayBatch,
-    RoutedSessions, SessionHandOver, TransportError,
+    RelayPayload, RelayPayloadBranch, RelayPayloadRoute, RelayRowsOrigin, RoutedReader,
+    RoutedRelayBatch, RoutedSessions, SessionHandOver, TransportError,
 };
 
 /// Decode `bytes` as a receiver does: within room for the decoded value as large as the body,
@@ -115,9 +115,9 @@ async fn a_stream_request_envelope_waits_for_room_while_its_caller_holds_nothing
     use futures_util::FutureExt as _;
 
     let executor = Executor::default();
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
     let held = executor
-        .try_reserve(MemoryClass::Bulk, capacity - 1024)
+        .try_reserve(MemoryClass::Commands, capacity - 1024)
         .assured("the fixture leaves less room than the encoding's first charge");
     let request = crate::request::StreamRequestEnvelope {
         receive: crate::PeerReceiveSettings::default().bounds(),
@@ -136,15 +136,18 @@ async fn a_stream_request_envelope_waits_for_room_while_its_caller_holds_nothing
     let encoded = encoding
         .await
         .assured("the envelope encodes once its class has room");
-    let (decoded, charge) =
-        decode_rkyv::<crate::request::StreamRequestEnvelope>(&executor, MemoryClass::Bulk, encoded)
-            .await
-            .assured("the encoded envelope decodes")
-            .into_parts();
+    let (decoded, charge) = decode_rkyv::<crate::request::StreamRequestEnvelope>(
+        &executor,
+        MemoryClass::Commands,
+        encoded,
+    )
+    .await
+    .assured("the encoded envelope decodes")
+    .into_parts();
     assert_eq!(decoded, request);
     drop(decoded);
     drop(charge);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
 
 /// The complete current envelope reaches the receiver through the stream's production encoding
@@ -171,7 +174,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
             let payload_bytes = u64::try_from(request.request.payload.len())
                 .assured("the bounded property input fits the byte budget");
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, payload_bytes)
+                .try_reserve(MemoryClass::Commands, payload_bytes)
                 .assured("the bounded payload fits the untouched class");
             runtime.block_on(async {
                 // The caller gives the payload's charge back before the envelope's encoding.
@@ -180,13 +183,13 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
                     .await
                     .assured("the bounded envelope encodes");
                 assert_eq!(
-                    executor.memory(MemoryClass::Bulk).reserved_bytes,
+                    executor.memory(MemoryClass::Commands).reserved_bytes,
                     u64::try_from(encoded.len()).assured("the bounded envelope length fits"),
                     "the encoded envelope keeps only its own charge"
                 );
                 let (decoded, charge) = decode_rkyv::<crate::request::StreamRequestEnvelope>(
                     &executor,
-                    MemoryClass::Bulk,
+                    MemoryClass::Commands,
                     encoded,
                 )
                 .await
@@ -195,7 +198,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
                 assert_eq!(decoded, request);
                 drop(decoded);
                 drop(charge);
-                assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+                assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
             });
         });
 }
@@ -291,25 +294,6 @@ impl ExactValue {
     }
 }
 
-/// A payload's branch with its key field by field, in the fields' order.
-#[derive(Debug, PartialEq)]
-struct ExactBranch {
-    incarnation: Option<u64>,
-    key: nervix_models::BranchKeyFields<(String, ExactValue)>,
-}
-
-impl ExactBranch {
-    fn of(branch: &RelayPayloadBranch) -> Self {
-        Self {
-            incarnation: branch.incarnation(),
-            key: branch
-                .clone()
-                .into_key()
-                .map_fields(|field| (field.name, ExactValue::of(&field.value))),
-        }
-    }
-}
-
 /// Asserts that two remote branch keys match field by field, including float bit patterns.
 pub(super) fn assert_same_branch_key(
     actual: &nervix_models::RemoteBranchKey,
@@ -343,9 +327,13 @@ fn assert_same_metadata(actual: &RelayMetadata, expected: &RelayMetadata) {
         "the concrete relay unit is kept"
     );
     assert_eq!(
-        actual.branch.as_ref().map(ExactBranch::of),
-        expected.branch.as_ref().map(ExactBranch::of),
-        "the branch keeps its lifetime, and its key to the bit"
+        actual.branch, expected.branch,
+        "the lifetime and the origin of the rows are kept"
+    );
+    assert_eq!(
+        ExactValue::key(&actual.key),
+        ExactValue::key(&expected.key),
+        "the branch key is kept to the bit"
     );
     assert_eq!(
         actual.metadata, expected.metadata,
@@ -410,7 +398,8 @@ impl WireCase {
         let class = arbitrary.entropy().pick(PoolClass::ALL);
         let slot = usize::from(arbitrary.entropy().byte()) % class.connections_per_peer();
         let binding_sequence = arbitrary.entropy().any_u64();
-        let branch = payload_branch(arbitrary);
+        let branch = payload_branch(arbitrary.entropy());
+        let key = branch_key(arbitrary);
         let rows = arbitrary.entropy().count(ROWS);
         let mut metadata = Vec::with_capacity(rows);
         let mut acks = Vec::with_capacity(rows);
@@ -470,6 +459,7 @@ impl WireCase {
             relay: arbitrary.rule_name::<RelayName>(),
             unit: arbitrary.unit(),
             branch,
+            key,
             batch_ipc: executor
                 .try_charge_owned(nervix_execution::DataKind::Transfer, body)
                 .assured("a bounded body fits the node's total"),
@@ -616,18 +606,26 @@ fn readers(arbitrary: &mut Arbitrary<'_>) -> Vec<RoutedReader> {
     readers
 }
 
-/// The branch of a payload as the wire carries it, or none. The wire carries whatever a peer wrote,
-/// so a field may hold any name, any datetime text, any decimal digits and any float bit pattern;
-/// the receiving runtime validates the key against what a branch is.
-fn payload_branch(arbitrary: &mut Arbitrary<'_>) -> Option<RelayPayloadBranch> {
-    if !arbitrary.entropy().flag() {
-        return None;
-    }
-    let incarnation = if arbitrary.entropy().flag() {
-        Some(arbitrary.entropy().any_u64())
-    } else {
-        None
+/// The lifetime of the branch a payload's rows count in and where they come from, or none.
+fn payload_branch(entropy: &mut Entropy<'_>) -> Option<RelayPayloadBranch> {
+    let origin = match entropy.byte() % 3 {
+        0 => return None,
+        1 => RelayRowsOrigin::Accepted,
+        _ => RelayRowsOrigin::Generated,
     };
+    Some(RelayPayloadBranch {
+        incarnation: entropy.any_u64(),
+        origin,
+    })
+}
+
+/// A branch key as the wire carries it, or none. The wire carries whatever a peer wrote, so a
+/// field may hold any name, any datetime text, any decimal digits and any float bit pattern; the
+/// receiving runtime validates the key against what a branch is.
+fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
+    if !arbitrary.entropy().flag() {
+        return nervix_models::RemoteBranchKey::Unparametrized;
+    }
     let count = arbitrary.entropy().count(KEY_FIELDS);
     let mut fields = Vec::with_capacity(count);
     for _ in 0..count {
@@ -648,8 +646,7 @@ fn payload_branch(arbitrary: &mut Arbitrary<'_>) -> Option<RelayPayloadBranch> {
             epoch: nervix_models::PartitionEpochNumber::new(arbitrary.positive_u64()),
         })
     };
-    let key = nervix_models::RemoteBranchKey::parametrized(fields.into(), origin);
-    RelayPayloadBranch::new(key, incarnation)
+    nervix_models::RemoteBranchKey::parametrized(fields.into(), origin)
 }
 
 fn remote_value(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeValue {
@@ -1026,6 +1023,7 @@ fn a_grant_request_refused_for_a_registrar_frees_the_registrations_read_before_i
             relay: RelayName::parse("accepted").assured("a literal relay name"),
             unit: nervix_models::Unit::SINGLE,
             branch: None,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             metadata: Vec::new(),
             acks: vec![
                 Some(registered_by(1, "registrar-read-before-the-refused-one")),

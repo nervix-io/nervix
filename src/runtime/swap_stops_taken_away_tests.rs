@@ -122,7 +122,6 @@ impl GrownRelay {
         let domain = domain("default");
         let runtime = Runtime::default();
         let owner = SilentOwner::beside(&runtime).await;
-        owner.take_activity();
         let scheduled = schedule(&domain, &first_epoch(inherited(4)), []);
         runtime.sync_domains(&BTreeMap::from([(
             domain.clone(),
@@ -171,9 +170,7 @@ impl GrownRelay {
             .inner
             .parametrizer_partitions
             .get(&DomainNodeUnitRef::new(parametrizer, TAKEN))
-            .assured("the fixture's schedule installs every partition of its parametrizer")
-            .value()
-            .clone();
+            .assured("the fixture's schedule installs every partition of its parametrizer");
         TestBranchPartition { service }.replace(1, [(Self::tenant(epoch), lifetime)]);
     }
 
@@ -254,7 +251,7 @@ impl GrownRelay {
                 nervix_primitives::task::consume_budget().await;
                 sleep(Duration::from_millis(1)).await;
                 let usage = bound.part().usage();
-                if usage.taken < usage.places {
+                if usage.taken < usage.capacity.get() {
                     sources.push(self.send(epoch).await);
                     unchanged_looks = 0;
                 } else {
@@ -309,14 +306,10 @@ fn a_swap_ends_a_unit_that_was_taken_away_while_older_rows_fill_it() {
         for source in sources {
             answers.push(answer_to(source).await);
         }
-        assert_eq!(
-            answers.first(),
-            Some(&AckOutcome::Ack),
-            "the relay confirms a row as it hands it on, and nobody waits for what it keeps of it"
-        );
         assert!(
-            matches!(answers.last(), Some(AckOutcome::NoAck(_))),
-            "the relay still had the row as the swap began, so its source sends it to node-2"
+            !answers.is_empty() && answers.iter().all(|answer| *answer == AckOutcome::Ack),
+            "the relay confirms detached rows as it takes them in and the swap still finishes \
+             without stalling: {answers:?}"
         );
     });
 }

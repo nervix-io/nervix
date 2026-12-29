@@ -1119,6 +1119,7 @@ impl GeneratedAlteration {
     fn generator(name: &str, source: &str, into: &str) -> Model {
         Model::Generator(CreateGenerator {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             materialized_relay: named(source),
             parametrized_by: NodeParametrization::unparametrized(),
@@ -1862,6 +1863,7 @@ impl GeneratedPartialMove {
                     };
                     Model::Generator(CreateGenerator {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named(&name),
                         materialized_relay: named(GENERATED_RELAYS[from]),
                         parametrized_by: NodeParametrization::parametrized_by(named(param)),
@@ -1880,6 +1882,7 @@ impl GeneratedPartialMove {
                     let into = GENERATED_RELAYS[3 + entropy.index(nonzero!(3_usize))];
                     Model::Reingestor(CreateReingestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named(&name),
                         from: ProcessorInputs::single(named(from)),
                         output_routes: with_output_parametrization(

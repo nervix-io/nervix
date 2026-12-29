@@ -29,8 +29,7 @@
 use std::ops::Range;
 
 use nervix_interconnect::{
-    RelayDelivery, RelayPayloadBranch, RelayPayloadRoute, RoutedReader, RoutedRelayBatch,
-    SessionHandOver,
+    RelayDelivery, RelayPayloadRoute, RoutedReader, RoutedRelayBatch, SessionHandOver,
 };
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
 
@@ -38,11 +37,11 @@ use super::{
     reconnect_backoff::AcknowledgementKeepalive,
     relay_batch_delivery::{BatchDelivery, DeliveryEnd},
     relay_batch_parts::{PartsOut, SentPart},
-    relay_boundary::{RelayDeliveryChannel, StandstillEnd},
+    relay_boundary::{RelayDeliveryChannel, StandstillEnd, payload_branch},
     relay_delivery_charge::{DeliveryCourse, PayloadOf},
     relay_part::{
-        Forward, ForwardTarget, ForwardedBatch, NextForward, PartUse, Recipients, RelayEnd,
-        RelayPart, RunsToStart,
+        Forward, ForwardKind, ForwardTarget, ForwardedBatch, NextForward, PartUse, Recipients,
+        RelayEnd, RelayPart, RunsToStart,
     },
     relay_slicing::{EncodedRelayBody, OutboundRelayBody},
     remote_dispatch::RemoteDispatchError,
@@ -63,22 +62,25 @@ impl AdmittedRows {
     }
 }
 
-/// The rows of a batch that its receiver has not admitted yet, reported alive while the delivery
-/// waits.
+/// The rows of a batch that its receiver has not admitted yet — plus any attached batches queued
+/// behind it in the same branch's forwarding queue — reported alive while the delivery waits.
 struct UnadmittedRows<'a> {
     batch: &'a RelayRecordBatch,
     admitted: &'a AdmittedRows,
+    part: &'a RelayPart,
+    target: &'a ForwardTarget,
 }
 
 impl AcknowledgementKeepalive for UnadmittedRows<'_> {
     fn needs_keepalive(&self) -> bool {
-        self.batch.needs_keepalive()
+        self.batch.needs_keepalive() || self.part.has_waiting_keepalive(self.target)
     }
 
     fn keep_alive(&self) {
         for acks in &self.batch.acks[self.admitted.count()..] {
             acks.ack_alive();
         }
+        self.part.keep_alive_waiting(self.target);
     }
 }
 
@@ -182,6 +184,8 @@ impl ForwardRun {
                     let unadmitted = UnadmittedRows {
                         batch: stored.batch(),
                         admitted: &admitted,
+                        part: self.part.part(),
+                        target: &self.target,
                     };
                     self.timing
                         .keep_alive_while_pending(
@@ -253,14 +257,11 @@ impl ForwardRun {
             Recipients::Sessions(hand_over) => RelayPayloadRoute::SubscriptionFanout(*hand_over),
         };
         let channel = RelayDeliveryChannel::new(slot, None, self.dispatcher.executor());
-        let Some(_turn) = slot.lock_for_delivery().await else {
-            return Some(batch);
-        };
         let timing = self.dispatcher.registry.timing();
         let part = self.part.part();
         let unit = part.unit().unit();
-        let branch =
-            RelayPayloadBranch::new(BranchKey::to_remote_key(&records.key), part.incarnation());
+        let branch = payload_branch(records);
+        let key = BranchKey::to_remote_key(&records.key);
         let attached = batch.recipients.mode() == AckMode::Attached;
         let payload_of = |rows: Range<usize>,
                           encoded: EncodedRelayBody,
@@ -288,7 +289,8 @@ impl ForwardRun {
                 domain: self.domain.clone(),
                 relay: self.relay.clone(),
                 unit,
-                branch: branch.clone(),
+                branch,
+                key: key.clone(),
                 batch_ipc: encoded.batch_ipc,
                 metadata: records.metadata.slice(rows.start, rows.len()).to_remote(),
                 acks,
@@ -310,6 +312,9 @@ impl ForwardRun {
             .await;
 
         if delivers_whole {
+            let Some(turn) = slot.lock_for_delivery().await else {
+                return Some(batch);
+            };
             let deadline = self.dispatcher.delivery_deadline(timing);
             let course = DeliveryCourse {
                 node: &self.target.node,
@@ -320,19 +325,24 @@ impl ForwardRun {
             };
             let refused_state =
                 (attached && part.unit().loses_state()).then(|| records.attached_acks());
-            let shares = attached.then(|| records.acks.clone());
+            let shares = attached.then(|| records.acks.to_vec());
             let end = self
                 .dispatcher
                 .deliver_batch(course, &mut whole_outbound, shares, &payload_of)
                 .await;
+            drop(turn);
             let admitted_in_part = match &end {
                 BatchDelivery::Admitted(_) => total_rows,
                 BatchDelivery::Ended(undelivered) => undelivered.records.admitted_rows(),
             };
             refuse_state_left_behind(refused_state, admitted_in_part);
-            return self
+            let left = self
                 .finish_delivery(batch, 0, end, channel, deadline, admitted_so_far)
                 .await;
+            if left.is_none() && self.target.kind == ForwardKind::Sessions {
+                self.tell_if_branch_ended(records).await;
+            }
+            return left;
         }
 
         // Large batch whose row records exceed this node's transfer memory: deliver in parts of
@@ -388,6 +398,9 @@ impl ForwardRun {
                     .collect::<Vec<_>>()
             });
             let shares = attached.then(|| records.acks[offset..part_end].to_vec());
+            let Some(turn) = channel.slot.lock_for_delivery().await else {
+                return batch.rest_after(offset);
+            };
             let deadline = self.dispatcher.delivery_deadline(timing);
             let course = DeliveryCourse {
                 node: &self.target.node,
@@ -400,6 +413,8 @@ impl ForwardRun {
                 .dispatcher
                 .deliver_batch(course, &mut outbound, shares, payload_of)
                 .await;
+            drop(outbound);
+            drop(turn);
             match end {
                 BatchDelivery::Admitted(part_records) => {
                     refuse_state_left_behind(refused_state, count);
@@ -412,12 +427,19 @@ impl ForwardRun {
                     for returned in part_records.returns() {
                         sent.add(&self.dispatcher.registry, &self.target.node, returned);
                     }
+                    drop(part_records);
                     out.add(sent);
                     if offset < total_rows {
                         let bound = timing.remote_relay_total_timeout;
-                        if let Err(unanswered) = out.until_next_may_go(bound).await {
-                            self.fail(&batch, offset, &unanswered);
-                            return None;
+                        nervix_primitives::select! {
+                            biased;
+                            () = channel.cancelled() => return batch.rest_after(offset),
+                            waited = out.until_next_may_go(bound) => {
+                                if let Err(unanswered) = waited {
+                                    self.fail(&batch, offset, &unanswered);
+                                    return None;
+                                }
+                            }
                         }
                     }
                 }
@@ -493,14 +515,23 @@ impl ForwardRun {
                         }
                         if offset < total_rows {
                             let bound = timing.remote_relay_total_timeout;
-                            if let Err(unanswered) = out.until_next_may_go(bound).await {
-                                self.fail(&batch, offset, &unanswered);
-                                return None;
+                            nervix_primitives::select! {
+                                biased;
+                                () = channel.cancelled() => return batch.rest_after(offset),
+                                waited = out.until_next_may_go(bound) => {
+                                    if let Err(unanswered) = waited {
+                                        self.fail(&batch, offset, &unanswered);
+                                        return None;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+        if self.target.kind == ForwardKind::Sessions {
+            self.tell_if_branch_ended(records).await;
         }
         None
     }
@@ -605,6 +636,36 @@ impl ForwardRun {
                 )
             }
         }
+    }
+
+    /// Tells other nodes with sessions reading this relay if the branch of `records` is no longer
+    /// living, so a `BLOCKING` session on another node does not wait on rows of a drained branch
+    /// that arrived after the partition owner's initial notice.
+    async fn tell_if_branch_ended(&self, records: &RelayRecordBatch) {
+        let Some(branch) = records.acks.branch() else {
+            return;
+        };
+        if branch.is_living() {
+            return;
+        }
+        let unit = self.part.part().unit();
+        let Some(branches) = unit.branches() else {
+            return;
+        };
+        let owner = branches.owner();
+        let Some(runtime) = owner.runtime() else {
+            return;
+        };
+        runtime
+            .tell_readers_of_ended_branch(
+                &self.domain,
+                &self.relay,
+                unit.unit(),
+                Some(owner.parametrizer()),
+                records.key.as_ref(),
+                Some(branch),
+            )
+            .await;
     }
 
     /// Answers the rows after the first `admitted` as not processed, because their delivery failed

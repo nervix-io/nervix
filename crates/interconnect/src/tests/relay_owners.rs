@@ -58,6 +58,7 @@ async fn remote_relay_frame_cost() {
                 relay: RelayName::parse("records").assured("the fixture relay is valid"),
                 unit: nervix_models::Unit::SINGLE,
                 branch: None,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: executor
                     .try_charge_owned(nervix_execution::DataKind::Transfer, bytes.clone())
                     .assured("one Arrow frame fits the node's total"),
@@ -155,6 +156,7 @@ async fn peer_departure_reclaims_an_admitted_relays_capacity() {
         relay: RelayName::parse("records").assured("the fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .assured("one byte fits the fixture's total"),
@@ -216,6 +218,7 @@ fn turnover_payload(
         relay: RelayName::parse("records").assured("the fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .assured("one byte fits the fixture's total"),

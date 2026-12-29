@@ -1045,7 +1045,13 @@ fn handoff_freeze_follows_admitted_route_flush(deadline: Instant) {
         ));
         assert!(
             !runtime
-                .freeze_drained_ownership_handoff(&coordination(), &domain, &[], &targets)
+                .freeze_drained_ownership_handoff(
+                    &coordination(),
+                    &domain,
+                    &[],
+                    &targets,
+                    EntityGatePurpose::OwnershipHandoff,
+                )
                 .is_drained()
         );
         assert!(!freeze.observe().is_frozen());

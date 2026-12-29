@@ -14,7 +14,7 @@
 //!   the sender as a live member yet keeps any delivery waiting, and gets its batch once when it
 //!   does. It also owns the Deloxide lane's entry points for the interrupted-body and
 //!   cancelled-grant tests, which start the deadlock detector before the fixture binds its
-//!   transports.
+//!   transports, and the two nodes that other delivery tests share.
 //! - **Depends on.** Production remote dispatch over authenticated loopback transports, the
 //!   runtime test fixtures and, in a `deloxide` build, the diagnostic run of `nervix-deadlock`.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -59,7 +59,7 @@ use crate::{
 };
 
 /// Scheduler-independent hang guard for event-driven observations.
-const HANG_GUARD: Duration = Duration::from_secs(30);
+pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// An address on loopback whose port the system chooses.
 fn loopback() -> SocketAddr {
@@ -125,6 +125,7 @@ impl RelaySender {
             relay: named("orders"),
             unit: Unit::SINGLE,
             branch: None,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: self
                 .dispatcher
                 .executor()
@@ -200,7 +201,7 @@ impl RelaySender {
 }
 
 /// A sending node, and the node it delivers to, which runs again after its run ended.
-struct RestartingReceiver {
+pub(super) struct RestartingReceiver {
     authority: TestCertificateAuthority,
     runtime: Runtime,
     sender: RelaySender,
@@ -209,7 +210,7 @@ struct RestartingReceiver {
 impl RestartingReceiver {
     /// The two nodes, and the receiving node's first run, whose application queue holds
     /// `queue_capacity` items.
-    async fn start(queue_capacity: usize) -> (Self, ReceiverRun) {
+    pub(super) async fn start(queue_capacity: usize) -> (Self, ReceiverRun) {
         let authority = TestCertificateAuthority::generate();
         let sending = named::<ClusterNodeName>("node-1");
         let (transport, received) = authority
@@ -249,6 +250,22 @@ impl RestartingReceiver {
         };
         let run = fixture.run(options).await;
         (fixture, run)
+    }
+
+    /// The sending node.
+    pub(super) fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// What the sending node dispatches with.
+    pub(super) fn dispatcher(&self) -> StdArc<RemoteDispatcher> {
+        self.sender.dispatcher.clone()
+    }
+
+    /// Fills the application queue of `run`, which holds one item, so that whatever the sending
+    /// node sends to it after this waits until the run takes something out.
+    pub(super) async fn fill_queue_of(&self, run: &ReceiverRun) {
+        self.sender.fill_queue_of(run).await;
     }
 
     /// The receiving node's next run.

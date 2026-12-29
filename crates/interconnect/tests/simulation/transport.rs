@@ -609,6 +609,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                         relay: RelayName::parse("records").assured("fixture relay is valid"),
                         unit: nervix_models::Unit::SINGLE,
                         branch: None,
+                        key: nervix_models::RemoteBranchKey::Unparametrized,
                         batch_ipc,
                         metadata: Vec::new(),
                         acks: Vec::new(),

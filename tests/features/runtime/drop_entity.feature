@@ -35,7 +35,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -138,7 +138,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT unreached_api CONFIG {
-        'endpoint' = '{{http_receiver.unreached}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.unreached}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         USING MATERIALIZED STATE settings REQUIRED WAIT
@@ -211,7 +211,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT unreached_api CONFIG {
-        'endpoint' = '{{http_receiver.unreached}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.unreached}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing WHERE input.id != '0'
         TO unreached_api METHOD 'POST' PATH '/events'
@@ -1102,7 +1102,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1182,7 +1182,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT delivery_api CONFIG {
-        'endpoint' = '{{http_receiver.delivery}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.delivery}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER confirming FROM outgoing ATTACHED
         TO delivery_api METHOD 'POST' PATH '/confirming'
@@ -1267,7 +1267,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
-        'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.held}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         ATTACHED
@@ -1343,7 +1343,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT polled_api CONFIG {
-        'endpoint' = '{{http_receiver.polled}}/readings', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.polled}}/readings', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR readings FROM polled_api METHOD 'GET'
         ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s

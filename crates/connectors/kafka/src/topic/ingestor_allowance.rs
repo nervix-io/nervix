@@ -219,24 +219,29 @@ pub(super) trait HeldConsumer {
         paused
     }
 
-    /// Resumes the partitions of `topic` the hold in effect paused, except the ones in `kept`, and
-    /// ends the hold. That includes the ones the group has revoked since, because the driver keeps
-    /// a revoked partition paused for its next assignment.
+    /// Resumes the partitions of `topic` paused by a hold or by `return_positions`, except the
+    /// ones in `kept`, and ends the hold. That includes the ones the group has revoked since,
+    /// because the driver keeps a revoked partition paused for its next assignment.
     fn end_hold(&self, topic: &str, kept: &BTreeSet<i32>) -> KafkaResult<()> {
+        let mut paused = self.group().held();
+        paused.extend(self.group().return_paused());
         let mut partitions = TopicPartitionList::new();
-        for &partition in self.group().held().difference(kept) {
+        for &partition in paused.difference(kept) {
             partitions.add_partition(topic, partition);
         }
-        self.resume(&partitions)?;
-        refused_partition(&partitions)?;
+        if partitions.count() > 0 {
+            self.resume(&partitions)?;
+            refused_partition(&partitions)?;
+        }
         self.group().end_hold();
+        self.group().clear_return_paused();
         Ok(())
     }
 }
 
 /// The error of the first of `partitions` a pause or a resume could not change. The driver fetches
 /// no partition it does not know, so such a one needs neither.
-fn refused_partition(partitions: &TopicPartitionList) -> KafkaResult<()> {
+pub(super) fn refused_partition(partitions: &TopicPartitionList) -> KafkaResult<()> {
     for partition in partitions.elements() {
         if let Err(error) = partition.error()
             && error.rdkafka_error_code() != Some(RDKafkaErrorCode::UnknownPartition)
@@ -324,15 +329,20 @@ impl KafkaTopicIngestor {
         Err(Self::receive_failure(&self.topic, error))
     }
 
-    /// Releases this hold's pauses and leaves an inherited topology's in force, once every control
-    /// job the hold admitted has ended.
+    /// Whether any partition was paused by an allowance hold or by `return_positions` and must be
+    /// resumed before reading.
+    pub(super) fn needs_resume_fetches(&self) -> bool {
+        self.allowance_hold
+            .as_ref()
+            .is_some_and(KafkaAllowanceHold::may_be_paused)
+            || self.consumer.context().has_return_paused()
+    }
+
+    /// Releases every allowance-hold and return pause while leaving an inherited topology's pauses
+    /// in force, once every control job admitted before it has ended.
     pub(super) async fn resume_after_allowance(
         &mut self,
     ) -> Result<(), Report<KafkaTopicIngestorError>> {
-        let hold = self
-            .allowance_hold
-            .as_mut()
-            .verified("a held consumer has allowance maintenance");
         let mut paused_for_topology = BTreeSet::new();
         if let InstanceOffsetMode::ConsumerGroup {
             committed_partitions: Some(read),
@@ -341,13 +351,24 @@ impl KafkaTopicIngestor {
         {
             paused_for_topology.clone_from(&read.paused_for_topology);
         }
-        hold.resume_fetches(
-            &self.control,
-            &self.consumer,
-            &self.topic,
-            paused_for_topology,
-        )
-        .await
+        if let Some(hold) = self.allowance_hold.as_mut() {
+            return hold
+                .resume_fetches(
+                    &self.control,
+                    &self.consumer,
+                    &self.topic,
+                    paused_for_topology,
+                )
+                .await;
+        }
+        let topic = self.topic.as_str().to_owned();
+        self.control
+            .run(&self.consumer, move |consumer, _budget| {
+                consumer
+                    .end_hold(&topic, &paused_for_topology)
+                    .change_context(KafkaTopicIngestorError::ResumeAfterAllowance { topic })
+            })
+            .await
     }
 }
 

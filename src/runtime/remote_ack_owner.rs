@@ -542,6 +542,11 @@ impl RemoteDispatchRegistry {
                 self.delivery_capacity,
             ),
         };
+        if free.is_closed() {
+            return Err(Report::new(RemoteDispatchError::CorrelationCapacity {
+                capacity: self.delivery_capacity,
+            }));
+        }
         let position = match free.pop() {
             Ok(position) => position,
             Err(PopError::Empty) => self.claim_fresh(next, offset)?,

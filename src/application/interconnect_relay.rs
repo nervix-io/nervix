@@ -47,10 +47,7 @@ struct DeliveredScope<'a>(&'a RelayPayload);
 
 impl fmt::Display for DeliveredScope<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let key = match &self.0.branch {
-            Some(branch) => BranchKey::from_remote_key(branch.clone().into_key()),
-            None => Ok(None),
-        };
+        let key = BranchKey::from_remote_key(self.0.key.clone());
         match key {
             Ok(key) => fmt::Display::fmt(&BranchScope::from(&key), formatter),
             Err(_) => formatter.write_str("invalid branch"),
@@ -317,6 +314,7 @@ mod tests {
             relay: named("incoming"),
             unit: nervix_models::Unit::SINGLE,
             branch: None,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: nervix_execution::Executor::default()
                 .try_charge_owned(DataKind::Transfer, Vec::new())
                 .expect("an empty test body always fits the node's total"),

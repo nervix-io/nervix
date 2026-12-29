@@ -15,9 +15,10 @@ mod codec_encoding;
 mod codec_reading;
 mod ingestor_alteration;
 mod parametrization;
+mod user_credentials;
 
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroU64,
     ops::{Deref, DerefMut},
 };
 
@@ -28,29 +29,30 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, EnumIter, EnumProperty, EnumString, IntoEnumIterator, IntoStaticStr};
 use thiserror::Error;
+pub use user_credentials::{CreateUser, SetUserPassword};
 
 use crate::{
     ActivateLicense, AlterClient, AlterDeduplicator, AlterEmitter, AlterJunction, AlterPlacement,
-    AlterReingestor, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup, CborType,
-    ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind, CorrelatorName,
-    CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob, CreateClientClickHouse,
-    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
-    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
-    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
-    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator, CreateDeduplicator,
-    CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction, CreatePlacement,
-    CreateReingestor, CreateReorderer, CreateSchema, CreateUdf, CreateWasmProcessor,
-    CreateWindowProcessor, DeduplicatorName, DescribeInferencer, DescribeWasmProcessor,
-    DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName, DomainTimeRate,
-    DurationValue, EmitterName, EndpointName, FieldName, GeneratorName, InferencerName,
-    IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName, NodeRef,
-    ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
-    RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
-    RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
-    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
-    SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
-    Unit, UserName, VhostName, WindowProcessorName, WireSchemaName,
+    AlterReingestor, AlterRelay, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup,
+    CborType, ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind,
+    CorrelatorName, CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob,
+    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
+    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
+    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator,
+    CreateDeduplicator, CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction,
+    CreatePlacement, CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateUdf,
+    CreateWasmProcessor, CreateWindowProcessor, DeduplicatorName, DescribeInferencer,
+    DescribeWasmProcessor, DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName,
+    DomainTimeRate, DurationValue, EmitterName, EndpointName, FieldName, GeneratorName,
+    InferencerName, IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName,
+    NodeRef, ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput,
+    ProcessorOutputs, RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense,
+    ReordererName, RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
+    ResourceName, Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName,
+    ShowWasmProcessorState, SignalingProtocolName, SubscriptionName, Timestamp,
+    TransactionInspectionRequest, UdfName, Unit, VhostName, WindowProcessorName, WireSchemaName,
 };
 
 #[derive(
@@ -67,6 +69,11 @@ pub enum Statement {
     RotateContinuationSecret(RotateContinuationSecret),
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
+    SetUserPassword(SetUserPassword),
+    ShowUsers(crate::ShowUsers),
+    ShowCurrentUser(crate::ShowCurrentUser),
+    DescribeUser(crate::DescribeUser),
+    ShowCreateUser(crate::ShowCreateUser),
     CreateResource(CreateStatement<CreateResource>),
     RebindResource(RebindResource),
     ResetWasmState(ResetWasmState),
@@ -75,6 +82,7 @@ pub enum Statement {
     Restore(Restore),
     StartDomain(StartDomain),
     StopDomain(StopDomain),
+    SyncDomain(crate::SyncDomain),
     ResolveOperation(crate::ResolveOperation),
     ShowOperations(crate::ShowOperations),
     Create(CreateStatement<Box<Model<RequestedResourceVersion>>>),
@@ -164,6 +172,35 @@ impl Statement {
         }
     }
 
+    /// Whether the statement can leave a server with more to hold: another graph node, more of one,
+    /// more branches or partitions, or a node it did not run before.
+    pub fn can_add_memory(&self) -> bool {
+        match self {
+            Self::Create(create) => {
+                let kind = create.body.kind();
+                kind.is_schedulable() || kind == ModelKind::Placement
+            }
+            Self::MutateEntityLabels(_)
+            | Self::Drop(_)
+            | Self::AlterClient(_)
+            | Self::AlterSchema(_)
+            | Self::AlterWireJsonSchema(_)
+            | Self::AlterWireCborSchema(_)
+            | Self::AlterWireAvroSchema(_)
+            | Self::RebindResource(_) => false,
+            _ => self.is_model_mutation(),
+        }
+    }
+
+    /// Whether the units of the domain are placed again for the statement, so that one which waits
+    /// for a server can get it. An edit of labels leaves each of them as it is.
+    pub fn asks_placement(&self) -> bool {
+        match self {
+            Self::MutateEntityLabels(_) => false,
+            _ => self.is_model_mutation(),
+        }
+    }
+
     pub fn is_model_mutation(&self) -> bool {
         match self {
             Self::MutateEntityLabels(edit) => {
@@ -200,12 +237,18 @@ impl Statement {
             | Self::RotateContinuationSecret(_)
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
+            | Self::SetUserPassword(_)
+            | Self::ShowUsers(_)
+            | Self::ShowCurrentUser(_)
+            | Self::DescribeUser(_)
+            | Self::ShowCreateUser(_)
             | Self::CreateResource(_)
             | Self::UploadResource(_)
             | Self::Backup(_)
             | Self::Restore(_)
             | Self::StartDomain(_)
             | Self::StopDomain(_)
+            | Self::SyncDomain(_)
             | Self::ResolveOperation(_)
             | Self::ShowOperations(_)
             | Self::DropNode(_)
@@ -648,47 +691,6 @@ pub struct CreateDomain {
     pub id: DomainName,
     pub config: DomainConfig,
     pub labels: crate::EntityLabels,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
-pub struct CreateUser {
-    pub name: UserName,
-    pub password: String,
-    pub labels: crate::EntityLabels,
-}
-
-impl std::fmt::Debug for CreateUser {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CreateUser")
-            .field("name", &self.name)
-            .field("password", &"<redacted>")
-            .field("labels", &self.labels)
-            .finish()
-    }
-}
-
-impl Drop for CreateUser {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.password);
-    }
-}
-
-#[cfg(test)]
-mod create_user_secret_tests {
-    use super::*;
-
-    #[test]
-    fn create_user_debug_redacts_password() {
-        let user = CreateUser {
-            name: UserName::parse("sam").expect("valid user name"),
-            password: "never-log-this-password".to_string(),
-            labels: crate::EntityLabels::default(),
-        };
-        let rendered = format!("{user:?}");
-        assert!(!rendered.contains("never-log-this-password"));
-        assert!(rendered.contains("<redacted>"));
-    }
 }
 
 #[derive(
@@ -1461,11 +1463,15 @@ macro_rules! declare_models {
                 match self { $(Self::$Variant(model) => &mut model.labels,)+ }
             }
 
-            /// Borrow ordinary configuration without allocation; metadata is stripped at the plan boundary.
+            /// Borrow ordinary configuration without allocation; metadata and the memory request,
+            /// which only planning reads, are stripped at the plan boundary.
             pub fn execution_configuration(&self) -> std::borrow::Cow<'_, Self> where Version: Clone {
-                if self.labels().is_empty() { return std::borrow::Cow::Borrowed(self); }
+                if self.labels().is_empty() && self.memory_request().is_none() {
+                    return std::borrow::Cow::Borrowed(self);
+                }
                 let mut configuration = self.clone();
                 *configuration.labels_mut() = crate::EntityLabels::default();
+                if let Some(request) = configuration.memory_request_mut() { *request = None; }
                 std::borrow::Cow::Owned(configuration)
             }
 
@@ -2014,6 +2020,9 @@ pub struct CodecProtobufConfig<Version = u64> {
 )]
 pub struct CreateGenerator {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: GeneratorName,
     pub materialized_relay: RelayName,
     pub parametrized_by: NodeParametrization,
@@ -2056,6 +2065,10 @@ pub enum AlterGeneratorOperation {
     AlterRouteErrorArms {
         relay: RelayName,
         alteration: crate::ErrorArmsAlteration,
+    },
+    /// `SET MEMORY REQUEST <bytes>` or `DROP MEMORY REQUEST`.
+    AlterMemoryRequest {
+        alteration: crate::MemoryRequestAlteration,
     },
 }
 
@@ -2123,6 +2136,9 @@ impl CreateGenerator {
                             relay: relay.clone(),
                         })?;
                 }
+                AlterGeneratorOperation::AlterMemoryRequest { alteration } => {
+                    candidate.memory_request = alteration.request();
+                }
             }
         }
         *self = candidate;
@@ -2162,8 +2178,8 @@ pub struct CreateParametrizer {
     pub schema: SchemaName,
     pub ttl: String,
     pub partitions: ParametrizerPartitions,
-    /// The maximum live branches in each partition. A full partition evicts its least recently
-    /// used branch.
+    /// The most live branches of all partitions together. [`crate::BranchShares`] divides them, and
+    /// a partition that holds its share evicts its least recently used branch.
     pub max_branches: NonZeroU64,
 }
 
@@ -2339,6 +2355,9 @@ pub enum ResolvedParametrization {
 )]
 pub struct CreateIngestor {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: IngestorName,
     pub output_routes: ProcessorOutputs,
     /// What the ingestor reads, and how what it reads becomes records of its input schema.
@@ -2429,6 +2448,10 @@ pub enum AlterIngestorOperation<Source: crate::IngestorEntityModel> {
     /// change to the ingestor's own error arms where they stand.
     AlterErrorArms {
         alteration: crate::ErrorArmsAlteration,
+    },
+    /// `SET MEMORY REQUEST <bytes>` or `DROP MEMORY REQUEST`.
+    AlterMemoryRequest {
+        alteration: crate::MemoryRequestAlteration,
     },
 }
 
@@ -2813,158 +2836,6 @@ pub struct EmitterRetryPolicy {
 pub enum AckWindow {
     Sequential,
     Parallel { max: NonZeroU64 },
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct CreateRelay {
-    pub labels: crate::EntityLabels,
-    pub name: RelayName,
-    pub schema: SchemaName,
-    #[serde(default = "default_relay_buffer")]
-    #[rkyv(with = crate::CountAsU64)]
-    pub buffer: NonZeroUsize,
-    pub parametrization: RelayParametrization,
-    #[serde(default)]
-    pub materialized_state: Option<MaterializedRelayState>,
-}
-
-impl CreateRelay {
-    pub fn apply_alter(&mut self, alter: &AlterRelay) -> error_stack::Result<(), AlterRelayError> {
-        if self.name != alter.relay {
-            return Err(Report::new(AlterRelayError::RelayNameMismatch {
-                stored: self.name.clone(),
-                requested: alter.relay.clone(),
-            }));
-        }
-
-        let mut candidate = self.clone();
-        for operation in &alter.operations {
-            candidate.apply_alter_operation(operation)?;
-        }
-        *self = candidate;
-        Ok(())
-    }
-
-    fn apply_alter_operation(
-        &mut self,
-        operation: &AlterRelayOperation,
-    ) -> error_stack::Result<(), AlterRelayError> {
-        match operation {
-            AlterRelayOperation::SetCapacity { capacity } => {
-                self.buffer = *capacity;
-            }
-            AlterRelayOperation::SetSchema { schema } => {
-                self.schema = schema.clone();
-            }
-            AlterRelayOperation::SetParametrization { parametrization } => {
-                self.parametrization = parametrization.clone();
-            }
-            AlterRelayOperation::SetMaterializedState => {
-                self.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
-            }
-            AlterRelayOperation::DropMaterializedState => {
-                if self.materialized_state.take().is_none() {
-                    return Err(Report::new(AlterRelayError::MaterializedStateNotConfigured));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct AlterRelay {
-    pub relay: RelayName,
-    pub operations: Vec<AlterRelayOperation>,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum AlterRelayOperation {
-    SetCapacity {
-        #[rkyv(with = crate::CountAsU64)]
-        capacity: NonZeroUsize,
-    },
-    SetSchema {
-        schema: SchemaName,
-    },
-    SetParametrization {
-        parametrization: RelayParametrization,
-    },
-    SetMaterializedState,
-    DropMaterializedState,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum AlterRelayError {
-    #[error("ALTER targets relay `{requested}`, but the stored relay is `{stored}`")]
-    RelayNameMismatch {
-        stored: RelayName,
-        requested: RelayName,
-    },
-    #[error("relay materialized state is not configured")]
-    MaterializedStateNotConfigured,
-}
-
-pub const fn default_relay_buffer() -> NonZeroUsize {
-    NonZeroUsize::MIN
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum RelayParametrization {
-    ParametrizedBy { parametrizer: ParametrizerName },
-    Unparametrized,
-}
-
-impl RelayParametrization {
-    pub fn parametrized_by(parametrizer: ParametrizerName) -> Self {
-        Self::ParametrizedBy { parametrizer }
-    }
-
-    pub fn unparametrized() -> Self {
-        Self::Unparametrized
-    }
-
-    pub fn parametrizer(&self) -> Option<&ParametrizerName> {
-        match self {
-            Self::ParametrizedBy { parametrizer } => Some(parametrizer),
-            Self::Unparametrized => None,
-        }
-    }
-
-    pub fn is_unparametrized(&self) -> bool {
-        match self {
-            Self::Unparametrized => true,
-            Self::ParametrizedBy { .. } => false,
-        }
-    }
-}
-
-/// The materialized state a relay keeps, spelled in `AsRefStr` as the keyword phrase that follows
-/// `WITH MATERIALIZED STATE`.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    AsRefStr,
-    EnumIter,
-)]
-pub enum MaterializedRelayState {
-    #[strum(serialize = "LAST BY TIMESTAMP")]
-    LastByTimestamp,
 }
 
 #[derive(

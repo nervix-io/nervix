@@ -141,7 +141,7 @@ impl FormerUnit {
         };
         let executor = &self.runtime.inner.executor;
         let section = executor
-            .charge_owned(MemoryClass::Bulk, row.batch)
+            .charge_owned(nervix_execution::DataKind::Quiesce, row.batch)
             .await
             .assured("an idle node has room for one row");
         let batch = RuntimeRecordBatch::decode_arrow_snapshot_section(

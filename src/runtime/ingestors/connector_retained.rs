@@ -32,7 +32,7 @@ impl RuntimeIngestorHost {
         loop {
             nervix_primitives::task::consume_budget().await;
             let decided = self.quiesce.observation();
-            if decided.is_quiesced() || !self.quiesce.retains_payloads() {
+            if !decided.allows_replay() || !self.quiesce.retains_payloads() {
                 return Ok(decided);
             }
             if *self.shutdown.borrow() {
@@ -98,5 +98,108 @@ impl RuntimeIngestorHost {
                 Err(stopped)
             }
         }
+    }
+
+    /// Delivers the oldest payload this instance's quiesce buffer retained, and answers whether it
+    /// delivered one.
+    ///
+    /// Its sender gave the buffer ownership of a retained payload. Its decoding waits for a permit
+    /// of the node's data-path semaphore, and for room in the node's total, rather than being
+    /// refused, and the payload stays retained, counted with its bytes, until its first run of
+    /// messages is decoded. A shutdown or a new quiesce before then ends that wait and leaves the
+    /// payload at the front of the buffer, so it is delivered first when this copy of the unit, or
+    /// its next one, drains the buffer again.
+    /// From its first run on the payload leaves the buffer and is work in motion: nothing else holds
+    /// it, so a stop waits until all of it is delivered, and only an enforced stop's cut ends it. A
+    /// payload its codec refused leaves the buffer as a decode rejection, after the messages before
+    /// the failure.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "the ingestor host delivers one retained payload on each loop turn while its \
+                      buffer drains"
+        )
+    )]
+    pub(super) async fn deliver_retained(&mut self) -> IngestorIntakeResult<bool> {
+        let Some(retained) = self.quiesce.take_buffered() else {
+            return Ok(false);
+        };
+        let row_bound = self.group_row_bound();
+        let mut decoding = BatchDecoding::new(
+            &self.codec,
+            retained.payload().kept_payloads(),
+            row_bound,
+            self.refused_bytes(),
+        )
+        .with_value_limit(self.intake.value_limit);
+        let mut decoded = Vec::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let next = decoding.next(&self.runtime, &mut self.collector);
+            let Some(event) = retained.run_until_interrupted(&self.shutdown, next).await else {
+                // Dropping returns the payload to the front or removes an abandoned request. In the
+                // latter case the host can continue draining under the same pause decision.
+                self.collector.discard_unaccepted();
+                return Ok(retained
+                    .reply()
+                    .is_some_and(endpoint_pause::EndpointPauseReply::abandoned));
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(refusal) => {
+                    // A wait for a place ends in a refusal only once the node's executor admits no
+                    // more work, which happens only as the node stops. The refusal judged nothing,
+                    // so the payload stays retained.
+                    self.collector.discard_unaccepted();
+                    return Err(refusal.change_context(IngestorIntakeError::Stopped));
+                }
+            };
+            let starts = decoding.in_motion_after(&event);
+            decoded.push(event);
+            if starts {
+                break;
+            }
+        }
+        // From here on the payload is work in motion. A quiesce published before it was counted may
+        // have found nothing in hand, so the payload stays retained while replay is paused.
+        let in_hand = self.count_in_hand();
+        if !self.quiesce.allows_replay() {
+            self.collector.discard_unaccepted();
+            return Ok(false);
+        }
+        if retained.is_endpoint() {
+            if retained.reply().is_some_and(|reply| !reply.admit()) {
+                self.collector.discard_unaccepted();
+                if let Some(reply) = retained.refuse_endpoint() {
+                    reply.answer(endpoint_pause::EndpointPauseOutcome::Finished(
+                        EndpointRequestOutcome::NotAdmitted(
+                            endpoint_acknowledgement::EndpointAdmissionRefusal::PauseExpired,
+                        ),
+                    ));
+                }
+                return Ok(true);
+            }
+            let mut delivery = retained.into_endpoint(&self.quiesce);
+            let delivered = if let Some(reply) = delivery.reply.take() {
+                self.deliver_waiting_endpoint(&delivery.payload, decoding, decoded, reply)
+                    .await
+            } else {
+                self.dispatch_retained_payload(&delivery.payload, decoding, decoded)
+                    .await
+            };
+            self.collector.count_until_flushed(in_hand);
+            delivered?;
+            return Ok(true);
+        }
+        // The payload's first run is decoded, so it leaves the buffer before the group accepts
+        // its messages.
+        let payload = retained.finish();
+        let delivered = self
+            .dispatch_retained_payload(&payload, decoding, decoded)
+            .await;
+        self.collector.count_until_flushed(in_hand);
+        delivered?;
+        Ok(true)
     }
 }

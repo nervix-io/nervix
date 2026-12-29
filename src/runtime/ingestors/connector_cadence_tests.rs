@@ -548,6 +548,7 @@ fn a_misconfiguration_decides_the_wait_of_a_batch_whatever_else_failed() {
     ] {
         let mut retry = BatchRetry::<u64> {
             pending_rejection: None,
+            pending_return: None,
             failure: None,
         };
         retry.keep_failure(first);

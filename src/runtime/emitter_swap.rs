@@ -87,10 +87,17 @@ impl Runtime {
             let Some(task) = task else {
                 continue;
             };
-            if let Err(failure) = task
-                .stop(self.domain_drain_timeout(), self.graceful_task_stop())
-                .await
-            {
+            let stopped = {
+                // The unit has everything it will get, and ends once that went on. A batch its
+                // error arms hold can wait for this node's next route, or behind one that does.
+                let _waiting = self.wait_for_unit_end(&DomainNodeUnitRef::new(
+                    owner.node.clone().in_domain(domain),
+                    owner.unit,
+                ));
+                task.stop(self.domain_drain_timeout(), self.graceful_task_stop())
+                    .await
+            };
+            if let Err(failure) = stopped {
                 let drain = failure.drain_description();
                 let (error, task) = failure.into_parts();
                 if let Some(mut execution) = self.inner.executions.get_mut(domain) {

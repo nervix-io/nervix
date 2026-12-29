@@ -6,22 +6,29 @@
 //! - **Depends on.** The rendering under test and hand-built impact reports.
 //! - **Must not know.** Production ownership beyond the parent module under test.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
-    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
+    AffectedTopology, AssessedNode, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
     BranchKeyFingerprint, CanonicalImpactSet, ClusterNodeName, ConfigurationImpact,
     ConfigurationTransition, DomainName, ExecutionStepImpactReport, ExecutionStepOutcome,
-    ForceFlushImpact, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEffects,
-    ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
-    ImpactTopology, InspectionFormat, ModelChangeAspect, ModelKind, NodeRef, OperationImpactReason,
-    OperationImpactReport, OwnershipMoveImpact, ParametrizerName, PauseRequirement,
-    PlannedExecutionStepImpact, QuiesceSubgraph, QuiescenceOutcome, RebuildImpact, RebuildReason,
-    RelayName, RequestedResourceVersion, ResourceBindingImpact, ResourceCatalogAction,
-    ResourceCatalogImpact, ResourceName, StatePurge, StateResetImpact, TransactionImpactReport,
+    ForceFlushImpact, HeldPer, HoldingLimit, ImpactAttribution, ImpactDiagnostic,
+    ImpactDiagnosticKind, ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage,
+    ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, InspectionFormat,
+    MemoryAssessment, MemoryRoom, MemoryRoomBound, ModelChangeAspect, ModelKind, NodeMemoryPlan,
+    NodeMemoryPlanParts, NodeRef, OperationImpactReason, OperationImpactReport,
+    OwnershipMoveImpact, ParametrizerName, PauseRequirement, PlannedExecutionStepImpact,
+    PlannedHolding, PlannedHoldingKind, PlannedServerRoom, PlannedUnitRange, PlannedUnitRun,
+    PlannedUnits, QuiesceSubgraph, QuiescenceOutcome, RebuildImpact, RebuildReason, RelayName,
+    RequestedResourceVersion, ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact,
+    ResourceName, RunningCopies, StatePurge, StateResetImpact, TransactionImpactReport,
     TransactionInspection, TransactionLifecycle, TransactionOperation, TransactionOperationNumber,
-    TransactionOperationRange, TransactionPosition, TransactionStatus, WasmProcessorName,
+    TransactionOperationRange, TransactionPosition, TransactionStatus, UnitsOnServer,
+    WasmProcessorName,
 };
+use nonzero_ext::nonzero;
 
 use super::InspectionRendering;
 
@@ -292,6 +299,155 @@ fn a_selected_operation_leads_with_its_contribution_and_step_without_narrowing_t
         1,
         "the selected operation is not repeated"
     );
+}
+
+/// The junction `enrich` on `node-1`, which sends `enriched` at `limit` bytes, beside a room of
+/// 1 MiB.
+fn planned_output(limit: u64) -> MemoryAssessment {
+    let server = ClusterNodeName::parse("node-1").assured("the test server is an accepted literal");
+    let plan = NodeMemoryPlan::new(NodeMemoryPlanParts {
+        node: node(ModelKind::Junction, "enrich"),
+        request: None,
+        copies: RunningCopies {
+            parametrizers: BTreeSet::new(),
+            outside_branches: true,
+        },
+        holdings: vec![PlannedHolding {
+            kind: PlannedHoldingKind::RouteOutput {
+                relay: RelayName::parse("enriched").assured("the test relay is accepted"),
+                buffers: nonzero!(1u64),
+            },
+            per: HeldPer::Unit,
+            limit: HoldingLimit::Bytes(limit),
+        }],
+        units: PlannedUnits::Scheduled {
+            runs: vec![PlannedUnitRun {
+                range: PlannedUnitRange::Single,
+                branches: BTreeMap::new(),
+                servers: BTreeMap::from([(
+                    server.clone(),
+                    UnitsOnServer {
+                        units: nonzero!(1u64),
+                        added: 1,
+                    },
+                )]),
+            }],
+        },
+    })
+    .assured("the test plan names no branches it does not count");
+    let room = MemoryRoom {
+        bytes: 1_048_576,
+        bound: MemoryRoomBound::Data,
+        missing: Vec::new(),
+    };
+    MemoryAssessment {
+        nodes: vec![AssessedNode {
+            plan,
+            elsewhere: BTreeMap::new(),
+        }],
+        servers: BTreeMap::from([(server, PlannedServerRoom::Read(room))]),
+        crowded: Vec::new(),
+    }
+}
+
+/// `report` with what each of its steps adds up to on the servers.
+fn with_memory(
+    report: &TransactionImpactReport,
+    assessments: [Option<MemoryAssessment>; 2],
+) -> TransactionImpactReport {
+    let mut steps = Vec::new();
+    for (step, memory) in report.execution_steps().iter().zip(assessments) {
+        steps.push(step.clone().with_memory(memory));
+    }
+    TransactionImpactReport::new(
+        report.domain().clone(),
+        report.position(),
+        report.planning_basis(),
+        report.completeness().clone(),
+        report.operations().to_vec(),
+        steps,
+    )
+    .assured("an assessment changes no operation and no step range")
+}
+
+#[test]
+fn text_shows_the_memory_of_the_whole_transaction_once_after_its_summary() {
+    let report = three_operation_report(ImpactReportCompleteness::Complete);
+    let last = Some(planned_output(2_097_152));
+    for (selected, assessments) in [
+        (None, [Some(planned_output(1_024)), last.clone()]),
+        (None, [last.clone(), None]),
+        (Some(operation(2)), [last, None]),
+    ] {
+        let inspection = inspection(
+            TransactionLifecycle::Open,
+            0,
+            selected,
+            with_memory(&report, assessments),
+        );
+        let text = InspectionRendering::new(&inspection).render(InspectionFormat::Text);
+        let lines = text.lines().collect::<Vec<_>>();
+        let summary = lines
+            .iter()
+            .position(|line| *line == "  gate relay=orders_in branches=ALL operations=2")
+            .verified("the summary ends with the gate of the one paused step");
+        assert_eq!(
+            &lines[summary + 1..summary + 6],
+            [
+                "memory plan:",
+                "  junction enrich: planned 2MiB, the most it can hold",
+                "    once, output to enriched: 2MiB",
+                "    its one unit: planned 2MiB, on node-1",
+                "  server node-1: planned 2MiB, room 1MiB limited by data, short by 1MiB",
+            ]
+        );
+        let plans = lines.iter().filter(|line| **line == "memory plan:").count();
+        assert_eq!(plans, 1, "the plan of the last step stands for every step");
+    }
+}
+
+#[test]
+fn text_leaves_out_a_memory_plan_that_names_no_graph_node() {
+    let nothing_planned = MemoryAssessment {
+        nodes: Vec::new(),
+        ..planned_output(1_024)
+    };
+    let inspection = inspection(
+        TransactionLifecycle::Open,
+        0,
+        None,
+        with_memory(
+            &three_operation_report(ImpactReportCompleteness::Complete),
+            [Some(nothing_planned), None],
+        ),
+    );
+    let text = InspectionRendering::new(&inspection).render(InspectionFormat::Text);
+    assert!(!text.contains("memory plan:"), "{text}");
+}
+
+#[test]
+fn json_shows_the_memory_of_each_step_with_every_sum() {
+    let report = three_operation_report(ImpactReportCompleteness::Complete);
+    let inspection = inspection(
+        TransactionLifecycle::Open,
+        0,
+        None,
+        with_memory(&report, [Some(planned_output(2_097_152)), None]),
+    );
+    let json = InspectionRendering::new(&inspection).render(InspectionFormat::Json);
+    let document: serde_json::Value =
+        serde_json::from_str(&json).assured("FORMAT JSON prints one JSON document");
+    let steps = &document["report"]["execution_steps"];
+    let on_server = &steps[0]["memory"]["servers"]["node-1"];
+    assert_eq!(on_server["planned"]["bytes"], 2_097_152);
+    assert_eq!(on_server["short_by"]["bytes"], 1_048_576);
+    assert!(
+        steps[1].get("memory").is_none(),
+        "a step that was not assessed has no memory"
+    );
+    let read_back: TransactionImpactReport = serde_json::from_value(document["report"].clone())
+        .assured("the JSON report is the typed report's own representation");
+    assert_eq!(read_back, inspection.report);
 }
 
 #[test]

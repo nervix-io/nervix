@@ -480,9 +480,21 @@ impl MqttInputTransition {
         let replacement_sessions = self.replacement_sessions();
         let mut instances = BTreeSet::new();
         for instance in sessions.retiring_instances(replacement_sessions.as_ref()) {
-            if self.ending.contains(&instance) {
-                instances.insert(instance);
+            if !self.ending.contains(&instance) {
+                continue;
             }
+            // A unit whose live listener is parked for an overlap handover unsubscribes and closes
+            // its own clean session once the replacement completes SUBACK; connecting a cleanup
+            // client with the same client_id here would kick the parked listener off the broker
+            // and create a zero-subscriber gap.
+            if let Ok(unit) = Unit::try_instance(instance)
+                && runtime
+                    .ingestor_quiesce_control(&self.domain, &self.ingestor, unit)
+                    .is_some_and(|control| control.listener_replacement.retains_listener())
+            {
+                continue;
+            }
+            instances.insert(instance);
         }
         let retirements = previous.retire_instances(instances).await;
         for error in retirements.failures {

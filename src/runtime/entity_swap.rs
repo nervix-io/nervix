@@ -60,6 +60,15 @@ impl EntitySwapContext<'_> {
     }
 }
 
+/// The task that copied the branches of a unit to this node, taken from the unit's placement to be
+/// replaced, with what its successor takes over from it.
+struct ReplacedBranchCopies {
+    task: JoinHandle<()>,
+    /// Where every task that copies the unit tells a sync that it finished a round.
+    copies: UnitCopies,
+    shutdown: watch::Sender<bool>,
+}
+
 /// What a swap's change does to one processor it replaces or moves.
 #[derive(Clone, Copy)]
 pub(super) struct ProcessorChange {
@@ -309,8 +318,10 @@ impl Runtime {
         entities: &[NodeRef],
         installed: Option<&ExecutionRevision>,
         revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
     ) {
-        let Some(installed) = installed else {
+        // A node without a name in a cluster runs the whole graph itself and copies nothing.
+        let (Some(installed), Some(local_node_id)) = (installed, local_node_id) else {
             return;
         };
         for entity in entities {
@@ -328,23 +339,39 @@ impl Runtime {
             for unit in node.units.keys() {
                 nervix_primitives::task::consume_budget().await;
                 let owner = NodeUnitRef::new(entity.clone(), *unit);
-                let (copying, shutdown) = {
+                let replaced = {
                     let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                         return;
                     };
-                    let copying = match execution.placement_tasks.get_mut(&owner) {
-                        Some(tasks) => tasks.branch_copies.take(),
-                        None => None,
+                    let shutdown = execution.shutdown.clone();
+                    let Some(tasks) = execution.placement_tasks.get_mut(&owner) else {
+                        continue;
                     };
-                    (copying, execution.shutdown.clone())
+                    let Some(task) = tasks.branch_copies.take() else {
+                        continue;
+                    };
+                    ReplacedBranchCopies {
+                        task,
+                        copies: tasks.copies.clone(),
+                        shutdown,
+                    }
                 };
-                let Some(copying) = copying else {
-                    continue;
-                };
-                copying.abort();
-                copying.join_after_shutdown("replica branch copies").await;
+                replaced.task.abort();
+                replaced
+                    .task
+                    .join_after_shutdown("replica branch copies")
+                    .await;
+                // The unit's other tasks go on, and with them a sync that follows its copies.
+                replaced.copies.forget_branches();
                 let restarted = self
-                    .restart_branch_state_replica_poll_task(&shutdown, domain, node, *unit)
+                    .restart_branch_state_replica_poll_task(
+                        &replaced.shutdown,
+                        domain,
+                        node,
+                        *unit,
+                        local_node_id,
+                        replaced.copies,
+                    )
                     .assured(
                         "the swap published the unit's identity, and the task this replaces was \
                          placed in the unit's committed history",
@@ -1048,14 +1075,27 @@ impl Runtime {
                 journal.record_processor_stop(owner.clone(), plan);
                 task
             };
-            task.put_on_course(change.course_of(&owner, &installed, revision, local_node_id));
-            let handoffs = task
-                .handoff()
-                .await
-                .change_context_lazy(|| ExecutionBuildError::ProcessorHandoff {
-                    node: entity.clone(),
-                })
-                .change_context_lazy(build)?;
+            let course = change.course_of(&owner, &installed, revision, local_node_id);
+            let handoffs = {
+                // The unit has everything it will get, and ends once that went on. It can wait for
+                // this node's next route, or behind a batch that does. No count shows what a
+                // processor unit still sends as its state ends with it.
+                let _waiting = if course == UnitCourse::Ends {
+                    Some(self.wait_for_busy_end(domain))
+                } else {
+                    self.wait_for_unit_end(&DomainNodeUnitRef::new(
+                        owner.node.clone().in_domain(domain),
+                        owner.unit,
+                    ))
+                };
+                task.put_on_course(course);
+                task.handoff()
+                    .await
+                    .change_context_lazy(|| ExecutionBuildError::ProcessorHandoff {
+                        node: entity.clone(),
+                    })
+                    .change_context_lazy(build)?
+            };
             journal.keep_processor_handoffs(&owner, handoffs);
             #[cfg(feature = "testing")]
             self.hold_or_fail_entity_swap(domain, entity, local_node_id)

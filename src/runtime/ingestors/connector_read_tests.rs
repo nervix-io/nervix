@@ -805,6 +805,7 @@ pub(super) fn unacknowledged_policy(window: usize) -> BrokerIngestorPolicy {
             nervix_models::DataPlaneSettings::default(),
         ),
         position_class: PositionClass::None,
+        supports_rate_limit_return: false,
     }
 }
 
@@ -1531,6 +1532,33 @@ async fn only_a_change_that_ended_a_read_ends_its_retry_delay_too() {
             "nothing changed for the loop when the read ended as {end:?}, so its failure waits \
              out the retry delay"
         );
+    }
+}
+
+/// Whatever else ends the wait at the same moment, the loop makes no further attempt once it is
+/// told to stop.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_loop_told_to_stop_makes_no_attempt_after_a_failed_one() {
+    let Fixture { host, .. } = Fixture::new();
+    let mut host = IngestorLoopHost::new(host);
+    let (shutdown, unobserved) = watch::channel(false);
+    shutdown.send_replace(true);
+
+    for end in [ReadEnd::Returned, ReadEnd::Stopping, ReadEnd::Restarting] {
+        // Repeated, because a wait that picked among what ended it would pick the stop at times.
+        for _ in 0..64 {
+            let mut shutdown = unobserved.clone();
+            assert!(
+                !end.wait_for_retry(
+                    HeldTransport::Unattended,
+                    &mut host,
+                    &mut shutdown,
+                    Duration::ZERO,
+                )
+                .await,
+                "after a read that ended as {end:?}"
+            );
+        }
     }
 }
 

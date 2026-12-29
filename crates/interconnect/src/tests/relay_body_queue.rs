@@ -30,6 +30,7 @@ fn relay_payload(registrar: &ClusterNodeName, sequence: u64) -> RelayPayload {
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),

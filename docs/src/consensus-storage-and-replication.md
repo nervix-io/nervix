@@ -197,12 +197,10 @@ a log chunk, and the retention task measures the covered log between its passes.
 waits behind a turn its own caller holds. A Raft append that arrives while one of them holds the turn waits for it, as it waits for an
 applied range, a purge or a log chunk.
 
-Bulk storage uses independent turns under the same rule. Each operation reserves twice the
-snapshot section limit plus one bulk chunk: 16 MiB plus 64 KiB with the default limits. The
-32 MiB Bulk class admits one such working set, leaving room for snapshot transport and local
-staging. A second storage operation waits for the Bulk turn without taking the remaining Bulk
-permits. Commands and Bulk turns do not serialize each other. Both return their memory before
-passing the turn; cancellation while waiting retains neither a turn nor a memory queue place.
+Snapshot storage uses an independent turn. An operation admits one bounded section and its
+working buffers in Data, with access to the Quiesce Extra. Further snapshot sections wait for the
+storage turn without reserving memory. Commands storage keeps its own turn. Both return their
+memory before passing their turn, and a cancelled wait releases its place in the queue.
 
 Vote and committed-marker reads and writes, the check for stored Raft state and the store's idle
 barrier are management work. Each reserves four management events from the Management class,
@@ -615,7 +613,7 @@ mutations wait.
 A snapshot generation is a sequence of sections containing keyed state-machine records plus a
 manifest that names the generation, applied log position, membership, section count, and total
 bytes. The builder opens one consistent database view and seals it one section at a time. The
-default section limit is 8 MiB. Each section acquires the Bulk budget for one consensus-storage
+default section limit is 8 MiB. Each section acquires its working memory for one consensus-storage
 turn, is encoded and synchronized, and releases that reservation before the next section starts.
 Concurrent state-machine writes can proceed between sections without changing the pinned view.
 The section builder charges each key and value together with its archived record envelope, root,
@@ -641,9 +639,9 @@ treating an unfinished build or abandoned transfer as active state.
 ### Transfer And Installation
 
 One complete snapshot transfer has a 30-second deadline. The sender reads one section at a time and
-sends it in 64 KiB chunks through the Bulk pool. The receiver holds at most one section in memory,
-validates its declared size and offsets, and synchronizes each completed section into a newly claimed
-generation. A restarted transfer abandons the earlier staged generation.
+sends it in 64 KiB chunks on the bulk connection's `snapshot` lane. The receiver holds at most one
+section in memory, validates its declared size and offsets, and synchronizes each completed section
+into a newly claimed generation. A restarted transfer abandons the earlier staged generation.
 
 The receiver stages at most one transfer from each sending node, and a new transfer from that node
 supersedes it. Every transfer carries an identity its sender allocates, and the receiver refuses a
@@ -662,6 +660,10 @@ finally removes the marker while publishing the new generation. Every step is id
 that stops after the marker was published redoes the complete replacement on its next start,
 regardless of how many clear or section writes had finished. It exposes no recovered state until
 the replacement and current-shape validation succeed.
+
+Ordinary startup reloads an installed state machine's records using Commands memory. When an
+installation marker remains, recovery admits the staged snapshot one section at a time using
+Data and the Quiesce Extra.
 
 ## Storage Layout And Compatibility
 
@@ -728,9 +730,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_4ec3eb2ff2a1c891_logs`,
-`raft_4ec3eb2ff2a1c891_meta`, `raft_4ec3eb2ff2a1c891_state` and
-`raft_4ec3eb2ff2a1c891_snapshots`, named by the stored-shape marker `4ec3eb2ff2a1c891` ([Keyspace
+owns exactly four current keyspaces: `raft_ba09b79225eb066e_logs`,
+`raft_ba09b79225eb066e_meta`, `raft_ba09b79225eb066e_state` and
+`raft_ba09b79225eb066e_snapshots`, named by the stored-shape marker `ba09b79225eb066e` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -758,14 +760,17 @@ selections hold, the `DECIMAL` type with the precision and scale each declaratio
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the parametrizer partition count every
 resolved parametrization of the committed Models carries, and the partition epoch the
-committed Models record for every parametrizer whose count changed. It identifies
+committed Models record for every parametrizer whose count changed. A graph node's Model carries its
+`MEMORY REQUEST` if it wrote one, each step of a transaction report the memory planned for it, and a
+command's stored result the memory warnings its reply gave. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
 `ALTER PARAMETRIZER`, connector-kinded `ALTER <CONNECTOR> CLIENT` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
 sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
 changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, one part of a
 construction where it stands, or a list of error arms, including the typed `payload` expression scope and a
 `RESET WASM PROCESSOR ... STATE` that names its processor and scope and takes its domain from
-the transaction, as the step effect and commit plan step keep it too. The database also stores
+the transaction, as the step effect and commit plan step keep it too. That shape has a form for
+every statement, a `SYNC` included, although no transaction queues one. The database also stores
 committed node records under record-family tag `C`, each with the revision that committed it, its
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, CPU permit, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities and the RAM of its server, its detected properties, with the permanent identifier of each GPU and hardware partition and the memory each works in, and its tags. The boxed node record
@@ -776,14 +781,16 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 121. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 126. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
 and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
-revision and effective targets of a completed drop step, the drop report and the stop report a
-command's stored result keeps, the endpoint pause response
+revision and effective targets of a completed drop step, the drop report, the stop report and the
+memory warnings a command's stored result keeps, the `MEMORY REQUEST` a graph node's Model can carry
+with the `ALTER` that sets or drops it, the memory planned for each step of a transaction report, the
+endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
 parameters, the durable restore installation gate and the committed schedule, in which a relay of a
 partitioned parametrizer is scheduled as one unit per partition.
@@ -1039,7 +1046,7 @@ ordinary stream-stop decision. That diagnostic changes neither retry admission n
 | `nervix_execution_memory_reserved_bytes{class="commands"}` | Includes decoded follower batches held until durable answers and replication payload admission. It stays bounded by the Commands capacity. |
 | `nervix_interconnect_pending_operations{operation="append"}` | Live append-stream operations on the exporting node. |
 | `nervix_interconnect_stream_resets_total{class="replication"}` | Abnormal replication stream endings, separated by deadline, capacity, peer, shutdown, or malformed reason. |
-| `nervix_interconnect_requests_total{operation="snapshot"}` and `nervix_interconnect_request_seconds_total{operation="snapshot"}` | On the sending node, the snapshot transfer requests a lagging follower answered or failed: the transfer's start, its 64 KiB chunks, and its finish. A transfer moves as these bounded requests in the Bulk pool rather than as a streamed body, so `nervix_interconnect_bulk_bytes_total` does not count it. |
+| `nervix_interconnect_requests_total{operation="snapshot"}` and `nervix_interconnect_request_seconds_total{operation="snapshot"}` | On the sending node, the start, 64 KiB chunks, and finish requests a lagging follower answered or failed. These bounded requests move on the `snapshot` lane and are counted in the request metrics. `nervix_interconnect_bulk_bytes_total` counts streamed bodies. |
 | `nervix_consensus_snapshot_pinned_generations`, `nervix_consensus_snapshot_pinned_readers`, `nervix_consensus_snapshot_unreferenced_generations` | Generations retained for outgoing transfers and generations awaiting durable deletion. |
 
 Normal membership changes appear at `info`. The first batch of a data stream logs its previous-log
@@ -1089,7 +1096,7 @@ validation and derivations, and the rest are fixed by the encoded operation and 
 | Commands memory budget | 1/32 of the node's memory, at least 24 MiB | `--execution-commands-memory-bytes` |
 | Applied command storage | 8 MiB normalized payload in a 16 MiB working reservation | fixed |
 | Vote or metadata storage | 272 KiB working reservation from the Management class | fixed: four 68 KiB management events, which `--execution-management-memory-bytes` must hold |
-| Storage working sets held at once | 1 per class, as many as each Commands or Bulk budget holds with room beside them | fixed |
+| Storage working sets held at once | One Commands turn and one snapshot storage turn | fixed |
 | Append stream setup / progress idle bound | 5 seconds / 5 seconds | `--raft-append-idle-bound` for both |
 | Snapshot section / transport chunk | 8 MiB / 64 KiB | fixed |
 | Complete snapshot transfer | 30 seconds | `--raft-snapshot-transfer-timeout` |
@@ -1280,6 +1287,24 @@ keyed lookup and no user scan. Recovery validates that the count covers both the
 creation policy and every recovered user before publishing the state. Snapshot metadata and
 user records preserve the complete values. The namespace and state-encoding checks above fence
 this shape before rkyv reads any user record or log entry.
+
+A committed user also records the Raft revision that installed its credential. A password change
+replaces the credential and records the finished command under its original reference in the same
+apply. The finished command keeps the submitted credential verifier for exact replay. A cluster
+restore that replaces a matching user installs that credential at the restore step's revision.
+An edit to user labels keeps the credential revision. The same holds when a restore skips the user
+or only plans the restore.
+
+A node compares the verified login's revision with the current record as it binds the login to a
+local revocation notification. Apply revokes existing holders before publishing the new directory
+to sign-ins. Snapshot installation uses that same publication path, so an earlier session ends
+even when the node missed every intermediate change and the password now has the same spelling.
+The notification belongs to the credential and wakes idle and backpressured sessions. When the
+user changes their own password, the optional final reply belongs to the exact replaced revision
+and execution reference. A snapshot can end an earlier session that skipped that revision without
+granting it the reply. The
+[client session protocol](client-session-protocol.md#authentication) owns what those calls end and
+what the original user can recover.
 
 Recovery checks every recovered label map against the committed label acceptance limits
 recovered with it; a permissive node-local default cannot reinterpret the stored policy. The

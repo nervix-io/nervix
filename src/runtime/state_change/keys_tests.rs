@@ -1,90 +1,78 @@
 //! What a page of a deletion of keys comes to when the task of one of its branches ends beside it,
-//! or has ended before, and what it waits for before it asks a branch for anything.
+//! or has ended before, and that it asks no branch for anything while an operation holds its unit.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** The order of one page's requests to a unit whose supervisor and branch tasks the test
 //!   plays, what the page says of a branch that ended before it took the change, which branches
-//!   without a task a unit still has, the page's waits for the table that lists the branches, and
-//!   its wait for an operation that holds its unit.
+//!   without a task a unit still has, and the page's wait for an operation that holds its unit.
 //! - **Depends on.** The deletion of keys, the lookup of a unit's branches, a partition's table, the
 //!   keys a branch published, the unit's work counts and the holds of a node.
-//! - **Must not know.** How a running supervisor or branch task serves these requests.
+//! - **Must not know.** How a running supervisor or branch task serves these requests, or whether
+//!   the table names every branch the unit has.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{pin::pin, time::Duration};
+use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::{KeyHold, StateOrigin};
-use nervix_interconnect::{
-    BranchDecisionKind, BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse,
-    BranchTableEntryWire, BranchTablePageRequest, EntityGatePurpose, RemoteOperationFailure,
-    RemoteOperationSubject,
-};
+use nervix_interconnect::{BranchDecisionKind, EntityGatePurpose};
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    EntityGateTargets, FailedBranchChange, FieldName, ModelKind, ModelName, ParseAsType, RelayName,
-    SchemaField, StateChangeCounts, Timestamp, Unit,
+    CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef, EntityGateTargets,
+    FailedBranchChange, FieldName, ModelKind, ParseAsType, RelayName, SchemaField,
+    StateChangeCounts, Timestamp, Unit,
 };
 use nervix_primitives::{
-    sync::{
-        DropGuard, StdArc,
-        atomic::{AtomicBool, Ordering},
-        blocking, watch,
-    },
+    sync::{DropGuard, StdArc, blocking, watch},
     task::{consume_budget, spawn, yield_now},
     time::{Instant, timeout},
 };
 
 use super::*;
-use crate::{
-    application::test_fixtures::TestCertificateAuthority,
-    runtime::{
-        BranchKeyOrder, BranchTemplate, DeduplicatorKey, DomainRoutingSnapshot, EntityGateLease,
-        EntityGateOperationError, ProcessorParts, RelayBoundaryFanout, ReorderKeyPart,
-        ReplicatedDeduplicatorState, Runtime, RuntimeStateKind, UnitRestore,
-        branch_listing::ListConfirmation,
-        entity_gate::OwnershipHandoffFreezeWatch,
-        parametrizer_partition::{TestBranchPartition, test_table_view},
-        processor_branch_task::ProcessorBranchTask,
-        processor_unit_steps::deduplicator_branch_removal_tests::{deduplicator, unique_users},
-        state_change::{
-            ChangeTurn, StateOwner,
-            lookup::{StateKeeper as _, UnitBranches},
-            moves::RangeVisits,
-            page::{KeyRange, NextPage, UnitTables},
-        },
-        test_fixtures::{
-            attach_loopback_cluster_over, domain, install_test_domain_execution, named,
-            nonzero_capacity, publish_state_identity, string_branch_key,
-            tenant_parametrizer_schedule,
-        },
+use crate::runtime::{
+    BranchKeyOrder, BranchTemplate, DeduplicatorKey, DomainRoutingSnapshot, EntityGateLease,
+    EntityGateOperationError, ProcessorParts, RelayBoundaryFanout, ReorderKeyPart,
+    ReplicatedDeduplicatorState, Runtime, RuntimeStateKind, UnitRestore,
+    branch_listing::ListConfirmation,
+    entity_gate::OwnershipHandoffFreezeWatch,
+    parametrizer_partition::{TestBranchPartition, test_table_view},
+    processor_branch_task::ProcessorBranchTask,
+    processor_unit_steps::deduplicator_branch_removal_tests::{deduplicator, unique_users},
+    state_change::{
+        ChangeTurn, StateOwner,
+        lookup::{StateKeeper as _, UnitBranches},
+        moves::RangeVisits,
+        page::{KeyRange, NextPage, UnitTables},
+    },
+    test_fixtures::{
+        domain, install_test_domain_execution, named, nonzero_capacity, publish_state_identity,
+        string_branch_key, tenant_parametrizer_schedule,
     },
 };
 
 /// The longest a test waits for a step that has to come.
-const WAIT: Duration = Duration::from_secs(30);
+pub(in crate::runtime::state_change) const WAIT: Duration = Duration::from_secs(30);
 /// How often a test looks whether a page that has to wait began anything.
 const LOOKS: usize = 16;
 
 /// The commands a branch task the test plays receives.
-type BranchCommands = mpsc::Receiver<ProcessorBranchCommand>;
+pub(in crate::runtime::state_change) type BranchCommands = mpsc::Receiver<ProcessorBranchCommand>;
 
 /// The supervisor of a deduplicator's one unit, played by the test.
-struct PlayedSupervisor {
-    runtime: Runtime,
-    domain: DomainName,
+pub(in crate::runtime::state_change) struct PlayedSupervisor {
+    pub(in crate::runtime::state_change) runtime: Runtime,
+    pub(in crate::runtime::state_change) domain: DomainName,
     template: BranchTemplate,
     parts: ProcessorParts,
     /// The partition that decides about the unit's branches.
     partition: TestBranchPartition,
     confirmation: ListConfirmation,
     /// Where the supervisor tells that it runs every branch it restored.
-    restore: watch::Sender<UnitRestore>,
+    pub(in crate::runtime::state_change) restore: watch::Sender<UnitRestore>,
     reads: mpsc::Receiver<ProcessorUnitRead>,
     /// Tells the page that the supervisor's task ended, once the test drops the supervisor.
     _running: DropGuard,
@@ -93,7 +81,11 @@ struct PlayedSupervisor {
 impl PlayedSupervisor {
     /// Runs the branch of `key` in a task of its own, in place of the one it ran in before, and in
     /// the lifetime `incarnation`. The test plays that task with the commands it receives.
-    fn run(&mut self, key: &BranchKey, incarnation: u64) -> BranchCommands {
+    pub(in crate::runtime::state_change) fn run(
+        &mut self,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> BranchCommands {
         let (commands, received) = mpsc::channel(1);
         let task = ProcessorBranchTask {
             reading: crate::runtime::processor_branch_task::ReadingOffer::of_no_reader(),
@@ -103,6 +95,7 @@ impl PlayedSupervisor {
             continued_copy: None,
             claimed: None,
             wasm_generation: None,
+            claim_rest: None,
             claimed_copy: None,
         };
         self.parts.restored(
@@ -157,7 +150,7 @@ impl PlayedSupervisor {
     }
 
     /// Answers the page's next look for its branches.
-    async fn answer_lookup(&mut self) {
+    pub(in crate::runtime::state_change) async fn answer_lookup(&mut self) {
         let Some(ProcessorUnitRead::LocateBranches(lookup)) = self.reads.recv().await else {
             panic!("the page asks the unit where its branches run");
         };
@@ -169,15 +162,15 @@ impl PlayedSupervisor {
 }
 
 /// The one unit of a deduplicator, as a statement reaches it.
-struct PlayedUnit {
-    unit: StateChangeUnit,
+pub(in crate::runtime::state_change) struct PlayedUnit {
+    pub(in crate::runtime::state_change) unit: StateChangeUnit,
     reads: mpsc::Sender<ProcessorUnitRead>,
-    supervisor: PlayedSupervisor,
+    pub(in crate::runtime::state_change) supervisor: PlayedSupervisor,
 }
 
 impl PlayedUnit {
     /// A unit whose partition holds the branches of `keys`, each in its first lifetime.
-    fn new(keys: &[BranchKey]) -> Self {
+    pub(in crate::runtime::state_change) fn new(keys: &[BranchKey]) -> Self {
         let runtime = Runtime::default();
         let domain = domain("default");
         publish_state_identity(&runtime, &domain, ModelKind::Deduplicator, deduplicator());
@@ -201,7 +194,7 @@ impl PlayedUnit {
         let (reads, supervised) = mpsc::channel(1);
         let freeze = OwnershipHandoffFreezeWatch::for_unit(&runtime, unit.clone());
         let counters = runtime.unit_quiesce_counters(&domain, template.owner.clone());
-        let turn = ChangeTurn::default();
+        let turn = ChangeTurn::of_new_task();
         let running = turn.held_by_task();
         let (restore, _) = watch::channel(UnitRestore::Finished);
         Self {
@@ -243,7 +236,7 @@ impl PlayedUnit {
 }
 
 /// The two branches of a page, in the order the page has them.
-fn two_branches() -> [BranchKey; 2] {
+pub(in crate::runtime::state_change) fn two_branches() -> [BranchKey; 2] {
     ["acme", "beta"]
         .map(|tenant| string_branch_key("tenant", tenant).assured("a tenant forms a branch key"))
 }
@@ -280,7 +273,7 @@ fn interrupted(key: &BranchKey) -> FailedBranchChange {
 }
 
 /// Takes the deletion the page asks of a branch, and forgets the one key the branch remembers.
-async fn forget_one_key(commands: &mut BranchCommands) {
+pub(in crate::runtime::state_change) async fn forget_one_key(commands: &mut BranchCommands) {
     let Some(ProcessorBranchCommand::ChangeState(change)) = commands.recv().await else {
         panic!("the page asks the branch to change its state");
     };
@@ -538,122 +531,6 @@ async fn a_unit_has_a_branch_without_a_task_for_as_long_as_its_next_one_goes_on_
             named("node-1"),
         );
     assert!(has(first), "nothing says that the keys are nobody's");
-}
-
-/// The owner of a partition tells the nodes that follow it of its next change only. So a node that
-/// returned has no table of a partition that another node decides about, and a page that waited to
-/// be told would wait for as long as no record comes. It asks the owner, and asks again when the
-/// owner cannot answer yet.
-#[nervix_primitives::test]
-async fn a_page_asks_the_partitions_owner_for_the_table_its_node_has_not_got() {
-    let keys = two_branches();
-    let PlayedUnit {
-        unit, supervisor, ..
-    } = PlayedUnit::new(&keys);
-    let runtime = supervisor.runtime.clone();
-    let partition = named("test_branch");
-    let this_node: ClusterNodeName = named("node-1");
-    let deciding: ClusterNodeName = named("node-2");
-    runtime.install_test_branch_partition_without_table(
-        &supervisor.domain,
-        &partition,
-        Unit::SINGLE,
-        deciding.clone(),
-    );
-
-    let authority = TestCertificateAuthority::generate();
-    let owner = authority.interconnect("test", &deciding).await;
-    let entries = keys
-        .iter()
-        .map(|key| BranchTableEntryWire {
-            key: BranchKey::to_remote_key(&Some(key.clone())),
-            incarnation: 1,
-            draining: false,
-            wasm: nervix_models::BranchWasmStates::none(),
-        })
-        .collect::<Vec<_>>();
-    let took_over = AtomicBool::new(false);
-    owner
-        .register_handler::<BranchTablePageRequest, _, _>(move |_context, asked| {
-            let result = if took_over.swap(true, Ordering::Relaxed) {
-                Ok(BranchOwnershipAnswer::Table {
-                    version: 7,
-                    total: 2,
-                    entries: entries.clone(),
-                })
-            } else {
-                Err(BranchExchangeRefusal::Operation(
-                    RemoteOperationFailure::not_ready(RemoteOperationSubject::entity(
-                        &asked.subject.domain,
-                        ModelKind::Parametrizer,
-                        ModelName::from(&asked.subject.parametrizer),
-                    )),
-                ))
-            };
-            async move { BranchOwnershipResponse { result } }
-        })
-        .expect("the owner registers its handler once");
-    let local = authority.interconnect("test", &this_node).await;
-    local.register_outbound_target(deciding, owner.local_addr().into());
-    attach_loopback_cluster_over(&runtime, &this_node, local).await;
-
-    let stop = CancellationToken::new();
-    let table = timeout(WAIT, unit.partition_table(&partition, Unit::SINGLE, &stop))
-        .await
-        .expect("the owner is asked, for it sends nothing by itself")
-        .expect("nothing cuts the page")
-        .expect("the node has its part of the partition");
-
-    assert_eq!(table.version, 7);
-    for key in &keys {
-        assert_eq!(table.entry(key).map(|entry| entry.incarnation), Some(1));
-    }
-}
-
-/// The table of a node that was out of reach lacks a branch that began meanwhile. A unit that
-/// restores this branch there knows that it has it only once it is restored, and has the owner asked
-/// about the table then. A page that went by the table before the owner answered would leave the
-/// branch's keys in place and say that it was done.
-#[nervix_primitives::test]
-async fn a_page_leaves_out_no_restored_branch_that_its_nodes_table_lacks() {
-    let [known, missed] = two_branches();
-    let PlayedUnit {
-        unit, supervisor, ..
-    } = PlayedUnit::new(std::slice::from_ref(&known));
-    supervisor.restore.send_replace(UnitRestore::Pending);
-    let partition = named("test_branch");
-    let stop = CancellationToken::new();
-    let mut tables = pin!(unit.tables(&partition, &stop));
-    assert!(
-        futures_util::poll!(tables.as_mut()).is_pending(),
-        "the unit has yet to restore its branches"
-    );
-
-    let asked = supervisor.runtime.followed_partition_tables(
-        &supervisor.domain,
-        &partition,
-        Unit::SINGLE,
-        None,
-    );
-    assert!(!asked.own.is_empty(), "another node decides the partition");
-    supervisor.restore.send_replace(UnitRestore::Finished);
-    assert!(
-        futures_util::poll!(tables.as_mut()).is_pending(),
-        "the owner has yet to confirm the table, which lacks a branch"
-    );
-
-    let present = [(known.clone(), 1), (missed.clone(), 1)];
-    supervisor.partition.replace(2, present);
-    let tables = timeout(WAIT, tables)
-        .await
-        .expect("the owner's present table is there")
-        .expect("nothing cuts the page");
-    let [table] = tables.tables.as_slice() else {
-        panic!("one partition lists every branch while its count does not change");
-    };
-    for key in [&known, &missed] {
-        assert!(table.entry(key).is_some());
-    }
 }
 
 /// How the operation that holds the page's unit ends.

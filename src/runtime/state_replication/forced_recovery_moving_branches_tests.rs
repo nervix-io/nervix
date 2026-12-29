@@ -161,6 +161,7 @@ impl TakeOver {
                 test_tenant_relay("unique_events", None),
                 nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("deduplicate_events"),
                     from: ProcessorInputs::single(named("events")),
                     output_routes: with_inherit_all(ProcessorOutputs::single(named(

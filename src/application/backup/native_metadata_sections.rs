@@ -2,18 +2,18 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Admitting each captured native checkpoint's conversion, the conversion of its
-//!   entries into public archive values, and streaming its record into a quota-owned staged
-//!   section, one checkpoint at a time.
+//!   entries into public archive values, and streaming its record into the node's share, one
+//!   checkpoint at a time.
 //! - **Depends on.** Captured native checkpoints, the archive's streamed records, the executor's
-//!   memory classes and the runtime's staging area.
+//!   memory classes and the share its sections are gathered in.
 //! - **Must not know.** Native checkpoint encodings, database keys, or how a staged section
 //!   reaches the coordinator.
 //!
 //! A section holds neither its decoded entries nor its encoded bytes whole. The native checkpoint
-//! is read into one aligned allocation under a `restore_metadata` charge; its entries convert one
+//! is read into one aligned allocation under a Data charge; its entries convert one
 //! at a time while the record streams through a fixed bulk buffer into the staged file, which
 //! seals the section's exact length and digest. The record's serializer scratch, one resolver per
-//! entry, is charged to `restore_metadata` beside the checkpoint.
+//! entry, is charged to Data beside the checkpoint.
 
 #![cfg_attr(
     nervix_lint,
@@ -33,7 +33,7 @@ use nervix_backup::{
     KafkaPartitionOffset, MAX_RECORD_BYTES, RecordKind, SectionContent, SectionPath, StateField,
     StreamedBranchLifecycle, StreamedKafkaOffsets,
 };
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
 use nervix_models::{DomainName, ModelKind, ModelName, ScheduledDomain, SchemaFingerprint};
 use nervix_primitives::sync::{
@@ -43,7 +43,7 @@ use nervix_primitives::sync::{
 use thiserror::Error;
 
 use super::{
-    CaptureSectionKey, CapturedSection,
+    captured_sections::SectionCapture,
     interconnect::{CaptureDomainStateRequest, failure_context},
     state_sections::archived_node,
 };
@@ -51,7 +51,7 @@ use crate::{
     application::session_service::SessionServiceImpl,
     runtime::{
         BackupBranchLifecycleEntry, BackupKafkaPartitionOffset, CapturedNativeMetadata,
-        SnapshotStagingError, StagedArtifact, StagedSnapshotWriter,
+        SnapshotStagingError, StagedSnapshotWriter, VolumePart,
     },
 };
 
@@ -121,16 +121,16 @@ fn refusal<C: Send + Sync + 'static>(
 
 impl SessionServiceImpl {
     /// Streams every captured native checkpoint this node is the scheduled primary of into its
-    /// staged section, one at a time.
+    /// section of the share, one at a time.
     pub(super) async fn stage_native_metadata_sections(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         captured: Vec<CapturedNativeMetadata>,
         scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
+    ) -> Result<(), Report<RemoteOperationFailure>> {
         let local_node = self.inner.consensus.local_node_id();
-        let mut staged = Vec::new();
         for captured in captured {
             nervix_primitives::task::consume_budget().await;
             let Some(node) = archived_node(&captured.placement, scheduled, local_node) else {
@@ -154,54 +154,41 @@ impl SessionServiceImpl {
                 captured,
                 record,
             };
-            let key = CaptureSectionKey {
-                coordination: request.coordination.clone(),
-                domain: request.domain.clone(),
-                path: section.path().as_str().to_string(),
-            };
+            let path = section.path();
             let content = SectionContent::Record(section.record.kind());
-            let artifact = self
-                .stage_native_section(executor, section, &request.domain)
+            let part = self
+                .stage_native_section(executor, capture, section, &request.domain)
                 .await?;
-            staged.push(CapturedSection {
-                key,
-                content,
-                artifact,
-            });
+            capture.add(path, content, part);
         }
-        Ok(staged)
+        Ok(())
     }
 
-    /// Admits the section's conversion, then streams its record into a staged file of at most
-    /// one record's length. A failed or cancelled section drops its file and returns its quota and
-    /// charges; nothing of it is staged for the coordinator.
+    /// Admits the section's conversion, then streams its record, of at most one record's length,
+    /// into the share. A failed or cancelled section returns its charges, and nothing of it is
+    /// staged for the coordinator.
     async fn stage_native_section(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         section: NativeSection,
         domain: &DomainName,
-    ) -> Result<StagedArtifact, Report<RemoteOperationFailure>> {
+    ) -> Result<VolumePart, Report<RemoteOperationFailure>> {
         let executor = executor.clone();
         let conversion_bytes = section
             .captured
             .conversion_bytes()
             .map_err(|error| refusal(domain, error))?;
         let conversion = executor
-            .reserve(MemoryClass::RestoreMetadata, conversion_bytes)
+            .reserve(nervix_execution::DataKind::Quiesce, conversion_bytes)
             .await
             .map_err(|error| refusal(domain, error))?;
-        // The bulk memory streaming one section holds: the staged writer's output buffer.
+        // Streaming one section holds the staged writer's output buffer.
         let working = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 StagedSnapshotWriter::encoding_buffer_bytes(&executor),
             )
-            .await
-            .map_err(|error| refusal(domain, error))?;
-        let writer = self
-            .inner
-            .runtime
-            .try_stage_artifact(MAX_RECORD_BYTES)
             .await
             .map_err(|error| refusal(domain, error))?;
         let entity = section.entity.clone();
@@ -213,8 +200,9 @@ impl SessionServiceImpl {
         // stream that reaches it: an attempt that ends before streaming that far leaves it armed.
         let fired = StdArc::new(AtomicBool::new(false));
         let firing = StdArc::clone(&fired);
-        let staged = writer
-            .encode_artifact(working, move |output, cancellation| {
+        let staged = capture
+            .volume()
+            .encode(MAX_RECORD_BYTES, working, move |output, cancellation| {
                 section
                     .write(
                         &executor,
@@ -232,7 +220,10 @@ impl SessionServiceImpl {
                 .runtime
                 .native_metadata_capture_streamed(domain, &entity);
         }
-        staged.map_err(|error| refusal(domain, error))
+        match staged {
+            Ok(encoded) => Ok(encoded.part),
+            Err(error) => Err(refusal(domain, error)),
+        }
     }
 }
 
@@ -361,7 +352,7 @@ impl NativeSection {
         }
     }
 
-    /// Serializer scratch of `bytes` bytes under its own `restore_metadata` charge. The section's
+    /// Serializer scratch of `bytes` bytes under its own Data charge. The section's
     /// job already holds its checkpoint's charge, so this one is refused rather than awaited when
     /// the class has no room for it now.
     fn admitted_scratch(
@@ -370,7 +361,7 @@ impl NativeSection {
         bytes: usize,
     ) -> error_stack::Result<AdmittedScratch, NativeSectionError> {
         let charge = executor
-            .try_reserve(MemoryClass::RestoreMetadata, bytes.arch_into())
+            .try_reserve(nervix_execution::DataKind::Quiesce, bytes.arch_into())
             .change_context_lazy(|| NativeSectionError::Scratch {
                 kind: self.record.kind(),
                 entity: self.entity.clone(),

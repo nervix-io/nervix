@@ -383,6 +383,7 @@ async fn idle_relay_owner_branch_allocation_is_bounded_and_counted() {
 
     drop(owner);
     drain.abort();
+    let _ = drain.await;
     drop(services);
     runtime
         .metrics()
@@ -461,7 +462,7 @@ async fn idle_junction_branch_task_allocation_is_bounded_and_counted() {
         )
         .await
         .expect("prepare")
-        .start(VecDeque::new());
+        .start(VecDeque::new(), None);
         let activity = BranchActivity::begin(
             key.clone(),
             Timestamp::from_unix_nanos(1),

@@ -1032,6 +1032,7 @@ mod tests {
     ) -> Model<RequestedResourceVersion> {
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::parse(name).assured("the test relay names are valid"),
             schema: SchemaName::parse(schema).assured("the test schema names are valid"),
             buffer: NonZeroUsize::MIN,

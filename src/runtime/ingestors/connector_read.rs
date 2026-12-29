@@ -61,7 +61,8 @@ impl ReadEnd {
     /// Waits out `delay` before the loop's next read, and returns whether the loop goes on.
     ///
     /// The stop or quiesce change that ended a cancelled read would have ended this wait too, so
-    /// after one the loop stops, or starts its next turn, at once.
+    /// after one the loop stops, or starts its next turn, at once. A loop that is told to stop by
+    /// then starts no turn, however its read ended.
     pub(super) async fn wait_for_retry(
         self,
         transport: HeldTransport<'_>,
@@ -79,7 +80,9 @@ impl ReadEnd {
                 .await
             }
             Self::Stopping => false,
-            Self::Restarting => true,
+            // The stop can follow the change that cancelled the read, while the loop handles what
+            // that read returned.
+            Self::Restarting => !*shutdown.borrow(),
         }
     }
 }

@@ -33,7 +33,7 @@ use nervix_interconnect::{PeerResolver, PeerTarget, TransportEntropy};
 use nervix_models::NodeEndpoint;
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{StdArc, blocking::Mutex, watch},
     time::{Instant, sleep, timeout},
 };
 use runner::{
@@ -239,7 +239,7 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                             (CpuSemaphore::Control, Charge::from(MemoryClass::Management)),
                             (CpuSemaphore::DataPath, Charge::from(MemoryClass::Commands)),
                             (CpuSemaphore::DataPath, Charge::from(DataKind::Transfer)),
-                            (CpuSemaphore::DataPath, Charge::from(MemoryClass::Bulk)),
+                            (CpuSemaphore::DataPath, Charge::from(MemoryClass::Commands)),
                             (
                                 CpuSemaphore::Password,
                                 Charge::from(MemoryClass::Credentials),
@@ -270,7 +270,7 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                         for budget in [
                             snapshot.management_memory,
                             snapshot.commands_memory,
-                            snapshot.bulk_memory,
+                            snapshot.commands_memory,
                             snapshot.credentials_memory,
                         ] {
                             assert_eq!(budget.reserved_bytes, 0);
@@ -390,6 +390,47 @@ fn simulation_cleanup_panic_fails_a_completed_run() {
     };
     assert_eq!(panic.message, "host state failed its teardown check");
     assert!(error.to_string().contains("cleaning up"), "{error}");
+}
+
+/// A host's state that reads the wall clock as it is dropped, as a branch's count dates the end of
+/// its last message.
+struct ReadsTheClockAtTeardown {
+    read: StdArc<Mutex<Option<SystemTime>>>,
+}
+
+impl Drop for ReadsTheClockAtTeardown {
+    fn drop(&mut self) {
+        *self.read.lock() = Some(nervix_primitives::time::system_time());
+    }
+}
+
+#[test]
+fn a_completed_run_ends_a_hosts_software_on_its_host() {
+    let configuration = config(41);
+    let epoch = configuration.epoch;
+    let read = StdArc::new(Mutex::new(None));
+    let teardown = read.clone();
+    let result = configuration.run("clock at teardown", move |simulation| {
+        simulation.host("server", move || {
+            let state = ReadsTheClockAtTeardown {
+                read: teardown.clone(),
+            };
+            async move {
+                let _state = state;
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        });
+        simulation.client("observer", async {
+            nervix_primitives::time::sleep(Duration::from_millis(5)).await;
+            Ok(())
+        });
+    });
+    assert!(result.is_ok(), "{result:?}");
+    let read = read
+        .lock()
+        .assured("the cleanup of a completed run drops the state of its hosts");
+    assert!(read >= epoch, "{read:?}");
 }
 
 #[test]

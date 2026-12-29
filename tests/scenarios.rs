@@ -149,10 +149,10 @@ use crate::common::{
         TestSession, TypedBrokerHeader, WebsocketExchangeAction,
         assert_kafka_consumer_group_next_offset_through, bind_rabbitmq_queue,
         client_connect_options, client_domain, command_connect_options, create_redis_user,
-        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_rabbitmq_exchange,
-        ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through, observe_sqs,
-        observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through, publish_sqs,
-        wait_for_redis_channel_subscribers,
+        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_kafka_topic_partitions,
+        ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through,
+        observe_sqs, observe_sqs_fifo_without_content_deduplication, publish_kafka,
+        publish_kafka_record_through, publish_sqs, wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -213,10 +213,10 @@ use crate::common::{
     scenario_shard::{ScenarioShard, ScenarioShardArgs},
     scenario_steps::StepPublisher,
     server_process::{
-        HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessHttpLoad,
-        ServerProcessLaunch, ServerProcessOption, describe_exit,
+        HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessLaunch,
+        ServerProcessOption, describe_exit,
     },
-    server_process_cluster::ServerProcessCluster,
+    server_process_cluster::{ProcessClusterStart, ServerProcessCluster},
     sqs_answer_hold::SqsAnswerHold,
     sqs_answer_script::{SqsAnswerScript, SqsRefusal, SqsRequestRefusal},
     stallable_tcp_proxy::StallableTcpProxy,
@@ -252,6 +252,7 @@ mod delivery_lower_bounds;
 mod describe_summary;
 mod domain_clock_attachment;
 mod domain_resume;
+mod domain_sync;
 mod emitter_destinations;
 mod emitter_finish;
 mod emitter_lifecycle;
@@ -262,6 +263,7 @@ mod entity_label_descriptions;
 mod entity_swap_failure;
 mod generated_payloads;
 mod held_memory;
+mod http_load;
 mod http_transport;
 mod iceberg_delivery;
 mod inferencer_describe;
@@ -280,6 +282,7 @@ mod loaded_graphs;
 mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
+mod memory_planning;
 mod memory_room;
 mod mongodb_lookup_log;
 mod mongodb_pool;
@@ -350,6 +353,7 @@ mod store_encodings;
 mod stored_models;
 mod subscription_restoration;
 mod unit_stops;
+mod user_directory;
 mod waiting_operations;
 mod wasm_guest_memory;
 mod wasm_state_inspection;
@@ -386,7 +390,6 @@ const MAX_DOMAIN_WRITE_LOAD_WRITES: usize = 256;
 const DOMAIN_WRITE_LOAD_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 /// The execution class a follower charges its decoded append batches to.
 const COMMANDS_MEMORY_LABEL: &str = "class=\"commands\"";
-const BULK_MEMORY_LABEL: &str = "class=\"bulk\"";
 const DEPENDENCY_LIFECYCLE_STARTED: &str = "NERVIX_DEPENDENCY_LIFECYCLE_STARTED=";
 const DEPENDENCY_LIFECYCLE_CONTAINERS: usize = 3;
 
@@ -604,6 +607,10 @@ struct ScenarioWorld {
     worker_saturation: worker_saturation::SaturatedSemaphores,
     whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
+    /// Native sessions kept open on each node across an account change, by user and node name.
+    credential_sessions: BTreeMap<String, BTreeMap<String, TestSession>>,
+    credential_consoles: BTreeMap<String, password_credentials::HeldCredentialConsole>,
+    credential_backpressure: Option<crate::common::unread_session::UnreadSession>,
     unread_session: Option<session_protocol::UnreadSession>,
     /// A bounded next-row reader installed before the publication whose delay it measures.
     subscription_arrival: Option<ArrivalObservation<SubscriptionReceipt>>,
@@ -902,6 +909,8 @@ struct ScenarioWorld {
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,
     background_command_result:
         Option<AbortOnDropHandle<std::io::Result<nervix_client_wire::CommandOutcome>>>,
+    /// Command requests that named clients run in the background.
+    client_requests: domain_sync::ClientRequests,
     background_http_publish: Option<AbortOnDropHandle<std::io::Result<()>>>,
     background_https_publish: Option<BackgroundHttpsPublish>,
     stallable_tcp_proxies: BTreeMap<String, StallableTcpProxy>,
@@ -962,7 +971,7 @@ struct ScenarioWorld {
     server_process_held_ports: Option<StartupPorts>,
     deadlock_report: Option<deadlock_reports::ReportFixture>,
     node_trace_export: Option<NodeTraceExport>,
-    server_process_http_load: Option<ServerProcessHttpLoad>,
+    http_load: Option<http_load::ScenarioHttpLoad>,
     held_resource_upload: Option<HeldResourceUpload>,
     /// When the last signal was sent to the server process, taken before the signal is delivered
     /// so an exit measured against it can only look later, never earlier.
@@ -1139,7 +1148,7 @@ impl fmt::Debug for ScenarioWorld {
                 &self.client_wire_transport_servers,
             )
             .field("server_process_held_ports", &self.server_process_held_ports)
-            .field("server_process_http_load", &self.server_process_http_load)
+            .field("http_load", &self.http_load)
             .field("held_resource_upload", &self.held_resource_upload.is_some())
             .field("last_server_signal_at", &self.last_server_signal_at)
             .field("client_probe", &self.client_probe)
@@ -5717,49 +5726,6 @@ async fn when_server_process_eventually_accepts_http_payload(
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
-#[when(
-    expr = "HTTP load against the server process begins at id {int} with host {string} path \
-            {string}"
-)]
-fn when_http_load_against_server_process_begins(
-    world: &mut ScenarioWorld,
-    first_id: u64,
-    host: String,
-    path: String,
-    #[step] step: &Step,
-) {
-    assert!(
-        world.server_process_http_load.is_none(),
-        "a scenario starts at most one server process HTTP load"
-    );
-    let host = expand_placeholders(world, &host);
-    let path = expand_placeholders(world, &path);
-    let payload_templates = expand_placeholders(world, docstring(step))
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    let load = world
-        .server_process
-        .as_ref()
-        .expect("a nervix-server process must be started first")
-        .start_http_load(&host, &path, first_id, payload_templates)
-        .unwrap_or_else(|error| panic!("failed to start server process HTTP load: {error}"));
-    world.server_process_http_load = Some(load);
-}
-
-#[then(expr = "the server process load admits at least {int} payloads")]
-async fn then_server_process_load_admits_at_least(world: &mut ScenarioWorld, expected: u64) {
-    world
-        .server_process_http_load
-        .as_mut()
-        .expect("server process HTTP load must be started first")
-        .wait_for_admissions(expected)
-        .await
-        .unwrap_or_else(|error| panic!("{error}"));
-}
-
 #[given(
     regex = r#"^an authenticated upload of resource "([^"]+)" (waiting for its first message|waiting for its next chunk|sending chunks slowly) is held open on the server process$"#
 )]
@@ -5830,7 +5796,7 @@ async fn then_server_process_exits_because_of_signal(world: &mut ScenarioWorld, 
     let expected = expected
         .parse::<nix::sys::signal::Signal>()
         .assured("the scenario names a recognized signal such as SIGKILL");
-    world.server_process_http_load = None;
+    world.http_load = None;
     let process = world
         .server_process
         .as_mut()
@@ -5868,7 +5834,7 @@ async fn then_server_process_is_terminated_by_signal_within(
     let signalled_at = world
         .last_server_signal_at
         .verified("the preceding step delivered a signal to the server process");
-    world.server_process_http_load = None;
+    world.http_load = None;
     let process = world
         .server_process
         .as_mut()
@@ -5899,8 +5865,8 @@ async fn then_server_process_is_terminated_by_signal_within(
 #[when("the server process is restarted")]
 async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
     assert!(
-        world.server_process_http_load.is_none(),
-        "server process HTTP load must stop before the process restarts"
+        !world.http_load_goes_on(),
+        "the HTTP load must stop before the process restarts"
     );
     world
         .server_process
@@ -5914,8 +5880,8 @@ async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
 #[when("the server process is restarted from its existing database")]
 async fn when_server_process_is_restarted_from_existing_database(world: &mut ScenarioWorld) {
     assert!(
-        world.server_process_http_load.is_none(),
-        "server process HTTP load must stop before the process restarts"
+        !world.http_load_goes_on(),
+        "the HTTP load must stop before the process restarts"
     );
     world
         .server_process
@@ -7855,8 +7821,8 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE MQTT CLIENT logic_mqtt
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-logic-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-logic-{{test_id}}'
         };
 "#
             }
@@ -7864,7 +7830,7 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE NATS CLIENT logic_nats
         CONFIG {
-          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+          addr = '{{nats_addr}}', max_message_size = 1048576
         };
 "#
             }
@@ -7881,11 +7847,11 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE ZEROMQ CLIENT logic_zeromq
         CONFIG {
-          'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_ingest_addr}}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
 "#
             }
@@ -10086,9 +10052,10 @@ async fn then_leader_purged_covered_log_and_reduced_retained_bytes(
 }
 
 #[then(
-    expr = "within {string} the leader node released its snapshot-section bulk-memory reservation"
+    expr = "within {string} the leader node released its snapshot-section checkpoint memory \
+            reservation"
 )]
-async fn then_leader_released_snapshot_bulk_memory(world: &mut ScenarioWorld, duration: String) {
+async fn then_leader_released_snapshot_memory(world: &mut ScenarioWorld, duration: String) {
     let leader = running_leader_node(world).await;
     let deadline = Instant::now()
         + parse_duration_text(&duration).expect("step duration must be a valid duration");
@@ -10100,14 +10067,10 @@ async fn then_leader_released_snapshot_bulk_memory(world: &mut ScenarioWorld, du
         nervix_primitives::task::consume_budget().await;
         let reserved = world
             .cluster()
-            .read_observability_metric(
-                &leader,
-                "nervix_execution_memory_reserved_bytes",
-                &[BULK_MEMORY_LABEL.to_string()],
-            )
+            .read_observability_metric(&leader, "nervix_held_memory_bytes", &[])
             .await
             .unwrap_or_else(|error| {
-                panic!("failed to read the leader's bulk-memory reservation: {error}")
+                panic!("failed to read the leader's checkpoint memory reservation: {error}")
             });
         if reserved < section_reservation {
             return;
@@ -12212,6 +12175,7 @@ async fn given_memory_pressure_is_configured(
 /// sets it and the value written as the command line reads it. A setting applies over the
 /// cluster's own settings from the node's next start, and tags replace the node's tags, each read
 /// and validated exactly as `nervix-server` reads them, so a scenario needs no step per option.
+/// The members of a real-process cluster take what a scenario names before the cluster starts.
 #[given(regex = r"^(\S+) starts with (\S+) = (\S+)$")]
 fn given_node_starts_with_setting(
     world: &mut ScenarioWorld,
@@ -12219,6 +12183,10 @@ fn given_node_starts_with_setting(
     name: String,
     value: String,
 ) {
+    assert!(
+        world.server_process_cluster.is_none(),
+        "a real-process cluster has read the settings of its members when it started"
+    );
     let node_id = expand_placeholders(world, &node_id);
     if name == NODE_TAGS_OPTION {
         match world.cluster.as_mut() {
@@ -27300,35 +27268,33 @@ async fn when_these_plexus_commands_are_executed_on_node_while_timing_them(
     world.active_session_has_subscription = commands_update_subscription_state(false, &commands);
 }
 
-/// Hold every byte of bulk memory on every node but `room`, and give it all back once `duration`
+/// Hold every byte of the named memory on every node but `room`, and give it all back once `duration`
 /// has passed. The scenario goes on while it is held, so a state write a stopping node makes waits
 /// out the rest of that time, and the release does not depend on the step that stops the node. The
 /// release outlives this step and the scenario's own failure, so a node always gets its memory back.
-#[when(expr = "bulk memory on every node keeps only {string} bytes free for {string}")]
-async fn when_bulk_memory_on_every_node_keeps_only_bytes_free_for(
+#[when(expr = "{word} memory on every node keeps only {string} bytes free for {string}")]
+async fn when_memory_on_every_node_keeps_only_bytes_free_for(
     world: &mut ScenarioWorld,
+    class: String,
     room: String,
     duration: String,
 ) {
-    let room = room
-        .parse::<u64>()
-        .unwrap_or_else(|error| panic!("the free bulk memory '{room}' must be bytes: {error}"));
+    let charge = crate::node_memory::memory_class(&class);
+    let room = room.parse::<u64>().unwrap_or_else(|error| {
+        panic!("the free the named memory '{room}' must be bytes: {error}")
+    });
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
     let fault_injection = world.fault_injection.clone();
     let mut node_names = Vec::new();
     for node_id in world.cluster().node_ids() {
         let node_name = crate::common::cluster::node_name(&node_id);
-        fault_injection.hold_memory_leaving_room_on(
-            &node_name,
-            nervix_execution::MemoryClass::Bulk,
-            room,
-        );
+        fault_injection.hold_memory_leaving_room_on(&node_name, charge, room);
         node_names.push(node_name);
     }
     nervix_primitives::task::spawn(async move {
         nervix_primitives::time::sleep(duration).await;
         for node_name in &node_names {
-            fault_injection.release_memory_on(node_name, nervix_execution::MemoryClass::Bulk);
+            fault_injection.release_memory_on(node_name, charge);
         }
     });
 }
@@ -27455,11 +27421,7 @@ async fn then_restoring_window_processor_receives_drained_input(
 
 /// Hold every byte of `class` memory on every node but `room`, so a charge that needs more room
 /// than that waits until the scenario releases the hold.
-fn hold_memory_on_every_node(
-    world: &ScenarioWorld,
-    class: nervix_execution::MemoryClass,
-    room: &str,
-) {
+fn hold_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::Charge, room: &str) {
     let room = expand_placeholders(world, room);
     let room = room.parse::<u64>().unwrap_or_else(|error| {
         panic!(
@@ -27477,7 +27439,7 @@ fn hold_memory_on_every_node(
 }
 
 /// Return the `class` memory the scenario held on every node.
-fn release_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::MemoryClass) {
+fn release_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::Charge) {
     for node_id in world.cluster().node_ids() {
         world
             .fault_injection
@@ -27485,98 +27447,56 @@ fn release_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::
     }
 }
 
-/// Hold every byte of bulk memory on every node but `room`, so a charge that needs more room than
-/// that waits until the scenario releases the hold.
-#[when(expr = "bulk memory on every node keeps only {string} bytes free")]
-async fn when_bulk_memory_on_every_node_keeps_only_bytes_free(
+/// Keep a named reservation busy on every node until the scenario releases it.
+#[when(expr = "{word} memory on every node keeps only {string} bytes free")]
+async fn when_memory_on_every_node_keeps_only_bytes_free(
     world: &mut ScenarioWorld,
+    class: String,
     room: String,
 ) {
-    hold_memory_on_every_node(world, nervix_execution::MemoryClass::Bulk, &room);
+    hold_memory_on_every_node(world, crate::node_memory::memory_class(&class), &room);
 }
 
-/// Return the bulk memory the scenario held on every node.
-#[when("bulk memory on every node is released")]
-async fn when_bulk_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
-    release_memory_on_every_node(world, nervix_execution::MemoryClass::Bulk);
+/// Release the named reservation on all nodes.
+#[when(expr = "{word} memory on every node is released")]
+async fn when_memory_on_every_node_is_released(world: &mut ScenarioWorld, class: String) {
+    release_memory_on_every_node(world, crate::node_memory::memory_class(&class));
 }
 
-/// Hold every byte of state-read memory on every node but `room`, the memory a WASM guest's
-/// linear memory and table are charged to, so a guest that needs more room than that waits until
-/// the scenario releases the hold.
-#[when(expr = "state-read memory on every node keeps only {string} bytes free")]
-async fn when_state_read_memory_on_every_node_keeps_only_bytes_free(
-    world: &mut ScenarioWorld,
-    room: String,
-) {
-    hold_memory_on_every_node(world, nervix_execution::MemoryClass::StateRead, &room);
-}
-
-/// Return the state-read memory the scenario held on every node.
-#[when("state-read memory on every node is released")]
-async fn when_state_read_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
-    release_memory_on_every_node(world, nervix_execution::MemoryClass::StateRead);
-}
-
-/// Waits until each node has reported its bulk memory class reserving exactly what the scenario
-/// holds there, so no charge another operation took on a node outlives that operation. A node is
-/// checked until it reports so once, because unrelated bulk work may hold memory for a moment.
-#[then(expr = "within {string} every node reserves only the bulk memory the scenario holds")]
-async fn then_every_node_reserves_only_held_bulk_memory(
+/// Wait until every node has returned the temporary memory for the completed operation.
+#[then(expr = "within {string} every node reserves only the {word} memory the scenario holds")]
+async fn then_every_node_released_scenario_memory(
     world: &mut ScenarioWorld,
     duration: String,
+    class: String,
 ) {
-    let deadline = Instant::now()
-        + parse_duration_text(&duration).expect("step duration must be a valid duration");
-    let mut unchecked = world.cluster().node_ids();
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let mut outstanding = Vec::new();
-        let mut remaining = Vec::new();
-        for node_id in unchecked {
-            let held = world.fault_injection.held_memory_on(
-                &crate::common::cluster::node_name(&node_id),
-                nervix_execution::MemoryClass::Bulk,
-            );
-            let reserved = world
-                .cluster()
-                .read_observability_metric(
-                    &node_id,
-                    "nervix_execution_memory_reserved_bytes",
-                    &[BULK_MEMORY_LABEL.to_string()],
-                )
-                .await
-                .unwrap_or_else(|error| {
-                    panic!("failed to read the bulk-memory reservation of '{node_id}': {error}")
-                });
-            let held: f64 = held.approx_into();
-            if reserved != held {
-                outstanding.push(format!(
-                    "'{node_id}' reserves {reserved} bytes of bulk memory while the scenario \
-                     holds {held}"
-                ));
-                remaining.push(node_id);
+    let charge = crate::node_memory::memory_class(&class);
+    let limit = parse_duration_text(&duration).assured("the scenario names a valid duration");
+    let mut nodes = world.cluster().node_ids();
+    let result = nervix_primitives::time::timeout(limit, async {
+        while !nodes.is_empty() {
+            nervix_primitives::task::consume_budget().await;
+            nodes.retain(|node| {
+                let node = crate::common::cluster::node_name(node);
+                let executor = world.fault_injection.executor_on(&node);
+                executor.reserved(charge) != world.fault_injection.held_memory_on(&node, charge)
+            });
+            if !nodes.is_empty() {
+                nervix_primitives::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        if remaining.is_empty() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "within {duration}: {}",
-            outstanding.join("; ")
-        );
-        unchecked = remaining;
-        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
-    }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "nodes {nodes:?} didn't return their temporary {class} reservations"
+    );
 }
 
-/// What DESCRIBE EMITTER reports while an Iceberg commit waits for room in the bulk memory class:
-/// the staged bytes the commit asked the class for.
-fn iceberg_commit_waiting_for_bulk_memory(output: &str) -> Option<u64> {
+/// The staged byte count DESCRIBE EMITTER reports while an Iceberg commit waits for memory.
+fn iceberg_commit_waiting_for_emitting_memory(output: &str) -> Option<u64> {
     let error = DescribedRetry::from_describe_output(output).transient_error?;
-    let request =
-        error.strip_prefix("Iceberg commit waits for room in the bulk memory class for ")?;
+    let request = error.strip_prefix("Iceberg commit waits for emitting memory for ")?;
     let bytes = request.strip_suffix(" staged bytes")?;
     let Ok(bytes) = bytes.parse::<u64>() else {
         panic!("DESCRIBE EMITTER reports the commit's staged bytes as a count, got '{error}'");
@@ -27584,13 +27504,13 @@ fn iceberg_commit_waiting_for_bulk_memory(output: &str) -> Option<u64> {
     Some(bytes)
 }
 
-/// Waits until DESCRIBE EMITTER reports an Iceberg commit waiting for room in the bulk memory class,
-/// and saves the staged bytes the commit asked the class for.
+/// Saves the staged byte count once DESCRIBE EMITTER reports an Iceberg commit waiting for memory.
 #[then(
     expr = "within {string} DESCRIBE EMITTER {string} on the leader node reports an Iceberg \
-            commit waiting for bulk memory, whose staged bytes are saved as placeholder {string}"
+            commit waiting for emitting memory, whose staged bytes are saved as placeholder \
+            {string}"
 )]
-async fn then_within_duration_describe_emitter_reports_iceberg_commit_waiting_for_bulk_memory(
+async fn then_within_duration_describe_emitter_reports_iceberg_commit_waiting_for_emitting_memory(
     world: &mut ScenarioWorld,
     duration: String,
     emitter: String,
@@ -27607,14 +27527,14 @@ async fn then_within_duration_describe_emitter_reports_iceberg_commit_waiting_fo
                 .await
                 .expect("describe emitter command must succeed");
         world.last_command_output = Some(output.clone());
-        if let Some(bytes) = iceberg_commit_waiting_for_bulk_memory(&output) {
+        if let Some(bytes) = iceberg_commit_waiting_for_emitting_memory(&output) {
             world.placeholders.insert(placeholder, bytes.to_string());
             return;
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for DESCRIBE EMITTER {emitter} to report an Iceberg commit waiting \
-             for bulk memory. last output: {output}"
+             for emitting memory. Last output: {output}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
@@ -27910,57 +27830,57 @@ impl UnacknowledgedSourceFixture {
             Self::Mqtt => {
                 r#"
       CREATE MQTT CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-unacknowledged-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-unacknowledged-{{test_id}}'
       };"#
             }
             Self::Nats => {
                 r#"
       CREATE NATS CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+        addr = '{{nats_addr}}', max_message_size = 1048576
       };"#
             }
             Self::Pulsar => {
                 r#"
       CREATE PULSAR CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
       };"#
             }
             Self::RabbitMq => {
                 r#"
       CREATE RABBITMQ CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };"#
+        addr = '{{rabbitmq_addr}}'
+      } INGESTOR { max_message_size = 1048576 };"#
             }
             Self::RedisPubSub => {
                 r#"
       CREATE REDIS CLIENT unacknowledged_client POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{redis_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };"#
             }
             Self::Syslog => {
                 r#"
       CREATE SYSLOG CLIENT unacknowledged_client CONFIG {
-        'protocol' = 'udp',
-        'addr' = '{{syslog_ingest_addr}}'
+        protocol = 'udp',
+        addr = '{{syslog_ingest_addr}}'
       };"#
             }
             Self::WebsocketClient => {
                 r#"
       CREATE WEBSOCKETS CLIENT unacknowledged_client CONFIG {
-        'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+        endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
       };"#
             }
             Self::ZeroMq => {
                 r#"
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };"#
             }
         }
@@ -34852,9 +34772,7 @@ async fn given_kafka_topic_exists_with_partitions(
     let topic = expand_placeholders(world, &topic);
     let partitions =
         i32::try_from(partitions).assured("Kafka partition counts in cucumber features fit i32");
-    world
-        .cluster()
-        .ensure_kafka_topic_partitions(&topic, partitions)
+    ensure_kafka_topic_partitions(world.dependencies.endpoints(), &topic, partitions)
         .await
         .expect("failed to create kafka topic");
 }
@@ -36503,6 +36421,22 @@ async fn when_mqtt_message_is_published(
         .expect("failed to publish mqtt message");
 }
 
+#[when(expr = "One MQTT message is published to topic {string}")]
+async fn when_one_mqtt_message_is_published(
+    world: &mut ScenarioWorld,
+    topic: String,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let payload = expand_placeholders(world, docstring(step));
+    world.last_publish_at = Some(Instant::now());
+    world
+        .cluster()
+        .publish_mqtt(&topic, &payload)
+        .await
+        .expect("failed to publish one MQTT message");
+}
+
 #[when(expr = "these MQTT messages are rapidly published to topic {string}")]
 async fn when_these_mqtt_messages_are_rapidly_published(
     world: &mut ScenarioWorld,
@@ -36749,6 +36683,13 @@ async fn when_readings_flow_through_alterations(
                             .await
                             .assured("Redis accepted one numbered reading");
                     }
+                    "MQTT" => {
+                        world
+                            .cluster()
+                            .publish_mqtt(&source, &payload)
+                            .await
+                            .assured("MQTT accepted one numbered reading");
+                    }
                     _ => panic!("unexpected publication source {broker}"),
                 }
                 next += 1;
@@ -36838,6 +36779,72 @@ async fn then_the_relay_accounts_for_the_stream(
         .insert("stream_drops".into(), (earlier_drops + missing).to_string());
 }
 
+/// Reads until every sequence in `first..=last` has appeared once, in any cross-instance order,
+/// failing immediately on any duplicate or out-of-range sequence.
+#[then(
+    expr = "within {string} the relay receives every reading in the stream from {int} through \
+            {string} exactly once"
+)]
+async fn then_the_relay_receives_every_stream_reading_exactly_once(
+    world: &mut ScenarioWorld,
+    budget: String,
+    first: i64,
+    last: String,
+) {
+    let last = expand_placeholders(world, &last)
+        .parse::<i64>()
+        .assured("the step expanded the final sequence");
+    let expected = usize::try_from(last - first + 1)
+        .assured("the stream has a non-negative number of readings");
+    let budget = parse_duration_text(&budget).assured("the step specifies a receive budget");
+    let session = world
+        .active_session
+        .as_mut()
+        .assured("the scenario subscribed to the relay");
+    let mut seen = BTreeSet::new();
+    let deadline = Instant::now() + budget;
+    let _ = nervix_primitives::time::timeout(budget, async {
+        while seen.len() < expected {
+            nervix_primitives::task::consume_budget().await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Some(event) = session
+                .try_next_subscription(remaining)
+                .await
+                .assured("the output subscription stays connected")
+            else {
+                break;
+            };
+            let payload = match event.payload.split_once(" payload=") {
+                Some((_, payload)) => payload,
+                None => event.payload.as_str(),
+            };
+            let row: serde_json::Value =
+                serde_json::from_str(payload).assured("each reading is a JSON object");
+            let seq = row["seq"].as_i64().assured("the reading has a sequence");
+            assert!(
+                seq >= first && seq <= last,
+                "received out-of-range reading {seq}, expected {first}..={last}"
+            );
+            assert!(seen.insert(seq), "received duplicate reading {seq}");
+        }
+    })
+    .await;
+    if seen.len() < expected {
+        let missing = (first..=last)
+            .filter(|seq| !seen.contains(seq))
+            .take(20)
+            .collect::<Vec<_>>();
+        panic!(
+            "timed out waiting for {expected} readings ({first}..={last}); received {}, missing \
+             (up to 20): {missing:?}",
+            seen.len()
+        );
+    }
+}
+
 /// Publishes once without waiting for a subscriber, and requires that Redis delivered the message
 /// to none: no subscription, the scenario's own included, matches the channel.
 #[when(expr = "Redis message is published to channel {string} that no subscription receives")]
@@ -36886,9 +36893,7 @@ async fn when_kafka_message_is_published(
     let topic = expand_placeholders(world, &topic);
     let payload = expand_placeholders(world, docstring(step));
     world.last_publish_at = Some(Instant::now());
-    world
-        .cluster()
-        .publish_kafka(&topic, &payload)
+    publish_kafka(world.dependencies.endpoints(), &topic, &payload)
         .await
         .expect("failed to publish kafka message");
 }
@@ -46999,7 +47004,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.cli_subscription_lines = None;
                 world.cli_clock_process = None;
                 world.cli_terminal = None;
-                world.server_process_http_load = None;
+                world.http_load = None;
                 world.held_resource_upload = None;
                 world.server_process = None;
                 world.server_process_cluster = None;

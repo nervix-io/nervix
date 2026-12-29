@@ -13,8 +13,10 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
- * a stop ended and what it cut, and what each partition changed. Each test creates its own graph.
+ * The typed reports of a DROP, a STOP, a change of state rows and a SYNC, and the memory warnings of a
+ * change: what a dropped entity discarded, how a stop ended and what it cut, what each partition
+ * changed, how far each partition of a domain came, and what a change is planned to need that its
+ * servers lack. Each test creates its own graph.
  */
 @Tag("cluster")
 public final class CommandReportTests {
@@ -44,6 +46,7 @@ public final class CommandReportTests {
             try (var outcome = session.command("SHOW NODES;", cancel)) {
                 assertNull(outcome.dropReport());
                 assertNull(outcome.stopReport());
+                assertNull(outcome.syncReport());
             }
         }
     }
@@ -90,6 +93,80 @@ public final class CommandReportTests {
                 assertEquals(Nervix.StopEnding.ENFORCED_BY_OPERATOR, outcome.stopReport().ending());
                 assertEquals(outcome.executionReference(), outcome.stopReport().enforcingRequest());
             }
+        }
+    }
+
+    @Test
+    void memoryWarningsSayWhatAChangeNeedsThatItsServersLack() throws Exception {
+        var cluster = new Cluster();
+        String domain = cluster.domain + "_" + cluster.unique("memory");
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
+        }
+        try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
+            withoutMemoryWarnings(owner, cancel, "CREATE SCHEMA purchase ( customer STRING, amount I64 );");
+            // ANCHOR: memory_warnings
+            // No server has a pebibyte of room, so the change does not fit. It is made all the same.
+            Nervix.MemoryWarnings warnings;
+            try (var outcome = owner.command(
+                    "CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;", cancel)) {
+                assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition());
+                warnings = outcome.memoryWarnings();
+            }
+            assertNotNull(warnings);
+            assertEquals(1, warnings.shortfalls().size());
+            Nervix.ServerShortfall shortfall = warnings.shortfalls().getFirst();
+            // What it stands on is the request of the statement, not what the graph's limits allow, and
+            // no other server has the room either.
+            var requested = new Nervix.PlannedMemory(1L << 50, false);
+            assertEquals(List.of(
+                new Nervix.NodeShortfall("RELAY", "purchases", 1, requested, Nervix.PlanBasis.REQUEST, null)
+            ), shortfall.nodes());
+            Nervix.MemoryRoom room = shortfall.room();
+            assertEquals((1L << 50) - room.bytes(), shortfall.shortBy().bytes(), shortfall.server());
+            // ANCHOR_END: memory_warnings
+            assertEquals(requested, shortfall.planned());
+            assertFalse(shortfall.shortBy().atLeast());
+            assertEquals(room.bound() == Nervix.MemoryRoomBound.CONTROL_GROUP, room.controlGroup() != null);
+            assertEquals(List.of(), warnings.awaiting());
+            assertEquals(List.of(), warnings.crowded());
+
+            withoutMemoryWarnings(owner, cancel, "CREATE SCHEMA customer_key ( customer STRING );");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE PARAMETRIZER by_customer SCHEMA customer_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;");
+            withoutMemoryWarnings(owner, cancel, "CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };");
+            // The domain has not started, so no broker has said how many partitions the topic has.
+            try (var outcome = owner.command("""
+                    CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN
+                      INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
+                      DECODE USING order_codec MEMORY REQUEST 2MiB
+                      TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer
+                      FLUSH EACH 1s MAX BATCH SIZE 1MiB;""", cancel)) {
+                assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                warnings = outcome.memoryWarnings();
+            }
+            // The relay keeps one batch in each partition, and their number is not known.
+            assertEquals(new Nervix.MemoryWarnings(
+                List.of(),
+                List.of(
+                    new Nervix.AwaitingMemory("INGESTOR", "orders_in", new Nervix.PlannedMemory(6000L << 20, false), Nervix.PlanBasis.REQUEST),
+                    new Nervix.AwaitingMemory("RELAY", "orders", new Nervix.PlannedMemory(1L << 20, true), Nervix.PlanBasis.MAXIMUM)
+                ),
+                List.of()
+            ), warnings);
+        }
+    }
+
+    private static void withoutMemoryWarnings(Nervix.Session session, Nervix.Cancel cancel, String statement) {
+        try (var outcome = session.command(statement, cancel)) {
+            assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+            assertNull(outcome.memoryWarnings(), statement);
         }
     }
 
@@ -326,6 +403,110 @@ public final class CommandReportTests {
                 }
             }
         }
+    }
+
+    @Test
+    void aSyncReportSaysHowFarEachPartitionCame() throws Exception {
+        var cluster = new Cluster();
+        String reorderer = cluster.unique("held");
+        String emitter = cluster.unique("receipts");
+        String domain = cluster.domain + "_" + cluster.unique("sync");
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
+        }
+        try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
+            completed(owner, "START;");
+            for (String statement : List.of(
+                    "CREATE SCHEMA row_" + emitter + " ( id U32 );",
+                    "CREATE RELAY rows_" + emitter + " SCHEMA row_" + emitter + " UNPARAMETRIZED;",
+                    "CREATE CLIENT CONSUMER EMITTER " + emitter + " FROM rows_" + emitter + " TO SCHEMA row_" + emitter
+                        + " MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+                        + "INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;")) {
+                completed(owner, statement);
+            }
+            try (var writing = rowsHeldByAReorderer(owner, domain, reorderer)) {
+                assertNotNull(writing);
+                // ANCHOR: sync_report
+                Nervix.SyncReport report;
+                try (var outcome = owner.command("SYNC DURABLE TO OWNER;", cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                    report = outcome.syncReport();
+                }
+                assertNotNull(report);
+                assertEquals(domain, report.domain());
+                assertEquals(Nervix.SyncLevel.DURABLE_TO_OWNER, report.level());
+                assertEquals(Nervix.SyncEnding.REACHED, report.ending());
+                for (Nervix.PartitionSync partition : report.partitions()) {
+                    assertEquals(Nervix.PartitionSyncOutcome.REACHED, partition.outcome());
+                    assertNotNull(partition.owner());
+                }
+                // What an emitter has not sent yet has no saved form, so no SYNC covers it.
+                assertEquals(1, report.unsaved().size());
+                Nervix.UnsavedStates kept = report.unsaved().getFirst();
+                assertEquals("EMITTER", kept.entityKind());
+                assertEquals(emitter, kept.entity());
+                assertEquals(List.of(Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS), kept.states());
+                // ANCHOR_END: sync_report
+                assertNull(report.levelReplicas());
+                assertNull(report.cancelAfterNanos());
+                List<String> entities = new ArrayList<>();
+                for (Nervix.PartitionSync partition : report.partitions()) {
+                    entities.add(partition.entityKind() + " " + partition.entity());
+                    assertEquals(Nervix.InspectionUnitKind.SINGLE, partition.unitKind());
+                    assertNull(partition.unitIndex());
+                    assertEquals(0, partition.asked());
+                    assertNull(partition.waitingFor());
+                    assertNull(partition.failure());
+                }
+                assertEquals(List.of("EMITTER " + emitter, "INGESTOR readings_in_" + reorderer, "REORDERER " + reorderer), entities);
+                completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;");
+                try {
+                    waitUntil(() -> everyPartitionWaitsForMoreServers(owner), "no partition waited for more servers");
+                } finally {
+                    completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;");
+                }
+                try (var outcome = owner.command("STOP;", cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                    assertNull(outcome.syncReport());
+                }
+            }
+        }
+    }
+
+    /**
+     * Asks for more replicas than the cluster has servers, which only the statement's own limit ends.
+     * A partition that was still saving then waited for that, so the caller asks again.
+     */
+    private static boolean everyPartitionWaitsForMoreServers(Nervix.Session owner) {
+        // ANCHOR: sync_report_cancelled
+        Nervix.SyncReport report;
+        try (var cancel = deadline();
+                var outcome = owner.command("SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;", cancel)) {
+            assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+            report = outcome.syncReport();
+        }
+        assertNotNull(report);
+        assertEquals(Nervix.SyncEnding.CANCELLED_BY_LIMIT, report.ending());
+        List<Nervix.SyncWait> waits = new ArrayList<>();
+        for (Nervix.PartitionSync partition : report.partitions()) {
+            assertEquals(Nervix.PartitionSyncOutcome.CANCELLED, partition.outcome());
+            assertTrue(partition.confirmed() < partition.asked());
+            assertNotNull(partition.waitingFor());
+            waits.add(partition.waitingFor());
+        }
+        // ANCHOR_END: sync_report_cancelled
+        assertEquals(Nervix.SyncLevel.IN_MEMORY_TO_REPLICAS, report.level());
+        assertEquals(8L, report.levelReplicas());
+        assertEquals(1_000_000_000L, report.cancelAfterNanos());
+        for (Nervix.SyncWait wait : waits) {
+            if (wait.kind() != Nervix.SyncWaitKind.SERVERS) return false;
+            // A server beside the owner keeps each copy, and the cluster has at most three.
+            assertTrue(wait.assigned() < 3);
+            assertNull(wait.states());
+            assertNull(wait.nodes());
+        }
+        assertEquals(3, waits.size());
+        return true;
     }
 
     /**

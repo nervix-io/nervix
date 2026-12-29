@@ -37,18 +37,22 @@ use thiserror::Error;
 
 mod application_progress;
 mod authentication;
+mod branch_counts;
+pub use branch_counts::{CountBranchesRequest, CountBranchesResponse, PartitionBranchCount};
 mod branch_ownership;
 pub use branch_ownership::{
-    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    AskedStanding, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
     BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
-    BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
-    BranchTablePageRequest, BranchTablePublication, HeldBranchTable,
+    BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchReference,
+    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication, BranchTableStanding,
+    BranchWorkReport, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;
 mod client_endpoints;
 mod client_producer_rows;
 pub mod domain_stop;
+pub mod domain_sync;
 pub mod entity_drop;
 mod relay_message_span;
 mod relay_parts_memory;
@@ -57,8 +61,8 @@ mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 pub use relay_parts_memory::{RelayPartsHold, RelayPartsMemory};
 pub use relay_payload_route::{
-    RelayPayloadBranch, RelayPayloadKind, RelayPayloadRoute, RoutedReader, RoutedRelayBatch,
-    RoutedSessions, SessionHandOver,
+    RelayPayloadKind, RelayPayloadRoute, RoutedReader, RoutedRelayBatch, RoutedSessions,
+    SessionHandOver,
 };
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
@@ -108,8 +112,9 @@ pub use connection::IncomingQueue;
 pub use connection::{
     AcknowledgementUnderWay, ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver,
     DuplexResponses, DuplexSendProgress, DuplexSender, EncodedMessage, IncomingByteStream,
-    IncomingEnvelopes, MemberLink, RelayAdmission, RelayCancellationGuard, RelayQuestion,
-    RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun, relay_channel_watermark_bytes,
+    IncomingEnvelopes, MemberLink, ReceivedChunk, RelayAdmission, RelayCancellationGuard,
+    RelayQuestion, RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun,
+    relay_channel_watermark_bytes,
 };
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
@@ -142,11 +147,11 @@ pub use partition_transition::{
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
     PartitionHoldingsResponse, PartitionKeyDemandRequest, PartitionKeyDemandResponse,
     PartitionKeyLocation, PartitionKeyOfferEnd, PartitionKeyOfferRequest,
-    PartitionKeyOfferResponse, PartitionReleaseTime, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest, ReleasedBranch,
-    ReleasedCheckpoint, ReleasedKey, ReleasedRow, StateClaimRequest, UnitHoldingsRevision,
-    UnitPartitionHoldings,
+    PartitionKeyOfferResponse, PartitionKeyTakeover, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -225,7 +230,7 @@ pub struct TransportOptions {
     pub initial_connection_window_bytes: u32,
     /// The receive window each stream of a bulk connection grants its sender. A bulk connection
     /// grants all of its streams this window at once, and every stream it leases backs its window
-    /// with a `bulk_window` reservation for as long as it is open.
+    /// with a Transfer reservation for as long as it is open.
     pub max_header_bytes: u32,
     pub connection_setup_timeout: Duration,
     pub reconnect_backoff: Duration,
@@ -330,13 +335,35 @@ pub struct RelayPayload {
     /// of a partitioned parametrizer, and the relay's one `Single` unit otherwise. An owner admits
     /// an ingress payload only for a unit it owns whose key lands there.
     pub unit: Unit,
-    /// The branch the records belong to, or `None` for a relay outside any parametrization.
+    /// The branch the rows belong to. The receiver counts them in it before it admits them, unless
+    /// they are a session's, for which it only follows how long the branch lasts. `None` when the
+    /// sender knows no branch that has them.
     pub branch: Option<RelayPayloadBranch>,
-    /// The batch's Arrow IPC body.
+    pub key: nervix_models::RemoteBranchKey,
+    /// The batch's Arrow IPC body, encoded once and shared. Every destination in a fanout and
+    /// every retry of one delivery carries this same allocation, charged once, and writes a slice
+    /// of it to its socket.
     pub batch_ipc: ChargedBytes,
     pub metadata: Vec<RemoteRuntimeRecordMetadata>,
     pub acks: Vec<Option<RemoteAckRegistration>>,
     pub admission: Option<RemoteAckRegistration>,
+}
+
+/// The lifetime of the branch that a payload's rows belong to, and where the rows came from.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayPayloadBranch {
+    /// Which of the key's successive branches holds the rows.
+    pub incarnation: u64,
+    pub origin: RelayRowsOrigin,
+}
+
+/// Where a branch's rows came from, which decides whether they keep its `TTL` from counting.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RelayRowsOrigin {
+    /// The branch accepted them, or made them of what it accepted.
+    Accepted,
+    /// The branch made them by itself, as a generator does.
+    Generated,
 }
 
 /// The stable position of one relay batch in its sender-owned logical channel.
@@ -804,6 +831,8 @@ pub enum TransportPositionEnvelope {
 pub struct IngestorRateLimitDescribeEnvelope {
     /// How many times the unit paused its source.
     pub paused_total: u64,
+    /// Messages returned unconsumed to their transport or answered not taken by a `PAUSE` clause.
+    pub returned_total: u64,
     /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub throttled_total: u64,
     /// How long it paused its source, in milliseconds of the physical clock.
@@ -950,6 +979,14 @@ pub enum EntityGatePurpose {
     /// handoff.
     PartitionChange,
     OwnershipHandoff,
+    /// An `ALTER` that changes an ingestor's `INSTANCES` layout. It freezes and transfers unit
+    /// ownership state like [`Self::OwnershipHandoff`], while surviving ingestor instances keep
+    /// honoring their declared `ON QUIESCE` mode (`BUFFER`, `DROP`, `SUSPEND`).
+    IngestorLayoutChange,
+    /// Disables quiesce buffering on ingestor instances about to be removed or moved off their
+    /// node by an `ALTER` that changes `INSTANCES`, before surviving instances pause, so departing
+    /// instances unsubscribe and drain into the still-running graph.
+    DepartingIngestorUnits,
     WasmStateReset(WasmStateResetScope),
 }
 
@@ -959,14 +996,24 @@ impl EntityGatePurpose {
             Self::ModelAlteration => "model alteration",
             Self::PartitionChange => "partition count change",
             Self::OwnershipHandoff => "ownership handoff",
+            Self::IngestorLayoutChange => "ingestor layout change",
+            Self::DepartingIngestorUnits => "departing ingestor drain",
             Self::WasmStateReset(_) => "WASM state reset",
         }
+    }
+
+    /// Whether this gate freezes drained units for ownership-handoff state capture and transfer.
+    pub const fn is_ownership_handoff(self) -> bool {
+        matches!(self, Self::OwnershipHandoff | Self::IngestorLayoutChange)
     }
 
     /// Whether the units this gate holds keep what they park, a share a window retains or a
     /// message waiting on materialized state, so a drain does not wait for it.
     pub const fn keeps_parked_work(self) -> bool {
-        matches!(self, Self::OwnershipHandoff | Self::PartitionChange)
+        matches!(
+            self,
+            Self::OwnershipHandoff | Self::IngestorLayoutChange | Self::PartitionChange
+        )
     }
 }
 
@@ -1098,6 +1145,11 @@ pub enum DrainWatch {
     /// Settles once the node carried out one step of the rehearsal of a failed partition topology
     /// publication, while its ingestors kept running.
     PublicationRehearsal(publication_rehearsal::PublicationRehearsalRequest),
+    /// Stands: how far the node is with saving a unit it owns and having the unit's replicas copy
+    /// it. It settles only when the node can no longer answer for the unit.
+    UnitSync(domain_sync::UnitSyncRequest),
+    /// Stands: whether the node's copy of a unit has reached what the unit's owner saved.
+    UnitCopy(domain_sync::UnitCopyRequest),
 }
 
 impl DrainWatch {
@@ -1114,7 +1166,9 @@ impl DrainWatch {
             | Self::StopReport(_)
             | Self::PartitionTransition(_)
             | Self::RecordDelivery(_)
-            | Self::PublicationRehearsal(_) => None,
+            | Self::PublicationRehearsal(_)
+            | Self::UnitSync(_)
+            | Self::UnitCopy(_) => None,
         }
     }
 
@@ -1130,6 +1184,8 @@ impl DrainWatch {
             Self::RecordDelivery(request) => &request.coordination,
             Self::StateChange(request) => &request.coordination,
             Self::PublicationRehearsal(request) => &request.coordination,
+            Self::UnitSync(request) => &request.coordination,
+            Self::UnitCopy(request) => &request.coordination,
         }
     }
 
@@ -1145,6 +1201,8 @@ impl DrainWatch {
             Self::RecordDelivery(request) => &request.domain,
             Self::StateChange(request) => &request.domain,
             Self::PublicationRehearsal(request) => &request.domain,
+            Self::UnitSync(request) => &request.domain,
+            Self::UnitCopy(request) => &request.domain,
         }
     }
 }
@@ -1169,6 +1227,8 @@ pub enum DrainStatus {
     StateChange(state_change::StateChangeRunAnswer),
     /// The node carried out the step it was asked for.
     PublicationRehearsal,
+    UnitSync(domain_sync::UnitSyncStatus),
+    UnitCopy(domain_sync::UnitCopyStatus),
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1485,7 +1545,7 @@ impl Transport {
         self.inner.stream_slots_for_class(class)
     }
 
-    /// Concurrent bulk transfer streams this transport's `bulk_window` budget backs per peer.
+    /// Concurrent bulk transfer slots per peer, bounded by the node's transfer memory and HTTP/2.
     pub fn bulk_transfer_stream_capacity(&self) -> usize {
         self.inner.bulk_transfer_streams()
     }
@@ -1924,11 +1984,6 @@ pub enum TransportError {
         peer: ClusterNodeName,
         deadline: ExchangeDeadlineKind,
     },
-    #[error(
-        "a {window}-byte bulk receive window does not fit the {budget}-byte bulk_window memory \
-         budget that backs it"
-    )]
-    BulkReceiveWindowUnbacked { window: u64, budget: u64 },
     #[error("no bulk receive window was reserved for a stream to node '{peer}'")]
     BulkReceiveWindowRefused { peer: ClusterNodeName },
     #[error("transport is shutting down")]
@@ -2104,7 +2159,6 @@ impl TransportError {
             | Self::Http(_)
             | Self::PayloadTooLarge { .. }
             | Self::RelayRowDescriptions { .. }
-            | Self::BulkReceiveWindowUnbacked { .. }
             | Self::Http2StreamCapacity { .. }
             | Self::InvalidConnectionSlot { .. }
             | Self::InvalidHandshake(_)

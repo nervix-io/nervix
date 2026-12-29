@@ -305,8 +305,9 @@ async fn the_batches_of_a_reader_that_moves_here_wait_for_it_here() {
     assert_eq!(source_answer(sent.source).await, AckOutcome::Ack);
 }
 
-/// A reader that the schedule runs nowhere for now has not read what waited for it, so the source
-/// hears that and can send it again. One that left the graph has nothing left to read.
+/// A reader that the schedule runs nowhere for now keeps its batches parked in the part while the
+/// relay runs (refusing them once the relay ends), whereas one that left the graph has nothing left
+/// to read and is acknowledged immediately.
 #[rstest::rstest]
 #[case::it_runs_nowhere(true)]
 #[case::it_left_the_graph(false)]
@@ -326,8 +327,15 @@ async fn the_batches_of_a_reader_without_a_node_are_answered(#[case] unplaced: b
     }
     part.reassign_forwards(&unit.remote_readers(), &[]);
 
-    let answer = source_answer(sent.source).await;
-    assert_eq!(answer == AckOutcome::Ack, !unplaced, "{answer:?}");
+    if unplaced {
+        assert_eq!(part.usage().taken, 1);
+        part.end(RelayEnd::Stopped);
+        let answer = source_answer(sent.source).await;
+        assert!(matches!(answer, AckOutcome::NoAck(_)), "{answer:?}");
+    } else {
+        let answer = source_answer(sent.source).await;
+        assert_eq!(answer, AckOutcome::Ack);
+    }
     assert_eq!(part.usage().taken, 0);
 }
 

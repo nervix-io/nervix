@@ -18,6 +18,8 @@
     )
 )]
 
+use nervix_execution::MemoryClass;
+
 use super::*;
 
 /// What proving that one branch's saved guest state restores needs besides the copy: the module the
@@ -350,9 +352,7 @@ impl Runtime {
         let capacity = self
             .inner
             .executor
-            .snapshot()
-            .restore_metadata_memory
-            .capacity_bytes;
+            .budget_capacity(nervix_execution::DataKind::Source);
         if stored.metadata.length > capacity {
             // No charge of the class could ever cover the copy, so it is read as a restart reads
             // it.
@@ -562,7 +562,7 @@ mod tests {
         reads.fetch_add(1, Ordering::Relaxed);
         let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
         let charge = executor
-            .reserve(MemoryClass::RestoreMetadata, length)
+            .reserve(nervix_execution::DataKind::Source, length)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         Ok((copy.clone(), charge))
@@ -592,7 +592,7 @@ mod tests {
         }
 
         assert_eq!(
-            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
+            executor.reserved(nervix_execution::DataKind::Source),
             0,
             "a proof waiting for state-read room holds no restore metadata"
         );
@@ -605,10 +605,7 @@ mod tests {
         proved.await.expect("the saved state restores");
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-        assert_eq!(
-            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
-            0
-        );
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Source), 0);
     }
 
     #[nervix_primitives::test]
@@ -631,9 +628,6 @@ mod tests {
             "a guest that grew past its share is restored again within a larger one"
         );
         assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-        assert_eq!(
-            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
-            0
-        );
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Source), 0);
     }
 }

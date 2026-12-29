@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use ahash::HashMap;
-use nervix_interconnect::BranchTableEntryWire;
+use nervix_interconnect::{BranchTableEntryWire, BranchTableStanding};
 use nervix_models::{
     CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType,
     PartitionEpochNumber, RelayName, SchemaField,
@@ -25,7 +25,7 @@ use super::*;
 use crate::{
     runtime::{
         correlator_state::cases::{Correlator, SETTLE_ORDERS},
-        parametrizer_partition::{BranchTableView, tenant_order},
+        parametrizer_partition::BranchTableView,
         partition_claims::UnitPartitionTransition,
         processor_branch_task::stepped_unit::SteppedUnit,
         processor_wasm_state_reset::processor_reset_targets,
@@ -126,26 +126,23 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     assert!(targets.is_empty());
 
     let beta = string_branch_key("tenant", "beta").expect("the fixture branch key must be present");
-    let owner_view = BranchTableView::replace_from_wire(
-        tenant_order(),
+    let owner_view = BranchTableView::of_test_table(
         named("node-1"),
-        1,
         vec![
             BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(alpha.clone())),
                 incarnation: 1,
-                draining: false,
+                standing: BranchTableStanding::Living,
                 wasm: nervix_models::BranchWasmStates::none(),
             },
             BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(beta.clone())),
                 incarnation: 2,
-                draining: true,
+                standing: BranchTableStanding::Draining,
                 wasm: nervix_models::BranchWasmStates::none(),
             },
         ],
-    )
-    .expect("the owner view must decode its two branch keys");
+    );
     let targets = reset_target_keys(
         &processor,
         &parametrized,
@@ -244,12 +241,11 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
             entries.push(BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some((*key).clone())),
                 incarnation: 1,
-                draining: false,
+                standing: BranchTableStanding::Living,
                 wasm: nervix_models::BranchWasmStates::none(),
             });
         }
-        BranchTableView::replace_from_wire(tenant_order(), named("node-1"), 1, entries)
-            .expect("the owner view must decode its branch keys")
+        BranchTableView::of_test_table(named("node-1"), entries)
     };
     let select =
         |template: &BranchTemplate, held: &[&BranchKey], view: Option<&BranchTableView>| {
@@ -523,7 +519,7 @@ mod accepted_work_shuttle {
                 for end in [End::EnforcedStop, End::Removal] {
                     nervix_primitives::task::consume_budget().await;
                     let executor = single_worker_executor();
-                    let filled = FilledCpuPlace::fill_with_bulk_charge(
+                    let filled = FilledCpuPlace::fill_with_command_charge(
                         &executor,
                         nervix_execution::CpuSemaphore::DataPath,
                     )
@@ -564,7 +560,7 @@ mod accepted_work_shuttle {
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.data.total_bytes, 0);
-                    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.data_path.running, 0);
                     assert_eq!(snapshot.data_path.waiting, 0);
                     // The branch may be withdrawn after it was granted a permit but before it ran.
@@ -575,92 +571,6 @@ mod accepted_work_shuttle {
                 }
             });
         });
-    }
-}
-
-#[cfg(feature = "shuttle")]
-mod set_aside_input_shuttle {
-    use nervix_interconnect::{RemoteOperationFailure, RemoteOperationSubject};
-
-    use super::*;
-    use crate::runtime::parametrizer_partition::{BranchOwnershipError, PartitionMove};
-
-    #[derive(Clone, Copy)]
-    enum End {
-        StopWithTheDomain,
-        HandoverOrDrop,
-    }
-
-    /// A batch stays in its relay while a planned move keeps the owner of its partition from
-    /// deciding, and a unit ends only once it is done with that batch. The operation that ends the
-    /// unit can be what keeps the move from ending on this node. So the question about the batch
-    /// ends its wait once the unit is told to stop, to hand over or to end with its processor,
-    /// wherever that finds the wait, and not before. No move ends in this model, so a wait that
-    /// missed the signal would last for good, which Shuttle reports as a deadlock. The check runs
-    /// the wait alone. That a branch and its unit wait this way, and what becomes of the batch, is
-    /// what the owner tests of a planned move show.
-    #[test]
-    fn shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move() {
-        for end in [End::StopWithTheDomain, End::HandoverOrDrop] {
-            nervix_model_harness::shuttle::check_interleavings(move || {
-                shuttle::future::block_on(an_end_racing_a_wait_for_a_move(end));
-            });
-        }
-    }
-
-    async fn an_end_racing_a_wait_for_a_move(end: End) {
-        let runtime = Runtime::default();
-        let refused_by_a_resting_owner = || {
-            Report::new(BranchOwnershipError::Refused(
-                RemoteOperationFailure::not_ready(RemoteOperationSubject::moving_unit(
-                    &domain("default"),
-                    NodeUnitRef::new(
-                        NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
-                        Unit::SINGLE,
-                    ),
-                    &named("node-1"),
-                )),
-            ))
-        };
-        let mut watched = None;
-        let partition_move = loop {
-            nervix_primitives::task::consume_budget().await;
-            let refusal = refused_by_a_resting_owner();
-            match runtime.partition_move(watched, refusal).await {
-                Ok(PartitionMove::Found(found)) => watched = found,
-                Ok(PartitionMove::Underway(partition_move)) => break partition_move,
-                Err(refusal) => panic!("the unit can watch the move that refused it: {refusal:#}"),
-            }
-        };
-
-        let (unit, tenure) = watch::channel(UnitTenure::Stays);
-        let (domain_ends, stop) = watch::channel(false);
-        let question = BranchQuestion {
-            runtime,
-            domain: domain("default"),
-            parametrizer: named("by_tenant"),
-            stop: stop.clone(),
-            tenure: tenure.clone(),
-        };
-        let ending = nervix_primitives::task::spawn(async move {
-            match end {
-                End::StopWithTheDomain => {
-                    domain_ends.send_replace(true);
-                }
-                End::HandoverOrDrop => UnitTenure::leave(&unit),
-            }
-            // A domain keeps its signal, and a handle its unit, until the units have ended.
-            (domain_ends, unit)
-        });
-        question.wait_out(partition_move).await;
-
-        assert!(
-            *stop.borrow() || UnitTenure::ends(&tenure),
-            "a batch waits for its move until the unit is told to end"
-        );
-        let _signals = ending
-            .await
-            .assured("a panicking check task fails its Shuttle execution");
     }
 }
 
@@ -1296,10 +1206,12 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         .unix_nanos();
 
     let counters = runtime.node_quiesce_counters(&domain, node.clone());
+    let unit = DomainNodeUnitRef::single(node.in_domain(&domain));
+    let freeze_watch = OwnershipHandoffFreezeWatch::for_unit(&runtime, unit.clone());
     let freeze = runtime
         .inner
         .frozen_ownership_handoff_entities
-        .entry(DomainNodeUnitRef::single(node.in_domain(&domain)))
+        .entry(unit)
         .or_default()
         .clone();
     let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
@@ -1326,8 +1238,11 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         context,
         identity,
         branch,
-        intake,
-        branch_commands,
+        BranchTaskChannels {
+            intake,
+            commands: branch_commands,
+            claim_rest: None,
+        },
         counters.clone(),
         ProcessorSnapshotTask {
             shutdown_tx: snapshot_shutdown,
@@ -1342,6 +1257,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
         continued_copy: None,
         wasm_generation: None,
+        claim_rest: None,
         claimed: None,
         claimed_copy: None,
     };
@@ -1361,10 +1277,13 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
     .expect("the order waits in the branch");
 
     freeze.insert(gate.clone());
+    let hand_over = freeze_watch
+        .begin_hand_over(&gate)
+        .assured("the move freezes the unit");
     let (response, handed_over) = oneshot::channel();
     commands
         .send(ProcessorBranchCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            purpose: ProcessorCheckpointPurpose::OwnershipHandoff(hand_over),
             response,
         })
         .await
@@ -1374,7 +1293,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         .assured("the running branch answers a checkpoint")
         .expect("a correlator hands its records over");
     publication
-        .request_publication(Some(&requests))
+        .request_publication(&requests)
         .await
         .expect("a frozen branch answers its snapshot task");
     assert_eq!(
@@ -1390,7 +1309,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
     freeze.remove(&gate);
     inspect(&commands).await;
     publication
-        .request_publication(Some(&requests))
+        .request_publication(&requests)
         .await
         .expect("a thawed branch answers its snapshot task");
     assert!(publication.published_revision() > without_orders);
@@ -1463,7 +1382,16 @@ async fn run_junction_branch(
         requests: None,
     };
     run_processor_branch_task(
-        context, identity, branch, intake, commands, counters, snapshot,
+        context,
+        identity,
+        branch,
+        BranchTaskChannels {
+            intake,
+            commands,
+            claim_rest: None,
+        },
+        counters,
+        snapshot,
     )
     .await;
 }
@@ -1708,8 +1636,11 @@ mod beside_a_waiting_batch {
 
     use super::*;
     use crate::{
-        runtime::processor_branch_benchmark::{
-            FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
+        runtime::{
+            processor_branch_benchmark::{
+                FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
+            },
+            test_fixtures::TestUnitFreeze,
         },
         runtime_ack::{AckCompletion, AckOutcome},
     };
@@ -1774,6 +1705,14 @@ mod beside_a_waiting_batch {
             },
         );
         (batch, completions)
+    }
+
+    /// Freezes the unit of the fixture's branch, whose processor is of kind `kind`, as a planned move
+    /// does.
+    fn freeze(fixture: &ProcessorBranchFixture, kind: ModelKind) -> TestUnitFreeze {
+        let processor = NodeRef::new(kind, &fixture.processor);
+        let unit = DomainNodeUnitRef::single(processor.in_domain(&fixture.domain));
+        TestUnitFreeze::of(&fixture.runtime, unit)
     }
 
     async fn checkpoint(
@@ -1880,7 +1819,9 @@ mod beside_a_waiting_batch {
             fixture.batch(0, 2, |row| 10 - row, AckSet::empty),
         )
         .await;
-        let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::OwnershipHandoff).await;
+        let freeze = freeze(&fixture, ModelKind::Reorderer);
+        let handed_over = ProcessorCheckpointPurpose::OwnershipHandoff(freeze.begin_hand_over());
+        let mut answer = checkpoint(&fixture, handed_over).await;
         timeout(MEANWHILE, &mut answer)
             .await
             .expect_err("a move's checkpoint waits for the batch in hand");
@@ -1916,6 +1857,7 @@ mod beside_a_waiting_batch {
             .load();
         assert_ne!(published.revision, 0, "the checkpoint publishes");
         assert!(published.value.is_none(), "the move carries no row");
+        freeze.lift();
         fixture
             .stop(
                 ProcessorBranchStopMode::Evict,
@@ -2110,7 +2052,7 @@ mod waiting_for_required_state {
             )
             .await
             .expect("the junction branch builds")
-            .start(VecDeque::new());
+            .start(VecDeque::new(), None);
             let incoming = ProcessorFeed::unparametrized(&runtime, &domain, &input, 1);
             let counters = runtime.unit_quiesce_counters(&domain, template.owner.clone());
             let reads = UnitRelays::read_by_one_branch(

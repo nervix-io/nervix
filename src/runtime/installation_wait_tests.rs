@@ -441,8 +441,8 @@ async fn a_batch_given_back_does_not_hold_up_an_installation_that(
         panic!("a batch that awaits no route fails its row");
     };
     assert!(
-        reason.contains("only after work it has in hand ended")
-            && reason.contains("another node owns the relay by now"),
+        reason.contains("while an installation waits for work in hand")
+            && reason.contains("another node owns its relay unit by now"),
         "the failure names the installation and why the owner took nothing: {reason}"
     );
 }

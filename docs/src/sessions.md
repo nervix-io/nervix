@@ -54,10 +54,15 @@ Current session behavior:
 - `BLOCKING` delivery waits for room in the session's subscription queue, which holds back every
   branch of the relay that has no place left for its next batch, while `DROPPING` discards rows when
   that queue is full and reports how many it discarded before its next rows; the queue holds 16
-  frames shared by every subscription of the session, and a count still outstanding when the
-  subscription ends is not reported
-- a subscription keeps no branch alive: when a branch is removed, the session gets the rows it had
-  not read of it as far as its queue has room at that moment, and is told how many it did not get
+  frames shared by every subscription of the session, and a count still outstanding when a
+  `DROPPING` subscription ends is not reported
+- a subscription keeps no branch alive. A `BLOCKING` subscription waits for room only while the
+  branch of its rows takes records: once the branch's [`TTL`](relay.md#ttl) has passed or the branch
+  limit has evicted it, the rows of that branch that find no room are discarded, and the session is
+  told how many as soon as there is room again. That holds on every node a session can connect to,
+  also on one that runs no part of the domain's graph. Such a node [is
+  told](data-plane-concurrency.md#what-a-branch-has-in-motion) when a branch ends. If the node that
+  ended the branch fails before it has said so, the subscription waits until the session reads on
 - subscription changes belong to the session rather than to a transaction, so `CREATE SUBSCRIPTION`
   and `DELETE SUBSCRIPTION` are refused while the session holds a transaction
 - subscription events are delivered asynchronously to the connected client session
@@ -124,8 +129,8 @@ interest in a relay while at least one of its subscriptions holds it; see
 
 Subscriptions are live views. They do not replay rows, keep durable offsets, or deliver exactly
 once. A session is told of the rows it lost where the server knows of them: a `DROPPING`
-subscription reports the rows it discarded, every subscription reports the rows a removed branch
-left unread, and rows a filter could not evaluate, rows of a batch whose domain time could not be
+subscription reports the rows it discarded, a `BLOCKING` one the rows it had not read when their
+branch ended, and rows a filter could not evaluate, rows of a batch whose domain time could not be
 read, and every selected row of a batch the encoder could not fit into a frame are reported as
 skipped. A node the session is attached to that falls silent, frozen or overloaded, keeps its
 subscriptions and receives the rows of that time afterwards, unless it stays silent for
@@ -438,18 +443,20 @@ itself, which leaves nothing changed:
 | Refused `InvalidStatement` | The start does not name exactly one `RESTORE` statement. |
 | Refused `SizeMismatch` | The chunks add up to more, or fewer, bytes than the start declares. |
 | Refused `DigestMismatch` | The archive's bytes do not have the digest the start declares. |
-| Refused `QuotaExceeded` | The archive is larger than the leader's whole staging quota, or the leader's staging area cannot hold it now. |
+| Refused `QuotaExceeded` | The archive is larger than the leader's whole staging area, or that area had no room for it before the retry validity of the execution reference ended. |
 | Refused `StagingFailed` | The leader could not write the archive to its staging area. |
 | A redirect outcome | The node is not the leader. |
 | An outcome at once | A restore under the reference already finished, which answers with its recorded outcome, or still applies on this node, which answers `OutcomeUnknown` with the `StillApplying` cause. |
 | The restore's outcome | The archive arrived, and the restore was refused, failed at a step, or completed. |
 
-A refusal is not recorded: sending the stream again stages the archive again. The leader stages
-the archive only as fast as the client sends it and refuses, rather than queues, an archive its
-staging area cannot hold now. The call is not bounded by the request timeout, because an archive
-may take far longer to send than a command takes to run; the Rust client bounds each frame by it
-instead, and then the wait for the reply once the last frame was sent. A call that ends before the
-last frame arrived changes nothing and releases what the leader staged for it. Once the whole
+A refusal is not recorded: sending the stream again stages the archive again. While the leader's
+staging area has no room for the archive, the leader reads no chunk and the stream waits; after that
+it stages the archive as fast as the client sends it. The call is not bounded by the request
+timeout, because an archive may take far longer to send than a command takes to run; the Rust client
+bounds each frame by it instead, and then the wait for the reply once the last frame was sent. When
+such a bound ends a call that waits for room, the client sends the stream again and waits again. A
+call that ends before the last frame arrived changes nothing and releases what the leader staged for
+it. Once the whole
 archive arrived, the restore goes on without the call.
 [Backup And Restore](backup-and-restore.md#restoring) describes restores.
 
@@ -587,6 +594,15 @@ stays changed. The client sends a `DELETE` again on its next session, and leaves
 caller, because running one twice could correct a row twice. See
 [Changing State](./state-inspection.md#changing-state) and [State Change
 Report](./client-session-protocol.md#state-change-report).
+
+## Memory Warnings
+
+A `COMMIT`, or a statement that changes a graph on its own, returns the typed
+`CommandOutcome.memory_warnings` when the memory planned for the change does not fit a server or is not
+known yet. The change is made all the same, and the warnings are part of the recorded outcome, so a client
+that asks again under the same execution reference gets the same ones. See [When Nervix
+Warns](./memory-planning.md#when-nervix-warns) and [Memory
+Warnings](./client-session-protocol.md#memory-warnings).
 
 ## Listener Lifetimes
 

@@ -56,6 +56,7 @@ fn relay_payload_for(
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),

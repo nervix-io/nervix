@@ -273,22 +273,22 @@ impl MessageErrorRouteTask {
                 return;
             }
         };
-        if self
+        let flushed = self
             .remote_ack_timing
             .keep_alive_while(
                 &pending_acks,
-                self.runtime.ingest_stream_boundary_message(
+                std::pin::pin!(self.runtime.ingest_stream_boundary_message(
                     &self.route.domain,
                     &self.route.error_relay,
                     &self.target.services,
                     &batch,
-                ),
+                )),
             )
-            .await
-            .is_err()
-        {
+            .await;
+        if let Err(rejected) = flushed {
+            let refused = rejected.release_taken(&source_acks);
             self.report_failure(
-                &source_acks,
+                refused,
                 format!(
                     "{} '{}' failed to flush message errors to relay '{}' in domain '{}'",
                     self.route.node.kind.as_str(),
@@ -692,12 +692,12 @@ impl Runtime {
             .remote_ack_timing
             .keep_alive_while_pending(
                 delivery.source_acks.as_slice(),
-                self.ingest_stream_boundary_message(
+                std::pin::pin!(self.ingest_stream_boundary_message(
                     &route.key.domain,
                     &route.key.error_relay,
                     services,
                     &delivery.batch,
-                ),
+                )),
             )
             .await;
         if published.is_err() {
@@ -949,6 +949,46 @@ pub(super) mod tests {
         worker.shutdown().await;
         assert!(matches!(*worker.task.lock(), MessageErrorRouteState::Ended));
         assert!(!worker.activate(task.runtime, &plan));
+    }
+
+    /// Every task that can fail a row holds the way of that row's record to its relay, so keeping
+    /// the row's sources alive on that way takes no room for a second copy of it.
+    #[nervix_primitives::test]
+    async fn a_failed_rows_record_is_stored_once_on_its_way_to_its_relay() {
+        let immediate = RuntimeFlushPolicy::Immediate {
+            minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
+        };
+        let mut task = test_task(
+            immediate,
+            RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
+        );
+        let runtime = task.runtime.clone();
+        let services = task.target.services.clone();
+        let plan = test_plan(
+            task.route.clone(),
+            MessageErrorRouteTarget {
+                services: services.clone(),
+            },
+            immediate,
+        );
+        let (delivery, _completion) = test_delivery();
+
+        let handed_on = size_of_val(&runtime.ingest_stream_boundary_message(
+            &plan.key.domain,
+            &plan.key.error_relay,
+            &services,
+            &delivery.batch,
+        ));
+        let published = size_of_val(&runtime.publish_message_error_delivery(&plan, delivery));
+        assert!(
+            published < 2 * handed_on,
+            "a record whose way to its relay takes {handed_on} bytes is published in {published}"
+        );
+        let flushed = size_of_val(&task.flush_key(&None));
+        assert!(
+            flushed < 2 * handed_on,
+            "a record whose way to its relay takes {handed_on} bytes is flushed in {flushed}"
+        );
     }
 
     #[nervix_primitives::test]

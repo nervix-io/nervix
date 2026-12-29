@@ -117,6 +117,7 @@ fn relay_payload(delivery: RelayDelivery, ack_id: u64, sender: &Transport) -> Re
         relay: RelayName::parse("records").assured("fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc,
         metadata: Vec::new(),
         acks: Vec::new(),

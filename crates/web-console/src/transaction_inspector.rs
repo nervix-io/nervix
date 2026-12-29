@@ -32,7 +32,10 @@ use nervix_web_console::graph::{
     viewport::{Extent, GraphBounds, Viewport},
 };
 
+use self::memory_plan::MemoryPlanView;
 use crate::{ConsoleRequest, event_target_input, request_handoff::RequestSender};
+
+mod memory_plan;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PreviewKey {
@@ -373,10 +376,10 @@ pub(super) fn TransactionInspector(
     }
 }
 
-/// Draws one typed impact report: its outline of execution steps and operations, its relations,
-/// and the canvas they project onto, with the summary `summary` reads above the outline. The view
-/// keeps its scope, viewport and selection while the report changes, and shows `waiting` while
-/// there is no report.
+/// Draws one typed impact report: its outline of execution steps and operations, its memory plan,
+/// its relations, and the canvas they project onto, with the summary `summary` reads above the
+/// outline. The view keeps its scope, viewport and selection while the report changes, and shows
+/// `waiting` while there is no report.
 #[component]
 pub(super) fn ImpactReportView(
     report: Signal<Option<TransactionImpactReport>>,
@@ -531,6 +534,7 @@ pub(super) fn ImpactReportView(
                         }
                     />
                     <p class="inspector-scope">{move || scope_summary(report.get().as_ref(), selection.get(), outcome.get())}</p>
+                    <MemoryPlanView report=report scope=selection />
                     <details class="inspector-relation-list">
                         <summary>"Relations"</summary>
                         <For each=move || match drawing.get() {

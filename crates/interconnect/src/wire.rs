@@ -61,8 +61,8 @@ pub(crate) const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x75, 0xa0, 0x96, 0x01, 0x12, 0x9f, 0x41, 0xd1, 0x78, 0x44, 0x8f, 0x67, 0xe4, 0x56, 0x02, 0x32,
-    0xf8, 0xe2, 0x0f, 0x54, 0xe5, 0xd4, 0x91, 0x0c, 0x56, 0x1b, 0x3f, 0x24, 0xc6, 0x2c, 0x7b, 0xee,
+    0xa6, 0x7c, 0xc2, 0x9c, 0x7d, 0xb6, 0x3b, 0x9c, 0x83, 0x9d, 0xc3, 0x94, 0xd3, 0x78, 0xbf, 0x8a,
+    0xea, 0xf9, 0x96, 0x34, 0x39, 0xc1, 0xff, 0x80, 0xdd, 0xf6, 0x97, 0xf1, 0xc6, 0xf8, 0xc1, 0x36,
 ]);
 
 /// A request's place among the requests of its joint stream, by which its answer names it.
@@ -267,6 +267,7 @@ pub struct RelayMetadata {
     /// The unit of `relay` that the batch is addressed to.
     pub unit: nervix_models::Unit,
     pub branch: Option<RelayPayloadBranch>,
+    pub key: nervix_models::RemoteBranchKey,
     pub metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
     pub acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
     pub admission: Option<nervix_models::RemoteAckRegistration>,
@@ -282,6 +283,7 @@ impl From<RelayPayload> for RelayMetadata {
             relay: payload.relay,
             unit: payload.unit,
             branch: payload.branch,
+            key: payload.key,
             metadata: payload.metadata,
             acks: payload.acks,
             admission: payload.admission,
@@ -298,7 +300,8 @@ impl RelayMetadata {
             domain: payload.domain.clone(),
             relay: payload.relay.clone(),
             unit: payload.unit,
-            branch: payload.branch.clone(),
+            branch: payload.branch,
+            key: payload.key.clone(),
             metadata: payload.metadata.clone(),
             acks: payload.acks.clone(),
             admission: payload.admission.clone(),
@@ -316,6 +319,7 @@ impl RelayMetadata {
             relay: self.relay,
             unit: self.unit,
             branch: self.branch,
+            key: self.key,
             batch_ipc,
             metadata: self.metadata,
             acks: self.acks,

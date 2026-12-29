@@ -29,7 +29,7 @@
     )
 )]
 
-use std::num::NonZeroU64;
+use std::{future::Future, num::NonZeroU64};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -220,6 +220,14 @@ impl ActiveDelivery {
                 biased;
                 _ = self.sender.lane.withdrawn() => return DeliveryStop::Withdrawn,
                 batch = receiver.next() => batch,
+                // No rows may ever follow for the report to go ahead of.
+                reported = self.sender.send_loss_report(), if self.sender.owes_loss_report() => {
+                    if reported.is_err() {
+                        return DeliveryStop::Withdrawn;
+                    }
+                    self.sender.dropped_rows = 0;
+                    continue;
+                }
             };
             let delivered = match batch {
                 Some(SubscribedBatch::Due(batch)) => self.deliver_batch(&batch, receiver).await,
@@ -241,18 +249,24 @@ impl ActiveDelivery {
     ) -> Result<(), LaneClosed> {
         let selection = self.select(batch).await;
         if let Some(skipped) = selection.skipped {
-            self.report_skipped(skipped, receiver).await?;
+            self.report_skipped(skipped, batch.branch_drains(), receiver)
+                .await?;
         }
         let frames = match self.encode(batch, &selection.rows) {
             Ok(frames) => frames,
-            Err(skipped) => return self.report_skipped(skipped, receiver).await,
+            Err(skipped) => {
+                return self
+                    .report_skipped(skipped, batch.branch_drains(), receiver)
+                    .await;
+            }
         };
         for frame in frames {
             nervix_primitives::task::consume_budget().await;
             match self.sender.behavior {
                 SubscriptionDeliveryBehavior::Blocking => {
                     self.report_lost(receiver).await?;
-                    self.queue(frame.frame, receiver).await?;
+                    self.queue_rows(frame, batch.branch_drains(), receiver)
+                        .await?;
                 }
                 SubscriptionDeliveryBehavior::Dropping => self.sender.offer_rows(frame)?,
             }
@@ -353,6 +367,50 @@ impl ActiveDelivery {
         queued
     }
 
+    /// Queues `frame` while its branch lives, counting its rows as lost if `drains` completes
+    /// before the lane has room. Also accounts for any offered batches of already-ended branches.
+    async fn queue_rows(
+        &mut self,
+        frame: SubscriptionRowFrame,
+        drains: impl Future<Output = ()>,
+        receiver: &mut RelaySubscriptionReceiver,
+    ) -> Result<(), LaneClosed> {
+        let SubscriptionRowFrame { frame, rows } = frame;
+        let rows = u64::try_from(rows.get())
+            .assured("supported targets have a pointer width no larger than u64");
+        let mut lost = 0_u64;
+        let mut drains = std::pin::pin!(drains);
+        let queued = {
+            let mut offers = true;
+            let sending = self.sender.lane.send(frame);
+            let mut sending = std::pin::pin!(sending);
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let offered = nervix_primitives::select! {
+                    biased;
+                    queued = &mut sending => break queued,
+                    () = &mut drains => {
+                        lost = lost
+                            .checked_add(rows)
+                            .assured("the rows of batches this node held in memory number fewer than 2^64");
+                        break Ok(());
+                    }
+                    offered = receiver.next_offered(), if offers => offered,
+                };
+                match offered {
+                    Some(batch) => {
+                        lost = lost.checked_add(self.selected_rows(&batch).await).assured(
+                            "the rows of batches this node held in memory number fewer than 2^64",
+                        );
+                    }
+                    None => offers = false,
+                }
+            }
+        };
+        self.sender.count_dropped(lost);
+        queued
+    }
+
     /// How many rows of `batch` the subscription selects or could not evaluate, which are those its
     /// client would have heard of.
     async fn selected_rows(&self, batch: &RelayRecordBatch) -> u64 {
@@ -384,12 +442,44 @@ impl ActiveDelivery {
     async fn report_skipped(
         &mut self,
         skipped: SkippedRows,
+        drains: impl Future<Output = ()>,
         receiver: &mut RelaySubscriptionReceiver,
     ) -> Result<(), LaneClosed> {
-        match self.sender.skipped_notice(skipped) {
-            Some(notice) => self.queue(notice, receiver).await,
-            None => Ok(()),
-        }
+        let rows = skipped.rows.get();
+        let Some(notice) = self.sender.skipped_notice(skipped) else {
+            return Ok(());
+        };
+        let mut drains = std::pin::pin!(drains);
+        let mut lost = 0_u64;
+        let queued = {
+            let mut offers = true;
+            let sending = self.sender.lane.send(notice);
+            let mut sending = std::pin::pin!(sending);
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let offered = nervix_primitives::select! {
+                    biased;
+                    queued = &mut sending => break queued,
+                    () = &mut drains => {
+                        lost = lost
+                            .checked_add(rows)
+                            .assured("the rows of batches this node held in memory number fewer than 2^64");
+                        break Ok(());
+                    }
+                    offered = receiver.next_offered(), if offers => offered,
+                };
+                match offered {
+                    Some(batch) => {
+                        lost = lost.checked_add(self.selected_rows(&batch).await).assured(
+                            "the rows of batches this node held in memory number fewer than 2^64",
+                        );
+                    }
+                    None => offers = false,
+                }
+            }
+        };
+        self.sender.count_dropped(lost);
+        queued
     }
 
     /// Tells the client why the server ended the generation. It is the generation's last frame.
@@ -435,7 +525,7 @@ struct SubscriptionSender {
     limits: SessionLimits,
     behavior: SubscriptionDeliveryBehavior,
     /// Rows the subscription lost that its client has not been told about yet: those a dropping
-    /// one discarded, and those of ended branches it had no room for.
+    /// one discarded, and those of ended or draining branches it had no room for.
     dropped_rows: u64,
     losses: DeliveryLosses,
 }
@@ -488,11 +578,71 @@ impl SubscriptionSender {
         )
     }
 
+    async fn send_notice(
+        &self,
+        frame: Result<EncodedFrame<ServerFrame>, Report<WireEncodeError>>,
+    ) -> Result<(), LaneClosed> {
+        match self.notice(frame) {
+            Some(frame) => self.lane.send(frame).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Tells the client of rows it does not get, waiting for room for as long as their branch
+    /// lives. Once `drains` says that it ends, the subscription counts them as dropped instead.
+    #[cfg(test)]
+    async fn report_skipped(
+        &mut self,
+        skipped: SkippedRows,
+        drains: impl Future<Output = ()>,
+    ) -> Result<(), LaneClosed> {
+        let rows = skipped.rows.get();
+        let frame = SubscriptionRowsSkipped {
+            subscription: self.handle.clone(),
+            cause: skipped.cause,
+            skipped_rows: skipped.rows,
+            message: skipped.message,
+        }
+        .encode(&self.limits);
+        nervix_primitives::select! {
+            biased;
+            sent = self.send_notice(frame) => sent,
+            () = drains => {
+                self.count_dropped(rows);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a blocking subscription dropped rows of a branch that ended, which its client has
+    /// not been told about yet. It reports them as soon as the lane has room, where a dropping one
+    /// reports its losses only before its next rows.
+    fn owes_loss_report(&self) -> bool {
+        matches!(self.behavior, SubscriptionDeliveryBehavior::Blocking) && self.dropped_rows > 0
+    }
+
+    /// Tells the client how many rows the subscription dropped since its last report, waiting for
+    /// room. The caller starts the next count.
+    async fn send_loss_report(&self) -> Result<(), LaneClosed> {
+        let Some(dropped_rows) = NonZeroU64::new(self.dropped_rows) else {
+            return Ok(());
+        };
+        let lost = SubscriptionDeliveryLost {
+            subscription: self.handle.clone(),
+            dropped_rows,
+        }
+        .encode(&self.limits);
+        self.send_notice(lost).await
+    }
+
     async fn report_end(
         &self,
         reason: SubscriptionEndReason,
         message: String,
     ) -> Result<(), LaneClosed> {
+        if self.owes_loss_report() {
+            self.send_loss_report().await?;
+        }
         let frame = SubscriptionEnded {
             subscription: self.handle.clone(),
             reason,
@@ -549,6 +699,38 @@ impl SubscriptionSender {
                 Ok(())
             }
             Err(LaneRefusal::Closed) => Err(LaneClosed),
+        }
+    }
+
+    /// Queues one frame of rows. A dropping subscription discards the frame when the lane is full
+    /// and reports the loss before the next rows it delivers. A blocking one waits for room, and
+    /// holds the relay back meanwhile, for as long as the rows' branch lives. Once `drains` says
+    /// that the branch ends, it drops what finds no room and reports that too.
+    #[cfg(test)]
+    async fn send_rows(
+        &mut self,
+        frame: SubscriptionRowFrame,
+        drains: impl Future<Output = ()>,
+    ) -> Result<(), LaneClosed> {
+        match self.behavior {
+            SubscriptionDeliveryBehavior::Blocking => {
+                let SubscriptionRowFrame { frame, rows } = frame;
+                let rows = u64::try_from(rows.get())
+                    .assured("supported targets have a pointer width no larger than u64");
+                nervix_primitives::select! {
+                    biased;
+                    sent = async {
+                        self.send_loss_report().await?;
+                        self.dropped_rows = 0;
+                        self.lane.send(frame).await
+                    } => sent,
+                    () = drains => {
+                        self.count_dropped(rows);
+                        Ok(())
+                    }
+                }
+            }
+            SubscriptionDeliveryBehavior::Dropping => self.offer_rows(frame),
         }
     }
 
@@ -672,6 +854,16 @@ mod tests {
         event
     }
 
+    /// The branch of the rows lives as long as the test does.
+    fn living() -> impl Future<Output = ()> {
+        std::future::pending()
+    }
+
+    /// The branch of the rows is draining.
+    fn draining() -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+
     fn delivered_rows(event: ServerEvent) -> usize {
         let ServerEvent::SubscriptionRows(rows) = event else {
             panic!("expected subscription rows, found {event:?}");
@@ -685,16 +877,19 @@ mod tests {
         let (mut sender, mut frames, _outbound) = sender(SubscriptionDeliveryBehavior::Dropping);
         for _ in 0..nervix_models::SessionCapabilities::default().queue_capacity() {
             sender
-                .offer_rows(row_frame(&encoder, &[1]))
+                .send_rows(row_frame(&encoder, &[1]), living())
+                .await
                 .assured("the lane has room until it is full");
         }
         sender
-            .offer_rows(row_frame(&encoder, &[2, 3]))
+            .send_rows(row_frame(&encoder, &[2, 3]), living())
+            .await
             .assured("a full lane drops rows rather than closing");
         assert_eq!(sender.dropped_rows, 2, "a full lane drops the frame");
         // The loss is still unreported and finds no room either, so these rows are dropped too.
         sender
-            .offer_rows(row_frame(&encoder, &[4]))
+            .send_rows(row_frame(&encoder, &[4]), living())
+            .await
             .assured("a full lane drops rows rather than closing");
         assert_eq!(sender.dropped_rows, 3);
 
@@ -702,7 +897,8 @@ mod tests {
         assert_eq!(delivered_rows(next_event(&mut frames).await), 1);
         assert_eq!(delivered_rows(next_event(&mut frames).await), 1);
         sender
-            .offer_rows(row_frame(&encoder, &[5]))
+            .send_rows(row_frame(&encoder, &[5]), living())
+            .await
             .assured("the lane has room again");
         for _ in 2..nervix_models::SessionCapabilities::default().queue_capacity() {
             assert_eq!(delivered_rows(next_event(&mut frames).await), 1);
@@ -717,10 +913,105 @@ mod tests {
 
         sender.lane.withdrawal().withdraw();
         assert_eq!(
-            sender.offer_rows(row_frame(&encoder, &[6])),
+            sender.send_rows(row_frame(&encoder, &[6]), living()).await,
             Err(LaneClosed),
             "rows of a withdrawn subscription end its delivery"
         );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_blocking_subscription_drops_what_finds_no_room_once_its_branch_drains() {
+        let encoder = encoder();
+        let (mut sender, mut frames, _outbound) = sender(SubscriptionDeliveryBehavior::Blocking);
+        let capacity = nervix_models::SessionCapabilities::default().queue_capacity();
+        for _ in 0..capacity {
+            sender
+                .send_rows(row_frame(&encoder, &[1]), living())
+                .await
+                .assured("the lane has room until it is full");
+        }
+        timeout(
+            Duration::from_millis(50),
+            sender.send_rows(row_frame(&encoder, &[2]), living()),
+        )
+        .await
+        .expect_err("rows of a living branch wait for room");
+        assert!(!sender.owes_loss_report());
+
+        sender
+            .send_rows(row_frame(&encoder, &[2, 3]), draining())
+            .await
+            .assured("a draining branch waits for no session");
+        let skipped = SkippedRows {
+            cause: RowsSkippedCause::FilterFailed,
+            rows: NonZeroU64::MIN,
+            message: "session subscription predicate failed: division by zero".to_string(),
+        };
+        sender
+            .report_skipped(skipped, draining())
+            .await
+            .assured("a draining branch waits for no session");
+        assert_eq!(sender.dropped_rows, 3);
+        assert!(sender.owes_loss_report());
+
+        // The report goes ahead of the next rows, which wait for room as before.
+        let next = row_frame(&encoder, &[4]);
+        let ((), read) = futures_util::join!(
+            async {
+                sender
+                    .send_rows(next, living())
+                    .await
+                    .assured("the session reads again");
+            },
+            async {
+                let mut read = Vec::new();
+                for _ in 0..=capacity {
+                    read.push(next_event(&mut frames).await);
+                }
+                read
+            }
+        );
+        let (lost, delivered) = read.split_last().assured("the session read its frames");
+        assert_eq!(delivered.len(), capacity);
+        let ServerEvent::SubscriptionDeliveryLost(lost) = lost else {
+            panic!("the loss is reported before the rows that follow it, found {lost:?}");
+        };
+        assert_eq!(lost.dropped_rows.get(), 3);
+        assert_eq!(sender.dropped_rows, 0, "a reported loss starts a new count");
+        assert_eq!(delivered_rows(next_event(&mut frames).await), 1);
+    }
+
+    #[nervix_primitives::test]
+    async fn rows_that_find_room_are_delivered_although_their_branch_drains() {
+        let encoder = encoder();
+        let (mut sender, mut frames, _outbound) = sender(SubscriptionDeliveryBehavior::Blocking);
+        sender
+            .send_rows(row_frame(&encoder, &[1, 2]), draining())
+            .await
+            .assured("the lane has room");
+        assert_eq!(delivered_rows(next_event(&mut frames).await), 2);
+        assert_eq!(sender.dropped_rows, 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_blocking_subscription_reports_what_it_dropped_before_its_end() {
+        let (mut sender, mut frames, _outbound) = sender(SubscriptionDeliveryBehavior::Blocking);
+        sender.count_dropped(2);
+        sender
+            .report_end(
+                SubscriptionEndReason::RelayRemoved,
+                "the relay is gone".to_string(),
+            )
+            .await
+            .assured("the lane has room");
+        let ServerEvent::SubscriptionDeliveryLost(lost) = next_event(&mut frames).await else {
+            panic!("the loss is reported before the end");
+        };
+        assert_eq!(lost.dropped_rows.get(), 2);
+        assert!(matches!(
+            next_event(&mut frames).await,
+            ServerEvent::SubscriptionEnded(_)
+        ));
     }
 
     #[nervix_primitives::test]
@@ -732,7 +1023,10 @@ mod tests {
             message: "session subscription predicate failed: division by zero".to_string(),
         };
 
-        sender.offer_skipped(skipped).assured("the lane has room");
+        sender
+            .report_skipped(skipped, living())
+            .await
+            .assured("the lane has room");
 
         let ServerEvent::SubscriptionRowsSkipped(reported) = next_event(&mut frames).await else {
             panic!("skipped rows are reported as such");
@@ -751,7 +1045,7 @@ mod tests {
             message: "rows could not be encoded".to_string(),
         };
         assert_eq!(
-            sender.offer_skipped(gone),
+            sender.report_skipped(gone, living()).await,
             Err(LaneClosed),
             "a report for a withdrawn subscription ends its delivery"
         );

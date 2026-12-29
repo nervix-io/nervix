@@ -372,13 +372,16 @@ ALTER RELAY notifications
 ```
 
 The available operations are `SET CAPACITY`, `SET SCHEMA`, `SET PARAMETRIZED BY`, `SET UNPARAMETRIZED`,
-`SET MATERIALIZED STATE LAST BY TIMESTAMP`, and `DROP MATERIALIZED STATE`. Dropping materialized
-state when it is not configured is an error. The registry validates the complete resulting graph,
+`SET MATERIALIZED STATE LAST BY TIMESTAMP`, `DROP MATERIALIZED STATE`, `SET MEMORY REQUEST <bytes>` and
+`DROP MEMORY REQUEST`. Dropping materialized state when it is not configured is an error. Dropping a
+memory request that is not written changes nothing. The registry validates the complete resulting graph,
 so schema or parametrization changes must be submitted in the same transaction as every dependent model
 change needed to make the candidate graph valid.
 
 Capacity changes apply in place to the parts of a running domain's branches and keep every buffered
-batch. Schema and parametrization changes use domain pause because Arrow schemas and
+batch. A memory request changes only what is [planned](memory-planning.md) for the relay, so its
+change touches nothing that runs. Schema and parametrization changes use domain pause because Arrow
+schemas and
 parametrizations are compiled into producers and consumers. Materialized-state add/drop uses entity
 pause: Nervix gates and drains the relay, changes the relay's state-replica membership without
 replacing its branches' parts, advances the state epoch observed by readers, and releases the gate.
@@ -510,13 +513,56 @@ every live branch; see [Capacity Planning](./capacity-planning.md).
 
 The parametrizer declares the branch TTL. An unparametrized relay has no branch keys to expire.
 
-When a branch's TTL passes, its parametrizer partition removes the branch, and with it:
+A branch's TTL counts from the moment the branch is **drained**: every record it accepted is
+finished, so the branch holds nothing in motion and waits for no answer. A branch that receives
+nothing new but still holds records, because their destination is down for example, does not expire.
+It expires one TTL after the last of them is through, and a record it accepts in the meantime
+starts the count again. The TTL therefore never drops a record on its way.
+
+A record is in motion, and keeps its branch, while:
+
+- an ingestor's or reingestor's route collects it, or it waits for room in a relay
+- it lies in a relay, or on its way to another node, and a processor, reingestor or emitter has
+  still to take it
+- a processor collects it, runs it, orders it or waits for its match, a `REQUIRED WAIT` dependency
+  holds it, or a WASM guest does
+- a route collects its result until `FLUSH EACH` or `MAX BATCH SIZE` sends it on
+- an attached consumer has taken it and not yet answered. The answer comes from the end of the
+  attached path, so an emitter that cannot deliver the record keeps every branch the record went
+  through on that path, across attached reingestors and nodes alike
+
+Nothing else keeps a branch:
+
+- state is not in motion: a deduplicator's keys, an inferencer's tensors, a materialized row, a
+  WASM guest's state and the rows that rest in a window. Each result a window sends on is, until it
+  is answered
+- a detached consumer answers nothing, so its producer's branch counts a record until the consumer
+  has taken it, and the consumer's own branch counts it from there
+- the output of the branch's own generator never stops the count and never restarts it
+- a session subscription is a live view, so what it has not read does not count, whether it is
+  `BLOCKING` or `DROPPING`. A `BLOCKING` one that stops reading still holds back the relay it reads,
+  and with it the answers for that relay's records. A branch whose record came to the relay through
+  an attached reingestor on another node waits for such an answer until the session reads on, or
+  until the branch of its unread rows drains
+
+When the TTL has passed, the parametrizer partition **drains** the branch before it removes it. A
+draining branch accepts nothing and its generators send nothing new, but what they sent before is
+still delivered. For a branch with nothing in motion that is over at once. While a destination that
+is down still holds a generator's output, the branch stays draining, and it is removed as soon as
+that output is delivered. A record for the key of a draining branch waits at its entry point and
+starts the key's next branch once the old one is gone.
+
+With the branch go:
 
 - the branch's part of each relay, with its metric series and its delivery channels, once the
   batches it held were delivered. A session subscription keeps none of them: its session gets the
   rows it has room for at that moment and is told how many it did not get
 - the branch's materialized row when the relay is materialized
-- downstream processor state for the same branch
+- downstream processor state for the same branch. The rows that rest in its windows were
+  acknowledged when the windows accepted them; they go without an error record, and
+  `nervix_window_dropped_rows_total` counts them
+- what session subscriptions have not read from it. Each session is told how many rows it missed;
+  see [Sessions](sessions.md#subscription-lifecycle)
 
 An emitter is not a part of any branch: the rows it already received stay with it and are
 delivered on its own flush, whatever happens to their branch.
@@ -525,26 +571,36 @@ Expiration semantics:
 
 - paced domains use domain logical time
 - unpaced domains use wall clock time
-- a branch's idle time is measured from the time at which its last input was accepted. An
-  entry point or processor that spends a long time waiting for input does not spend that wait out
-  of the branch's TTL. A generator's repeated output is not new input
-- idle time counts every reason a branch receives no input. When a stalled ingestor or a stalled
-  upstream delivery holds a branch's input back for longer than the TTL, the parametrizer partition
-  removes the branch at its next scan, every relay and processor that holds a part of the branch
-  releases it, and a window processor drops the rows it retained for that branch
+- idle time counts from the time at which the last of a branch's records was finished, wherever in
+  the cluster that was, and counts every reason a drained branch receives no input. A payload an
+  ingestor has not split into records yet, such as one that `ON QUIESCE BUFFER` retains, belongs to
+  no branch. A generator's repeated output is not new input
+- one record that cannot be finished keeps its branch alive, together with every branch before it on
+  the attached path, and each of them occupies its place within `MAX BRANCHES` until then
 - an alteration that rebuilds the domain lets its window and WASM processors
   [rest](data-plane-concurrency.md#a-paused-domain-at-rest) for a moment, and no branch is removed
-  during that time. A window whose result fell due meanwhile sends it before its branch goes
+  during that time. A window whose result fell due meanwhile keeps its branch until the result has
+  left
+- the parametrizer partition asks every node that runs a part of the domain's graph, or listens for
+  its input as an HTTP endpoint does on every node, what it still holds of a branch whose TTL seems
+  to have passed. While one of them cannot answer, the partition removes no branch, so an
+  unreachable node delays expiry and never loses a record to it
+- after a crash, the rows a reorderer
+  [continues with](processors.md#held-rows-when-a-node-is-lost) and any due result a window
+  processor continues with are in motion again and keep their branches. The partition removes no
+  branch before its reorderers and window processors have those branches back, however long the
+  cluster was down. If one [cannot restore them](shutdown.md#restoring-processor-branches) where it
+  runs, its partition keeps every branch until the processor moves or that node restarts
 - the parametrizer partition makes one expiry and capacity decision for every part of its branch.
-  Entry points, relays, processors and generators follow its table and release their parts when it
-  removes the branch. A relay that releases a branch's part ends only its own channels for the key,
-  so another relay's deliveries of an equal key continue
-- relays report no activity: what refreshes a branch is an entry point's accepted record and a
-  processor's input
-- a batch that reaches a relay after its branch was removed is still delivered to the relay's
-  readers, as a removed branch's buffered batches always are, and the channels its delivery used end
-  with it. A materialized relay writes no row for such a batch, since the branch's value went with
-  the branch
+  Entry points, relays, processors, generators and materialized relays follow its table and release
+  their parts when it removes the branch. A relay that releases a branch's part ends only its own
+  channels for the key, so another relay's deliveries of an equal key continue
+- a new record is reported to the partition by the entry point that accepts it. No relay, processor
+  or emitter refreshes a branch; each only answers what it holds when the partition asks
+- `MAX BRANCHES ... EVICT LRU` does not wait for a branch to drain. A batch that reaches a relay
+  after the limit evicted its branch is still delivered to the relay's readers, as an evicted
+  branch's buffered batches always are, and the channels its delivery used end with it. A
+  materialized relay writes no row for such a batch, since the branch's value went with the branch
 - an emitter keeps no branch lifetime, so a slow or unavailable destination costs latency rather
   than rows (see [Emitters](emitters.md))
 - a parametrizer partition counts and evicts only its own keys. No other parametrizer
@@ -555,11 +611,11 @@ Expiration semantics:
 
 TTL is the expiration boundary; releasing the expired branch is a separate maintenance scan of the
 parametrizer partition that runs on the physical clock. A branch is never released before its TTL has elapsed in the domain's
-clock, and it is released at the first scan after that boundary. The scan interval is therefore
-release latency added on top of the TTL, never early expiry, and accelerating `TIME RATE` shortens
-the TTL in real time without changing the scan interval. While a change of the partition count runs,
-a branch that has to move to another partition can stay longer, as
-[Repartitioning](partitioned-branches.md#repartitioning) describes.
+clock. The first scan after that boundary drains it, and removes it in the same pass when nothing of
+it is in motion. The scan interval is therefore release latency added on top of the TTL, never early
+expiry, and accelerating `TIME RATE` shortens the TTL in real time without changing the scan
+interval. While a change of the partition count runs, a branch that has to move to another partition
+can stay longer, as [Repartitioning](partitioned-branches.md#repartitioning) describes.
 
 ## Materialized State
 
@@ -736,7 +792,8 @@ the domain is stopped and for a partition whose node is gone. Ctrl-C, the end of
 `CANCEL AFTER <duration>` ends it early. The records that went by then stay deleted, and the reply
 names the partitions that did not finish. The records go from memory at once and from the saved
 state with the next snapshot, so a record can come back when the node that ran the partition is lost
-before that. [Changing State](state-inspection.md#changing-state) describes this, alterations and
+before that. A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after the statement saves the
+change at once. [Changing State](state-inspection.md#changing-state) describes this, alterations and
 moves that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
 COMMIT` transaction.
 
@@ -775,9 +832,10 @@ branch by fingerprint, and the other branches are corrected. [What A `SET` List
 Writes](state-inspection.md#what-a-set-list-writes) has the complete rules.
 
 In everything else the statement works as [`DELETE`](#delete-materialized-records) does: the
-condition, the reply with one line for each partition, the waits, the three ways to end it early, and
-no place in a transaction. A correction that was not saved yet goes with the node that ran the
-partition when that node is lost.
+condition, the reply with one line for each partition, the waits, the three ways to end it early,
+and no place in a transaction. A correction that was not saved yet goes with the node that ran the
+partition when that node is lost. A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after
+the statement saves and copies it at once.
 
 ### Describe A Relay's State
 
@@ -807,7 +865,9 @@ This is still recovery-oriented state, not transactional exactly-once storage.
 
 ## Runtime Capacity And Snapshots
 
-Nervix resolves materialized row-view metadata against Data at both capture and restore. The same bound applies to branch identity metadata; streamed record sections remain
-independently charged and bounded. Temporary snapshots use the node's validated staging quotas,
-and chunk readers and writers use the executor bulk chunk bound. Configure these capacities and
+Nervix resolves materialized row-view metadata against Data at both capture and restore. The same
+bound applies to branch identity metadata; streamed record sections remain independently charged and
+bounded. Temporary snapshots use the node's [staging
+area](backup-and-restore-architecture.md#staging-room), and chunk readers and writers use the
+executor bulk chunk bound. Configure these capacities and
 remote delivery timing through [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).

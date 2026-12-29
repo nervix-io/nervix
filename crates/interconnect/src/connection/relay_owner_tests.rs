@@ -244,6 +244,7 @@ impl PeerFixture {
             relay: nervix_models::RelayName::parse("records").assured("the fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,
             branch: None,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             metadata: Vec::new(),
             acks: Vec::new(),
             admission: Some(registration),

@@ -15,46 +15,10 @@
     )
 )]
 
-use nervix_models::{
-    AckMode, InheritedPartitionOrigin, NodeRef, RemoteBranchKey, RemoteRuntimeField,
-};
+use nervix_models::{AckMode, NodeRef};
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::RelayMessagePosition;
-
-/// The branch whose records a payload of a parametrized relay carries, and the lifetime of that
-/// branch they belong to.
-///
-/// A key that is removed and created again names two branches one after the other. A payload that
-/// is still on its way when that happens belongs to the earlier one, and only the lifetime tells
-/// them apart. A sender whose node knows no branch of the key any more names none.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
-pub struct RelayPayloadBranch {
-    fields: Box<[RemoteRuntimeField]>,
-    origin: Option<InheritedPartitionOrigin>,
-    incarnation: Option<u64>,
-}
-
-impl RelayPayloadBranch {
-    /// The branch `key` names in its lifetime `incarnation`, or `None` for the key of records that
-    /// belong to no branch.
-    pub fn new(key: RemoteBranchKey, incarnation: Option<u64>) -> Option<Self> {
-        let (fields, origin) = key.into_parts()?;
-        Some(Self {
-            fields,
-            origin,
-            incarnation,
-        })
-    }
-
-    pub fn incarnation(&self) -> Option<u64> {
-        self.incarnation
-    }
-
-    pub fn into_key(self) -> RemoteBranchKey {
-        RemoteBranchKey::parametrized(self.fields, self.origin)
-    }
-}
 
 /// The coarse delivery kind of a [`RelayPayloadRoute`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +117,7 @@ pub enum SessionHandOver {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_models::{ModelKind, ModelName};
 
     use super::*;
@@ -185,21 +149,6 @@ mod tests {
             RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Offered),
         ] {
             assert_eq!(route.at_offset(4), Some(route));
-        }
-    }
-
-    #[test]
-    fn only_a_parametrized_key_names_a_branch() {
-        assert_eq!(
-            RelayPayloadBranch::new(RemoteBranchKey::Unparametrized, Some(1)),
-            None
-        );
-        let key = RemoteBranchKey::parametrized(Box::new([]), None);
-        for incarnation in [Some(9), None] {
-            let branch = RelayPayloadBranch::new(key.clone(), incarnation)
-                .assured("the key is parametrized");
-            assert_eq!(branch.incarnation(), incarnation);
-            assert_eq!(branch.into_key(), key);
         }
     }
 }

@@ -573,6 +573,7 @@ pub(in crate::registry) fn ingestor_statement(
     };
     CreateIngestor {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         output_routes: with_output_parametrization(
             with_inherit_all(ProcessorOutputs::single(named(into))).with_flush_policy(
@@ -614,6 +615,7 @@ pub(in crate::registry) fn ingestor_statement(
 pub(in crate::registry) fn relay(name: &str, schema: &str) -> Model {
     Model::Relay(CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: RelayName::parse(name).expect("valid identifier"),
         schema: SchemaName::parse(schema).expect("valid identifier"),
         buffer: nonzero!(1usize),
@@ -677,6 +679,7 @@ pub(in crate::registry) fn relay_parametrized_like(
 pub(in crate::registry) fn materialized_relay(name: &str, schema: &str) -> Model {
     Model::Relay(CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: RelayName::parse(name).expect("valid identifier"),
         schema: SchemaName::parse(schema).expect("valid identifier"),
         buffer: nonzero!(1usize),
@@ -706,6 +709,7 @@ pub(in crate::registry) fn processor(name: &str, from_relay: &str, into_relay: &
 pub(in crate::registry) fn wasm_processor(name: &str, from_relay: &str, into_relay: &str) -> Model {
     Model::WasmProcessor(CreateWasmProcessor {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         from: ProcessorInputs::single(named(from_relay)),
         output_routes: {
@@ -780,6 +784,7 @@ pub(in crate::registry) fn unparametrized_correlator(
             .expect("route construction must parse");
     Model::Correlator(CreateCorrelator {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         left: ProcessorInputs::single(named(left_relay)),
         right: ProcessorInputs::single(named(right_relay)),
@@ -811,6 +816,7 @@ pub(in crate::registry) fn window_processor(
         .expect("window route construction must parse");
     Model::WindowProcessor(CreateWindowProcessor {
         labels: Default::default(),
+        memory_request: None,
         name: WindowProcessorName::parse(name).expect("valid identifier"),
         from: ProcessorInputs::single(RelayName::parse(from_relay).expect("valid identifier")),
         output_routes,
@@ -836,6 +842,7 @@ pub(in crate::registry) fn window_processor(
 pub(in crate::registry) fn junction(name: &str, from_relays: &[&str], into_relay: &str) -> Model {
     Model::Junction(CreateJunction {
         labels: Default::default(),
+        memory_request: None,
         name: JunctionName::parse(name).expect("valid identifier"),
         from: ProcessorInputs::new(
             from_relays
@@ -872,6 +879,7 @@ pub(in crate::registry) fn deduplicator(
 ) -> Model {
     Model::Deduplicator(CreateDeduplicator {
         labels: Default::default(),
+        memory_request: None,
         name: DeduplicatorName::parse(name).expect("valid identifier"),
         from: ProcessorInputs::single(RelayName::parse(from_relay).expect("valid identifier")),
         output_routes: with_inherit_all(ProcessorOutputs::single(
@@ -927,6 +935,7 @@ pub(in crate::registry) fn reingestor_statement(
     };
     CreateReingestor {
         labels: Default::default(),
+        memory_request: None,
         name: ReingestorName::parse(name).expect("valid identifier"),
         from: ProcessorInputs::single(RelayName::parse(from_relay).expect("valid identifier")),
         output_routes: with_output_parametrization(
@@ -969,6 +978,7 @@ pub(in crate::registry) fn emitter(
 ) -> Model {
     Model::Emitter(CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: nervix_models::EmitterInstances::ONE,
         name: EmitterName::parse(name).expect("valid identifier"),
         from: ProcessorInputs::single(RelayName::parse(from_relay).expect("valid identifier")),

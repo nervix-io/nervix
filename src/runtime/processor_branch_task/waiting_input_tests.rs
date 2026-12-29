@@ -151,7 +151,7 @@ async fn a_branch_that_let_go_reads_on_once_its_lifetime_is_named_again() {
     assert_eq!(next_taken(&mut acme).await, 1);
     assert_eq!(source_answer(first).await, AckOutcome::Ack);
 
-    partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Drain)]);
+    partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
     let second = send(&orders, &acme.key, 2).await;
     until_it_lets_go(&unit, &acme.key).await;
     assert_eq!(orders.unread(), 1, "the batch waits with the unit");
@@ -449,12 +449,6 @@ async fn a_branch_reports_each_batch_with_the_origin_its_key_names() {
         unit.look_after_input().await;
         assert_eq!(source_answer(source).await, AckOutcome::Ack);
 
-        let table = partition.service.view.load_full();
-        let (named_key, _) = table
-            .decided()
-            .next()
-            .assured("the owner keeps the one branch");
-        assert_eq!(named_key.inherited_origin(), key.inherited_origin());
         let entries = unit.parts.snapshot_entries();
         let [entry] = entries.as_slice() else {
             panic!("the unit runs one branch");
@@ -513,7 +507,7 @@ mod shuttle_checks {
                     }
                 });
                 let deciding = spawn(async move {
-                    partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Drain)]);
+                    partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
                     yield_now().await;
                     partition.replace(3, [(tenant("acme"), 1)]);
                 });

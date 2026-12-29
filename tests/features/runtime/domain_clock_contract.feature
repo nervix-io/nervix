@@ -406,8 +406,8 @@ Feature: Domain clock contract regressions
       CREATE RELAY clock_source_records SCHEMA clock_source_record UNPARAMETRIZED;
       CREATE HTTP CLIENT clock_source
         CONFIG {
-          'endpoint' = '{{mock_http_addr}}/clock-source/{{test_id}}?fixture=domain-clock&delay_ms=25',
-          'timeout_ms' = 5000
+          endpoint = '{{mock_http_addr}}/clock-source/{{test_id}}?fixture=domain-clock&delay_ms=25',
+          timeout_ms = 5000
         };
       CREATE HTTP REQUEST INGESTOR clock_ingestor_reader
         FROM clock_source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
@@ -455,8 +455,8 @@ Feature: Domain clock contract regressions
       CREATE RELAY cadence_source_records SCHEMA cadence_source_record UNPARAMETRIZED;
       CREATE HTTP CLIENT cadence_source
         CONFIG {
-          'endpoint' = '{{mock_http_addr}}/clock-source/{{test_id}}?fixture=http-cadence&delay_ms=25',
-          'timeout_ms' = 5000
+          endpoint = '{{mock_http_addr}}/clock-source/{{test_id}}?fixture=http-cadence&delay_ms=25',
+          timeout_ms = 5000
         };
       CREATE HTTP REQUEST INGESTOR cadence_ingestor_reader
         FROM cadence_source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -505,8 +505,8 @@ Feature: Domain clock contract regressions
       CREATE RELAY cadence_observations SCHEMA cadence_observation UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT cadence_prometheus
         CONFIG {
-          'addr' = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/350',
-          'timeout_ms' = 5000
+          addr = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/350',
+          timeout_ms = 5000
         };
       CREATE PROMETHEUS QUERY INGESTOR cadence_reader
         FROM cadence_prometheus QUERY 'vector(42.5)' EVERY 1s
@@ -555,8 +555,8 @@ Feature: Domain clock contract regressions
       CREATE RELAY rebound_observations SCHEMA rebound_observation UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT rebound_prometheus
         CONFIG {
-          'addr' = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/10',
-          'timeout_ms' = 5000
+          addr = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/10',
+          timeout_ms = 5000
         };
       CREATE PROMETHEUS QUERY INGESTOR rebound_reader
         FROM rebound_prometheus QUERY 'vector(42.5)' EVERY 1s

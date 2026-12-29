@@ -8,13 +8,17 @@
 
 use std::num::NonZeroUsize;
 
+use nervix_branches::NodeWork;
 use nervix_interconnect::{BranchPartitionSubject, BranchTableEntryWire, BranchTablePublication};
 use nervix_models::{FieldName, ParseAsType, PartitionEpochNumber, SchemaField};
 
 use super::{
     branch_key_order::BranchKeyOrder,
+    branch_work::ViewGeneration,
+    domain_clock::DomainClockLifecycle,
     parametrizer_partition::{
-        BranchTableView, ParametrizerPartition, ParametrizerPartitionService,
+        AskedBranch, BranchTable, BranchTableView, FormerViews, OwnersTable, ParametrizerPartition,
+        ParametrizerPartitionService, ServiceOrigin, UnnamedLifetimes, ViewCounts,
     },
     *,
 };
@@ -189,6 +193,14 @@ impl BranchTableBenchmark {
         (0..branches).map(move |index| (index * step) % branches)
     }
 
+    fn clock() -> DomainClockLifecycle {
+        let clock = DomainClockLifecycle::new(
+            DomainName::parse("branch_table").assured("the fixture's domain is valid"),
+        );
+        clock.install_held(Timestamp::from_unix_nanos(0));
+        clock
+    }
+
     /// Fills a partition that admits any number of branches with the first `branches` keys.
     pub fn new(keys: BranchTableKeys, branches: u64) -> Self {
         let owner = Self::owner(keys, usize::MAX);
@@ -196,23 +208,19 @@ impl BranchTableBenchmark {
             owner.subject.clone(),
             None,
             Self::node(),
-            RelayPartitioning::Whole,
             keys.order(),
             1,
-            Arc::default(),
-            None,
-            Arc::default(),
+            Self::clock(),
+            ServiceOrigin::default(),
         );
         let service = ParametrizerPartitionService::new(
             owner.subject.clone(),
             Some(owner),
             Self::node(),
-            RelayPartitioning::Whole,
             keys.order(),
             1,
-            Arc::default(),
-            None,
-            Arc::default(),
+            Self::clock(),
+            ServiceOrigin::default(),
         );
         let mut benchmark = Self {
             keys,
@@ -250,12 +258,29 @@ impl BranchTableBenchmark {
             .map(|(key, entry)| BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(key.clone())),
                 incarnation: entry.incarnation,
-                draining: entry.draining,
+                standing: entry.standing,
                 wasm: entry.wasm.clone(),
             })
             .collect();
-        BranchTableView::replace_from_wire(keys.order(), Self::node(), owner.table.version, entries)
-            .assured("the fixture's table holds valid keys")
+        let table = BranchTable::from_wire(keys.order(), owner.table.version, entries)
+            .assured("the fixture's table holds valid keys");
+        let former = FormerViews::default();
+        let clock = Self::clock();
+        let counts = ViewCounts {
+            view: ViewGeneration(1),
+            clock: &clock,
+            former: &former,
+            unnamed: UnnamedLifetimes::OverOncePassed,
+        };
+        BranchTableView::empty(keys.order())
+            .following(
+                &OwnersTable {
+                    owner: Self::node(),
+                    table,
+                },
+                &counts,
+            )
+            .view
     }
 
     pub fn record_keys(&self, numbers: impl IntoIterator<Item = u64>) -> RecordKeys {
@@ -283,7 +308,7 @@ impl BranchTableBenchmark {
         for fields in records.0 {
             let key = BranchKey::from_fields(fields).assured("every fixture key has a field");
             let view = self.service.view.load();
-            if view.entry(&key).is_some_and(|entry| !entry.draining) {
+            if view.living(&key).is_some() {
                 found += 1;
             }
         }
@@ -332,7 +357,7 @@ impl BranchTableBenchmark {
             let placed = owner.place(key, Timestamp::from_unix_nanos(self.accepted));
             if let Some(publication) = placed.publication {
                 assert!(
-                    self.service.publish_own(owner, &publication),
+                    self.service.publish(&publication, &FormerViews::default()),
                     "the owner's view misses no decision"
                 );
                 decisions.push(publication);
@@ -353,9 +378,42 @@ impl BranchTableBenchmark {
         // A branch is idle once its last activity lies a whole lifetime back.
         let now = Timestamp::from_unix_nanos(self.accepted - kept + lifetime);
         let mut decisions = Vec::new();
-        if let Some(publication) = owner.expire(now) {
+        let quiet = owner
+            .quiet_branches(now)
+            .into_iter()
+            .map(|branch| AskedBranch {
+                branch,
+                answers: vec![NodeWork::UNKNOWN],
+            })
+            .collect();
+        let (draining, drained) = owner.drain_idle_branches(now, quiet);
+        if let Some(publication) = drained {
             assert!(
-                self.service.publish_own(owner, &publication),
+                self.service.publish(&publication, &FormerViews::default()),
+                "the owner's view misses no decision"
+            );
+            decisions.push(publication);
+        }
+        let done = NodeWork {
+            draining: true,
+            ..NodeWork::UNKNOWN
+        };
+        let settled = owner.settle_draining_branches(draining.into_iter().map(|asked| {
+            let branch = asked.branch;
+            (
+                AskedBranch {
+                    branch: branch.clone(),
+                    answers: vec![done],
+                },
+                AskedBranch {
+                    branch,
+                    answers: vec![done],
+                },
+            )
+        }));
+        if let Some(publication) = settled.removal {
+            assert!(
+                self.service.publish(&publication, &FormerViews::default()),
                 "the owner's view misses no decision"
             );
             decisions.push(publication);
@@ -365,9 +423,10 @@ impl BranchTableBenchmark {
 
     /// Applies the owner's decisions on the other node that follows the partition.
     pub fn follow(&self, decisions: Decisions) {
+        let former = FormerViews::default();
         for publication in decisions.0 {
             assert!(
-                self.follower.publish(&publication),
+                self.follower.publish(&publication, &former),
                 "the owner's decision continues the table its follower holds"
             );
         }
@@ -375,8 +434,8 @@ impl BranchTableBenchmark {
 
     /// How many branches the view on the owner's node holds, once the other node holds as many.
     pub fn branches(&self) -> u64 {
-        let own = self.service.view.load().branches.len();
-        assert_eq!(self.follower.view.load().branches.len(), own);
+        let own = self.service.view.load().len();
+        assert_eq!(self.follower.view.load().len(), own);
         own.arch_into()
     }
 

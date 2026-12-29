@@ -1311,14 +1311,11 @@ work runs inline, cooperatively, behind a CPU semaphore or on the runtime's bloc
 memory it charges; the
 executor admits that work beside the rest of the node's, and a refusal is the connector's own typed
 failure. The Iceberg emitter appends to and reads its Arrow IPC staging files as blocking work, on
-the runtime's shared blocking threads. A staging write waits for its admission to the bulk memory
-class and for a blocking thread, and a write that fails there fails the publish, which the host
-retries as it retries any other. A commit charges the bulk memory class for every staged byte it
-reads back before it reads them, or the whole class for a single staged batch larger than the
-class. When the class has no room for that charge now, the commit waits for it in the class's
-queue, holding nothing of the class, and the emitter shows the wait as its transient status until
-the charge is granted. The charge fails the commit only when the class is closed because the node
-stops, and the commit then keeps its staged rows and acknowledgements while the host retries it.
+the runtime's shared blocking threads. A staging write waits for a blocking thread. If the write
+fails, the host retries the publish. A commit reserves memory against Data and the Emitting Extra
+for every staged byte it reads back in one group. The emitter reports the wait until the grant
+arrives. If the first staged batch alone exceeds that ceiling, the commit reports its size and
+keeps the staged rows and acknowledgements for a later attempt.
 The read itself waits for a blocking thread in the same way, because nothing could present again
 the rows the emitter already accepted.
 
@@ -1456,9 +1453,11 @@ keeps serving its other peers and the disconnected client owns any new connectio
 admission, TLS, parser storage, keepalive and post-refusal teardown belong to the shared
 [listener transport](node-settings.md#listener-bounds).
 
-Prometheus endpoints use the same host and path routing and listener transport. They serve their
-route's measurement collection to `GET` requests. The endpoint is a read surface for Prometheus,
-with no connector intake or request acknowledgement.
+Prometheus endpoints use the same host and path routing and listener transport. Each installed
+route owns a lock-free `PrometheusExpositionRegistry` (`ArcSwap`-backed) shared across its
+hostnames and answers `GET` requests by encoding the gathered `MetricFamily`s with
+`prometheus::TextEncoder` (never hand-written exposition text). The endpoint is a read surface for
+Prometheus, with no connector intake or request acknowledgement.
 
 A buffer is bounded by a capacity Nervix fixes, a statement clause or client key sets, a node setting
 an operator chooses when the node starts, or a driver default declares. When it is full, a protocol
@@ -1507,7 +1506,7 @@ already holds reading; the declaration shows this as `RefuseRequest`. Each held 
 assembly buffer holds at most `max_message_size + 11` bytes, and each may also hold one completed
 frame of at most `max_message_size` bytes while its queue send waits, so the listener holds at most
 `max_connections` times both. An oversized stream frame closes only its connection; it neither fails
-the listener's ingestor read nor makes the host reconnect. A listening ZeroMQ client (`'bind' =
+the listener's ingestor read nor makes the host reconnect. A listening ZeroMQ client (`bind =
 'true'`) requires `max_connections` the same way and a connecting one refuses it: its socket, in the
 ZeroMQ driver fork, counts a connection from its accept until it closes and closes one beyond the
 ceiling at once, so a PULL socket holds at most `max_connections` messages of `max_message_size`
@@ -1691,8 +1690,8 @@ or scenario registration, but neither substitutes for observing the transport.
 | Side | What the entity declares |
 | --- | --- |
 | Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; its instancing, with the option choices `INSTANCES PER TRANSPORT PARTITION` requires where the entity offers it and those a fixed count above one requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
-| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, `MQTT TOPIC` declares `RETAIN` and its publish properties (every entity's `PROPERTIES` keys are written without quotes in lower case), and every entity refuses clauses and keys it does not declare. |
-| Client | Whether it is pooled and bounds its pool with `POOL SIZE` and which other options its statement accepts, such as a WebSocket client's signaling protocol. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role and Nervix or driver ownership. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
+| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, a domain `PROMETHEUS ENDPOINT`, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes (or none when writes complete synchronously in process, in which case the execution plan carries `EmitterReopenPolicy::None` explicitly with no hidden default); whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, `MQTT TOPIC` declares `RETAIN` and its publish properties (every entity's `PROPERTIES` keys are written without quotes in lower case), and every entity refuses clauses and keys it does not declare. |
+| Client | Whether it is pooled and bounds its pool with `POOL SIZE` and which other options its statement accepts, such as a WebSocket client's signaling protocol. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role and Nervix or driver ownership, which also decides once how the key is written in Plexus: Nervix-owned Plexus-word names are written without quotes in exact lower case, while driver-owned keys, delegated namespaces, `HTTP` `'secret.<name>'` keys and non-word keys stay quoted. The parser checks key names, letter case, block placement, duplicate unquoted keys and allowed quoted forms at the key, and completion offers the block's remaining unquoted names and declared quoted driver keys. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Parsing, canonical rendering, validation, composed-grammar completion, console previews, public inspection and the generated key reference read this one schema. |
 
 Plexus client definitions start with `CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>`. The
 composed head and canonical rendering use the vocabulary's connector kind; a console choice uses
@@ -1707,8 +1706,11 @@ complete relay list and its optional `COLLECT FOR`, before materialized-state de
 there. This input acknowledgement contract is separate from each entity's declared publishing
 `MODE`, and its Model field, plan interpretation and runtime completion point keep the same meaning.
 
-Client keys are lowercase and case-sensitive. The pure registry refuses unknown, repeated,
-missing-required or mistyped Nervix-owned keys, mutually exclusive keys and incomplete TLS
+Client keys are lowercase and case-sensitive; Nervix-owned Plexus-word keys are written without
+quotes in exact lower case, and the parser refuses unknown, wrong-case, misplaced-block, repeated
+unquoted, and disallowed quoted keys at the key. The pure registry still performs complete Model
+validation and refuses unknown, repeated, missing-required or mistyped Nervix-owned keys, mutually
+exclusive keys and incomplete TLS
 identities before a candidate can become an active graph. It also refuses a key its driver reads as another name for a property
 the client accepts under one name, and a key written under a prefix the driver strips, since the
 driver would apply whichever of two entries for one property it was handed last. Kafka properties
@@ -2713,7 +2715,7 @@ for its ingestor to present again because every data-path permit is held. Only a
 body its sender still holds with a retryable refusal. A waiting payload holds the ingestor's loop,
 so the ingestor takes nothing further from its transport, and the loop keeps driving the
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
-waits; see [Read budgets and holds](#read-budgets-and-rate-limit-holds). It does the same while the
+waits; see [Read budgets, returning excess reads, and rate-limit holds](#read-budgets-returning-excess-reads-and-rate-limit-holds). It does the same while the
 rows of a batch wait for a relay whose readers are behind. The waiting payload counts
 as work its execution unit admitted, so a drain, an ownership handoff and a graceful stop wait for
 it. Once dispatched, an acknowledged batch stays outstanding through its ACK roots, while the rows
@@ -2841,9 +2843,10 @@ connection alone does not reset the cadence: the next accepted batch, or a paced
 successful poll, resets it and clears the transient failure. This prevents a peer that accepts and
 immediately closes from keeping every reconnect at the shortest wait. Stop and quiesce changes
 interrupt the wait, including the change that cancelled the read the wait follows; see [Interrupted
-reads](#interrupted-reads). The host flushes the open ingest group before it waits, so rows already
-taken in never wait for their transport to recover. A transport that is still ready keeps its
-session for as long as that flush takes.
+reads](#interrupted-reads). A loop that is told to stop before the wait ends makes no further
+attempt, whatever ended the wait. The host flushes the open ingest group before it waits, so rows
+already taken in never wait for their transport to recover. A transport that is still ready keeps
+its session for as long as that flush takes.
 
 Each wait publishes its failure and its length as it starts, so `reconnect wait:` in
 `DESCRIBE INGESTOR` is the wait that runs. A failure met while a batch settles is published at once
@@ -2895,38 +2898,58 @@ group only when a hold comes close to the bound. The sending node reports the he
 long as their delivery waits, so a hold does not use up the ingestor's `ACK TIMEOUT`. Only a hold
 that outlasts the five-minute bound fails the rows, and the ingestor delivers them again.
 
-### Read budgets and rate-limit holds
+### Read budgets, returning excess reads, and rate-limit holds
 
-An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. The entity declares
-whether each delivery mode can budget reads before taking payloads. The host owns the allowance
-of each execution unit and consumes each excess payload as a `THROTTLED` error once read. A
-connector learns of an allowance through the size of the reads it is asked for and the optional
-`IngestorReadHold` session-control hook, which the loop also drives while it waits for a step of
-its host.
+An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. Each entity declares
+whether its delivery modes accept `PAUSE` and, when they do, whether the connector returns excess
+read messages (`RateLimitReturn::Return`) or still relies on a pre-read counting budget
+(`RateLimitReturn::BudgetedRead`). The host owns the allowance of each execution unit, splits read
+batches through the proved `nervix_rate_limit::split_read` decision, and consumes `SKIP` or
+never-admissible payloads as `THROTTLED` / `LIMIT` / `EVALUATION` errors without holding them. A
+connector learns of `PAUSE` through `BrokerIngestorConnector::return_positions` (when it declares
+return support), through `IngestorBatchRequest::max_messages` (while it still uses pre-read
+budgets), and through the optional `IngestorReadHold` session-control hook, which the loop also
+drives while it waits for a step of its host.
 
-Before every broker read the host asks its services for the read's budget,
-`IngestorLoopServices::read_budget`, given the window its delivery mode leaves: one message under
-`NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`. A host whose ingestor writes no
-`RATE LIMIT` returns the window. Otherwise the budget lowers `IngestorBatchRequest::max_messages`
-to how many one-unit payloads the clauses without `OF` admit now, or is `WaitUntil` an instant
-while any clause has no room for a single unit. A read takes no more than `max_messages`: an SQS
-receive and a NATS STREAM pull ask for no more, the gathering reads of Kafka, Pulsar, RabbitMQ and
-MQTT stop once they hold that many, and a ZeroMQ or Syslog read takes one message, so everything
-else stays with the transport in a source-holding mode. A source that cannot be held back reads
-within its delivery window; its excess payloads become `THROTTLED` errors without a hold. On
-`WaitUntil` in a source-holding mode, the loop holds before reading, on a deadline of the boundary's timer, servicing its ingest group's flush
-cadence; a quiesce change or a stop ends the hold, and every turn asks for the budget again.
-`IngestorLoopServices::record_rate_limit_hold_started` counts each hold as it starts and
-`record_rate_limit_hold_ended` adds its length once it ended.
+**Stop-and-return path (`KAFKA TOPIC`).** For a broker entity that declares `RateLimitReturn::Return`,
+the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
+window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
+the host costs the batch once, walks the messages in read order through `split_read`, accepts or
+skips the leading messages, and stops at the first message refused by a `PAUSE` clause. Nothing at
+or after the stop is judged, charged, decoded, accepted, or skipped. The host drops the returned
+messages and releases their held bytes immediately before waiting, settles only the accepted and
+skipped prefix (never acknowledging or rejecting returned positions), and hands the returned
+positions to `BrokerIngestorConnector::return_positions`. Returning is not `reject`: it reports no
+failure, does not advance `RETRY POLICY`, raises no error arm, and increments no
+transport-redelivery counter; instead it increments `nervix_ingestor_rate_limit_returned_total` and
+answers only once the transport has taken the positions back. If settling the prefix fails or the
+graph rejects the prefix, the host runs `return_positions` before `reject` on the prefix so any
+partition appearing in both ends rewound to the earlier prefix offset rather than overwritten
+forward. Once the return succeeds, the host waits on the refusing clause's declared pacing timer
+(`hold_for_allowance`), flushing its open ingest group on cadence and servicing `IngestorReadHold`
+maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait immediately with no read
+underway. A failed `return_positions` call suspends the transport and retries the return on the
+declared retry cadence before reading again, still without rejecting or charging redeliveries.
 
-The broker loop drives that hook during a pre-read allowance wait, and beside every step of its host
-that waits: the intake of a batch, the replay of what a pause retained, and each flush of the open
-ingest group, the ones before a suspension, a retry wait and the end of the instance included. Such
-a step waits for a data-path permit, for memory, or for a relay whose readers are behind, and that
-wait has no bound of its own. A pre-read wait passes its allowance deadline to the hook. A step
-passes none, and the loop stops polling the hook once the step is done. The loop drives the hook
-only for a transport it has resumed and that needs no resume since. A wait for a batch's
-acknowledgements is not such a step, and services nothing.
+**Pre-read budget path (`PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, `RABBITMQ QUEUE`).** Entities
+that have not yet implemented `return_positions` continue to use `IngestorLoopServices::read_budget`
+before each broker read, lowering `IngestorBatchRequest::max_messages` to how many one-unit
+payloads counting `PAUSE` clauses admit now or returning `WaitUntil` while any counting `PAUSE`
+clause has no room. On `WaitUntil`, the loop holds before reading on the same timer, flushing its
+open ingest group and servicing maintenance; a quiesce change or a stop ends the hold, and every
+turn asks for the budget again. A source that cannot hold back reads within its delivery window and
+consumes excess `SKIP` payloads as `THROTTLED` errors. In both paths,
+`IngestorLoopServices::record_rate_limit_hold_started` counts each pause as it starts and
+`record_rate_limit_hold_ended` adds its length once it ends.
+
+The broker loop drives `IngestorReadHold` during any rate-limit wait (pre-read or post-return), and
+beside every step of its host that waits: the intake of a batch, the replay of what a pause
+retained, and each flush of the open ingest group, the ones before a suspension, a retry wait and
+the end of the instance included. Such a step waits for a data-path permit, for memory, or for a
+relay whose readers are behind, and that wait has no bound of its own. A rate-limit wait passes its
+allowance deadline to the hook. A step passes none, and the loop stops polling the hook once the
+step is done. The loop drives the hook only for a transport it has resumed and that needs no resume
+since. A wait for a batch's acknowledgements is not such a step, and services nothing.
 
 The hook services transport control. A transport that must read to keep its session, such as a
 WebSocket client that answers pings, parks what it reads in a declared read-ahead that its next read
@@ -2935,13 +2958,23 @@ read follows the broker loop's [retry cadence](#retry-cadence). A transport erro
 judges nothing of the step, which goes on to its end: the loop reports the error and services the
 transport again on the same cadence.
 
-Every Kafka consumer group and every WebSocket client offers the hook. A Kafka consumer's
-maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the last poll that
-handed a read its record, the cadence on which rust-rdkafka's stream wakes a reader waiting for
-records. The other half of the interval is left, as the driver leaves it to a woken reader, for the
-executor admission of the job that starts the maintenance. A read that waits out its batch deadline
-or ends at a failure records no poll, so it does not postpone maintenance. A hold that ends before
-maintenance is due takes no control job, so a short hold never pauses fetching.
+Every Kafka consumer group and every WebSocket client offers `IngestorReadHold`. On Kafka,
+`return_positions` first finishes any pending consumer-group rebalance, computes the earliest
+returned offset per partition, records consumer-group return floors in `RejectionFloors`, pauses
+fetching on the assigned returned partitions immediately (discarding librdkafka's prefetched copies
+past the stop), and seeks each assigned returned partition back to its earliest returned offset.
+The next read resumes those paused partitions (alongside any hold-paused partitions) while leaving
+inherited topology pauses untouched; revocation, reassignment, suspend, and close clear the
+return-pause state cleanly. For `OFFSET BY CONSUMER GROUP`, Kafka sets
+`enable.auto.offset.store = false` unconditionally and stores offsets only inside `acknowledge`, so
+`MODE NO ACK` and consumer-group rebalances never store or commit offsets at or past the stop.
+During a long hold, a Kafka consumer's maintenance is due half of librdkafka's configured
+`max.poll.interval.ms` after the last poll that handed a read its record, the cadence on which
+rust-rdkafka's stream wakes a reader waiting for records. The other half of the interval is left, as
+the driver leaves it to a woken reader, for the executor admission of the job that starts the
+maintenance. A read that waits out its batch deadline or ends at a failure records no poll, so it
+does not postpone maintenance. A hold that ends before maintenance is due takes no extra maintenance
+control job beyond the immediate pause and seek that `return_positions` already performed.
 
 Maintenance starts with one control job, a blocking call behind the connector semaphore that pauses
 every assigned partition. From then on the connector waits on the driver's stream as a read does,
@@ -4841,8 +4874,9 @@ scheduled, so a capped hint reads shorter there.
   domain generation. The canonical start remains distinct from subsequent per-unit progress.
   A one-unit ingestor keeps the direct native reset and durability path; it encodes no distributed
   candidate and sends no coordination request. Cold startup admission shares a mutex with ownership capture and the final offset write; a
-  captured or stopped unit cannot admit a later initialization. The complete start-coordination
-  request, including its mutex wait, has a sixty-second deadline.
+  captured or stopped unit cannot admit a later initialization. A start-coordination request, its
+  mutex wait included, has no deadline of its own: the unit waits for the answer for as long as the
+  coordinator lives.
   After submitting an explicit start, the connector rereads the host's canonical positions and
   assigns from them before polling. A late initializer's independently resolved timestamp lookup
   cannot substitute its own positions for the start another instance already accepted.
@@ -4862,13 +4896,13 @@ scheduled, so a capped hint reads shorter there.
   earliest retained record. The instance records that start before it reads, so a reconnect resumes there
   instead of placing the partition again past records it has not acknowledged. Offset snapshots
   can lag a crash, so this mode remains at least once. Commits and start-point resets wait for the
-  assigned state replicas within the native checkpoint bulk operation's thirty-second budget. A
-  missing acknowledgement still fails the commit and follows the host's existing rejection and
-  retry policy. [Kafka ingestion](./ingestors.md#kafka) defines the recovery details.
+  assigned state replicas without a deadline of their own: a slow replica delays them and never
+  fails them, and one that leaves is replaced by one that catches up. [Kafka
+  ingestion](./ingestors.md#kafka) defines the recovery details.
   Replica ACKs reach that installed offset state through a resolved, retired-on-ending route and
   the existing assignment publication. The host's announcer retains its route and follows replica
   assignment changes without reading node-wide state or execution registries. The Kafka commit and
-  acknowledgement boundary remains the state's highest durable replica progress.
+  acknowledgement boundary remains the highest revision the assigned replicas reported holding.
   A change of the offsets' replicas rebinds them while the unit keeps running on its node. The unit
   holds the originator of the new binding before that rebinding ends, so a commit the change overtakes
   is recorded under it. The change itself refuses no commit and so has no record delivered again, as
@@ -5200,9 +5234,9 @@ scheduled, so a capped hint reads shorter there.
   A commit covers the batches staged when it begins and seals the staging file writes append to,
   so rows staged while it runs or waits for its retry start a file of their own and follow in a
   commit of their own instead of being acknowledged unwritten. It reads the covered batches back
-  in groups, each the run of consecutive staged batches the bulk memory class can hold together,
-  or a single staged batch larger than the class, charged with the whole class. It charges a group
-  before it reads it, as
+  in groups of consecutive staged batches sized to Data and the Emitting Extra. An individual
+  batch larger than that ceiling is reported before any of its bytes are read. It admits each
+  group before it reads it, as
   [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) describes, and
   returns the charge once the group's rows are in data files. Before it writes a group it reloads
   the table, refuses a table whose properties declare `encryption.key-id`, whatever its format
@@ -5547,20 +5581,30 @@ scheduled, so a capped hint reads shorter there.
   [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
 - **Prometheus exposition.** `PROMETHEUS EXPOSITION` is the emitter entity of the Prometheus crate.
   It implements `EmitterConnector` and `RowEmitter`, publishes onto a domain `PROMETHEUS ENDPOINT`
-  with no `MODE` clause, no client, no codec, no reopen policy, and single-instance execution
+  with no `MODE` clause (`publishing_modes: &[]`, because writes complete synchronously in
+  process), no client, no codec, no reopen policy (`EmitterReopenPolicy::None`, explicitly carried
+  by the start plan with no hidden retry default), and single-instance execution
   (`EmitterInstancingCapability::Single`). Its plan (`PrometheusEmitterPlan::Exposition`) carries
   the endpoint name, validated metric name, optional non-empty `HELP`, `COUNTER`, `GAUGE`, or
   `HISTOGRAM` (with validated strictly increasing finite `BUCKETS`) kind, `MAX SERIES` bound, and
-  lowered `VALUES` (`value`) plus optional `LABELS` projections (refusing Prometheus-reserved `le`
-  on histograms). At open it takes the endpoint's `prometheus::Registry` through
-  `EmitterHost::exposition_registry` (`host_service(listener)`) and registers one per-emitter
-  `Collector` backed by a drop guard so teardown or reopen unregisters cleanly without leaving a
-  stale family or hitting `AlreadyReg`. The emitter task owns a `HashMap` of single-series
-  `IntCounter`/`Counter`, `Gauge`, and `Histogram` handles carrying `domain`, `emitter`, and the
-  series' user labels as const labels; `publish` updates handles in source order and republishes
-  `Arc<Vec<SeriesHandle>>` through `nervix_primitives::publication::ArcSwap` only when a new series
-  is added. Invalid rows (negative counter increment, null or non-finite value, null label) and
-  `MAX SERIES` overflow are rejected per row without failing infrastructure; `finish` answers
+  lowered `VALUES` (unquoted lower-case `value` declared in `ConnectorDeclarations`) plus optional
+  `LABELS` projections (refusing `__`-prefixed names, `domain`, `emitter`, and Prometheus-reserved
+  `le` on histograms). At open it takes the endpoint's lock-free `PrometheusExpositionRegistry`
+  (`ArcSwap`-backed) through `EmitterHost::exposition_registry` (`host_service(listener)`), reports
+  its live active series count against `MAX SERIES` lock-free through
+  `EmitterHost::record_exposition_series` (`host_service(metrics)`, surfaced in `DESCRIBE EMITTER`
+  as `exposition_series: <active>/<max_series>`), and registers one per-emitter
+  `ExpositionCollector` backed by a drop guard so `close`, drop, `ALTER`, or reopen clears its
+  snapshot and removes its descriptor metadata cleanly without leaving a stale family or hitting
+  `AlreadyReg` while sibling emitters keep serving. The emitter task owns an ordinary `HashMap` of
+  single-series `IntCounter`/`Counter`, `Gauge`, and `Histogram` handles carrying `domain`,
+  `emitter`, and the series' user labels as const labels — never `prometheus::MetricVec`, whose
+  internal `RwLock<HashMap>` would introduce a hot-path lock. `publish` updates handles in source
+  order and republishes `StdArc<Vec<SeriesHandle>>` through `nervix_primitives::publication::ArcSwap`
+  only when a new series is added; scrapes gather `MetricFamily` values from
+  `PrometheusExpositionRegistry` and encode them with `prometheus::TextEncoder` (never hand-written
+  exposition text). Invalid rows (negative counter increment, null or non-finite value, null label)
+  and `MAX SERIES` overflow are rejected per row without failing infrastructure; `finish` answers
   `NothingHeld`. Declared bounds: one bounded series table capped by `MAX SERIES`
   (`RejectNewSeries`, `MAX SERIES × (buckets + 3)` samples for histograms), no network waits, and
   no driver limits. [Prometheus exposition](./emitters.md#prometheus) defines the public behavior.
@@ -6363,7 +6407,10 @@ drain boundary. This chapter does not redefine those output formats.
    `nervix::connector(declaration)`, implementing `ConnectorDeclarations` (`ConnectorDefinedNames`)
    with its client `CONFIG` keys and driver pass-through, emitter `PROPERTIES` names and closed
    `VALUES` names (stating empty kinds explicitly as `&[]`), and wire it into
-   `ConnectorKind::defined_names` in `nervix-models`. Declare each entity it serves in the
+   `ConnectorKind::defined_names` in `nervix-models`. Add every new unquoted Nervix-owned client
+   setting key (and any new emitter `PROPERTIES` or closed `VALUES` key) to `Identifier` in
+   `crates/plexus/src/lexer.rs` and `nervix_arbitrary::KEYWORDS` in `crates/arbitrary/src/text.rs`,
+   and regenerate the connector capabilities manual (`just connector-matrix`). Declare each entity it serves in the
    vocabulary: one Model per entity with its [declaration](#entity-declarations), which states its
    modes, quiesce modes, locator, options, body, batching, connector events,
    [bounds](#bounds-and-deadlines), its [host policy](#declared-host-policy), its position class

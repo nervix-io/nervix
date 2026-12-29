@@ -39,6 +39,9 @@ impl RuntimeIngestorHost {
                 metadata,
                 actual_utc_now(),
             )),
+            AllowanceDecision::Pause { .. } => {
+                return Err(Report::new(IngestorIntakeError::RateLimit));
+            }
         };
         Ok(rejection)
     }
@@ -83,5 +86,245 @@ impl RuntimeIngestorHost {
         let root = roots.dispatched();
         self.reject_rate_limited(rejection, message, root).await;
         join_run(acknowledgement, self.batch_acknowledgement(roots));
+    }
+
+    /// Takes in a batch as [`IngestorLoopServices::intake_unacknowledged`] does, each payload once
+    /// the unit's allowance admits it. An excess payload is refused before decoding.
+    pub(super) async fn admit_and_take_in_unacknowledged(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<()> {
+        self.pause_before_intake_if_armed().await;
+        let in_hand = self.count_in_hand();
+        let costs = match &self.allowance {
+            Some(allowance) => {
+                let run = ProgramRun {
+                    executor: self.runtime.executor(),
+                    now: actual_utc_now(),
+                    ack_timing: self.handles.remote_ack_timing(),
+                };
+                allowance
+                    .costs(run, &metadata_rows(&messages), None)
+                    .await
+                    .change_context(IngestorIntakeError::RateLimit)?
+            }
+            None => {
+                return self.take_in_unacknowledged(messages, in_hand).await;
+            }
+        };
+        let mut run = Vec::with_capacity(messages.len());
+        for (message, cost) in messages.into_iter().zip(costs) {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(rejection) = self.admit_payload(cost, &message.metadata)? {
+                self.reject_rate_limited(&rejection, &message, AckSet::empty())
+                    .await;
+            } else {
+                run.push(message);
+            }
+        }
+        if run.is_empty() {
+            return Ok(());
+        }
+        self.take_in_unacknowledged(run, in_hand).await
+    }
+
+    /// Takes in a batch as [`IngestorLoopServices::intake_acknowledged`] does, each payload once
+    /// the unit's allowance admits it. An excess payload is refused before decoding.
+    pub(super) async fn admit_and_take_in_acknowledged(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
+        self.pause_before_intake_if_armed().await;
+        let in_hand = self.count_in_hand();
+        let costs = match &self.allowance {
+            Some(allowance) => {
+                let run = ProgramRun {
+                    executor: self.runtime.executor(),
+                    now: actual_utc_now(),
+                    ack_timing: self.handles.remote_ack_timing(),
+                };
+                allowance
+                    .costs(run, &metadata_rows(&messages), None)
+                    .await
+                    .change_context(IngestorIntakeError::RateLimit)?
+            }
+            None => {
+                let acknowledgement = self.take_in_acknowledged(messages, in_hand).await?;
+                return Ok(IngestorBatchAcknowledgement::new(acknowledgement));
+            }
+        };
+        let mut acknowledgement: Option<RuntimeBatchAcknowledgement> = None;
+        let mut run = Vec::with_capacity(messages.len());
+        for (message, cost) in messages.into_iter().zip(costs) {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(rejection) = self.admit_payload(cost, &message.metadata)? {
+                self.reject_acknowledged(&rejection, &message, &mut acknowledgement)
+                    .await;
+            } else {
+                run.push(message);
+            }
+        }
+        if !run.is_empty() {
+            let taken = self.take_in_acknowledged(run, in_hand).await?;
+            join_run(&mut acknowledgement, taken);
+        }
+        let acknowledgement = match acknowledgement {
+            Some(acknowledgement) => acknowledgement,
+            None => self.batch_acknowledgement(BatchRoots::new(&self.ack_root_trackers, 0)),
+        };
+        Ok(IngestorBatchAcknowledgement::new(acknowledgement))
+    }
+
+    /// Takes in an unacknowledged batch on a returning transport, judging each payload in order
+    /// via `split_batch` and stopping at the first `PAUSE` refusal.
+    pub(super) async fn admit_and_take_in_unacknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<IngestorRateLimitSplit> {
+        self.pause_before_intake_if_armed().await;
+        let in_hand = self.count_in_hand();
+        let total = messages.len();
+        let metadata = metadata_rows(&messages);
+        let costs = match &self.allowance {
+            Some(allowance) => {
+                let run = ProgramRun {
+                    executor: self.runtime.executor(),
+                    now: actual_utc_now(),
+                    ack_timing: self.handles.remote_ack_timing(),
+                };
+                allowance
+                    .costs(run, &metadata, None)
+                    .await
+                    .change_context(IngestorIntakeError::RateLimit)?
+            }
+            None => {
+                self.take_in_unacknowledged(messages, in_hand).await?;
+                return Ok(IngestorRateLimitSplit {
+                    consumed: total,
+                    pause_until: None,
+                });
+            }
+        };
+        let split = self
+            .allowance
+            .as_mut()
+            .verified("allowance was checked above")
+            .split_batch(costs, &metadata, actual_utc_now())
+            .change_context(IngestorIntakeError::RateLimit)?;
+        let consumed = split.prefix_len();
+        let pause_until = split.returned.map(|suffix| suffix.pause);
+        let mut slots: Vec<Option<IngestorIntakeMessage<'_>>> =
+            messages.into_iter().map(Some).collect();
+        for skipped in &split.skipped {
+            nervix_primitives::task::consume_budget().await;
+            let message = slots
+                .get(skipped.index)
+                .and_then(Option::as_ref)
+                .verified("split_read skipped index is within the batch");
+            self.reject_rate_limited(&skipped.refusal, message, AckSet::empty())
+                .await;
+        }
+        let mut run = Vec::with_capacity(split.accepted.len());
+        for index in split.accepted {
+            let message = slots
+                .get_mut(index)
+                .and_then(Option::take)
+                .verified("split_read accepted index is unique and within the batch");
+            run.push(message);
+        }
+        if !run.is_empty() {
+            self.take_in_unacknowledged(run, in_hand).await?;
+        }
+        Ok(IngestorRateLimitSplit {
+            consumed,
+            pause_until,
+        })
+    }
+
+    /// Takes in an acknowledged batch on a returning transport, judging each payload in order via
+    /// `split_batch` and stopping at the first `PAUSE` refusal.
+    pub(super) async fn admit_and_take_in_acknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
+        self.pause_before_intake_if_armed().await;
+        let in_hand = self.count_in_hand();
+        let total = messages.len();
+        let metadata = metadata_rows(&messages);
+        let costs = match &self.allowance {
+            Some(allowance) => {
+                let run = ProgramRun {
+                    executor: self.runtime.executor(),
+                    now: actual_utc_now(),
+                    ack_timing: self.handles.remote_ack_timing(),
+                };
+                allowance
+                    .costs(run, &metadata, None)
+                    .await
+                    .change_context(IngestorIntakeError::RateLimit)?
+            }
+            None => {
+                let acknowledgement = self.take_in_acknowledged(messages, in_hand).await?;
+                return Ok(SplitAcknowledgedIntake {
+                    split: IngestorRateLimitSplit {
+                        consumed: total,
+                        pause_until: None,
+                    },
+                    acknowledgement: Some(IngestorBatchAcknowledgement::new(acknowledgement)),
+                });
+            }
+        };
+        let split = self
+            .allowance
+            .as_mut()
+            .verified("allowance was checked above")
+            .split_batch(costs, &metadata, actual_utc_now())
+            .change_context(IngestorIntakeError::RateLimit)?;
+        let consumed = split.prefix_len();
+        let pause_until = split.returned.map(|suffix| suffix.pause);
+        if consumed == 0 {
+            return Ok(SplitAcknowledgedIntake {
+                split: IngestorRateLimitSplit {
+                    consumed: 0,
+                    pause_until,
+                },
+                acknowledgement: None,
+            });
+        }
+        let mut acknowledgement: Option<RuntimeBatchAcknowledgement> = None;
+        let mut slots: Vec<Option<IngestorIntakeMessage<'_>>> =
+            messages.into_iter().map(Some).collect();
+        for skipped in &split.skipped {
+            nervix_primitives::task::consume_budget().await;
+            let message = slots
+                .get(skipped.index)
+                .and_then(Option::as_ref)
+                .verified("split_read skipped index is within the batch");
+            self.reject_acknowledged(&skipped.refusal, message, &mut acknowledgement)
+                .await;
+        }
+        let mut run = Vec::with_capacity(split.accepted.len());
+        for index in split.accepted {
+            let message = slots
+                .get_mut(index)
+                .and_then(Option::take)
+                .verified("split_read accepted index is unique and within the batch");
+            run.push(message);
+        }
+        if !run.is_empty() {
+            let taken = self.take_in_acknowledged(run, in_hand).await?;
+            join_run(&mut acknowledgement, taken);
+        }
+        let acknowledgement = match acknowledgement {
+            Some(acknowledgement) => acknowledgement,
+            None => self.batch_acknowledgement(BatchRoots::new(&self.ack_root_trackers, 0)),
+        };
+        Ok(SplitAcknowledgedIntake {
+            split: IngestorRateLimitSplit {
+                consumed,
+                pause_until,
+            },
+            acknowledgement: Some(IngestorBatchAcknowledgement::new(acknowledgement)),
+        })
     }
 }

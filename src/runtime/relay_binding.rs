@@ -80,6 +80,10 @@ impl BranchesOwner {
         &self.0.parametrizer
     }
 
+    pub(super) fn runtime(&self) -> Option<Runtime> {
+        self.0.runtime.upgrade()
+    }
+
     /// The branches of `unit`, one of the partitions of the parametrizer.
     pub(super) fn branches_of(&self, unit: Unit) -> UnitBranches {
         UnitBranches {
@@ -89,6 +93,12 @@ impl BranchesOwner {
             after_branches: blocking::Mutex::new(None),
             after_branches_view: ArcSwapOption::empty(),
         }
+    }
+}
+
+impl UnitBranches {
+    pub(super) fn owner(&self) -> &BranchesOwner {
+        &self.owner
     }
 }
 
@@ -175,6 +185,7 @@ impl UnitBranches {
                     let branch = PartBranch {
                         key: key.clone(),
                         fingerprint: key.fingerprint(),
+                        #[cfg(test)]
                         incarnation,
                     };
                     RelayPart::of_branch_used(

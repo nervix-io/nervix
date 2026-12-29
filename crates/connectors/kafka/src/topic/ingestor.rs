@@ -54,7 +54,7 @@ use std::{
     time::Duration,
 };
 
-use allowance::KafkaAllowanceHold;
+use allowance::{KafkaAllowanceHold, refused_partition};
 use async_trait::async_trait;
 use control::{CommitTask, ControlBudget, KafkaControl};
 use error_stack::{Report, ResultExt as _};
@@ -143,13 +143,10 @@ impl KafkaTopicIngestorOffsetMode {
         };
         let mut config = consumer_config(entries, group_id, self.driver_commits());
         config.set(RESERVED_AUTO_OFFSET_RESET, self.offset_reset());
-        if matches!(
-            self,
-            Self::ConsumerGroup {
-                committed_partitions: Some(_),
-                ..
-            }
-        ) {
+        // Consumer groups store offsets only in `acknowledge` (for accepted and skipped records),
+        // never on receive, so auto-commit in MODE NO ACK never passes a returned record or an
+        // unadmitted inherited partition.
+        if matches!(self, Self::ConsumerGroup { .. }) {
             config.set("enable.auto.offset.store", "false");
         }
         config
@@ -262,9 +259,6 @@ impl KafkaGroupPartitionRead {
                         partition: message.partition(),
                     }));
                 }
-                consumer
-                    .store_offset_from_message(&message)
-                    .change_context(KafkaTopicIngestorError::StoreGroupOffset)?;
                 return Ok(message);
             }
             self.pending = Some(DomainOffsetPosition {
@@ -952,11 +946,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 },
             ));
         }
-        if self
-            .allowance_hold
-            .as_ref()
-            .is_some_and(KafkaAllowanceHold::may_be_paused)
-        {
+        if self.needs_resume_fetches() {
             let Some(resumed) = cancellation
                 .unless_cancelled(self.resume_after_allowance())
                 .await
@@ -1086,12 +1076,65 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
             })?;
         let positions = latest_positions(positions);
         match &self.offset_mode {
-            // The driver commits the positions it delivered on its own cadence, so acknowledging
-            // them confirms nothing on the transport.
+            // MODE NO ACK: the driver commits stored offsets on its own cadence and on leave_group.
+            // Storing offsets only here (never on receive) ensures the stored offset never passes a
+            // record returned by RATE LIMIT PAUSE or an unadmitted inherited partition.
             InstanceOffsetMode::ConsumerGroup {
                 commit: KafkaGroupCommit::DriverCadence,
                 ..
-            } => Ok(()),
+            } => {
+                if positions.is_empty() {
+                    return Ok(());
+                }
+                let topic = self.topic.as_str().to_owned();
+                let to_store = positions.clone();
+                self.control
+                    .run(&self.consumer, move |consumer, budget| {
+                        let assignment = consumer.assignment().change_context(
+                            KafkaTopicIngestorError::ReadAssignment {
+                                topic: topic.clone(),
+                            },
+                        )?;
+                        let assigned = AssignedPartitions::of_topic(&topic, &assignment);
+                        let mut offsets = TopicPartitionList::new();
+                        for position in &to_store {
+                            budget.remaining()?;
+                            if !assigned.contains(position) {
+                                continue;
+                            }
+                            offsets
+                                .add_partition_offset(
+                                    &position.topic,
+                                    position.partition,
+                                    Offset::Offset(position.offset),
+                                )
+                                .change_context(KafkaTopicIngestorError::BuildOffsetCommit {
+                                    topic: position.topic.clone(),
+                                    partition: position.partition,
+                                })?;
+                        }
+                        if offsets.count() > 0 {
+                            consumer
+                                .store_offsets(&offsets)
+                                .change_context(KafkaTopicIngestorError::StoreGroupOffset)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|failure| {
+                        ingestor_failure(
+                            failure,
+                            IngestorError::Acknowledge {
+                                connector: ConnectorKind::Kafka.keyword(),
+                            },
+                        )
+                    })?;
+                if self.rejections_outstanding {
+                    self.rejections_outstanding =
+                        self.consumer.context().confirm_commit(&positions);
+                }
+                Ok(())
+            }
             InstanceOffsetMode::ConsumerGroup {
                 group_id,
                 commit: KafkaGroupCommit::EachAcknowledgedBatch,
@@ -1202,6 +1245,86 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 )
             })
     }
+
+    async fn return_positions(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        self.control
+            .finish_rebalance(&self.consumer)
+            .await
+            .change_context(IngestorError::Return {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
+        let starts = earliest_message_offsets(positions).change_context(IngestorError::Return {
+            connector: ConnectorKind::Kafka.keyword(),
+        })?;
+        if let InstanceOffsetMode::ConsumerGroup { .. } = &self.offset_mode {
+            self.consumer.context().record_rejection(&starts);
+            self.rejections_outstanding = true;
+        }
+        let topic = self.topic.as_str().to_owned();
+        self.control
+            .run(&self.consumer, move |consumer, budget| {
+                let assignment = consumer.assignment().change_context(
+                    KafkaTopicIngestorError::ReadAssignment {
+                        topic: topic.clone(),
+                    },
+                )?;
+                let assigned = AssignedPartitions::of_topic(&topic, &assignment);
+                let mut to_pause = TopicPartitionList::new();
+                for position in &starts {
+                    if assigned.contains(position) {
+                        to_pause.add_partition(&position.topic, position.partition);
+                    }
+                }
+                if to_pause.count() > 0 {
+                    consumer.context().record_return_paused(&to_pause);
+                    consumer.pause(&to_pause).change_context(
+                        KafkaTopicIngestorError::PauseForAllowance {
+                            topic: topic.clone(),
+                        },
+                    )?;
+                    refused_partition(&to_pause).change_context(
+                        KafkaTopicIngestorError::PauseForAllowance {
+                            topic: topic.clone(),
+                        },
+                    )?;
+                }
+                for position in starts {
+                    budget.remaining()?;
+                    if !assigned.contains(&position) {
+                        debug!(
+                            topic = position.topic.as_str(),
+                            partition = position.partition,
+                            offset = position.offset,
+                            "returned {connector} partition is not assigned to this consumer, so \
+                             it is not sought now",
+                            connector = ConnectorKind::Kafka
+                        );
+                        continue;
+                    }
+                    consumer
+                        .seek(
+                            &position.topic,
+                            position.partition,
+                            Offset::Offset(position.offset),
+                            budget.remaining()?,
+                        )
+                        .change_context(KafkaTopicIngestorError::Seek {
+                            topic: position.topic,
+                            partition: position.partition,
+                        })?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|failure| {
+                ingestor_failure(
+                    failure,
+                    IngestorError::Return {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    },
+                )
+            })
+    }
 }
 
 impl KafkaTopicIngestor {
@@ -1300,6 +1423,17 @@ impl KafkaTopicIngestor {
         self.assignment = self
             .control
             .run(&self.consumer, move |consumer, _budget| {
+                let paused = consumer.context().return_paused();
+                if !paused.is_empty() {
+                    let mut to_resume = TopicPartitionList::new();
+                    for partition in paused {
+                        to_resume.add_partition(&topic, partition);
+                    }
+                    consumer
+                        .resume(&to_resume)
+                        .discarded("clearing return pause before unassigning domain partitions");
+                    consumer.context().clear_return_paused();
+                }
                 assignment.clear(consumer, &topic)?;
                 Ok(assignment)
             })
@@ -1377,6 +1511,17 @@ impl KafkaTopicIngestor {
                     };
                     let start =
                         DomainStart::resolve(consumer, &scheduled, initialization.start, budget)?;
+                    let paused = consumer.context().return_paused();
+                    if !paused.is_empty() {
+                        let mut to_resume = TopicPartitionList::new();
+                        for partition in paused {
+                            to_resume.add_partition(&topic, partition);
+                        }
+                        consumer.resume(&to_resume).discarded(
+                            "clearing return pause before reassigning domain partitions",
+                        );
+                        consumer.context().clear_return_paused();
+                    }
                     assign_offsets_for_instance(
                         consumer,
                         &scheduled,

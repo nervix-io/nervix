@@ -119,7 +119,10 @@ impl FollowedDecisions {
                 Some(transition) => transition.may_lie_elsewhere(&branch),
                 None => false,
             };
-            if decision.draining || claimed || parts.holding(node).is_some() {
+            if decision.standing != nervix_interconnect::BranchTableStanding::Living
+                || claimed
+                || parts.holding(node).is_some()
+            {
                 continue;
             }
             let prepared = PreparedProcessorBranch::prepare(
@@ -155,7 +158,7 @@ impl FollowedDecisions {
                         .verified("the container asks for a part at most once");
                     NodePart::Processor(ProcessorBranchPart {
                         slot: Arc::new(ProcessorBranchSlot::Live(
-                            prepared.start(std::collections::VecDeque::new()),
+                            prepared.start(std::collections::VecDeque::new(), None),
                         )),
                         activity: BranchActivity::begin(branch.clone(), created_at, &revision),
                         claimed_in: None,

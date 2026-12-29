@@ -42,6 +42,13 @@
           "run": ["credential-renewal"]
         },
         {
+          "id": "password-rotation",
+          "shard": 1,
+          "budget_minutes": 7,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["password-rotation", "--nodes", "3"]
+        },
+        {
           "id": "lifetimes-fill-3-owner-crash",
           "shard": 1,
           "budget_minutes": 25,
@@ -269,6 +276,13 @@
           "run": ["relay-holds", "--nodes", "3"]
         },
         {
+          "id": "drained-expiry",
+          "shard": 1,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Graceful Lifecycle 12",
+          "run": ["drained-expiry"]
+        },
+        {
           "id": "correlator-takeover",
           "shard": 1,
           "budget_minutes": 15,
@@ -412,6 +426,13 @@
           "run": ["moved-timers", "--nodes", "3"]
         },
         {
+          "id": "claimed-timers",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of a second partial window result after a key changed partition while its old partition moved; budget estimated before the first CI measurement",
+          "run": ["claimed-timers", "--nodes", "3"]
+        },
+        {
           "id": "paused-subscriber",
           "shard": 6,
           "budget_minutes": 12,
@@ -445,6 +466,13 @@
           "budget_minutes": 12,
           "note": "An MQTT load with no subscriber backlog while the ingestor changes running copies",
           "run": ["kept-records", "--kept-records-session", "clean"]
+        },
+        {
+          "id": "altered-instances",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "An MQTT load with no subscriber backlog while ALTER changes INSTANCES up and down under ON QUIESCE BUFFER",
+          "run": ["altered-instances"]
         },
         {
           "id": "mixed-seed-136",
@@ -1059,6 +1087,13 @@
           "run": ["rate-limit-skip"]
         },
         {
+          "id": "rate-limit-pause",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "a Kafka reader with counting and bytes PAUSE clauses through planned STOP/START, RELOCATE, ALTER and owner crash",
+          "run": ["rate-limit-pause"]
+        },
+        {
           "id": "stopped-poll-1",
           "shard": 6,
           "budget_minutes": 10,
@@ -1149,6 +1184,13 @@
           "run": ["crowded-links"]
         },
         {
+          "id": "binding-rate-limit-pause",
+          "shard": 10,
+          "budget_minutes": 15,
+          "note": "Python binding producer against CLIENT PRODUCER RATE LIMIT PAUSE across owner stop, planned relocate and owner crash; budget estimated before the first CI measurement",
+          "run": ["binding-rate-limit-pause"]
+        },
+        {
           "id": "stopped-owner",
           "shard": 17,
           "budget_minutes": 12,
@@ -1197,6 +1239,20 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "full-staging-1",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "one node restarts in order while a materialized relay's saves wait for room in its snapshot staging area",
+          "run": ["full-staging", "--nodes", "1"]
+        },
+        {
+          "id": "full-staging-3",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "lookups of another node and an orderly restart while a materialized relay's saves wait for room in its node's snapshot staging area",
+          "run": ["full-staging", "--nodes", "3"]
+        },
+        {
           "id": "moved-branch-holder-crash",
           "shard": 4,
           "budget_minutes": 15,
@@ -1218,6 +1274,13 @@
           "run": ["missed-inherited-move"]
         },
         {
+          "id": "missed-rows",
+          "shard": 16,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a statement that deleted a relay's rows by a list of branches that lacked one that had moved; budget estimated before the first CI measurement",
+          "run": ["missed-rows"]
+        },
+        {
           "id": "moved-branch-claimant-loss",
           "shard": 14,
           "budget_minutes": 15,
@@ -1230,6 +1293,34 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
           "run": ["replaced-state"]
+        },
+        {
+          "id": "surviving-copy",
+          "shard": 10,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of Sync 01",
+          "run": ["surviving-copy", "--nodes", "3"]
+        },
+        {
+          "id": "missing-copy",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of the copies Sync 01 has the cluster make once a node can take them",
+          "run": ["missing-copy", "--nodes", "3"]
+        },
+        {
+          "id": "replaced-replica",
+          "shard": 15,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of the copies Sync 01 has a restarted owner give a new replica",
+          "run": ["replaced-replica", "--nodes", "3"]
+        },
+        {
+          "id": "equal-copies",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of equal copies Sync 01 lets a recovery use although one replica joined later",
+          "run": ["equal-copies", "--nodes", "3"]
         },
         {
           "id": "wasm-replica-loss",

@@ -4,6 +4,12 @@ In a [parametrized graph](parametrization.md), each branch holds its relay parts
 timers and state. The ownership rule assigns branch membership to the parametrizer partition,
 which tells the parts when a branch starts or ends.
 
+The partition also decides when a branch has been idle for its `TTL`, and only the nodes know what
+the branch still has in motion. So each node keeps a count of that as one more part of the branch,
+and the partition's owner asks for it before it removes the branch, as [What a branch has in
+motion](data-plane-concurrency.md#what-a-branch-has-in-motion) describes. No processor, relay or
+entry point decides that a branch is idle, and none keeps a list of keys to find out.
+
 A record stays in the same parametrization and partition between its entry point and the
 reingestor or emitter that ends the branch. A reingestor can enter a different parametrization by
 computing its destination key, or send the record onward unparametrized. An emitter is not a part
@@ -71,7 +77,15 @@ that still reaches both delivers the first record of `beta`. The relay keeps the
 is lost while the owner is away, and lets it go only once the owner has answered that `beta` ended.
 From then on `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ... STATE` of that partition wait on
 the server for the owner's answer as well, so none of them leaves the record of `beta` out. A record
-that the relay takes over from another partition stays in the same way.
+that the relay takes over from another partition stays in the same way. They also wait once a relay,
+or a processor that keeps state, begins to take over a branch that no table on its server tells of.
+The server then asks the owner of every partition that the branch can be in, and asks each of them
+twice, because the branch can move from one to another between two answers.
+
+`DELETE ... STATE` and `UPDATE ... STATE` don't rely on a server noticing any of this. They tell an
+operator that every branch was reached, so each of them [asks the owner by
+itself](data-plane-concurrency.md#state-changes) whether the server's table is current, before it
+goes over the partition's branches there. Nothing but the statement waits for that answer.
 
 While a partition count changes, a server can also miss where a branch went. Say `beta` moves from
 partition 1 to partition 5 while the server that holds the window of `beta` cannot reach the owner
@@ -79,7 +93,10 @@ of partition 5. With `PARTITIONS 8`, partition 1 keeps `beta` on its list until 
 heard from partition 5. With inherited partitions nobody waits for a server out of reach, so it may
 hear only that partition 1 no longer has `beta`. It keeps the window then, and asks the owners of all
 partitions of the change where `beta` is. Their answers either show `beta` in partition 5, or show
-that it has ended, and only then does the window end.
+that it has ended, and only then does the window end. Until the server knows, a statement that reads
+or changes state also looks for `beta`, although none of the server's tables names it. When the
+change of the count is over, only the table of partition 5 counts for `beta`. So these statements
+then wait until the owner of partition 5 has confirmed that table to the server.
 
 While a partition count changes, a key's former partition can also be the only one whose table names
 the key's branch. That is so when the server of the key's new partition was lost for good before a
@@ -120,10 +137,12 @@ belongs to the time in which its owner owned the partition, also one that an own
 another node replaced it. An owner that comes back as a replica therefore takes its successor's
 registry, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes.
 
-Before a route of an entry point or a processor unit takes a record, it asks the partition's owner
-about the record's branch: the route has the owner place the key, and both tell the owner that the
-branch is active. While they run, they ask until the owner answers, however long the owner is away,
-because only the owner decides whether the branch lives.
+Before a route of an entry point takes a record, it asks the partition's owner about the record's
+branch: it has the owner place a new key, and tells the owner of a living branch that the branch
+took input. A processor unit reads a record's branch from the count that holds the record on its
+node, and asks the owner for its table only when no branch there counts the record. While they run,
+they ask until the owner answers, however long the owner is away, because only the owner decides
+whether the branch lives.
 
 A processor unit and a reingestor's route always end when their node takes the domain down, whether
 or not the owner answers. The node removes the domain's plan before it ends them, and without the
@@ -131,7 +150,8 @@ plan it no longer knows whom to ask. What is stopping then asks no longer. The b
 node holds decides instead, and the node keeps that table until all of the domain's units and routes
 have ended:
 
-- A record whose branch the table names runs in that branch.
+- A record whose branch the table names runs in that branch. A draining branch takes only what it
+  already has in motion, so for a route's record, which is new to it, the table names no branch.
 - A record whose branch the table does not name is refused, never dropped, so its source sends it
   again.
 
@@ -152,13 +172,6 @@ successor. That is also true when a move of the partition was committed after th
 the route, but then the former owner still answers, with a refusal, and the route goes on asking it
 until its node leaves the cluster. [Let a server finish dropping an ingestor after a partition moved
 meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap.
-
-A processor unit that hands its work over to another node, or whose processor is dropped, keeps
-asking as well. But it waits for no planned move, because its node may install the partition's next
-owner only once the unit has ended. If the owner refuses the unit's report, because it rests or
-another owner took its place, or if the owner's node has left the cluster or runs no graph, the
-record runs in the branch the table names, and the branch's idle time runs on from the activity the
-owner recorded last.
 
 A branch's entry also records, for each WASM processor the partition divides, the guest-state
 generation a reset of that one branch began and the recovery attempt a refused lifetime of the

@@ -20,7 +20,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_interleavings;
 
 use super::super::{
-    tests::{at, subject, tenant},
+    tests::{at, clock_at, subject, tenant},
     transition_tests::{begin_transition, changed_epoch, direct, keep_registry, local, scheduled},
     *,
 };
@@ -40,18 +40,15 @@ fn service_of(
     runtime: &Runtime,
     subject: BranchPartitionSubject,
 ) -> Arc<ParametrizerPartitionService> {
-    let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject));
-    let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
+    let origin = ServiceOrigin::on(runtime, &subject);
     ParametrizerPartitionService::new(
         subject,
         None,
         ClusterNodeName::parse("node-2").expect("the check names a valid node"),
-        RelayPartitioning::Whole,
         tenant_order(),
         runtime.next_branch_place_request(),
-        freeze,
-        None,
-        changes,
+        clock_at(at(0)),
+        origin,
     )
 }
 
@@ -63,22 +60,19 @@ fn a_look_racing_a_rollback() {
     shuttle::future::block_on(async {
         let runtime = Runtime::default();
         let current = service_of(&runtime, subject());
-        runtime.install_partition_service(&current, None);
+        runtime.install_partition_service(&current);
         let installed = runtime.snapshot_parametrizer_partition_services(&subject().domain);
         runtime
             .inner
             .previous_parametrizer_partitions
             .insert((partition_key(&subject()), subject().epoch), current);
-        runtime.install_partition_service(
-            &service_of(
-                &runtime,
-                BranchPartitionSubject {
-                    epoch: subject().epoch.next(),
-                    ..subject()
-                },
-            ),
-            None,
-        );
+        runtime.install_partition_service(&service_of(
+            &runtime,
+            BranchPartitionSubject {
+                epoch: subject().epoch.next(),
+                ..subject()
+            },
+        ));
 
         let looking = nervix_primitives::task::spawn({
             let runtime = runtime.clone();

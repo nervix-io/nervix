@@ -100,7 +100,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         "a processor that never formed a lifecycle restores no branch"
     );
 
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     input
         .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await;
@@ -124,7 +124,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     processor
         .commands
         .send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            purpose: UnitCheckpointPurpose::BackupCut,
             response,
         })
         .await
@@ -135,7 +135,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     timeout(
         WAIT,
         processor.commands.send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            purpose: UnitCheckpointPurpose::BackupCut,
             response,
         }),
     )
@@ -234,7 +234,7 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
             ],
         )
         .await;
-    let filled = HeldBulkMemory::hold(&executor);
+    let filled = HeldQuiesceMemory::hold(&executor);
     let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 

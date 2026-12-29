@@ -22,7 +22,7 @@ Feature: ClickHouse answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'unprovisioned_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -70,7 +70,7 @@ Feature: ClickHouse answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -126,7 +126,7 @@ Feature: ClickHouse answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'unmapped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -175,7 +175,7 @@ Feature: ClickHouse answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'reader_{{test_id}}', 'password' = 'reader', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'reader_{{test_id}}', password = 'reader', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'privileged_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -223,7 +223,7 @@ Feature: ClickHouse answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'late_{{test_id}}', 'password' = 'late', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'late_{{test_id}}', password = 'late', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'login_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -268,7 +268,7 @@ Feature: ClickHouse answers and table verification
       CREATE SCHEMA event (seq I64, action STRING);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'wrong', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'wrong', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'password_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -305,7 +305,7 @@ Feature: ClickHouse answers and table verification
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'numeric_text_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -350,7 +350,7 @@ Feature: ClickHouse answers and table verification
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'checked_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND

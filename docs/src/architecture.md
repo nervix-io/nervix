@@ -173,7 +173,7 @@ ownership, the version lifecycle, what each binding loads and when, `LATEST` res
 the `DYNAMIC` TLS refresh, and failure and recovery.
 
 All node-to-node traffic uses one mutually authenticated TLS 1.3 and HTTP/2 listener. Independent
-management, command, replication, relay, and bulk pools isolate traffic, while typed operations,
+management, command, replication, relay, and bulk connection pools isolate traffic, while typed operations,
 bounded payloads, reserved stream slots, memory budgets, and deadlines keep one workload from exhausting
 the node. Application health is observed separately from transport connectivity.
 

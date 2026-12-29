@@ -79,7 +79,7 @@ missed_inherited_move_install() {
 # of its own inside one container.
 branch_saves_produce() {
     local step="$1"
-    local fixture="${artifact_dir}/fixtures/missed-inherited-move-${step}.ndjson"
+    local fixture="${artifact_dir}/fixtures/${branch_saves_scenario}-${step}.ndjson"
     branch_saves_fixture "${step}" "${fixture}"
     # The dollars belong to the shell inside the container.
     # shellcheck disable=SC2016
@@ -88,8 +88,8 @@ branch_saves_produce() {
             while IFS="$(printf "\t")" read -r partition record; do
                 printf "%s\n" "${record}" | kcat -b broker:9092 -P -t "$1" -p "${partition}" || exit 1
             done' sh "${branch_saves_input_topic}" \
-            >"${artifact_dir}/traffic/missed-inherited-move-${step}.log" 2>&1 \
-        || recovery_fail controller "the ${step} records were not produced; see traffic/missed-inherited-move-${step}.log"
+            >"${artifact_dir}/traffic/${branch_saves_scenario}-${step}.log" 2>&1 \
+        || recovery_fail controller "the ${step} records were not produced; see traffic/${branch_saves_scenario}-${step}.log"
 }
 
 # Prints the end of the source's topic and what its source has confirmed of it, each summed over the
@@ -124,16 +124,23 @@ branch_saves_settled() {
     jq -e '.committed == .end' <<<"${progress}" >/dev/null && ((output_end >= expected))
 }
 
+# Grows the source's topic to the partitions of the change. CASE_DIR/change.txt keeps the broker's
+# answer.
+missed_inherited_move_grow() {
+    local case_dir="$1"
+    broker_admin /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:9092 --alter \
+        --topic "^${branch_saves_input_topic}\$" --partitions "${missed_move_changed_partitions}" \
+        >"${case_dir}/change.txt" 2>&1 \
+        || recovery_fail setup "the broker did not grow the source; see ${branch_saves_scenario}/change.txt"
+}
+
 # Grows the source's topic while the former node takes no new work, so the partitions the growth adds
 # go to the new node, and moves one branch of each former partition.
 missed_inherited_move_change() {
     local case_dir="$1"
     branch_saves_phase 'partition change'
     partition_moves_cordon "${case_dir}" 'CORDON NODE' "${missed_move_former_node}"
-    broker_admin /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:9092 --alter \
-        --topic "^${branch_saves_input_topic}\$" --partitions "${missed_move_changed_partitions}" \
-        >"${case_dir}/change.txt" 2>&1 \
-        || recovery_fail setup 'the broker did not grow the source; see missed-inherited-move/change.txt'
+    missed_inherited_move_grow "${case_dir}"
     wait_for 'the partitions of the change on their nodes' "${partition_moves_placement_bound}" \
         missed_move_taken_over "${case_dir}/changed" 0 \
         || recovery_fail injection 'the partitions of the change are not on their nodes; see missed-inherited-move/changed.txt'
@@ -163,11 +170,8 @@ missed_inherited_move_late() {
         || recovery_fail product 'the late branches did not move; see missed-inherited-move/late.txt'
 }
 
-# Reads every accepted record into CASE_DIR/accepted.ndjson, and the results of the window and the
-# notes that left into totals.ndjson and notes.ndjson. Compares each with what the accepted records
-# call for, into totals.json and notes.json, and keeps the readings the window passed over in
-# lost.json.
-missed_inherited_move_read_ledgers() {
+# Reads every accepted record into CASE_DIR/accepted.ndjson.
+missed_inherited_move_read_accepted() {
     local case_dir="$1"
     local end
     end="$(missed_inherited_move_source_progress | jq '.end')" \
@@ -177,6 +181,15 @@ missed_inherited_move_read_ledgers() {
         || recovery_fail observation 'the accepted-input ledger could not be read'
     [[ "$(wc -l <"${case_dir}/accepted.ndjson")" -eq "${end}" ]] \
         || recovery_fail observation "the source topic did not give its ${end} records"
+}
+
+# Reads every accepted record into CASE_DIR/accepted.ndjson, and the results of the window and the
+# notes that left into totals.ndjson and notes.ndjson. Compares each with what the accepted records
+# call for, into totals.json and notes.json, and keeps the readings the window passed over in
+# lost.json.
+missed_inherited_move_read_ledgers() {
+    local case_dir="$1"
+    missed_inherited_move_read_accepted "${case_dir}"
     jq -c 'select(.content == "reading")' "${case_dir}/accepted.ndjson" >"${case_dir}/readings.ndjson"
     jq -sc -f "${script_dir}/window-readings-expected.jq" "${case_dir}/readings.ndjson" \
         >"${case_dir}/expected-totals.ndjson"

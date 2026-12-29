@@ -451,6 +451,9 @@ impl HoldingUnit {
                     ProcessorUnitRead::LocateBranches(_) => {
                         panic!("no statement changes the state of this unit")
                     }
+                    ProcessorUnitRead::CheckTakenOver { .. } => {
+                        panic!("no partition transition checks takeover on this unit")
+                    }
                     ProcessorUnitRead::PartitionOfBranch(_) => {
                         panic!("this unit offers no branch to another partition")
                     }
@@ -1061,7 +1064,7 @@ async fn rows_beyond_the_bulk_memory_arrive_page_after_page() {
     const WIDTH: usize = 1024 * 1024;
     let unit = HoldingUnit::of_tenants(ModelKind::Reorderer, ["acme"]);
     let executor = unit.node.runtime.inspection_executor();
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
     let width = u64::try_from(WIDTH).assured("a note's length fits u64");
     let held = capacity / width + 8;
     let batches = (0..held).map(|sequence| sequence..sequence + 1);

@@ -14,8 +14,9 @@
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, where the copies of a key lie, the installed revision's unit owners, the owners the
 //!   installed partition services name, which of these owners are lost, where a released copy
-//!   belongs by the partitions' branch tables, which replicas of the claimant's unit confirmed what
-//!   it took over, and the interconnect claim exchange.
+//!   belongs by the partitions' branch tables, their confirmation where they do not tell of a
+//!   branch that a unit takes over, which replicas of the claimant's unit confirmed what it took
+//!   over, and the interconnect claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
 //!   or transferred, or when a transition retires.
 
@@ -41,9 +42,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BranchClaimRequest, InterconnectRequest, KeyTakeover, PartitionCatalogKey,
-    PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, PartitionTransitionAnswer,
-    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
-    ProcessorForgetRequest, RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionKeyTakeover, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
+    ProcessorClaimRequest, ProcessorForgetRequest, RemoteOperationFailure, RequestError, RetryEnd,
+    StateClaimRequest,
 };
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeUnitRef, InheritedPartitionOrigin,
@@ -162,6 +164,21 @@ impl UnitPartitionTransition {
         peers.extend(self.holding.iter().copied());
         peers.remove(&self.unit);
         peers.into_iter().collect()
+    }
+
+    /// This unit and every other one that a branch of its partition can come from. A branch that
+    /// belongs to another of them comes from none beyond them either.
+    pub(super) fn units_moving_here(&self) -> BTreeSet<Unit> {
+        if self.needs_key_lookup() {
+            return self.units();
+        }
+        let mut units = BTreeSet::from([self.unit]);
+        for unit in self.previous.units() {
+            if self.previous.may_move(unit, self.current, self.unit) {
+                units.insert(unit);
+            }
+        }
+        units
     }
 
     /// Whether the current count schedules this unit, rather than keeping it only because the
@@ -573,6 +590,17 @@ impl<I> PartitionClaimant<I> {
     /// Whether the claimant is finding or claiming `key`, so where the key's state is settles soon.
     pub(super) fn is_moving(&self, key: &BranchKey) -> bool {
         self.parked.contains_key(key) || self.claiming.contains_key(key)
+    }
+
+    /// Whether the claimant is finding or claiming a key with `fingerprint`.
+    pub(super) fn is_moving_fingerprint(&self, fingerprint: BranchKeyFingerprint) -> bool {
+        self.parked
+            .keys()
+            .any(|key| key.fingerprint() == fingerprint)
+            || self
+                .claiming
+                .keys()
+                .any(|key| key.fingerprint() == fingerprint)
     }
 
     /// Decides what one input for `key`, a key this unit does not hold, does next.
@@ -1112,10 +1140,11 @@ impl PartitionClaimError {
 /// keep from others while it waits for its answer.
 ///
 /// A parametrizer's partition can ask for a placement, which holds a shared stream until the
-/// partition answers it. A processor's unit can need a shared stream to report activity before it
-/// answers, and room in the next relay, which the next processor makes only once a claim of its own
-/// was answered. Were two of these to take streams from each other, one could wait for a stream
-/// that only its own answer frees. So each travels as a request of its own.
+/// partition answers it. A processor's unit can need room in the next relay before it answers. A
+/// reingestor that reads the relay can need a shared stream before it makes that room, and the next
+/// processor makes it only once a claim of its own was answered. Were two of these to take streams
+/// from each other, one could wait for a stream that only its own answer frees. So each travels as
+/// a request of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimRequestKind {
     /// To another partition of the parametrizer.
@@ -1299,15 +1328,28 @@ impl Runtime {
                 answered.change_context_lazy(unsent)?.result
             }
             Some(_) => self.answer_partition_transition(request).await,
-            // A node in no cluster asks the units it runs itself. Nobody answers for any other, and
-            // nothing announces that somebody could.
-            None => match self.answer_partition_transition(request).await {
-                Err(
-                    RemoteOperationFailure::NotReady { .. }
-                    | RemoteOperationFailure::Unavailable { .. },
-                ) => return Err(Report::new(unsent())),
-                answer => answer,
-            },
+            // A node in no cluster asks the units it runs itself. When a peer unit runs locally in
+            // this process (e.g. single-node or in-process tests), transient NotReady/Unavailable
+            // waits on local holdings publications; when no local task runs for that unit, nothing
+            // will answer and the step ends at once.
+            None => {
+                let unit_runs_here = self
+                    .inner
+                    .executions
+                    .get(&request.subject().domain)
+                    .is_some_and(|execution| {
+                        execution
+                            .node_tasks
+                            .contains_key(&nervix_models::NodeUnitRef::new(entity.clone(), unit))
+                    });
+                match self.answer_partition_transition(request).await {
+                    Err(
+                        RemoteOperationFailure::NotReady { .. }
+                        | RemoteOperationFailure::Unavailable { .. },
+                    ) if !unit_runs_here => return Err(Report::new(unsent())),
+                    answer => answer,
+                }
+            }
         };
         answer.map_err(|failure| {
             Report::new(PartitionClaimError::Refused {
@@ -1318,7 +1360,33 @@ impl Runtime {
         })
     }
 
-    /// Asks the holder `subject` names to release `key` at `time`.
+    /// Asks the holder `subject` names to release to the claimant, whose unit executes in
+    /// `transition`, what it keeps of `key`, at `time`.
+    ///
+    /// Once the holder gave that up, a statement finds the key's branch in the claimant's unit
+    /// alone, and only if a table on this node tells of it. So before the holder is asked, a table
+    /// here tells of the branch, or whoever goes by the tables waits for their owners.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit asks for what a holder keeps of a key once, again only after a \
+                      failed attempt"
+        )
+    )]
+    pub(super) async fn ask_for_state(
+        &self,
+        subject: &PartitionClaimSubject,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        time: PartitionReleaseTime,
+    ) -> error_stack::Result<PartitionClaimOutcome, PartitionClaimError> {
+        self.expect_taken_branch(&subject.domain, transition, key);
+        self.request_partition_release(subject, key, time).await
+    }
+
+    /// Asks the holder `subject` names to release `key` at `time`. A unit that takes over what the
+    /// holder keeps of the key asks with [`Self::ask_for_state`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1344,10 +1412,44 @@ impl Runtime {
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Forgotten
             | PartitionTransitionAnswer::CatalogShard(_)
+            | PartitionTransitionAnswer::ClaimStatus(_)
             | PartitionTransitionAnswer::Takeover(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.holder,
+                }))
+            }
+        }
+    }
+
+    /// Asks the claimant unit `subject.claimant` whether it has taken over `fingerprint`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a moved holding unit asks a claimant once per resting misplaced key"
+        )
+    )]
+    pub(super) async fn request_partition_claim_status(
+        &self,
+        subject: &PartitionClaimSubject,
+        fingerprint: BranchKeyFingerprint,
+    ) -> error_stack::Result<PartitionKeyTakeover, PartitionClaimError> {
+        let request = PartitionTransitionRequest::ClaimStatus {
+            subject: subject.clone(),
+            fingerprint,
+        };
+        let kind = ClaimRequestKind::reading(&subject.entity);
+        match self.send_partition_request(request, kind).await? {
+            PartitionTransitionAnswer::ClaimStatus(status) => Ok(status),
+            PartitionTransitionAnswer::Located(_)
+            | PartitionTransitionAnswer::Claim(_)
+            | PartitionTransitionAnswer::Forgotten
+            | PartitionTransitionAnswer::CatalogShard(_)
+            | PartitionTransitionAnswer::Takeover(_) => {
+                Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                    entity: subject.entity.clone(),
+                    unit: subject.claimant,
                 }))
             }
         }
@@ -1442,6 +1544,7 @@ impl Runtime {
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Claim(_)
             | PartitionTransitionAnswer::CatalogShard(_)
+            | PartitionTransitionAnswer::ClaimStatus(_)
             | PartitionTransitionAnswer::Takeover(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
@@ -1476,7 +1579,8 @@ impl Runtime {
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Claim(_)
             | PartitionTransitionAnswer::Forgotten
-            | PartitionTransitionAnswer::CatalogShard(_) => {
+            | PartitionTransitionAnswer::CatalogShard(_)
+            | PartitionTransitionAnswer::ClaimStatus(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.claimant,
@@ -1831,18 +1935,19 @@ impl Runtime {
                 continue;
             }
             let holding = DomainNodeUnitRef::new(entity.clone().in_domain(domain), *unit);
-            let wait = if self.is_local_node(&owner) {
-                HolderWait::Local(self.inner.partition_holdings.subscribe())
-            } else {
-                let Some(wait) = self.await_remote_unit::<PartitionHoldingsQuestion>(
-                    &owner,
-                    holding.clone(),
-                    holding,
-                ) else {
-                    continue;
+            let wait =
+                if self.inner.remote_dispatcher.load().is_none() || self.is_local_node(&owner) {
+                    HolderWait::Local(self.inner.partition_holdings.subscribe())
+                } else {
+                    let Some(wait) = self.await_remote_unit::<PartitionHoldingsQuestion>(
+                        &owner,
+                        holding.clone(),
+                        holding,
+                    ) else {
+                        continue;
+                    };
+                    HolderWait::Remote(wait)
                 };
-                HolderWait::Remote(wait)
-            };
             holders.insert(*unit, JoinedHolder { owner, wait });
             joined = true;
         }

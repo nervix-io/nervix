@@ -43,6 +43,25 @@ use crate::runtime_drain_count::DrainCount;
 #[path = "relay_sizing_position.rs"]
 mod sizing_position;
 pub(super) use sizing_position::UnusedRelayPosition;
+
+pub(in crate::runtime) fn payload_branch(batch: &RelayRecordBatch) -> Option<RelayPayloadBranch> {
+    Some(RelayPayloadBranch {
+        incarnation: batch.acks.branch()?.incarnation(),
+        origin: match batch.acks.origin() {
+            WorkOrigin::Accepted => RelayRowsOrigin::Accepted,
+            WorkOrigin::Generated => RelayRowsOrigin::Generated,
+        },
+    })
+}
+
+impl From<RelayRowsOrigin> for WorkOrigin {
+    fn from(origin: RelayRowsOrigin) -> Self {
+        match origin {
+            RelayRowsOrigin::Accepted => Self::Accepted,
+            RelayRowsOrigin::Generated => Self::Generated,
+        }
+    }
+}
 #[path = "relay_owner_routes.rs"]
 mod owner_routes;
 pub(super) use owner_routes::RelayOwnerRoutes;
@@ -155,12 +174,6 @@ impl RelayOutboundSlot {
     /// A slot that learns through `withdrawn` that failover replaced the receiver it delivers to.
     #[cfg(test)]
     pub(super) fn withdrawn_by(withdrawn: CancellationToken) -> Self {
-        Self::with_route_withdrawal(CancellationToken::new(), withdrawn)
-    }
-
-    /// A slot that delivers to an owner and learns through `withdrawn` that failover replaced it.
-    #[cfg(test)]
-    pub(super) fn to_owner_withdrawn_by(withdrawn: CancellationToken) -> Self {
         Self::with_route_withdrawal(CancellationToken::new(), withdrawn)
     }
 
@@ -1418,6 +1431,7 @@ impl RelayBoundaryBuilder {
 /// This node's ownership of one relay unit. What the unit's parts take in records into the owner's
 /// metric series for as long as this lives, and the series go with it.
 pub(super) struct RelayUnitOwner {
+    fanout: RelayBoundaryFanout,
     metrics: RuntimeMetrics,
     unit: Arc<RelayUnit>,
     owned: StdArc<OwnedUnitMetrics>,
@@ -1440,9 +1454,18 @@ impl RelayUnitOwner {
 }
 
 impl Drop for RelayUnitOwner {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "releasing relay unit ownership clears its cached per-branch metrics once"
+        )
+    )]
     fn drop(&mut self) {
         // The series stay with whoever began to own the unit on this node since.
         if self.unit.end_ownership(&self.owned) {
+            self.fanout
+                .visit_parts(&self.unit, RelayPart::clear_metrics);
             self.metrics
                 .remove_relay_unit(&self.owned.domain, &self.owned.relay, self.unit.unit());
         }
@@ -1644,12 +1667,12 @@ impl Runtime {
         });
         owned_unit.begin_ownership(owned.clone());
         Ok(RelayUnitOwner {
+            fanout: services.fanout.clone(),
             metrics,
             unit: owned_unit.clone(),
             owned,
         })
     }
-
     /// Whether `key`'s branch of a relay parametrized by `parametrizer` exists, as the
     /// parametrizer partition's table on this node holds it, draining or not. The partition alone
     /// decides which branches exist, so a relay's branch is present exactly while that table holds
@@ -1725,6 +1748,14 @@ mod keepalive_tests;
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_reroute_tests.rs"]
 mod reroute_tests;
+
+#[cfg(all(test, feature = "testing"))]
+#[path = "relay_boundary_parts_tests.rs"]
+mod parts_tests;
+
+#[cfg(all(test, feature = "testing"))]
+#[path = "relay_boundary_shared_memory_tests.rs"]
+mod shared_memory_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_branch_following_shuttle_tests.rs"]

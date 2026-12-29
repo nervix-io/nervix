@@ -23,8 +23,8 @@ use crate::{
         LexedInput, ParseError, ParseFromSourceError, RelayRole, ack_mode, collect_for,
         correlator_name, duration_lit, error_arms, flushed_explicit_processor_outputs,
         from_relay_clause, if_not_exists_clause, into_parse_error, key_construction, kw,
-        kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies, node_parametrization,
-        relay_in_role, schema_ref, suggest_from, tok,
+        kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies, memory_request,
+        node_parametrization, relay_in_role, schema_ref, suggest_from, tok,
     },
 };
 
@@ -124,15 +124,19 @@ pub fn create_correlator_parser<'src>()
             .boxed()
             .then(node_parametrization())
             .then(materialized_state_dependencies())
+            .then(memory_request())
             .then(error_arms().then(flushed_explicit_processor_outputs()))
             .try_map(|value, _span| {
                 let (
                     (
                         (
-                            ((((base, correlate_by), match_policy), max_time), timeout_policy),
-                            parametrized_by,
+                            (
+                                ((((base, correlate_by), match_policy), max_time), timeout_policy),
+                                parametrized_by,
+                            ),
+                            materialized_state,
                         ),
-                        materialized_state,
+                        memory_request,
                     ),
                     (error_arms, output_routes),
                 ) = value;
@@ -140,6 +144,7 @@ pub fn create_correlator_parser<'src>()
                 Ok(CreateStatement::new(
                     CreateCorrelator {
                         labels: Default::default(),
+                        memory_request,
                         name,
                         left,
                         right,
@@ -190,15 +195,15 @@ pub fn suggest_create_correlator(input: &str, cursor: usize) -> Vec<String> {
     suggest_from!(input, cursor, create_correlator_parser())
 }
 
-/// `ALTER CORRELATOR <name> <operation>, …`, which changes the processor's own error arms and the arms
-/// of its routes, and nothing else.
+/// `ALTER CORRELATOR <name> <operation>, …`, which changes the processor's own error arms, the arms
+/// of its routes and its memory request, and nothing else.
 pub fn alter_correlator_parser<'src>()
 -> impl Parser<'src, &'src [Token], nervix_models::AlterCorrelator, extra::Err<ParseError<'src>>> + Clone
 {
     kw(Identifier::Alter)
         .ignore_then(kw(Identifier::Correlator))
         .ignore_then(crate::parser_support::correlator_ref())
-        .then(crate::parser_support::alter_error_arms_operations())
+        .then(crate::parser_support::alter_host_processor_operations())
         .then_ignore(crate::parser_support::tok(Token::Semicolon).or_not())
         .map(|(correlator, operations)| nervix_models::AlterCorrelator {
             correlator,

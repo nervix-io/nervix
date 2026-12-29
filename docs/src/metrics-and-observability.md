@@ -128,16 +128,30 @@ CREATE PROMETHEUS ENDPOINT order_metrics ON telemetry PATH '/metrics';
 ```
 
 Every live node that runs the domain serves the address. `GET` succeeds with `200` and the
-Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`. An endpoint with no
-registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`,
-`GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the emitter; other live
-nodes serve an empty exposition for that emitter. Every exposed series carries Nervix's `domain`
-and `emitter` labels alongside any user-declared `LABELS`, and two emitters in one domain may share
-a metric family name when their kind, `HELP`, label names, and (for histograms) bucket upper bounds
-agree. The node's own `nervix_*` metrics are
-served by its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS
-listener. Other methods receive `405`. A withdrawn route returns `404` once the node has installed
-its route table.
+Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`, encoded through the
+`prometheus` crate's `TextEncoder` from the route's lock-free `PrometheusExpositionRegistry`. An
+endpoint with no registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s
+publish `COUNTER`, `GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the
+emitter; other live nodes serve an empty exposition for that emitter. Every exposed series carries
+Nervix's `domain` and `emitter` labels alongside any user-declared `LABELS`, and two emitters in
+one domain may share a metric family name when their kind, `HELP`, label names, and (for
+histograms) bucket upper bounds agree.
+
+Exposition series live in memory on the owning node only and are not persisted across failover,
+drain, `ALTER`, `DROP`, or domain `STOP`/`START`. When the owning node stops or is killed, the
+family disappears from its exposition and starts empty on the new owner (counters reset to zero,
+which Prometheus `rate()` and `increase()` handle); no node ever exposes duplicate or stale
+families. A restarted non-owner answers `503` before its route table installs and an empty `200`
+exposition once routes install. The host still records delivered and rejected rows for exposition
+emitters through the standard [connector interaction metrics](#connector-interaction-metrics)
+(`nervix_messages_total` and `nervix_emitter_records_rejected_total`), and `DESCRIBE EMITTER`
+reports the emitter's live series count against `MAX SERIES` as
+`exposition_series: <active>/<max_series>`.
+
+The node's own `nervix_*` metrics stay separate on its observability listener at `/metrics` and
+never appear on a domain `PROMETHEUS ENDPOINT`. A VHOST configured for TLS uses the HTTPS listener.
+Other HTTP methods receive `405` with `Allow: GET`. A withdrawn route returns `404` once the node
+has installed its route table.
 
 ## Raw Metrics
 
@@ -207,11 +221,15 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_window_lost_branches_total{domain,window,physical_node_id}`: window branches such a restore
   brought back that ended, with every row their copies held, because their parametrizer's list of
   branches does not name them
+- `nervix_window_dropped_rows_total{domain,window,physical_node_id}`: rows that rested in a window
+  when their branch was removed, by its `TTL` or by `MAX BRANCHES`. The window had confirmed them
+  as it took them in, and no result will include them
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
-- `nervix_session_subscription_dropped_rows_total`: rows `DROPPING` session subscriptions on the
-  node discarded because their session could not take them in time
+- `nervix_session_subscription_dropped_rows_total`: rows session subscriptions on the node
+  discarded because their session could not take them in time: a `DROPPING` subscription when its
+  queue was full, a `BLOCKING` one when the branch of the rows ended first
 - `nervix_client_ingestor_producers`: producers attached to a client ingestor the node executes
 - `nervix_client_ingestor_forwarded_producers`: those of them whose sessions another node serves
 - `nervix_client_ingestor_outstanding_batches`: batches those producers submitted that have no
@@ -317,19 +335,27 @@ for retention and admission semantics.
 
 ## Waiting Operations
 
-An operation an operator requested, such as a `STOP`, waits with no time limit of its own. Every node
-exposes the requests its applied state holds:
+A `STOP` or a `SYNC` that an operator requested waits with no time limit of its own. Every node
+exposes the `STOP` requests its applied state holds, and the leader also the `SYNC`s it runs, which
+no record shows:
 
 | Family | Kind and labels | Meaning |
 | --- | --- | --- |
-| `nervix_waiting_operations` | Gauge, `domain` and `kind` (`stop`) | Requests that still wait. |
+| `nervix_waiting_operations` | Gauge, `domain` and `kind` (`stop`, `sync`) | Requests that still wait. |
 | `nervix_waiting_operations_oldest_seconds` | Gauge, `domain` and `kind` | How long the oldest of them has waited, on the observing node's clock. |
 
-A domain without a waiting request has no series. The gauges describe replicated state, so use the
-leader's values rather than summing copies across nodes. Alert on the second when a forgotten wait
-should be noticed; no operation id, request or user appears in a label. `SHOW OPERATIONS` names the
-ids, and [Ending A Waiting Operation By
+A domain without a waiting request has no series. Every node counts the same `STOP` requests, and
+the leader alone counts a `SYNC`, so use the leader's values rather than summing copies across
+nodes. Alert on the second when a forgotten wait should be noticed; no operation id, request or user
+appears in a label. `SHOW OPERATIONS` names the ids, and [Ending A Waiting Operation By
 Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) ends them.
+
+The leader logs each `SYNC` it ran, at `info` as it ends: `a SYNC of a domain ended`, with the
+`domain`, the `operation` id, the `level`, the `outcome` (`reached`, `cancelled` or `failed`), the
+`cause` of a cancelled one, how many `partitions` it covered, how many of them had `reached` the
+level or were `cancelled` or `failed`, and in `unsaved_nodes` how many graph nodes keep a state that
+has no saved form. A save that fails is logged at `warn` by the server that could not write it, with
+its cause.
 
 ## Licensing Metrics
 
@@ -480,14 +506,13 @@ aggregated by dimensions whose value sets are fixed: `class`, `semaphore`, `dire
 identifier.
 
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
-or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
-`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
+or `bulk` — and the execution class on admission series — `management`, `commands`, `state_read`, `state_read_cache` and `credentials` for memory.
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `transfer`,
 `snapshot`, `consensus`, `discovery`, `liveness`, `progress`, `drain`, `admission`,
 `cancellation`, `acknowledgements`, `state_claim`, `state_forget`, `branch_claim`,
-`branch_publication` or `branch_table`.
+`branch_publication`, `branch_table` or `staging_room`.
 
 Transport pools:
 
@@ -511,7 +536,9 @@ Transport pools:
 - `nervix_interconnect_held_requests_total` and `nervix_interconnect_held_request_seconds_total`:
   typed requests whose answer the answering node holds until it would change, by `operation` and,
   for the count, `outcome`: the [completion exchanges](./interconnect.md#application-progress) a
-  node keeps open for its waiting barriers. Their round trip includes the hold, so they never enter
+  node keeps open for its waiting barriers, and, as `staging_room`, a backup's waits for [staging
+  room](./backup-and-restore-architecture.md#how-a-backup-takes-room) on another node. Their round
+  trip includes the hold, so they never enter
   the latency series above; the seconds are how long the exchanges were open
 - `nervix_interconnect_bulk_bytes_total`: bytes carried by streamed bodies, by `class` and
   `direction`. This rises while a transfer is running, so it reads as bulk progress
@@ -603,6 +630,10 @@ lifetimes when a broker stops answering.
   units of that graph node on the server. Each graph node retaining part of the same input
   reports that allocation independently. The server reports its physical bytes once in
   `nervix_held_memory_bytes`.
+- `nervix_graph_node_memory_request_bytes`, `nervix_graph_node_planned_branches`,
+  `nervix_graph_node_planned_memory_bytes`, `nervix_graph_node_maximum_memory_bytes` and
+  `nervix_domain_memory_planned_bytes`: what the units on this server are
+  [planned to hold](#planned-memory), before and beside what they hold.
 - `nervix_data_limit_bytes`: Data, the limit on `nervix_held_memory_bytes` for every request
   without an extra. What it leaves is one bound of the server's
   [memory room](#memory-room-of-the-server).
@@ -664,7 +695,7 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `scheduling`, `health`, `runtime_state_retry` and `restore_staging_memory_retry`. The default
+  `scheduling`, `health`, and `runtime_state_retry`. The default
   values are respectively 1, 1, 0.5 and 1 seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
   and restore staging maintenance follow changes and due instants. When an operation has a failure
   retry delay, it arms that delay only while a retry is owed. Resource replication has a separate
@@ -752,6 +783,44 @@ them in `DESCRIBE CLUSTER` and `SHOW NODES`.
 No label carries a control group's path or the reason a figure is missing. `DESCRIBE CLUSTER` and
 `SHOW NODES` give both.
 
+## Planned Memory
+
+Each server exposes what is [planned](memory-planning.md) for the units it runs. The figures follow
+from the committed statements and the placement, never from what a unit holds: a stopped domain keeps
+its series, and a branch that starts or ends changes none. They are worked out for each scrape, so a
+unit that left the server is absent from its next one. `physical_node_id` is the scraped node, and
+`memory_class` is `host`, because no figure of another class is planned yet.
+
+- `nervix_graph_node_memory_request_bytes{domain,kind,node,physical_node_id,memory_class}`: the
+  `MEMORY REQUEST` of one running copy. A graph node that writes none has no sample.
+- `nervix_graph_node_planned_branches{domain,kind,node,partition,instance,physical_node_id,parametrizer}`:
+  how many branches of `parametrizer` the unit is planned for, its share of `MAX BRANCHES`. A graph
+  node without branches has no sample.
+- `nervix_graph_node_planned_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,basis,coverage}`:
+  what is planned for the unit. `basis` is `request` where a `MEMORY REQUEST` gives the figure and
+  `maximum` where it is the most the unit can hold.
+- `nervix_graph_node_maximum_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,coverage}`:
+  the most the unit can hold, also where a request replaces it in the plan.
+- `nervix_domain_memory_planned_bytes{domain,physical_node_id,memory_class,coverage}`: what is planned
+  for all units of the domain on the server.
+
+`kind` and `node` name the graph node, and `partition` and `instance` the unit, with `-` where a unit
+has none. `coverage` is `complete`, or `partial` where something the figure should cover has no size
+limit. `DESCRIBE DOMAIN` names what that is. A graph node whose input has not reported its partitions
+yet has no units and so no series.
+
+To compare a server's plans with its room, add up the domains and leave the labels that can change
+aside:
+
+```text
+sum by (physical_node_id) (nervix_domain_memory_planned_bytes)
+min by (physical_node_id) (nervix_physical_memory_room_bytes)
+```
+
+The room already lacks what the graphs hold now, so the two are no before and after of one figure: the
+planned bytes say what the server's graphs may come to hold in all, and the room how much more the
+server can take today.
+
 ## Restore Staging Metrics
 
 Every node publishes its restore checkpoint maintenance as it runs. After each sweep that completes,
@@ -765,8 +834,8 @@ reclaimed: what completed sweeps removed, the released and purged chunk sets it 
 sweep, and the chunk sets a newer checkpoint replaced, which its header switch removed. Archive
 retention publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this
 node retains for a restore to read or resume, at its last pass. Backups have no metric family of
-their own: their transfers appear in the interconnection series and their conversions in the `bulk`
-and `restore_metadata` memory classes. [Backup And
+their own. Their transfers appear in the interconnection series, and their memory appears in
+`nervix_held_memory_bytes` and the Data admission series. [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) defines each series.
 
 <a id="connector-interactions"></a>
@@ -1115,21 +1184,22 @@ changes no delivery, retry or error policy.
 
 ### Ingestor Rate Limits
 
-An execution unit whose ingestor writes [`RATE LIMIT`](./ingestors.md#rate-limits) resolves five
+An execution unit whose ingestor writes [`RATE LIMIT`](./ingestors.md#rate-limits) resolves six
 families with the six identity labels of the read families when it starts, so each series exists at
-zero before the first hold or rejection, and withdraws them with the unit's other series. A unit
-whose ingestor writes no `RATE LIMIT` has none of them.
+zero before the first hold, return, or rejection, and withdraws them with the unit's other series. A
+unit whose ingestor writes no `RATE LIMIT` has none of them.
 
 | Family | Type | Meaning |
 | --- | --- | --- |
-| `nervix_ingestor_rate_limit_paused_total` | Counter | Every time the unit paused its source because a `RATE LIMIT … PAUSE` allowance had no room before a read. A pause counts as it starts, so a long one is visible while it lasts. |
-| `nervix_ingestor_rate_limit_throttled_total` | Counter | Already-read payloads and submitted client batches consumed as `THROTTLED` errors when a `RATE LIMIT … SKIP` allowance had no room. |
+| `nervix_ingestor_rate_limit_paused_total` | Counter | Every time the unit paused its source (or suspended client-producer admission) because a `RATE LIMIT … PAUSE` allowance had no room, either before a read or after returning excess read messages or answering rows not taken. A pause counts as it starts, so a long one is visible while it lasts. |
+| `nervix_ingestor_rate_limit_returned_total` | Counter | Read messages returned unconsumed to the transport, or client-producer rows answered `NotTaken`, after a `RATE LIMIT … PAUSE` clause refused a message or row in the batch. |
+| `nervix_ingestor_rate_limit_throttled_total` | Counter | Already-read payloads and client-producer rows consumed as `THROTTLED` errors when a `RATE LIMIT … SKIP` allowance had no room. |
 | `nervix_ingestor_rate_limit_pause_seconds_total` | Counter | The seconds those pauses lasted on the node's physical clock, added as each ends, a pause that a quiesce change or a stop ended included. |
-| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
-| `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads consumed because a clause's measure failed on them, reported the same way. |
+| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads or client-producer rows consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
+| `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads or client-producer rows consumed because a clause's measure failed on them, reported the same way. |
 
 `DESCRIBE INGESTOR` writes each of the unit's clauses as a `rate limit:` line after its `mode:`
-line with its `PAUSE` or `SKIP` word, and, in its `source:` section, the five values under their
+line with its `PAUSE` or `SKIP` word, and, in its `source:` section, the six values under their
 family names, the pause seconds
 to the millisecond. Like the other ingestor families they are process-local: an allowance starts
 full in a unit's next task or on another node, and its counters start where that node's series
@@ -1164,6 +1234,11 @@ node's `physical_node`, so the traffic another node observed is in that node's a
 `input_output` section aggregates ingestor and emitter metrics. Its `processed`
 section aggregates metrics for all runtime nodes in the domain, including
 processing nodes.
+
+Its memory sections cover the whole cluster, whichever node answers. `memory plan:` lists what each
+graph node is planned to hold, and `memory now:` the live branches of each parametrizer and the memory
+of each server that runs a part of the domain. [Read The Plan](memory-planning.md#read-the-plan)
+explains both.
 
 `DESCRIBE EMITTER` reports a `status:` of `OK`, `WAITING`, or `ERROR`, with a `detail:` line
 explaining anything other than ordinary operation. `WAITING` means the emitter is healthy but holds
@@ -1342,7 +1417,9 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when its parametrizer partition decides to evict it, even if multiple local graph nodes
   hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch
-  whose partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration.
+  whose partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration,
+  counted when the [drained](relay.md#ttl) branch is removed. A branch whose records cannot be
+  finished stays in `nervix_branches`, and neither metric says why.
 - `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
   the parametrizer executes in on that physical node: `1` until its first partition count change,
   then one more for each committed change.

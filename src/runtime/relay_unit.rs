@@ -85,6 +85,9 @@ pub(in crate::runtime) enum RelayHold {
     /// goes on to its readers, also from the relay's owner on another node to a reader here, so
     /// the relay can empty while it is closed.
     Entries,
+    /// Batches that are not in the relay yet, while leaving reads of materialized state open so
+    /// swapped processors can finish reading state before it changes hands.
+    SwappedEntries,
     /// Those, and the batches the relay's owner on another node sends to readers here, because this
     /// node is replacing those readers. Reads of materialized state stay open until a state-read
     /// hold closes them.
@@ -130,6 +133,11 @@ impl RelayGates {
     ) -> Vec<RelayDispatchGateLease> {
         match hold {
             RelayHold::Entries => vec![RelayDispatchGateLease::engage_producers(
+                self.entries.clone(),
+                deadline,
+                reason,
+            )],
+            RelayHold::SwappedEntries => vec![RelayDispatchGateLease::engage_dispatch_only(
                 self.entries.clone(),
                 deadline,
                 reason,
@@ -1085,6 +1093,12 @@ impl RemoteRoute {
 
     pub(super) fn withdrawn(&self) -> &CancellationToken {
         self.way.end.ended()
+    }
+
+    /// Whether this route was withdrawn by a forced route change (such as a failed consumer node)
+    /// rather than a planned move or removal.
+    pub(super) fn is_forced_withdrawal(&self) -> bool {
+        self.way.end.abandoned.is_cancelled()
     }
 
     /// A channel of one branch along this route.

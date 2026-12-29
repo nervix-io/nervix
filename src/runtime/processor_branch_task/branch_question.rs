@@ -2,22 +2,14 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The question to the parametrizer partition's owner about the lifetime a batch belongs
-//!   to, which also tells the owner that the branch is active, asked again until it is answered. Its
-//!   wait while a planned move of the partition keeps the owner from answering, and how the unit's
-//!   end or its stop ends the question.
-//! - **Depends on.** The partition's owner, the wait for a planned move of the partition, this
-//!   node's table of it, the domain's shutdown and what tells the unit to end.
-//! - **Must not know.** Branch task lifecycles, processor state, acknowledgements, Plexus text or
-//!   placement computation.
-//!
-//! A branch's own task asks about each of its batches, so a branch that waits for the answer holds
-//! back only its own senders. It knows the lifetime it runs in, so it only asks whether that one goes
-//! on. The unit asks which lifetime a batch belongs to when the batch's branch has no task here.
-//!
-//! The batch stays in its place in the relay while its question waits. After a wait for a planned
-//! move whoever asked accepts the batch anew, so the owner records the time the branch became active
-//! with it after the move, and not the time the wait began.
+//! - **Owns.** Which lifetime a batch belongs to: the one that counts it, if the parametrizer
+//!   partitions' tables on this node let the unit take the batch. Otherwise the question to the
+//!   partition's owner, asked again until it is answered, and how the unit's stop ends that
+//!   question.
+//! - **Depends on.** The batch's count, the partition's owner, this node's table of the partition
+//!   and the domain's shutdown.
+//! - **Must not know.** Branch task lifecycles, processor state, the answers of acknowledgements,
+//!   Plexus text or placement computation.
 
 #![cfg_attr(
     nervix_lint,
@@ -26,23 +18,32 @@
 
 use super::*;
 use crate::runtime::{
-    parametrizer_partition::{BranchOwnershipError, PartitionMove, PartitionMoveWait},
-    relay_interaction::wait_for_shutdown,
+    branch_work::BranchWork, parametrizer_partition::BranchOwnershipError,
+    partition_claims::UnitPartitionTransition, relay_interaction::wait_for_shutdown,
 };
 
 /// What a processor unit learned about the branch of a batch.
 #[derive(Debug)]
 pub(super) enum BatchBranch {
-    /// The branch lives, in this lifetime.
+    /// The branch exists, in this lifetime, draining or not.
     Held(u64),
-    /// The partition's owner ended the branch while the batch was in flight. The ended lifetime
-    /// cannot take the batch.
+    /// The partition removed the branch while the batch was in flight. The ended lifetime cannot
+    /// take the batch.
     Ended(Report<ProcessorBranchTaskError>),
-    /// A planned move of the partition kept its owner from deciding, and the wait for it is over. The
-    /// unit accepts the batch anew and asks again.
-    AskAgain,
     /// The unit is stopping, and this node's table of the partition does not name the branch.
     UnnamedAtStop(Report<BranchOwnershipError>),
+}
+
+impl BatchBranch {
+    /// What the partition's decision about `key` says: the lifetime it holds, or none.
+    fn decided(key: &BranchKey, incarnation: Option<u64>) -> Self {
+        match incarnation {
+            Some(incarnation) => Self::Held(incarnation),
+            None => Self::Ended(Report::new(ProcessorBranchTaskError::OwnerDecision {
+                branch: BranchScope::from(key),
+            })),
+        }
+    }
 }
 
 /// What a branch that runs here learned about its own lifetime.
@@ -52,19 +53,6 @@ pub(super) enum OwnLifetime {
     GoesOn,
     /// The partition's owner no longer names it.
     Ended,
-    /// A planned move of the partition kept its owner from deciding, and the wait for it is over. The
-    /// branch accepts the batch anew and asks again.
-    AskAgain,
-}
-
-/// How the report that a branch became active with a batch ended.
-enum ActivityReport {
-    /// The branch goes on in the lifetime it was reported in.
-    GoesOn,
-    /// The partition's owner no longer holds the branch in that lifetime.
-    Ended(Report<ProcessorBranchTaskError>),
-    /// The wait for a planned move of the partition is over.
-    AskAgain,
 }
 
 /// Whom the branches of one processor unit ask about their batches, and until when.
@@ -75,13 +63,16 @@ pub(super) struct BranchQuestion {
     pub(super) parametrizer: ParametrizerName,
     /// The domain's shutdown, which is what tells the unit to stop.
     pub(super) stop: watch::Receiver<bool>,
-    /// What the unit's handle told it of its end and of its state.
-    pub(super) tenure: watch::Receiver<UnitTenure>,
+    /// The partition transition the unit is in, if keys must be looked up while it lasts.
+    pub(super) partition_transition: Option<UnitPartitionTransition>,
 }
 
 impl BranchQuestion {
-    /// Learns which lifetime of `key`'s branch a batch accepted at `accepted_at` belongs to, and
-    /// tells the partition's owner that the branch is active.
+    /// Learns which lifetime of `key`'s branch a batch carrying `work` belongs to.
+    ///
+    /// The batch is counted in its branch on this node, so `work` names the lifetime and says
+    /// whether it lasts once a table of the partition has named it here. The table is read for a
+    /// batch that no branch counts, and while a key's partition has to be looked up.
     ///
     /// While the unit runs it asks until it knows, however long the owner is away. A teardown
     /// removes the domain's plan before it stops the domain's units, and without the plan no owner
@@ -90,11 +81,33 @@ impl BranchQuestion {
     pub(super) async fn learn_branch(
         &self,
         key: &BranchKey,
-        accepted_at: Timestamp,
+        work: Option<&BranchWork>,
     ) -> BatchBranch {
+        if let Some(branch) = work {
+            if self.takes(key, branch) {
+                return BatchBranch::Held(branch.incarnation());
+            }
+            if branch.is_removed() && self.key_lookup().is_none() {
+                return BatchBranch::decided(key, None);
+            }
+            return nervix_primitives::select! {
+                biased;
+                incarnation = self.follow_count(key, branch) => {
+                    BatchBranch::decided(key, incarnation)
+                }
+                () = self.stopping() => {
+                    match self.runtime.named_branch_incarnation(&self.domain, &self.parametrizer, key) {
+                        Ok(incarnation) => BatchBranch::Held(incarnation),
+                        Err(error) => BatchBranch::UnnamedAtStop(error),
+                    }
+                }
+            };
+        }
         nervix_primitives::select! {
             biased;
-            branch = self.ask_owner(key, accepted_at) => branch,
+            incarnation = self.follow_owner(key) => {
+                BatchBranch::decided(key, incarnation)
+            }
             () = self.stopping() => {
                 match self.runtime.named_branch_incarnation(&self.domain, &self.parametrizer, key) {
                     Ok(incarnation) => BatchBranch::Held(incarnation),
@@ -104,29 +117,67 @@ impl BranchQuestion {
         }
     }
 
-    /// Tells the partition's owner that the branch `key`, which runs here in its lifetime
-    /// `incarnation`, accepted a batch at `accepted_at`, and answers whether the branch lives on in
-    /// that lifetime. It waits for the answer as [`Self::learn_branch`] does.
+    /// Answers whether the branch `key`, running here in `incarnation`, still owns a batch
+    /// carrying `work`.
     pub(super) async fn lives_on_with(
         &self,
         key: &BranchKey,
         incarnation: u64,
-        accepted_at: Timestamp,
+        work: Option<&BranchWork>,
     ) -> OwnLifetime {
-        nervix_primitives::select! {
-            biased;
-            report = self.report_activity(key, incarnation, accepted_at) => match report {
-                ActivityReport::GoesOn => OwnLifetime::GoesOn,
-                ActivityReport::Ended(_) => OwnLifetime::Ended,
-                ActivityReport::AskAgain => OwnLifetime::AskAgain,
-            },
-            () = self.stopping() => {
-                match self.runtime.named_branch_incarnation(&self.domain, &self.parametrizer, key) {
-                    Ok(named) if named == incarnation => OwnLifetime::GoesOn,
-                    Ok(_) | Err(_) => OwnLifetime::Ended,
-                }
+        if let Some(branch) = work
+            && self.takes(key, branch)
+        {
+            return if branch.incarnation() == incarnation {
+                OwnLifetime::GoesOn
+            } else {
+                OwnLifetime::Ended
+            };
+        }
+        match self.learn_branch(key, work).await {
+            BatchBranch::Held(held) if held == incarnation => OwnLifetime::GoesOn,
+            BatchBranch::Held(_) | BatchBranch::Ended(_) | BatchBranch::UnnamedAtStop(_) => {
+                OwnLifetime::Ended
             }
         }
+    }
+
+    /// Whether the unit takes a batch that `branch` counts, by the tables on this node.
+    ///
+    /// It does as soon as one of them names the branch. A unit that gave its part of the branch to
+    /// the claimant of the key refuses what comes for that part later.
+    ///
+    /// While keys have to be looked up, though, the lookup starts such a part again when it finds
+    /// the key here. The claimant then has the unit forget the key, and what the part took
+    /// meanwhile goes with it. So the unit's own partition, or the one that entry points route the
+    /// key to, still has to have this very branch. A partition that gave the branch away has it no
+    /// longer.
+    fn takes(&self, key: &BranchKey, branch: &BranchWork) -> bool {
+        let Some(transition) = self.key_lookup() else {
+            return branch.is_held();
+        };
+        let incarnation = branch.incarnation();
+        if let Ok(Some(kept)) =
+            self.runtime
+                .transition_branch_incarnation(&self.domain, transition, key)
+            && kept == incarnation
+        {
+            return true;
+        }
+        match self
+            .runtime
+            .named_branch_incarnation(&self.domain, &self.parametrizer, key)
+        {
+            Ok(kept) => kept == incarnation,
+            Err(_) => false,
+        }
+    }
+
+    /// The change of the partition count this unit is in, if a key does not tell the unit that
+    /// holds it while that change lasts.
+    fn key_lookup(&self) -> Option<&UnitPartitionTransition> {
+        let transition = self.partition_transition.as_ref()?;
+        transition.needs_key_lookup().then_some(transition)
     }
 
     /// Waits until the unit is told to stop.
@@ -135,189 +186,92 @@ impl BranchQuestion {
         wait_for_shutdown(&mut stop).await;
     }
 
-    /// Whether the unit was told to stop. A domain that is gone tells it as well.
-    fn is_stopping(&self) -> bool {
-        *self.stop.borrow() || self.stop.has_changed().is_err()
-    }
-
-    /// Asks until the partition's owner has taken the activity of the batch, has ended the batch's
-    /// branch, or rested for a planned move. It has no end of its own.
-    async fn ask_owner(&self, key: &BranchKey, accepted_at: Timestamp) -> BatchBranch {
-        let Some(incarnation) = self.follow_owner(key).await else {
-            // A complete current-owner table says this branch was removed while its input was in
-            // flight.
-            return BatchBranch::Ended(Report::new(ProcessorBranchTaskError::OwnerDecision {
-                branch: BranchScope::from(key),
-            }));
-        };
-        match self.report_activity(key, incarnation, accepted_at).await {
-            ActivityReport::GoesOn => BatchBranch::Held(incarnation),
-            ActivityReport::Ended(error) => BatchBranch::Ended(error),
-            ActivityReport::AskAgain => BatchBranch::AskAgain,
-        }
-    }
-
-    /// Reports the activity of `key`'s branch in its lifetime `incarnation` until the partition's
-    /// owner has taken it, no longer holds the branch in that lifetime, or rested for a planned move
-    /// that this waited for. It has no end of its own.
+    /// The lifetime of `branch`, which counts a batch, once a table of its partition has named it
+    /// here, or nothing when it is over.
     ///
-    /// A unit that was told to hand over, or to end with its processor, asks once more after a
-    /// refusal. If the owner then rests for a move, was replaced or has left, the branch goes on with
-    /// its batch all the same: this node may install the partition's next owner only once the unit
-    /// has ended, or not at all. The branch's idle time then runs from the activity its owner
-    /// recorded last.
-    async fn report_activity(
-        &self,
-        key: &BranchKey,
-        incarnation: u64,
-        accepted_at: Timestamp,
-    ) -> ActivityReport {
-        let mut watched = None;
-        // Whether the unit had been told to end when it asked.
-        let mut ends = false;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let refusal = match self
-                .runtime
-                .report_branch_activity(
-                    &self.domain,
-                    &self.parametrizer,
-                    key,
-                    incarnation,
-                    nervix_interconnect::BranchActivitySource::ProcessorInput,
-                    accepted_at,
-                )
-                .await
-            {
-                Ok(()) => return ActivityReport::GoesOn,
-                Err(refusal) => refusal,
-            };
-            if !ends && UnitTenure::ends(&self.tenure) {
-                ends = true;
-                continue;
+    /// The batch came first when no table has named the branch yet. Its owner created the branch
+    /// before anything of it was sent, so the owner's table, read now, names the branch or the
+    /// branch is over. Another lifetime of `key` that this node's table names says nothing about
+    /// this one.
+    ///
+    /// While keys have to be looked up, a table can name a branch that its partition gave away, so
+    /// only the owner's answer settles whether the branch is over for this unit.
+    async fn follow_count(&self, key: &BranchKey, branch: &BranchWork) -> Option<u64> {
+        if self.key_lookup().is_some() {
+            self.hear_owner(key).await;
+        } else {
+            nervix_primitives::select! {
+                biased;
+                () = branch.named() => {},
+                () = self.hear_owner(key) => {},
             }
-            // A unit that ends or stops waits for no move.
-            let error = if ends || self.is_stopping() {
-                refusal
-            } else {
-                let moving = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "a batch asks about a move only when it meets a partition that is moving",
-                    self.runtime.partition_move(watched.take(), refusal)
-                )
-                .await;
-                match moving {
-                    Ok(PartitionMove::Found(found)) => {
-                        watched = found;
-                        continue;
-                    }
-                    Ok(PartitionMove::Underway(partition_move)) => {
-                        self.wait_out(partition_move).await;
-                        return ActivityReport::AskAgain;
-                    }
-                    Err(error) => error,
-                }
-            };
-            if self
-                .runtime
-                .refresh_branch_partition_view(&self.domain, &self.parametrizer, key)
-                .await
-                .is_ok()
-                && let Ok(decision) = self.runtime.entrypoint_branch_incarnation(
-                    &self.domain,
-                    &self.parametrizer,
-                    key,
-                )
-                && decision != Some(incarnation)
-            {
-                return ActivityReport::Ended(error.change_context(
-                    ProcessorBranchTaskError::OwnerDecision {
-                        branch: BranchScope::from(key),
-                    },
-                ));
-            }
-            if ends && !BranchOwnershipError::same_owner_may_answer(&error) {
-                tracing::debug!(
-                    domain = self.domain.as_str(),
-                    branch = %BranchScope::from(key),
-                    error = %format_args!("{error:#}"),
-                    "a processor unit that ends runs its input without a recorded activity"
-                );
-                return ActivityReport::GoesOn;
-            }
-            tracing::debug!(
-                domain = self.domain.as_str(),
-                branch = %BranchScope::from(key),
-                error = %format_args!("{error:#}"),
-                "processor branch activity will retry after owner handoff"
-            );
-            nervix_primitives::declare_timer!(
-                retry,
-                "Retry reporting processor branch activity after an owner or transport failure",
-                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                    self.runtime.branch_follow_retry_interval(),
-                )
-            )
-            .await;
         }
+        self.takes(key, branch).then(|| branch.incarnation())
     }
 
-    /// Waits until a batch that met a moving partition is worth asking about again: the move that
-    /// kept the owner from recording it ended, or the unit was told to end or to stop. The operation
-    /// that ends the unit can be what keeps the move from ending on this node.
-    pub(super) async fn wait_out(&self, mut partition_move: PartitionMoveWait) {
-        nervix_primitives::select! {
-            biased;
-            () = UnitTenure::until_it_ends(&self.tenure) => {}
-            () = self.stopping() => {}
-            () = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a batch waits here only when it meets a partition that is moving to another node",
-                partition_move.ended()
-            ) => {}
+    /// Read the current owner's table of `key`'s partition until it answers.
+    async fn hear_owner(&self, key: &BranchKey) {
+        while !self.ask_owner(key).await {
+            nervix_primitives::task::consume_budget().await;
+            self.before_asking_again().await;
         }
     }
 
     /// The lifetime of `key`'s branch in the current owner's table, read from that owner when this
-    /// node's copy does not name the branch, or nothing when the owner does not hold it either.
+    /// node's copy does not name the branch, or nothing when the owner does not hold it either. A
+    /// partition that gave the branch to the one that claims its key does not hold it any longer.
     async fn follow_owner(&self, key: &BranchKey) -> Option<u64> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if let Ok(Some(incarnation)) =
+            if let Ok(Some(followed)) =
                 self.runtime
-                    .entrypoint_branch_incarnation(&self.domain, &self.parametrizer, key)
+                    .kept_branch_incarnation(&self.domain, &self.parametrizer, key)
             {
-                return Some(incarnation);
+                return Some(followed);
             }
-            match self
-                .runtime
-                .refresh_branch_partition_view(&self.domain, &self.parametrizer, key)
-                .await
+            if self.ask_owner(key).await
+                && let Ok(decision) =
+                    self.runtime
+                        .kept_branch_incarnation(&self.domain, &self.parametrizer, key)
             {
-                Ok(()) => {
-                    if let Ok(decision) = self.runtime.entrypoint_branch_incarnation(
-                        &self.domain,
-                        &self.parametrizer,
-                        key,
-                    ) {
-                        return decision;
-                    }
-                }
-                // A stopping unit does not ask again.
-                Err(_) if *self.stop.borrow() => {}
-                Err(error) => self.runtime.events().report_error(format!(
-                    "processor branch table refresh in domain '{}' will retry: {error:#}",
-                    self.domain.as_str(),
-                )),
+                return decision;
             }
-            nervix_primitives::declare_timer!(
-                retry,
-                "Retry the branch table refresh after an owner or transport failure",
-                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                    self.runtime.branch_follow_retry_interval()
-                )
-            )
-            .await;
+            self.before_asking_again().await;
         }
     }
+
+    /// Reads the current owner's table of `key`'s partition into this node's view. Returns whether
+    /// the owner answered.
+    async fn ask_owner(&self, key: &BranchKey) -> bool {
+        match self
+            .runtime
+            .refresh_branch_partition_view(&self.domain, &self.parametrizer, key)
+            .await
+        {
+            Ok(()) => true,
+            // A stopping unit does not report a failure caused by teardown.
+            Err(_) if *self.stop.borrow() => false,
+            Err(error) => {
+                self.runtime.events().report_error(format!(
+                    "processor branch table refresh in domain '{}' will retry: {error:#}",
+                    self.domain.as_str(),
+                ));
+                false
+            }
+        }
+    }
+
+    async fn before_asking_again(&self) {
+        nervix_primitives::declare_timer!(
+            retry,
+            "Retry the branch table refresh after an owner or transport failure",
+            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                self.runtime.branch_follow_retry_interval()
+            )
+        )
+        .await;
+    }
 }
+
+#[cfg(test)]
+mod tests;

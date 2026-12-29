@@ -91,17 +91,15 @@ impl DeliveringNode {
     }
 
     /// The node over `executor`, which admits everything its deliveries hold. Its transport has an
-    /// executor of its own, so nothing but that memory bounds a delivery.
+    /// executor of its own with the same operation limits, so nothing but that memory and those
+    /// limits bounds a delivery.
     pub(in crate::runtime) async fn start_with(executor: Executor) -> Self {
-        Self::start_over(executor, Executor::default(), TransportOptions::default()).await
-    }
-
-    /// The node over `executor` alone, as in production, whose transport runs under `options`.
-    pub(in crate::runtime) async fn start_under(
-        executor: Executor,
-        options: TransportOptions,
-    ) -> Self {
-        Self::start_over(executor.clone(), executor, options).await
+        let transporting = Executor::new(ExecutionConfig {
+            limits: *executor.limits(),
+            ..ExecutionConfig::default()
+        })
+        .assured("default data limits hold the fixture's operation limits");
+        Self::start_over(executor, transporting, TransportOptions::default()).await
     }
 
     async fn start_over(
@@ -186,6 +184,33 @@ impl DeliveringNode {
 }
 
 impl TakenBatch {
+    /// Extracts a relay batch from an envelope the receiving transport handed its application.
+    pub(in crate::runtime) fn from_received(
+        received: nervix_interconnect::ReceivedEnvelope,
+    ) -> Self {
+        let Envelope::RelayPayload(payload) = received.envelope else {
+            panic!("only relay batches reach the run's application");
+        };
+        Self {
+            sender: received.peer_node_id,
+            payload,
+            admission: received
+                .relay_admission
+                .expect("a relay batch arrives with its admission"),
+        }
+    }
+
+    /// Admits the batch and delivers its admission acknowledgement directly to `sender`.
+    pub(in crate::runtime) fn admit_to(&self, sender: &Runtime) {
+        assert_eq!(self.admission.admit(), RelayAdmissionDecision::Admitted);
+        let registration = self
+            .payload
+            .admission
+            .as_ref()
+            .expect("a relay batch carries its admission registration");
+        sender.handle_remote_ack_resolution(registration.resolution(RemoteAckOutcome::Ack));
+    }
+
     /// Decides to admit the batch without telling its sender, and says whether the batch was still
     /// there to admit.
     pub(in crate::runtime) fn decide(self) -> RelayAdmissionDecision {

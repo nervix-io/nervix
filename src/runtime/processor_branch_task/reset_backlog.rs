@@ -310,13 +310,6 @@ impl ResetBacklog {
     pub(super) fn next_input(&mut self) -> Option<ProcessorBranchInput> {
         self.input.due.pop_front()
     }
-
-    /// The input left here, for a unit that ends. Its claims end with it.
-    #[cfg(test)]
-    pub(super) fn into_input(self) -> impl Iterator<Item = ProcessorBranchInput> {
-        let Backlog { waiting, due } = self.input;
-        due.into_iter().chain(waiting)
-    }
 }
 
 /// Refuses input of a scope whose reset stopped before it was ready: its source sends it again.

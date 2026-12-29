@@ -572,7 +572,9 @@ impl IngestorDeclaration for NatsStreamIngestor {
         ],
         // The stream keeps what the pull consumer has not asked for yet, within the operator's
         // retention limits, so the ingestor can hold its reads back.
-        rate_limit: crate::RateLimitDeclaration::PauseAndSkip,
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
+            returns: crate::RateLimitReturn::BudgetedRead,
+        },
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
             name: LocatorName::External(NatsStreamName::DECLARATION),

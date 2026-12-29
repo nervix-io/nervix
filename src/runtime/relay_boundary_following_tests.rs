@@ -3,10 +3,11 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** Which part a sender is bound to, what becomes of a part whose branch ended, and the
-//!   batches of branches nothing is left of.
-//! - **Depends on.** The production relay boundary, the branch table test partition and the shared
-//!   relay test helpers.
+//! - **Owns.** Which part a sender is bound to, what becomes of a part whose branch ended, the
+//!   batches of branches nothing is left of, and what a relay's owner says to sessions on other
+//!   nodes behind the last rows of a draining branch.
+//! - **Depends on.** The production relay boundary, the branch table test partition, two nodes of
+//!   one cluster and the shared relay test helpers.
 //! - **Must not know.** How a publication crosses nodes, materialized rows or metric labels.
 
 #![cfg_attr(
@@ -15,7 +16,13 @@
 )]
 
 use super::*;
-use crate::runtime::{parametrizer_partition::TestBranchPartition, relay_part::PartUse};
+use crate::runtime::{
+    parametrizer_partition::{
+        TestBranchPartition,
+        followed_nodes_tests::{LOCAL, TwoNodes},
+    },
+    relay_part::PartUse,
+};
 
 pub(in crate::runtime::relay_boundary) fn concrete(name: &str) -> BranchKey {
     tenant(name).expect("one string field forms a concrete key")
@@ -326,4 +333,72 @@ async fn a_relay_binds_no_batch_without_its_partition_or_a_key() {
     );
     assert!(refused(&None));
     assert_eq!(bound(&services, "acme", None).part().incarnation(), Some(1));
+}
+
+/// Rows can still be on their way to a session on another node when their branch begins to drain.
+/// That node has none of them yet when the partition's owner tells it of the drain, and a `BLOCKING`
+/// session that stopped reading would hold the relay back with them for good. So the relay's owner
+/// says it too, once the rows are there.
+#[nervix_primitives::test]
+async fn a_relay_owner_tells_a_session_elsewhere_that_the_branch_of_its_rows_ends() {
+    let nodes = TwoNodes::taking_input_on(&[LOCAL]).await;
+    nodes.read_events_elsewhere().await;
+    let mut session = nodes.elsewhere.events().subscription_receiver();
+    let acme = concrete("acme");
+    let accepted_at = Timestamp::from_unix_nanos(1);
+    let incarnation = nodes.owning.place("acme", accepted_at).await;
+    let record = nodes
+        .owning
+        .take_input("acme")
+        .expect("the owner's node has the partition's table")
+        .expect("the branch lives");
+    let mut acks = AckSet::empty();
+    acks.hold(record);
+    let batch = RelayRecordBatch::single(
+        test_schema(&[("tenant", ParseAsType::String)]),
+        Some(acme.clone()),
+        test_runtime_row([(
+            "tenant".to_string(),
+            RuntimeValue::String("acme".to_string()),
+        )]),
+        acks,
+    )
+    .expect("one row of the relay's schema forms a batch");
+    nodes.owning.partition().publish(
+        incarnation + 1,
+        [(acme, incarnation, BranchDecisionKind::Drain)],
+    );
+    let runtime = &nodes.owning.runtime;
+    let domain = domain("default");
+    let relay = named::<RelayName>("events");
+    let services = Arc::new(RelayBoundaryServices::new(
+        RelayBoundaryFanout::parametrized_with_capacity(
+            runtime,
+            &domain,
+            &named("by_events"),
+            &relay,
+            NonZeroUsize::MIN,
+        ),
+        &RemoteRuntimeConsumers::default(),
+        Some(nodes.owning.dispatcher()),
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    ));
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named(LOCAL)),
+        RouteChange::Planned,
+    );
+
+    runtime
+        .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+        .await
+        .expect("the session has room for the rows");
+
+    let rows = timeout(Duration::from_secs(30), session.recv())
+        .await
+        .expect("the rows reach the session's node")
+        .expect("the relay there keeps the session's channel open");
+    timeout(Duration::from_secs(30), rows.branch_drains())
+        .await
+        .expect("the session hears that the branch of its rows takes nothing new any more");
 }

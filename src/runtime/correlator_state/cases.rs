@@ -44,7 +44,7 @@ use crate::{
         RelayProcessorOperationTemplate, RelayProcessorOutputsTemplate,
         RelayProcessorRelayTemplate, RelayRecordBatch, ReorderKeyPart, RestoreStagingMaxBytes,
         Runtime, RuntimePersistenceError, RuntimeState, RuntimeStatePlacement, RuntimeStateStore,
-        VmTypedArray,
+        VmTypedArray, WorkOrigin,
         arrow_column_cases::{generated_columns, generated_schema_type},
         compile_correlator_key_programs,
         processor_key_columns::named_key_part,
@@ -121,7 +121,7 @@ pub(super) struct Waiting {
 
 /// A state store and a staging area, which end with the test that opened them.
 pub(super) struct Storage {
-    pub(super) store: RuntimeStateStore,
+    pub(super) store: Arc<RuntimeStateStore>,
     pub(super) staging: SnapshotStaging,
     _directories: [TempDir; 2],
 }
@@ -577,18 +577,19 @@ impl Correlator {
         executor: &Executor,
     ) -> Result<Branch, Report<CorrelatorSnapshotError>> {
         let tracker = Arc::new(AckRootTracker::default());
+        let data_before = executor.data_memory().total_bytes;
         let mut state = CorrelatorBranchState::counted(&state_memory::line(executor));
         let restored = WaitingRecordsPublisher::restore(
             publication.clone(),
             self.layout.clone(),
             incarnation,
             &mut state,
-            &NewRowRoots::new(tracker.clone()),
+            &NewRowRoots::new(tracker.clone(), None),
             &held_domain_clock(now),
             executor,
         )
         .await;
-        assert_nothing_reserved(executor);
+        assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
         assert_eq!(
             tracker.outstanding(),
             state.waiting_records(),
@@ -607,6 +608,8 @@ impl Correlator {
                     0,
                     "a refused copy brings no record back: {refused:?}"
                 );
+                drop(state);
+                assert_copy_room_returned(executor, data_before);
                 Err(refused)
             }
         }
@@ -640,12 +643,12 @@ impl Branch {
             observed,
         } = arrival;
         let observed = self.state.side_inputs(observed);
-        let roots = NewRowRoots::new(self.tracker.clone());
+        let roots = NewRowRoots::new(self.tracker.clone(), None);
         for ArrivingRecord { row, key } in records {
             let message = RelayMessage {
                 key: self.key.clone(),
                 record: row,
-                acks: roots.start(),
+                acks: roots.start(WorkOrigin::Accepted),
             };
             let pending =
                 CorrelatorPendingMessage::arriving(received_at, message, observed.clone());
@@ -673,7 +676,7 @@ impl Branch {
         let message = RelayMessage {
             key: self.key.clone(),
             record: row,
-            acks: NewRowRoots::new(self.tracker.clone()).start(),
+            acks: NewRowRoots::new(self.tracker.clone(), None).start(WorkOrigin::Accepted),
         };
         let pending = CorrelatorPendingMessage::arriving(received_at, message, observed);
         let pair = self
@@ -734,13 +737,15 @@ impl Storage {
         let database = fjall::Database::builder(state.path())
             .open()
             .assured("the state database opens");
-        let store = RuntimeStateStore::from_database(
-            database,
-            executor.clone(),
-            RestoreStagingMaxBytes::default_value(&()).as_u64(),
-            LocalDatabaseFailures::unowned(LocalDatabase::Node),
-        )
-        .assured("the state store opens");
+        let store = Arc::new(
+            RuntimeStateStore::from_database(
+                database,
+                executor.clone(),
+                RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                LocalDatabaseFailures::unowned(LocalDatabase::Node),
+            )
+            .assured("the state store opens"),
+        );
         Self {
             store,
             staging,
@@ -782,9 +787,9 @@ impl ReplicatedCorrelatorState {
         revision: CheckpointRevision,
         executor: &Executor,
     ) -> Result<Vec<u8>, Report<CorrelatorSnapshotError>> {
-        // Records that retain more than the whole bulk budget can never be held whole, so they
+        // Records that retain more than Quiesce can admit cannot be held whole, so they
         // are refused before a section is encoded for nothing.
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         let Some(retained) = records.retained_within(capacity).await else {
             return Err(Report::new(CorrelatorSnapshotError::Admission));
         };
@@ -792,10 +797,14 @@ impl ReplicatedCorrelatorState {
         let copy = &copy;
         let share = whole_copy_share(retained, executor);
         executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                let (payload, _charge) = copy.encode(&bulk).await?;
-                Ok(payload)
-            })
+            .within_allowance(
+                nervix_execution::DataKind::Quiesce,
+                share,
+                |bulk| async move {
+                    let (payload, _charge) = copy.encode(&bulk).await?;
+                    Ok(payload)
+                },
+            )
             .await
             .change_context(CorrelatorSnapshotError::Admission)?
     }
@@ -899,11 +908,10 @@ pub(super) fn generated_executor(entropy: &mut Entropy<'_>) -> Executor {
     bounded_executor(section_bytes, record_bytes)
 }
 
-/// Asserts that nothing a copy reserved while it was written or read is still reserved.
-pub(super) fn assert_nothing_reserved(executor: &Executor) {
-    for class in [MemoryClass::Bulk, MemoryClass::StateRead] {
-        assert_eq!(executor.memory(class).reserved_bytes, 0, "{class:?}");
-    }
+/// Checks that a copy returned its scratch and left only the Data its callers already held.
+pub(super) fn assert_copy_room_returned(executor: &Executor, data_before: u64) {
+    assert_eq!(executor.data_memory().total_bytes, data_before);
+    assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
 }
 
 fn assert_same_record(found: &HeldCorrelatorRecord, saved: &HeldCorrelatorRecord) {

@@ -17,8 +17,8 @@ use std::time::Duration;
 use ahash::HashMap;
 use arrow_array::Array;
 use nervix_interconnect::{
-    BranchDecisionKind, EntityGatePurpose, RelayPayload, RelayPayloadBranch, RoutedRelayBatch,
-    RoutedSessions, SessionHandOver,
+    BranchDecisionKind, EntityGatePurpose, RelayPayload, RoutedRelayBatch, RoutedSessions,
+    SessionHandOver,
 };
 use nervix_models::{
     AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay,
@@ -35,6 +35,7 @@ use super::{
     relay_sending::{NotEntered, Reached},
     relay_unit::ReadersElsewhere,
     remote_dispatch::RemoteRelayDecodeError,
+    test_fixtures::counted_branch,
     *,
 };
 use crate::{
@@ -799,6 +800,7 @@ async fn scheduled_notifications(
                     })),
                     scheduled_model(nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: relay.clone(),
                         schema,
                         buffer: STUPID_CHANNEL_CAPACITY_REMOVE_ME,
@@ -863,6 +865,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
                 relay: named("notifications"),
                 unit: Unit::SINGLE,
                 branch: None,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc,
                 metadata: vec![metadata],
                 acks: vec![None],
@@ -1063,7 +1066,8 @@ impl JoinedRelayOwner {
             domain: self.domain.clone(),
             relay: self.relay.clone(),
             unit: Unit::SINGLE,
-            branch: RelayPayloadBranch::new(BranchKey::to_remote_key(key), None),
+            branch: None,
+            key: BranchKey::to_remote_key(key),
             batch_ipc,
             metadata: vec![
                 test_runtime_row([("user_id".to_string(), RuntimeValue::U32(42))])
@@ -1556,6 +1560,7 @@ impl ReachedRelay {
             relay: self.relay.clone(),
             unit: Unit::SINGLE,
             branch: None,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: self.batch_ipc.clone(),
             metadata: vec![test_runtime_row([]).metadata().to_remote()],
             acks: vec![None],
@@ -1617,10 +1622,7 @@ async fn a_routed_attached_delivery_fails_on_a_node_that_no_longer_runs_its_cons
 async fn a_remote_payload_that_does_not_decode_names_its_defect() {
     let reached = ReachedRelay::with(test_relay_boundary_services()).await;
     let mut unkeyed = reached.payload(routed_to_consumer());
-    unkeyed.branch = RelayPayloadBranch::new(
-        nervix_models::RemoteBranchKey::Direct(Vec::new().into()),
-        None,
-    );
+    unkeyed.key = nervix_models::RemoteBranchKey::Direct(Vec::new().into());
     let mut without_metadata = reached.payload(routed_to_consumer());
     without_metadata.metadata = Vec::new();
     let mut with_two_acks = reached.payload(routed_to_consumer());

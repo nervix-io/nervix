@@ -60,7 +60,6 @@ impl ProcessorBranchLifetime {
         }
     }
 }
-
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -90,7 +89,7 @@ pub(in crate::runtime) async fn spawn_processor_branch_task(
         &RetainedStateOpening::OnNodeExecutor,
     )
     .await?;
-    Ok(branch.start(pending_materialized))
+    Ok(branch.start(pending_materialized, None))
 }
 
 /// A processor branch built from its plan and not started yet.
@@ -220,6 +219,7 @@ impl PreparedProcessorBranch {
     pub(in crate::runtime) fn start(
         self,
         pending_materialized: VecDeque<PendingMaterializedBatch>,
+        claim_rest: Option<(BranchRestControl, BranchRestWait)>,
     ) -> ProcessorBranchTask {
         let Self {
             context,
@@ -229,6 +229,10 @@ impl PreparedProcessorBranch {
             claimed,
             claimed_copy,
         } = self;
+        let (claim_rest_control, claim_rest_wait) = match claim_rest {
+            Some((control, wait)) => (Some(control), Some(wait)),
+            None => (None, None),
+        };
         let processor = branch.owner.node.identifier.clone();
         let mut wasm_generation = None;
         if let Some(node) = branch.processors.get_mut(&processor) {
@@ -238,7 +242,11 @@ impl PreparedProcessorBranch {
         let (command_tx, command_rx) = mpsc::channel(BRANCH_COMMAND_CAPACITY);
         let (snapshot_shutdown_tx, _) = watch::channel(false);
         let spawned = match branch.processors.get(&processor) {
-            Some(node) => node.spawn_snapshot_task(&context.runtime_handle, &snapshot_shutdown_tx),
+            Some(node) => node.spawn_snapshot_task(
+                &context.runtime_handle,
+                &snapshot_shutdown_tx,
+                &context.saves,
+            ),
             None => SpawnedSnapshotTask {
                 task: None,
                 requests: None,
@@ -259,6 +267,12 @@ impl PreparedProcessorBranch {
             quiesce_counters.clone(),
         );
         let reading = intake.offer();
+        // A branch can come back with a result that is due already. It counts as work in motion
+        // before the unit says that its branches are back.
+        if let Ok(snapshot) = branch.domain_clock.snapshot() {
+            let rests = UnitCourse::current(&context.course) == UnitCourse::Rests;
+            branch.count_owed_results(snapshot.now(), rests);
+        }
         let identity = ProcessorBranchRunIdentity {
             processor,
             incarnation,
@@ -276,8 +290,11 @@ impl PreparedProcessorBranch {
             context,
             identity,
             branch,
-            intake,
-            commands,
+            BranchTaskChannels {
+                intake,
+                commands,
+                claim_rest: claim_rest_wait,
+            },
             quiesce_counters,
             snapshot_task,
         ));
@@ -288,6 +305,7 @@ impl PreparedProcessorBranch {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
             wasm_generation,
+            claim_rest: claim_rest_control,
             claimed,
             claimed_copy,
         }

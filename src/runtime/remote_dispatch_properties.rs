@@ -152,7 +152,7 @@ impl OutboundCase {
             keys: vec![key; row_count],
             batch: Arc::new(schema.runtime_batch(rows)),
             metadata: RecordMetadataColumns::from_nanos(low, high),
-            acks: shares,
+            acks: shares.into(),
             relay_hold: None,
             claimed: false,
         };
@@ -229,10 +229,11 @@ impl OutboundCase {
             domain: self.domain.clone(),
             relay: self.relay.clone(),
             unit: part.unit().unit(),
-            branch: RelayPayloadBranch::new(
-                BranchKey::to_remote_key(&self.batch.key),
-                part.incarnation(),
-            ),
+            branch: part.incarnation().map(|incarnation| RelayPayloadBranch {
+                incarnation,
+                origin: nervix_interconnect::RelayRowsOrigin::Accepted,
+            }),
+            key: BranchKey::to_remote_key(&self.batch.key),
             batch_ipc,
             metadata: self.batch.metadata.to_remote(),
             acks: self.acks.clone(),
@@ -275,15 +276,12 @@ fn generated_route(arbitrary: &mut Arbitrary<'_>) -> RelayPayloadRoute {
 
 /// The branch key that `payload` names.
 fn named_key(payload: &RelayPayload) -> RemoteBranchKey {
-    match payload.branch.clone() {
-        Some(branch) => branch.into_key(),
-        None => RemoteBranchKey::Unparametrized,
-    }
+    payload.key.clone()
 }
 
 /// `fields` as the key of a branch whose lifetime its sender does not know.
-fn unknown_branch(fields: Vec<RemoteRuntimeField>) -> Option<RelayPayloadBranch> {
-    RelayPayloadBranch::new(RemoteBranchKey::Direct(fields.into()), None)
+fn unknown_branch(fields: Vec<RemoteRuntimeField>) -> RemoteBranchKey {
+    RemoteBranchKey::Direct(fields.into())
 }
 
 /// A branch key's remote form compared exactly: field names, and floats by their bits.
@@ -356,10 +354,7 @@ fn bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks() {
                     "the payload names the unit that owns its key"
                 );
                 assert_eq!(
-                    payload
-                        .branch
-                        .as_ref()
-                        .and_then(RelayPayloadBranch::incarnation),
+                    payload.branch.as_ref().map(|branch| branch.incarnation),
                     case.incarnation,
                     "the payload names the lifetime of the branch that its sender knows"
                 );
@@ -561,21 +556,21 @@ fn bolero_routed_payloads_whose_parts_disagree_are_refused_with_their_defect() {
                             payload.acks.pop();
                         }
                     }
-                    PayloadDefect::EmptyKey => payload.branch = unknown_branch(Vec::new()),
+                    PayloadDefect::EmptyKey => payload.key = unknown_branch(Vec::new()),
                     PayloadDefect::KeyFieldName => {
-                        payload.branch = unknown_branch(vec![RemoteRuntimeField {
+                        payload.key = unknown_branch(vec![RemoteRuntimeField {
                             name: "not a field name".to_string(),
                             value: RemoteRuntimeValue::Bool(true),
                         }]);
                     }
                     PayloadDefect::KeyDatetime => {
-                        payload.branch = unknown_branch(vec![RemoteRuntimeField {
+                        payload.key = unknown_branch(vec![RemoteRuntimeField {
                             name: "at".to_string(),
                             value: RemoteRuntimeValue::Datetime("yesterday".to_string()),
                         }]);
                     }
                     PayloadDefect::KeyFloat => {
-                        payload.branch = unknown_branch(vec![RemoteRuntimeField {
+                        payload.key = unknown_branch(vec![RemoteRuntimeField {
                             name: "ratio".to_string(),
                             value: RemoteRuntimeValue::F64(f64::NAN),
                         }]);

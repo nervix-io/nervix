@@ -796,8 +796,8 @@ enum StateTaskWake<T> {
     /// The unit's ownership freeze ended, or the unit went on with moves that waited for this node:
     /// the task looks again at what it waits for.
     LookAgain,
-    /// The parametrizer partition may have ended a branch: it published a removal or a drain,
-    /// replaced its table here, or its owner confirmed the table this node knows.
+    /// The parametrizer partition may have ended a branch: it published a removal, a drain or a
+    /// release, replaced its table here, or its owner confirmed the table this node knows.
     PartitionChanged,
     /// The unit's relay interaction delivered its next event.
     Interaction(T),
@@ -856,7 +856,7 @@ impl Runtime {
             NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &relay), unit),
         );
         let force_flush = self.force_flush_participant(&domain, quiesce_counters.clone());
-        let change_turn = ChangeTurn::default();
+        let change_turn = ChangeTurn::of_new_task();
         let running = change_turn.held_by_task();
         let task = nervix_primitives::task::spawn(async move {
             let _running = running;

@@ -735,6 +735,7 @@ mod tests {
             }),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("source"),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("keyed")))
                     .with_flush_policy(FlushPolicy::Immediate)
@@ -799,6 +800,7 @@ mod tests {
             &domain,
             vec![Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("source"),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                     .with_flush_policy(FlushPolicy::Immediate)
@@ -927,6 +929,7 @@ mod tests {
     fn filtering_reingestor(flush_interval: &str, collect_for: &str) -> CreateReingestor {
         CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("repartition"),
             from: ProcessorInputs::new(
                 vec![named("incoming")],

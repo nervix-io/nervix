@@ -151,6 +151,21 @@ impl ScheduledUnit {
         self.primary_node == other.primary_node && self.assigned_nodes == other.assigned_nodes
     }
 
+    /// Whether the unit runs on a cluster node now and still does there once it is placed as `next`,
+    /// whatever happens to its replicas.
+    pub fn stays_on_its_node_as(&self, next: &Self) -> bool {
+        match self.execution_node() {
+            Some(node) => next.execution_node() == Some(node),
+            None => false,
+        }
+    }
+
+    /// Whether no cluster node has the unit, as its owner or as a replica: it was never placed, or
+    /// it waits for one that its node rules admit.
+    pub fn is_unassigned(&self) -> bool {
+        self.primary_node.is_none() && self.assigned_nodes.is_empty()
+    }
+
     /// Every cluster node this unit is assigned to, its owner included.
     pub fn nodes(&self) -> BTreeSet<ClusterNodeName> {
         let mut nodes = BTreeSet::new();
@@ -599,6 +614,13 @@ impl DomainPlacement {
     /// The placement of `unit`, when the domain schedules it.
     pub fn unit(&self, unit: &NodeUnitRef) -> Option<&ScheduledUnit> {
         self.of(&unit.node).unit(unit.unit)
+    }
+
+    /// Whether the domain has a unit that no cluster node has.
+    pub fn has_unassigned_unit(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|node| node.units.values().any(ScheduledUnit::is_unassigned))
     }
 
     /// Where each unit `targets` name has its owner, if it has one. A unit the domain does not

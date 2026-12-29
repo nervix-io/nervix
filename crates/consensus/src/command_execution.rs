@@ -25,9 +25,9 @@ use imbl::OrdSet;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BackupArchiveSummary, ClusterNodeIdentity, CommandExecutionReference,
-    CommandExecutionReferenceTimestampError, DomainName, DomainState, DropReport, RestoreReport,
-    Statement, StopReport, Timestamp, TransactionLifecycle, TransactionOperationAdmission,
-    TransactionPosition, TransactionPreviewIdentity, UserName,
+    CommandExecutionReferenceTimestampError, DomainName, DomainState, DropReport, MemoryWarnings,
+    RestoreReport, Statement, StopReport, Timestamp, TransactionLifecycle,
+    TransactionOperationAdmission, TransactionPosition, TransactionPreviewIdentity, UserName,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -159,6 +159,9 @@ pub struct CommandExecutionResult {
     /// How the stop a `STOP` requested ended and what it cut. Absent for every other command, and
     /// for a `STOP` that was refused or withdrawn.
     pub stop_report: Option<StopReport>,
+    /// Where the graph the command changed is planned to hold more memory than its servers had
+    /// room for, or not known to. Absent when it fits, and for a command that changed no graph.
+    pub memory_warnings: Option<MemoryWarnings>,
 }
 
 /// The archive a completed backup assembled, as its outcome records it.
@@ -324,6 +327,12 @@ pub enum CommandExecutionEffect {
         name: UserName,
         password_credential: nervix_models::PasswordCredential,
         labels: nervix_models::EntityLabels,
+    },
+    /// The admission write applies this change and records its result together.
+    SetUserPassword {
+        name: UserName,
+        password_credential: nervix_models::PasswordCredential,
+        authenticated_at: nervix_models::CredentialRevision,
     },
     EditAdministrativeLabels {
         target: nervix_models::AdministrativeLabelTarget,
@@ -657,6 +666,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
+                | CommandExecutionEffect::SetUserPassword { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -683,6 +693,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
+                | CommandExecutionEffect::SetUserPassword { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -749,6 +760,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::StopDomain { .. }
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::CreateUser { .. }
+                | CommandExecutionEffect::SetUserPassword { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -788,6 +800,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
+                | CommandExecutionEffect::SetUserPassword { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -808,6 +821,10 @@ impl CommandExecution {
         match &self.state {
             CommandExecutionState::Applying { effect, .. } => match effect.as_ref() {
                 CommandExecutionEffect::CreateUser {
+                    password_credential,
+                    ..
+                }
+                | CommandExecutionEffect::SetUserPassword {
                     password_credential,
                     ..
                 } => Some(password_credential),
@@ -907,6 +924,10 @@ impl CommandExecution {
         };
         let evidence = match effect.as_ref() {
             CommandExecutionEffect::CreateUser {
+                password_credential,
+                ..
+            }
+            | CommandExecutionEffect::SetUserPassword {
                 password_credential,
                 ..
             } => CommandExecutionRequestEvidence::UserCredentials {
@@ -1257,7 +1278,7 @@ impl CommandExecutionRecords {
         policy: &CommandExecutionAdmissionPolicy,
     ) {
         self.retry_fence = Some(self.effective_retry_fence(policy.retry_fence));
-        self.applying.insert(execution.reference.clone());
+        self.insert_index(&execution);
         self.entries.insert(execution.reference.clone(), execution);
     }
 
@@ -1502,6 +1523,7 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            memory_warnings: None,
         })
     }
 

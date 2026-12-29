@@ -658,16 +658,10 @@ impl RelayBoundaryServices {
                 sender: Sender::Producer(sending.producer),
             };
             let mut entry = std::pin::pin!(entrance.pass(self));
-            let entered = if left.is_some() {
-                // The unit moved here after its former owner took the batch's other rows. The
-                // producer's share of those goes on as well until the rest has its place, and
-                // nobody but this node can speak for it.
-                self.remote_ack_timing
-                    .keep_alive_while_pending(sending.batch, entry.as_mut())
-                    .await
-            } else {
-                entry.await
-            };
+            let entered = self
+                .remote_ack_timing
+                .keep_alive_while_pending(sending.batch, entry.as_mut())
+                .await;
             let refusal = match entered {
                 // The producer counts the batch among its own work until it answered its share.
                 Ok(entered) => {

@@ -19,6 +19,7 @@ async fn a_unit_move_writes_its_record_and_metadata_amid_unrelated_units() -> Te
         let relay = NodeSchedule::new(
             Model::Relay(nervix_models::CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: RelayName::parse(&format!("relay_{index}"))?,
                 schema: nervix_models::SchemaName::parse("event")?,
                 buffer: std::num::NonZeroUsize::MIN,

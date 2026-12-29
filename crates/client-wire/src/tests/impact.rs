@@ -361,6 +361,7 @@ impl RawReport {
                 operations: Some(&operations),
                 planned: Some(planned),
                 actual: Some(actual),
+                memory: None,
             },
         )
     }

@@ -139,7 +139,8 @@ impl HolderBeside {
                     }
                     PartitionTransitionRequest::Locate { .. }
                     | PartitionTransitionRequest::CatalogShard { .. }
-                    | PartitionTransitionRequest::Takeover { .. } => {
+                    | PartitionTransitionRequest::Takeover { .. }
+                    | PartitionTransitionRequest::ClaimStatus { .. } => {
                         panic!("a unit asks which keys another one holds in a request of its own")
                     }
                 };

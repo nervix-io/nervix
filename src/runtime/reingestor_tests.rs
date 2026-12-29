@@ -606,6 +606,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
         &domain,
         CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("tenant_partition"),
             from: ProcessorInputs::single(named("orders")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("tenant_orders")))
@@ -1093,6 +1094,7 @@ impl BufferingReingestor {
             &domain,
             vec![nervix_models::Model::Reingestor(CreateReingestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: reingestor.clone(),
                 from: ProcessorInputs::single(input_relay.clone()),
                 output_routes: ProcessorOutputs::new(routes)
@@ -2381,6 +2383,7 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
         &domain,
         CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("tenant_partition"),
             from: ProcessorInputs::single(input_relay.clone()),
             output_routes: with_inherit_all(ProcessorOutputs::single(output_relay.clone()))

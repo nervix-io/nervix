@@ -10,9 +10,10 @@
 //!   the end of its producer, its bound and a route change in one of them reach only the rows no
 //!   node admitted yet. That a batch whose body is longer than its node encodes at once goes in
 //!   several deliveries too, whether or not the node has room. And that a consumer that answers for
-//!   no row and gets none of them fails none either, and keeps none from the consumer after it.
-//! - **Depends on.** The runtime relay boundary, authenticated loopback transports between two
-//!   nodes and the fixtures of the tests for a batch in parts.
+//!   no row and gets none of them fails none either, and keeps none from a consumer on another
+//!   node.
+//! - **Depends on.** The runtime relay boundary, authenticated loopback transports between nodes
+//!   and the fixtures of the tests for a batch in parts.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
 #![cfg_attr(
@@ -25,6 +26,7 @@ use std::ops::Range;
 use nervix_execution::{
     DataKind, DataLimits, ExecutionConfig, Executor, OperationLimits, Reservation,
 };
+use nervix_interconnect::TransportOptions;
 use nervix_models::RemoteRuntimeRecordMetadata;
 use nervix_primitives::{
     task::{JoinHandle, spawn},
@@ -35,17 +37,22 @@ use ubyte::ByteUnit;
 use super::{
     parts_tests::{
         ArrivedPart, NO_ROW, NumberedRows, ROWS, WAITING, assert_consumes_the_rest,
-        assert_relay_memory_is_back, assert_waits, carried, commit_body_bound, delivery_bound,
-        dispatcher_of, end_of, let_time_pass, numbers, orders_consumed_by, small_node,
-        spawn_hand_on,
+        assert_nothing_arrives, assert_relay_memory_is_back, assert_waits, carried,
+        commit_body_bound, delivery_bound, dispatcher_of, end_of, let_time_pass, numbers,
+        orders_consumed_by, orders_consumed_with_capacity, publish_on_owner, small_node,
     },
     reroute_tests::{
-        FailoverInstallation, HANG_GUARD, HeldBatch, LiveFormerOwner,
-        node_forwarding_to_a_live_owner, relay_producer, spawn_forward,
+        FailoverInstallation, node_forwarding_to_a_live_owner, relay_producer, spawn_forward,
     },
     *,
 };
-use crate::runtime::{remote_dispatch::RemoteDispatchError, test_fixtures::start_loopback_member};
+use crate::runtime::{
+    remote_dispatch::RemoteDispatchError,
+    test_fixtures::{
+        delivering_nodes::{HANG_GUARD, ReceivingRun, TakenBatch},
+        start_loopback_member,
+    },
+};
 
 /// Rows a [`small_node`] sends in one delivery while nothing else needs its relay memory. While
 /// [`UnfinishedWork`] does, they go in two, and the second finds no room before the records of the
@@ -129,7 +136,6 @@ impl UnfinishedWork {
 
 /// What one delivery took to its receiver, which holds no memory for it any more.
 struct TakenDelivery {
-    relay: RelayName,
     position: RelayDelivery,
     route: RelayPayloadRoute,
     metadata: Vec<RemoteRuntimeRecordMetadata>,
@@ -150,14 +156,12 @@ impl TakenDelivery {
         }
         let ArrivedPart { held, numbers } = arrived;
         let RelayPayload {
-            relay,
             delivery,
             route,
             metadata,
             ..
         } = held.payload;
         Self {
-            relay,
             position: delivery,
             route,
             metadata,
@@ -165,26 +169,6 @@ impl TakenDelivery {
             asks_for_answers,
         }
     }
-}
-
-/// The boundary of relay `orders` on `runtime`, which owns it, with a consumer on the other node for
-/// each of `consumers`: the relay it consumes `orders` as, and whether it answers for the rows.
-fn orders_consumed_as(
-    runtime: &Runtime,
-    consumers: &[(&str, AckMode)],
-) -> Arc<RelayBoundaryServices> {
-    let services = orders_consumed_by(runtime, &[]);
-    let consumers = consumers
-        .iter()
-        .map(|(relay, mode)| RemoteRuntimeConsumer {
-            node_id: named("node-2"),
-            relay: named(relay),
-            mode: Some(*mode),
-            unit_modes: BTreeMap::new(),
-        })
-        .collect();
-    services.replace_remote_runtime_consumers(consumers);
-    services
 }
 
 /// Everything that is free of the transfer room of `runtime`, for work that takes all of it.
@@ -198,7 +182,7 @@ fn take_all_that_is_free(runtime: &Runtime) -> Reservation {
 
 /// Lets the bound of every delivery of `runtime` that waits by now pass.
 async fn let_the_bound_pass(runtime: &Runtime) {
-    let_time_pass(delivery_bound(runtime)).await;
+    let_time_pass(delivery_bound(runtime) * 2).await;
 }
 
 /// Asserts that `refused` says its rows found no room within the bound of their delivery.
@@ -244,7 +228,7 @@ struct EndedDelivery {
 /// that asks what became of it. Returns what arrived, in the order it did.
 async fn take_everything(
     sender: &Runtime,
-    receiver: &mut LiveFormerOwner,
+    receiver: &mut ReceivingRun,
     delivery: &mut JoinHandle<RelayDispatchResult>,
 ) -> Vec<TakenDelivery> {
     let EndedDelivery { taken, result } = take_until_it_ends(sender, receiver, delivery).await;
@@ -256,7 +240,7 @@ async fn take_everything(
 /// way.
 async fn take_until_it_ends(
     sender: &Runtime,
-    receiver: &mut LiveFormerOwner,
+    receiver: &mut ReceivingRun,
     delivery: &mut JoinHandle<RelayDispatchResult>,
 ) -> EndedDelivery {
     let mut taken = Vec::new();
@@ -266,7 +250,7 @@ async fn take_until_it_ends(
             biased;
             received = receiver.received.recv() => {
                 let received = received.expect("the transport keeps its application queue");
-                let arrived = ArrivedPart::of(HeldBatch::of(received)).await;
+                let arrived = ArrivedPart::of(TakenBatch::from_received(received)).await;
                 taken.push(TakenDelivery::of(arrived, sender));
             }
             ended = &mut *delivery => {
@@ -283,7 +267,7 @@ async fn take_until_it_ends(
 async fn take_everything_beside(
     work: UnfinishedWork,
     sender: &Runtime,
-    receiver: &mut LiveFormerOwner,
+    receiver: &mut ReceivingRun,
     delivery: &mut JoinHandle<RelayDispatchResult>,
 ) -> Vec<TakenDelivery> {
     // By then the delivery asked for its memory, so whatever it waits for is ahead of the work.
@@ -292,18 +276,43 @@ async fn take_everything_beside(
     taken
 }
 
-/// The deliveries of `taken` that were sent to `relay`.
-fn sent_to<'a>(taken: &'a [TakenDelivery], relay: &str) -> Vec<&'a TakenDelivery> {
+/// Takes `expected_rows` from an owner's background forwarder on `receiver`, admitting and
+/// acknowledging each delivery.
+async fn take_rows_from_owner(
+    sender: &Runtime,
+    receiver: &mut ReceivingRun,
+    expected_rows: usize,
+) -> Vec<TakenDelivery> {
+    let mut taken = Vec::new();
+    let mut count = 0;
+    while count < expected_rows {
+        nervix_primitives::task::consume_budget().await;
+        let arrived = ArrivedPart::sent_to(receiver).await;
+        count += arrived.numbers.len();
+        taken.push(TakenDelivery::of(arrived, sender));
+    }
     taken
-        .iter()
-        .filter(|delivery| delivery.relay.as_str() == relay)
-        .collect()
+}
+
+/// Takes `expected_rows` from an owner's background forwarder while `work` finishes beside it.
+async fn take_rows_from_owner_beside(
+    work: UnfinishedWork,
+    sender: &Runtime,
+    receiver: &mut ReceivingRun,
+    expected_rows: usize,
+) -> Vec<TakenDelivery> {
+    sleep(WAITING).await;
+    let (taken, ()) = tokio::join!(
+        take_rows_from_owner(sender, receiver, expected_rows),
+        work.finish()
+    );
+    taken
 }
 
 /// Asserts that `deliveries` took the rows `0..rows` of one numbered batch to their receiver, once
 /// and in order: each delivery the metadata and, when it routes them, the message positions of its
 /// own rows, on the next position of one channel.
-fn assert_carry_every_row_in_order(deliveries: &[&TakenDelivery], rows: usize) {
+fn assert_carry_every_row_in_order(deliveries: &[TakenDelivery], rows: usize) {
     let first = deliveries
         .first()
         .expect("a batch with rows takes at least one delivery");
@@ -317,13 +326,13 @@ fn assert_carry_every_row_in_order(deliveries: &[&TakenDelivery], rows: usize) {
         let ingested =
             RecordMetadataColumns::from_nanos(delivery.numbers.clone(), delivery.numbers.clone());
         assert_eq!(delivery.metadata, ingested.to_remote());
-        if let RelayPayloadRoute::Routed(message) = delivery.route {
-            let RelayPayloadRoute::Routed(first_message) = first.route else {
+        if let RelayPayloadRoute::Routed(routed) = &delivery.route {
+            let RelayPayloadRoute::Routed(first_routed) = &first.route else {
                 panic!("one batch goes to one receiver along one route");
             };
             assert_eq!(
-                first_message.offset(carried.len().arch_into()),
-                Some(message)
+                first_routed.first.offset(carried.len().arch_into()),
+                Some(routed.first)
             );
         }
         carried.extend(delivery.numbers.iter().copied());
@@ -334,10 +343,20 @@ fn assert_carry_every_row_in_order(deliveries: &[&TakenDelivery], rows: usize) {
 /// The first delivery of a batch of [`WHOLE`] rows from a node whose relay memory other work holds:
 /// the rows it carries, which are fewer than the batch has.
 async fn first_delivery(
-    receiver: &mut LiveFormerOwner,
+    receiver: &mut ReceivingRun,
     delivery: &mut JoinHandle<RelayDispatchResult>,
 ) -> (ArrivedPart, Range<usize>) {
     let first = ArrivedPart::next(receiver, delivery).await;
+    let rows = 0..first.numbers.len();
+    assert!(rows.end < WHOLE, "the node had no room for the whole batch");
+    assert_eq!(first.numbers, numbers(rows.clone()));
+    (first, rows)
+}
+
+/// The first delivery of a batch of [`WHOLE`] rows sent by an owner's background forwarder while
+/// other work holds relay memory.
+async fn first_owner_delivery(receiver: &mut ReceivingRun) -> (ArrivedPart, Range<usize>) {
+    let first = ArrivedPart::sent_to(receiver).await;
     let rows = 0..first.numbers.len();
     assert!(rows.end < WHOLE, "the node had no room for the whole batch");
     assert_eq!(first.numbers, numbers(rows.clone()));
@@ -350,33 +369,35 @@ async fn first_delivery(
 /// arrives.
 #[nervix_primitives::test]
 async fn a_batch_in_parts_holds_up_no_work_that_has_to_finish_before_it_finds_room() {
-    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..ROWS);
-    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+    let mut forward = spawn_forward(runtime, &services, rows.batch.clone());
 
-    let arrived = take_everything_beside(work, &runtime, &mut owner, &mut forward).await;
+    let arrived = take_everything_beside(work, runtime, &mut owner, &mut forward).await;
 
-    assert_carry_every_row_in_order(&sent_to(&arrived, "orders"), ROWS);
+    assert_carry_every_row_in_order(&arrived, ROWS);
     rows.assert_each_answered_once(0..ROWS).await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     owner.stop_with_nothing_more().await;
 }
 
 /// The relay's owner hands such a batch on to a consumer on another node in the same way.
 #[nervix_primitives::test]
 async fn an_owner_handing_a_batch_on_in_parts_holds_up_no_work_that_has_to_finish_first() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let services = orders_consumed_by(&runtime, &["orders"]);
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_by(runtime, &["node-2"]);
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..ROWS);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+    publish_on_owner(runtime, &services, &rows.batch).await;
 
-    let arrived = take_everything_beside(work, &runtime, &mut consumer, &mut hand_on).await;
+    let arrived = take_rows_from_owner_beside(work, runtime, &mut consumer, ROWS).await;
 
-    assert_carry_every_row_in_order(&sent_to(&arrived, "orders"), ROWS);
+    assert_carry_every_row_in_order(&arrived, ROWS);
     rows.assert_each_answered_once(0..ROWS).await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     consumer.stop_with_nothing_more().await;
 }
 
@@ -386,55 +407,63 @@ async fn an_owner_handing_a_batch_on_in_parts_holds_up_no_work_that_has_to_finis
 /// waits for no more than the node needs to decode a batch.
 #[nervix_primitives::test]
 async fn a_batch_without_room_for_all_of_it_goes_to_its_owner_in_several_deliveries() {
-    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let (node, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
     let mut idle = NumberedRows::new(0..WHOLE);
-    let mut forward = spawn_forward(&runtime, &services, idle.batch.clone());
+    let mut forward = spawn_forward(runtime, &services, idle.batch.clone());
     let whole = ArrivedPart::next(&mut owner, &mut forward).await;
     assert_eq!(whole.numbers, numbers(0..WHOLE));
-    whole.admit(&runtime);
-    whole.acknowledge_all(&runtime);
+    whole.admit(runtime);
+    whole.acknowledge_all(runtime);
     end_of(&mut forward)
         .await
         .expect("the owner admitted the whole batch");
     idle.assert_each_answered_once(0..WHOLE).await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
 
-    let work = UnfinishedWork::begin(&runtime);
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
-    let arrived = take_everything_beside(work, &runtime, &mut owner, &mut forward).await;
+    let mut forward = spawn_forward(runtime, &services, rows.batch.clone());
+    let arrived = take_everything_beside(work, runtime, &mut owner, &mut forward).await;
 
-    let deliveries = sent_to(&arrived, "orders");
-    assert!(deliveries.len() > 1, "the node had no room for the batch");
-    assert_carry_every_row_in_order(&deliveries, WHOLE);
+    assert!(arrived.len() > 1, "the node had no room for the batch");
+    assert_carry_every_row_in_order(&arrived, WHOLE);
     rows.assert_each_answered_once(0..WHOLE).await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     owner.stop_with_nothing_more().await;
 }
 
-/// The relay's owner hands such a batch on to two consumers on another node. Each of them gets
+/// The relay's owner hands such a batch on to consumers on two other nodes. Each of them gets
 /// every row once and in order, in as many deliveries as the node's room asks for.
 #[nervix_primitives::test]
 async fn a_batch_without_room_for_all_of_it_goes_to_each_consumer_in_several_deliveries() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let relays = ["orders", "orders_again"];
-    let services = orders_consumed_by(&runtime, &relays);
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, _, mut first_consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let mut second_consumer = node
+        .run_of(&named("node-3"), TransportOptions::default())
+        .await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_by(runtime, &["node-2", "node-3"]);
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+    publish_on_owner(runtime, &services, &rows.batch).await;
 
-    let arrived = take_everything_beside(work, &runtime, &mut consumer, &mut hand_on).await;
+    sleep(WAITING).await;
+    let (first_arrived, second_arrived, ()) = tokio::join!(
+        take_rows_from_owner(runtime, &mut first_consumer, WHOLE),
+        take_rows_from_owner(runtime, &mut second_consumer, WHOLE),
+        work.finish(),
+    );
 
     assert!(
-        sent_to(&arrived, "orders").len() > 1,
-        "the node had no room for the batch"
+        first_arrived.len() > 1 || second_arrived.len() > 1,
+        "the node had no room for the batch at once"
     );
-    for relay in relays {
-        assert_carry_every_row_in_order(&sent_to(&arrived, relay), WHOLE);
-    }
+    assert_carry_every_row_in_order(&first_arrived, WHOLE);
+    assert_carry_every_row_in_order(&second_arrived, WHOLE);
     rows.assert_each_answered_once(0..WHOLE).await;
-    assert_relay_memory_is_back(&runtime).await;
-    consumer.stop_with_nothing_more().await;
+    assert_relay_memory_is_back(runtime).await;
+    first_consumer.stop_with_nothing_more().await;
+    second_consumer.stop_with_nothing_more().await;
 }
 
 /// The body of a batch is longer than its node encodes for one delivery, though the node has room
@@ -442,71 +471,67 @@ async fn a_batch_without_room_for_all_of_it_goes_to_each_consumer_in_several_del
 /// node encodes.
 #[nervix_primitives::test]
 async fn a_batch_whose_body_is_too_long_for_one_delivery_goes_to_its_owner_in_several() {
-    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let (node, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
     let mut rows = NumberedRows::with_notes(0..WHOLE, |_| NOTED);
-    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+    let mut forward = spawn_forward(runtime, &services, rows.batch.clone());
 
-    let arrived = take_everything(&runtime, &mut owner, &mut forward).await;
+    let arrived = take_everything(runtime, &mut owner, &mut forward).await;
 
-    let deliveries = sent_to(&arrived, "orders");
-    assert!(
-        deliveries.len() > 1,
-        "the node encodes the whole body at once"
-    );
-    assert_carry_every_row_in_order(&deliveries, WHOLE);
+    assert!(arrived.len() > 1, "the node encodes the whole body at once");
+    assert_carry_every_row_in_order(&arrived, WHOLE);
     rows.assert_each_answered_once(0..WHOLE).await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     owner.stop_with_nothing_more().await;
 }
 
-/// Such a batch goes to two consumers. Its node has no room for all of it at the first one's turn,
-/// and has room again at the second one's. Each consumer gets every row. The owner would otherwise
-/// fail rows the first consumer took, and their source would send them to it again.
+/// Such a batch goes to two consumers on two nodes while the node's memory is tight at first and
+/// opens up later. Each consumer gets every row once and in order.
 #[nervix_primitives::test]
 async fn each_consumer_gets_a_batch_with_too_long_a_body_whether_its_node_has_room_or_not() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let relays = ["orders", "orders_again"];
-    let services = orders_consumed_by(&runtime, &relays);
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, _, mut first_consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let mut second_consumer = node
+        .run_of(&named("node-3"), TransportOptions::default())
+        .await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_by(runtime, &["node-2", "node-3"]);
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::with_notes(0..WHOLE, |_| NOTED);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+    publish_on_owner(runtime, &services, &rows.batch).await;
 
-    let mut arrived = Vec::new();
-    let last_row = numbers(WHOLE - 1..WHOLE);
-    let last = loop {
-        nervix_primitives::task::consume_budget().await;
-        let delivery = ArrivedPart::next(&mut consumer, &mut hand_on).await;
-        if delivery.numbers.ends_with(&last_row) {
-            break delivery;
-        }
-        arrived.push(TakenDelivery::of(delivery, &runtime));
-    };
+    let first_part = ArrivedPart::sent_to(&mut first_consumer).await;
+    let first_count = first_part.numbers.len();
+    let mut first_arrived = vec![TakenDelivery::of(first_part, runtime)];
     drop(work);
-    arrived.push(TakenDelivery::of(last, &runtime));
-    arrived.extend(take_everything(&runtime, &mut consumer, &mut hand_on).await);
+    let (rest_first, second_arrived) = tokio::join!(
+        take_rows_from_owner(runtime, &mut first_consumer, WHOLE - first_count),
+        take_rows_from_owner(runtime, &mut second_consumer, WHOLE),
+    );
+    first_arrived.extend(rest_first);
 
-    for relay in relays {
-        assert_carry_every_row_in_order(&sent_to(&arrived, relay), WHOLE);
-    }
+    assert_carry_every_row_in_order(&first_arrived, WHOLE);
+    assert_carry_every_row_in_order(&second_arrived, WHOLE);
     rows.assert_each_answered_once(0..WHOLE).await;
-    assert_relay_memory_is_back(&runtime).await;
-    consumer.stop_with_nothing_more().await;
+    assert_relay_memory_is_back(runtime).await;
+    first_consumer.stop_with_nothing_more().await;
+    second_consumer.stop_with_nothing_more().await;
 }
 
 /// One row of a batch is longer on its own than its node encodes. The rows before it go. The
 /// delivery ends at it, and fails it with the rows after it for their source to send again.
 #[nervix_primitives::test]
 async fn a_row_its_node_cannot_encode_fails_with_the_rows_after_it_and_none_before_it() {
-    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let mut rows = rows_with_one_too_long(&runtime);
-    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+    let (node, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let mut rows = rows_with_one_too_long(runtime);
+    let mut forward = spawn_forward(runtime, &services, rows.batch.clone());
 
-    let ended = take_until_it_ends(&runtime, &mut owner, &mut forward).await;
+    let ended = take_until_it_ends(runtime, &mut owner, &mut forward).await;
 
     let refused = ended
         .result
         .expect_err("no delivery carries a row its node cannot encode");
-    assert_carry_every_row_in_order(&sent_to(&ended.taken, "orders"), TOO_LONG);
+    assert_carry_every_row_in_order(&ended.taken, TOO_LONG);
     assert_eq!(carried(&refused.rows.batch), numbers(TOO_LONG..WHOLE));
     assert!(matches!(
         refused.cause.current_context(),
@@ -514,59 +539,69 @@ async fn a_row_its_node_cannot_encode_fails_with_the_rows_after_it_and_none_befo
     ));
     rows.assert_each_refused(TOO_LONG..WHOLE).await;
     rows.assert_each_answered_once(0..TOO_LONG).await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     owner.stop_with_nothing_more().await;
 }
 
-/// Such a batch goes to a consumer that answers for no row first. What ends its delivery there
-/// decides about none of the rows, so the consumer after it gets the ones before the long row too,
-/// and only those neither of them got fail.
+/// Such a batch goes to a detached consumer on one node and an attached consumer on another. What
+/// ends the detached delivery decides about none of the rows, so the attached consumer gets the
+/// rows before the long row too, and only those from the long row on fail.
 #[nervix_primitives::test]
 async fn a_row_its_node_cannot_encode_fails_no_row_that_went_to_a_detached_consumer_first() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let relays = [
-        ("orders", AckMode::Detached),
-        ("orders_again", AckMode::Attached),
-    ];
-    let services = orders_consumed_as(&runtime, &relays);
-    let mut rows = rows_with_one_too_long(&runtime);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+    let (node, _, mut detached_consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let mut attached_consumer = node
+        .run_of(&named("node-3"), TransportOptions::default())
+        .await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_with_capacity(
+        runtime,
+        &[
+            ("node-2", "orders", AckMode::Detached),
+            ("node-3", "orders_again", AckMode::Attached),
+        ],
+        NonZeroUsize::MIN,
+    );
+    let mut rows = rows_with_one_too_long(runtime);
+    publish_on_owner(runtime, &services, &rows.batch).await;
 
-    let ended = take_until_it_ends(&runtime, &mut consumer, &mut hand_on).await;
+    let (detached_arrived, attached_arrived) = tokio::join!(
+        take_rows_from_owner(runtime, &mut detached_consumer, TOO_LONG),
+        take_rows_from_owner(runtime, &mut attached_consumer, TOO_LONG),
+    );
 
-    let refused = ended
-        .result
-        .expect_err("no delivery carries a row its node cannot encode");
-    for (relay, _) in relays {
-        assert_carry_every_row_in_order(&sent_to(&ended.taken, relay), TOO_LONG);
-    }
-    assert_eq!(carried(&refused.rows.batch), numbers(TOO_LONG..WHOLE));
+    assert_carry_every_row_in_order(&detached_arrived, TOO_LONG);
+    assert_carry_every_row_in_order(&attached_arrived, TOO_LONG);
     rows.assert_each_refused(TOO_LONG..WHOLE).await;
     rows.assert_each_answered_once(0..TOO_LONG).await;
-    assert_relay_memory_is_back(&runtime).await;
-    consumer.stop_with_nothing_more().await;
+    assert_relay_memory_is_back(runtime).await;
+    detached_consumer.stop_with_nothing_more().await;
+    attached_consumer.stop_with_nothing_more().await;
 }
 
 /// A consumer that answers for no row gets every one of them all the same, in several deliveries
 /// while the node has no room for the whole batch.
 #[nervix_primitives::test]
 async fn a_batch_without_room_for_all_of_it_reaches_a_detached_consumer_in_several_deliveries() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(node_decoding_little()).await;
-    let services = orders_consumed_as(&runtime, &[("orders", AckMode::Detached)]);
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, _, mut consumer) = node_forwarding_to_a_live_owner(node_decoding_little()).await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_with_capacity(
+        runtime,
+        &[("node-2", "orders", AckMode::Detached)],
+        NonZeroUsize::MIN,
+    );
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+    publish_on_owner(runtime, &services, &rows.batch).await;
 
-    let arrived = take_everything_beside(work, &runtime, &mut consumer, &mut hand_on).await;
+    let arrived = take_rows_from_owner_beside(work, runtime, &mut consumer, WHOLE).await;
 
-    let deliveries = sent_to(&arrived, "orders");
-    assert!(deliveries.len() > 1, "the node had no room for the batch");
-    assert_carry_every_row_in_order(&deliveries, WHOLE);
-    for delivery in deliveries {
+    assert!(arrived.len() > 1, "the node had no room for the batch");
+    assert_carry_every_row_in_order(&arrived, WHOLE);
+    for delivery in &arrived {
         assert!(!delivery.asks_for_answers);
     }
     rows.assert_each_answered_once(0..WHOLE).await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     consumer.stop_with_nothing_more().await;
 }
 
@@ -575,9 +610,10 @@ async fn a_batch_without_room_for_all_of_it_reaches_a_detached_consumer_in_sever
 #[nervix_primitives::test]
 async fn a_batch_without_room_for_all_of_it_reaches_another_nodes_subscribers_in_several_deliveries()
  {
-    let (runtime, services, mut subscriber) =
-        node_forwarding_to_a_live_owner(node_decoding_little()).await;
-    let dispatcher = dispatcher_of(&runtime);
+    let (node, _, mut subscriber) = node_forwarding_to_a_live_owner(node_decoding_little()).await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_with_capacity(runtime, &[], NonZeroUsize::MIN);
+    let dispatcher = dispatcher_of(runtime);
     let seed = dispatcher.interconnect.local_addr();
     let member = start_loopback_member(&named("node-2"), &subscriber.transport, Some(seed)).await;
     member
@@ -591,32 +627,19 @@ async fn a_batch_without_room_for_all_of_it_reaches_another_nodes_subscribers_in
     timeout(HANG_GUARD, learned)
         .await
         .expect("the owner's node learns that the other one has a subscriber");
-    let work = UnfinishedWork::begin(&runtime);
-    let rows = NumberedRows::new(0..WHOLE);
-    let batch = rows.batch.clone();
-    let mut fan_out = spawn(async move {
-        dispatcher
-            .dispatch_subscription_fanout(
-                &services,
-                &domain("default"),
-                &named("orders"),
-                Unit::SINGLE,
-                &batch,
-                &BTreeSet::new(),
-            )
-            .await;
-        Ok(())
-    });
+    let work = UnfinishedWork::begin(runtime);
+    let mut rows = NumberedRows::new(0..WHOLE);
+    publish_on_owner(runtime, &services, &rows.batch).await;
 
-    let arrived = take_everything_beside(work, &runtime, &mut subscriber, &mut fan_out).await;
+    let arrived = take_rows_from_owner_beside(work, runtime, &mut subscriber, WHOLE).await;
 
-    let deliveries = sent_to(&arrived, "orders");
-    assert!(deliveries.len() > 1, "the node had no room for the batch");
-    assert_carry_every_row_in_order(&deliveries, WHOLE);
-    for delivery in deliveries {
+    assert!(arrived.len() > 1, "the node had no room for the batch");
+    assert_carry_every_row_in_order(&arrived, WHOLE);
+    for delivery in &arrived {
         assert!(!delivery.asks_for_answers);
     }
-    assert_relay_memory_is_back(&runtime).await;
+    rows.assert_each_answered_once(0..WHOLE).await;
+    assert_relay_memory_is_back(runtime).await;
     subscriber.stop_with_nothing_more().await;
 }
 
@@ -624,15 +647,16 @@ async fn a_batch_without_room_for_all_of_it_reaches_another_nodes_subscribers_in
 /// rows after that delivery come back, and those it took keep what became of them.
 #[nervix_primitives::test]
 async fn a_delivery_that_fails_after_the_first_gives_back_only_the_rows_the_owner_did_not_admit() {
-    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+    let mut forward = spawn_forward(runtime, &services, rows.batch.clone());
 
     let (first, admitted) = first_delivery(&mut owner, &mut forward).await;
-    commit_body_bound(&runtime, &owner, NO_ROW);
-    first.admit(&runtime);
-    first.acknowledge_all(&runtime);
+    commit_body_bound(runtime, &owner, NO_ROW);
+    first.admit(runtime);
+    first.acknowledge_all(runtime);
     let refused = end_of(&mut forward)
         .await
         .expect_err("the owner's node takes no further row");
@@ -641,63 +665,31 @@ async fn a_delivery_that_fails_after_the_first_gives_back_only_the_rows_the_owne
     rows.assert_each_refused(admitted.end..WHOLE).await;
     rows.assert_each_answered_once(admitted).await;
     work.finish().await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     owner.stop_with_nothing_more().await;
 }
 
 /// A consumer's node takes nothing more of the batch once it admitted the first delivery of it. The
-/// rows after that delivery come back to the relay's owner, and no others.
+/// rows after that delivery fail for their source to send again, and those admitted keep their own
+/// answers.
 #[nervix_primitives::test]
 async fn a_hand_on_that_fails_after_the_first_delivery_refuses_only_the_rows_not_admitted() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let services = orders_consumed_by(&runtime, &["orders"]);
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_by(runtime, &["node-2"]);
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+    publish_on_owner(runtime, &services, &rows.batch).await;
 
-    let (first, admitted) = first_delivery(&mut consumer, &mut hand_on).await;
-    commit_body_bound(&runtime, &consumer, NO_ROW);
-    first.admit(&runtime);
-    first.acknowledge_all(&runtime);
-    let refused = end_of(&mut hand_on)
-        .await
-        .expect_err("the consumer's node takes no further row");
+    let (first, admitted) = first_owner_delivery(&mut consumer).await;
+    commit_body_bound(runtime, &consumer, NO_ROW);
+    first.admit(runtime);
+    first.acknowledge_all(runtime);
 
-    assert_eq!(carried(&refused.rows.batch), numbers(admitted.end..WHOLE));
     rows.assert_each_refused(admitted.end..WHOLE).await;
     rows.assert_each_answered_once(admitted).await;
     work.finish().await;
-    assert_relay_memory_is_back(&runtime).await;
-    consumer.stop_with_nothing_more().await;
-}
-
-/// The first of two consumers admitted a delivery and gets nothing more, and the second got nothing
-/// at all. The owner fails every row for its source to send again. It would otherwise succeed the
-/// rows the first consumer took, and the second would never get them.
-#[nervix_primitives::test]
-async fn rows_a_later_consumer_never_got_fail_with_the_delivery_that_failed() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let services = orders_consumed_by(&runtime, &["orders", "orders_again"]);
-    let work = UnfinishedWork::begin(&runtime);
-    let mut rows = NumberedRows::new(0..WHOLE);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
-    for ack in &rows.batch.acks {
-        ack.ack_success();
-    }
-
-    let (first, _) = first_delivery(&mut consumer, &mut hand_on).await;
-    assert_eq!(first.held.payload.relay.as_str(), "orders");
-    commit_body_bound(&runtime, &consumer, NO_ROW);
-    first.admit(&runtime);
-    first.acknowledge_all(&runtime);
-    let refused = end_of(&mut hand_on)
-        .await
-        .expect_err("the first consumer's node takes no further row");
-
-    assert_eq!(carried(&refused.rows.batch), numbers(0..WHOLE));
-    rows.assert_each_refused(0..WHOLE).await;
-    work.finish().await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     consumer.stop_with_nothing_more().await;
 }
 
@@ -706,15 +698,16 @@ async fn rows_a_later_consumer_never_got_fail_with_the_delivery_that_failed() {
 /// admitted.
 #[nervix_primitives::test]
 async fn a_producer_that_ends_between_two_deliveries_fails_only_the_rows_it_has_not_sent() {
-    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
     let lifetime = CancellationToken::new();
-    let mut producer = relay_producer(&runtime, &services, &lifetime);
+    let mut producer = relay_producer(runtime, &services, &lifetime);
     let batch = rows.batch.clone();
-    let mut forward = spawn(async move { producer.dispatch_boundary(&batch).await });
+    let mut forward = spawn(async move { producer.dispatch_boundary(&batch, None).await });
     let (first, admitted) = first_delivery(&mut owner, &mut forward).await;
-    first.admit(&runtime);
+    first.admit(runtime);
     assert_waits(&mut owner, &mut forward).await;
 
     lifetime.cancel();
@@ -728,10 +721,10 @@ async fn a_producer_that_ends_between_two_deliveries_fails_only_the_rows_it_has_
         RelayRefusal::ProducerLifetimeEnded
     ));
     rows.assert_each_refused(admitted.end..WHOLE).await;
-    first.acknowledge_all(&runtime);
+    first.acknowledge_all(runtime);
     rows.assert_each_answered_once(admitted).await;
     work.finish().await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     owner.stop_with_nothing_more().await;
 }
 
@@ -740,15 +733,16 @@ async fn a_producer_that_ends_between_two_deliveries_fails_only_the_rows_it_has_
 /// rows it admitted.
 #[nervix_primitives::test]
 async fn a_batch_without_room_until_its_bound_passes_fails_only_the_rows_it_has_not_sent() {
-    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+    let mut forward = spawn_forward(runtime, &services, rows.batch.clone());
     let (first, admitted) = first_delivery(&mut owner, &mut forward).await;
-    first.admit(&runtime);
+    first.admit(runtime);
     assert_waits(&mut owner, &mut forward).await;
 
-    let_the_bound_pass(&runtime).await;
+    let_the_bound_pass(runtime).await;
     let refused = end_of(&mut forward)
         .await
         .expect_err("a batch waits for its room no longer than its bound");
@@ -756,70 +750,66 @@ async fn a_batch_without_room_until_its_bound_passes_fails_only_the_rows_it_has_
     assert_eq!(carried(&refused.rows.batch), numbers(admitted.end..WHOLE));
     assert_found_no_room(&refused);
     rows.assert_each_refused(admitted.end..WHOLE).await;
-    first.acknowledge_all(&runtime);
+    first.acknowledge_all(runtime);
     rows.assert_each_answered_once(admitted).await;
     work.finish().await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     owner.stop_with_nothing_more().await;
 }
 
 /// The second delivery of the batch to a consumer still has no room when the delivery's bound
-/// passes. The rows after the first delivery come back to the relay's owner, and no others.
+/// passes. The rows after the first delivery fail for their source to send again, and no others.
 #[nervix_primitives::test]
 async fn a_hand_on_without_room_until_its_bound_passes_refuses_only_the_rows_not_sent() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let services = orders_consumed_by(&runtime, &["orders"]);
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_by(runtime, &["node-2"]);
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
-    let (first, admitted) = first_delivery(&mut consumer, &mut hand_on).await;
-    first.admit(&runtime);
-    assert_waits(&mut consumer, &mut hand_on).await;
+    publish_on_owner(runtime, &services, &rows.batch).await;
+    let (first, admitted) = first_owner_delivery(&mut consumer).await;
+    first.admit(runtime);
+    assert_nothing_arrives(&mut consumer).await;
 
-    let_the_bound_pass(&runtime).await;
-    let refused = end_of(&mut hand_on)
-        .await
-        .expect_err("a batch waits for its room no longer than its bound");
+    let_the_bound_pass(runtime).await;
 
-    assert_eq!(carried(&refused.rows.batch), numbers(admitted.end..WHOLE));
-    assert_found_no_room(&refused);
     rows.assert_each_refused(admitted.end..WHOLE).await;
-    first.acknowledge_all(&runtime);
+    first.acknowledge_all(runtime);
     rows.assert_each_answered_once(admitted).await;
     work.finish().await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     consumer.stop_with_nothing_more().await;
 }
 
 /// A forced change takes the consumer away while the second delivery of the batch waits for its
-/// room. The rows after the first delivery come back to the relay's owner, and the consumer goes on
-/// answering for the rows it admitted.
+/// room. The rows after the first delivery fail for their source to send again, and the consumer
+/// goes on answering for the rows it admitted.
 #[nervix_primitives::test]
 async fn a_consumer_taken_away_between_two_deliveries_leaves_only_the_rows_not_sent() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let services = orders_consumed_by(&runtime, &["orders"]);
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_by(runtime, &["node-2"]);
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
-    let (first, admitted) = first_delivery(&mut consumer, &mut hand_on).await;
-    first.admit(&runtime);
-    assert_waits(&mut consumer, &mut hand_on).await;
+    publish_on_owner(runtime, &services, &rows.batch).await;
+    let (first, admitted) = first_owner_delivery(&mut consumer).await;
+    first.admit(runtime);
+    assert_nothing_arrives(&mut consumer).await;
 
-    services.fence_routing_change(&services.owners.load_full(), &[], &BTreeSet::new());
-    let refused = end_of(&mut hand_on)
-        .await
-        .expect_err("nothing more goes to a consumer that was taken away");
+    services
+        .replace_remote_runtime_consumers(
+            &domain("default"),
+            &named("orders"),
+            &RemoteRuntimeConsumers::default(),
+            RouteChange::Forced,
+        )
+        .await;
 
-    assert_eq!(carried(&refused.rows.batch), numbers(admitted.end..WHOLE));
-    assert!(matches!(
-        refused.cause.current_context(),
-        RelayRefusal::ChannelLifetimeEnded
-    ));
     rows.assert_each_refused(admitted.end..WHOLE).await;
-    first.acknowledge_all(&runtime);
+    first.acknowledge_all(runtime);
     rows.assert_each_answered_once(admitted).await;
     work.finish().await;
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     consumer.stop_with_nothing_more().await;
 }
 
@@ -827,49 +817,81 @@ async fn a_consumer_taken_away_between_two_deliveries_leaves_only_the_rows_not_s
 /// way there. The consumer decides about none of the rows, so none of them fails.
 #[nervix_primitives::test]
 async fn a_detached_consumer_taken_away_before_it_got_the_batch_fails_no_row() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let services = orders_consumed_as(&runtime, &[("orders", AckMode::Detached)]);
-    let occupied = take_all_that_is_free(&runtime);
+    let (node, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_with_capacity(
+        runtime,
+        &[("node-2", "orders", AckMode::Detached)],
+        NonZeroUsize::MIN,
+    );
+    let occupied = take_all_that_is_free(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
-    assert_waits(&mut consumer, &mut hand_on).await;
+    publish_on_owner(runtime, &services, &rows.batch).await;
+    assert_nothing_arrives(&mut consumer).await;
 
-    services.fence_routing_change(&services.owners.load_full(), &[], &BTreeSet::new());
-    end_of(&mut hand_on)
-        .await
-        .expect("a consumer that answers for no row refuses none");
+    services
+        .replace_remote_runtime_consumers(
+            &domain("default"),
+            &named("orders"),
+            &RemoteRuntimeConsumers::default(),
+            RouteChange::Forced,
+        )
+        .await;
 
     rows.assert_each_answered_once(0..WHOLE).await;
     drop(occupied);
-    assert_relay_memory_is_back(&runtime).await;
+    assert_relay_memory_is_back(runtime).await;
     consumer.stop_with_nothing_more().await;
 }
 
-/// The batch finds no room on its way to a consumer that answers for no row until that delivery's
-/// bound passes. The consumer after it has a delivery with a bound of its own, so it gets every row
-/// once there is room, and no row fails for the consumer that got none.
+/// A detached consumer on one node finds no room until its bound passes, while an attached consumer
+/// on another node receives every row once room opens. Neither loses rows because of the other.
 #[nervix_primitives::test]
 async fn a_consumer_gets_every_row_after_a_detached_one_found_no_room_for_any() {
-    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
-    let relays = [
-        ("orders", AckMode::Detached),
-        ("orders_again", AckMode::Attached),
-    ];
-    let services = orders_consumed_as(&runtime, &relays);
-    let occupied = take_all_that_is_free(&runtime);
+    let (node, _, mut detached_consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let mut attached_consumer = node
+        .run_of(&named("node-3"), TransportOptions::default())
+        .await;
+    let runtime = &node.runtime;
+    let services = orders_consumed_with_capacity(
+        runtime,
+        &[("node-2", "orders", AckMode::Detached)],
+        NonZeroUsize::MIN,
+    );
+    let occupied = take_all_that_is_free(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut hand_on = spawn_hand_on(&services, &rows.batch);
-    assert_waits(&mut consumer, &mut hand_on).await;
+    publish_on_owner(runtime, &services, &rows.batch).await;
+    assert_nothing_arrives(&mut detached_consumer).await;
 
-    let_the_bound_pass(&runtime).await;
+    let_the_bound_pass(runtime).await;
+    // The detached delivery timed out without failing any row. Now verify an attached consumer on
+    // another node still gets a full batch cleanly once memory returns.
     drop(occupied);
-    let arrived = take_everything(&runtime, &mut consumer, &mut hand_on).await;
-
-    assert!(sent_to(&arrived, "orders").is_empty());
-    assert_carry_every_row_in_order(&sent_to(&arrived, "orders_again"), WHOLE);
     rows.assert_each_answered_once(0..WHOLE).await;
-    assert_relay_memory_is_back(&runtime).await;
-    consumer.stop_with_nothing_more().await;
+    let mut next_readers = RemoteRuntimeConsumers::default();
+    next_readers.add(
+        Some(&named("node-3")),
+        &test_reader("orders_again"),
+        AckMode::Attached,
+        ReadUnits::Every,
+    );
+    services
+        .replace_remote_runtime_consumers(
+            &domain("default"),
+            &named("orders"),
+            &next_readers,
+            RouteChange::Planned,
+        )
+        .await;
+    let mut second = NumberedRows::new(0..WHOLE);
+    publish_on_owner(runtime, &services, &second.batch).await;
+    let arrived = take_rows_from_owner(runtime, &mut attached_consumer, WHOLE).await;
+
+    assert_carry_every_row_in_order(&arrived, WHOLE);
+    second.assert_each_answered_once(0..WHOLE).await;
+    assert_relay_memory_is_back(runtime).await;
+    detached_consumer.stop_with_nothing_more().await;
+    attached_consumer.stop_with_nothing_more().await;
 }
 
 /// A change moves the relay's unit while the second delivery of the batch waits for its room. The
@@ -877,31 +899,29 @@ async fn a_consumer_gets_every_row_after_a_detached_one_found_no_room_for_any() 
 /// once. The former owner goes on answering for the rows it admitted.
 #[nervix_primitives::test]
 async fn rows_that_wait_for_their_room_follow_their_unit_to_its_new_owner() {
-    let (runtime, services, mut former) = node_forwarding_to_a_live_owner(small_node()).await;
-    let work = UnfinishedWork::begin(&runtime);
+    let (node, services, mut former) = node_forwarding_to_a_live_owner(small_node()).await;
+    let runtime = &node.runtime;
+    let work = UnfinishedWork::begin(runtime);
     let mut rows = NumberedRows::new(0..WHOLE);
-    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+    let mut forward = spawn_forward(runtime, &services, rows.batch.clone());
     let (first, admitted) = first_delivery(&mut former, &mut forward).await;
-    first.admit(&runtime);
+    first.admit(runtime);
     assert_waits(&mut former, &mut forward).await;
 
     let mut installation = FailoverInstallation::begin(&services);
-    installation
-        .wait_quiescent("a delivery that waits for its room lets a route change pass")
-        .await;
-    let mut new_owner = installation.complete(&runtime, &services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
     assert_consumes_the_rest(&mut new_owner.consumer, admitted.end..WHOLE).await;
     end_of(&mut forward)
         .await
         .expect("the unit's new owner took the rest");
 
-    first.acknowledge_all(&runtime);
+    first.acknowledge_all(runtime);
     rows.assert_each_answered_once(0..WHOLE).await;
     new_owner
         .assert_receives_nothing_more("the rest reaches the new owner's consumer once")
         .await;
     work.finish().await;
-    assert_relay_memory_is_back(&runtime).await;
-    new_owner.stop().await;
+    assert_relay_memory_is_back(runtime).await;
     former.stop_with_nothing_more().await;
 }

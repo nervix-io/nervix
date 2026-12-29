@@ -366,6 +366,9 @@ impl GeneratorSourceGates {
 
 /// A generator's part of one branch, or of unparametrized work.
 pub(in crate::runtime) struct GeneratorBranchTaskState {
+    /// The branch's count of what it has in motion here, which also says whether the branch still
+    /// takes new output. None for the one scope of a source without branches.
+    work: Option<BranchWork>,
     pub(super) routes: Vec<GeneratorRouteBranchTaskState>,
     /// The branch's newest materialized row, held from the read of one occurrence until the
     /// occurrence evaluates the branch.
@@ -374,8 +377,9 @@ pub(in crate::runtime) struct GeneratorBranchTaskState {
 
 impl GeneratorBranchTaskState {
     /// An empty part with one buffer for each of the generator's `routes`.
-    pub(in crate::runtime) fn new(routes: usize) -> Self {
+    pub(in crate::runtime) fn new(work: Option<BranchWork>, routes: usize) -> Self {
         Self {
+            work,
             routes: (0..routes)
                 .map(|_| GeneratorRouteBranchTaskState::default())
                 .collect(),
@@ -403,6 +407,37 @@ impl GeneratorBranchTaskState {
     fn holds_rows(&self) -> bool {
         self.source.is_some() || self.routes.iter().any(|route| !route.pending.is_empty())
     }
+
+    /// Whether the partition ends the branch, so the generator adds nothing to it any more.
+    fn is_ending(&self) -> bool {
+        self.work.as_ref().is_some_and(|work| !work.is_living())
+    }
+
+    /// Whether the branch is already removed on this node, so what its routes buffered goes with
+    /// it instead of being sent.
+    fn is_removed(&self) -> bool {
+        self.work.as_ref().is_some_and(BranchWork::is_removed)
+    }
+
+    /// Begin what one occurrence makes for the branch.
+    fn begin_occurrence(&self) -> GeneratorOccurrence {
+        let Some(work) = &self.work else {
+            return GeneratorOccurrence::Begun(None);
+        };
+        match work.start(WorkOrigin::Generated) {
+            Some(hold) => GeneratorOccurrence::Begun(Some(hold)),
+            None => GeneratorOccurrence::Refused,
+        }
+    }
+}
+
+/// What a generator may add to one branch at one occurrence of its cadence.
+enum GeneratorOccurrence {
+    /// The branch lives, or the source has no branches. What the occurrence makes stays counted in
+    /// the branch by this hold.
+    Begun(Option<BranchHold>),
+    /// The branch takes nothing new any more.
+    Refused,
 }
 
 #[derive(Default)]
@@ -636,12 +671,15 @@ impl Runtime {
         parts: &GeneratorParts,
         branch: &parts::GeneratorBranch,
     ) {
+        let removed = branch
+            .with_state(parts, |state| state.is_removed())
+            .unwrap_or(false);
         for (route_index, (route, _)) in routes.iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
             let pending = branch
                 .with_state(parts, |state| state.route(route_index).take_pending())
                 .unwrap_or_default();
-            if pending.is_empty() {
+            if pending.is_empty() || removed {
                 continue;
             }
             flush_generator_rows(
@@ -670,30 +708,49 @@ impl Runtime {
         parts: &GeneratorParts,
     ) {
         let branches = parts.branches();
-        for (route_index, (route, _)) in routes.iter().enumerate() {
-            for branch in branches.iter() {
-                nervix_primitives::task::consume_budget().await;
-                let pending = branch
-                    .with_state(parts, |state| state.route(route_index).take_pending())
-                    .unwrap_or_default();
-                if pending.is_empty() {
-                    continue;
-                }
-                flush_generator_rows(
-                    GeneratorFlushContext {
-                        runtime: self,
-                        domain,
-                        generator,
-                        output_relay: &route.relay,
-                        output_schema: &route.output_schema,
-                        output_services: &route.output_services,
-                        task_events,
-                    },
-                    branch.output_part(parts, route_index, &route.output_services),
-                    pending,
-                )
-                .await;
+        for branch in branches.iter() {
+            self.flush_generator_branch_route_buffers(
+                domain,
+                generator,
+                routes,
+                task_events,
+                parts,
+                &branch,
+            )
+            .await;
+        }
+    }
+
+    /// Delivers at once what the routes buffered for every branch its partition is ending, so that
+    /// no flush deadline holds the end of the branch back, and ends its part. What a branch that
+    /// is already removed left here goes with it.
+    async fn release_ending_generator_branches(
+        &self,
+        domain: &DomainName,
+        generator: &GeneratorName,
+        routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
+        task_events: &RuntimeEvents,
+        parts: &GeneratorParts,
+    ) {
+        let branches = parts.branches();
+        for branch in branches.iter() {
+            nervix_primitives::task::consume_budget().await;
+            let ending = branch
+                .with_state(parts, |state| state.is_ending())
+                .unwrap_or(false);
+            if !ending {
+                continue;
             }
+            self.flush_generator_branch_route_buffers(
+                domain,
+                generator,
+                routes,
+                task_events,
+                parts,
+                &branch,
+            )
+            .await;
+            parts.end_ending(&branch);
         }
     }
 
@@ -919,6 +976,15 @@ impl Runtime {
                 }
                 activity.set_active(true);
                 let mut did_scheduled_work = false;
+                runtime
+                    .release_ending_generator_branches(
+                        &task_domain,
+                        &task_generator,
+                        &routes,
+                        &task_events,
+                        &parts,
+                    )
+                    .await;
 
                 if let Some(occurrence) = pending_occurrence.take() {
                     did_scheduled_work = true;
@@ -1031,6 +1097,13 @@ impl Runtime {
                                 parts.end_moved(&branch);
                                 continue;
                             };
+                            // The branch counts what this occurrence makes from before the
+                            // programs run until the output has been delivered.
+                            let Some(GeneratorOccurrence::Begun(in_motion)) =
+                                branch.with_state(&parts, |state| state.begin_occurrence())
+                            else {
+                                continue;
+                            };
                             let branch_key = branch.key.clone();
                             let source_metadata = source_record.metadata().clone();
                             // Projection, not reconstruction: the row already shares its
@@ -1079,8 +1152,11 @@ impl Runtime {
                                 {
                                     Ok(GeneratorProgramOutcome::Filtered) => {}
                                     Ok(GeneratorProgramOutcome::Output(record)) => {
-                                        let (acks, _completion) =
+                                        let (mut acks, _completion) =
                                             AckSet::tracked_root(ack_tracker.clone());
+                                        if let Some(in_motion) = &in_motion {
+                                            acks.hold(in_motion.clone());
+                                        }
                                         let failure_acks = acks.clone();
                                         let flush_snapshot = match domain_clock.snapshot() {
                                             Ok(snapshot) => snapshot,
@@ -1184,8 +1260,11 @@ impl Runtime {
                                                  continues when it cannot",
                                             )
                                             .clone();
-                                        let (acks, _completion) =
+                                        let (mut acks, _completion) =
                                             AckSet::tracked_root(ack_tracker.clone());
+                                        if let Some(in_motion) = &in_motion {
+                                            acks.hold(in_motion.clone());
+                                        }
                                         runtime
                                             .handle_structured_message_error(MessageErrorHandling {
                                                 routing: Some(routing.load()),
@@ -1477,7 +1556,7 @@ mod tests {
             .await
             .expect("the relay delivers the generated batch")
             .expect("the attached consumer stays open");
-        let [accepted, refused] = delivered.acks.as_slice() else {
+        let [accepted, refused] = &*delivered.acks else {
             panic!("the consumer must receive one acknowledgement for each generated row");
         };
         assert_eq!(
@@ -1987,8 +2066,15 @@ mod tests {
                     .assured("beta has a generator part");
             }
         }
-        // Remove alpha from this partition's view while it still moves to another partition:
-        // follow() keeps alpha's part without a decision until its buffered rows flush.
+        // Another partition takes alpha over, sharing its BranchWork count before this partition
+        // removes it: follow() keeps alpha's part without a decision until its buffered rows flush.
+        let destination = runtime.install_test_branch_partition_without_table(
+            &domain,
+            &parametrizer,
+            Unit::partition(1),
+            named("node-1"),
+        );
+        destination.replace_with_former(1, &partition, [(alpha_key.clone(), 1)]);
         partition.publish(
             2,
             [(
@@ -1997,6 +2083,7 @@ mod tests {
                 nervix_interconnect::BranchDecisionKind::Remove,
             )],
         );
+        let _keep_destination = destination;
         parts.follow().await;
 
         let branches = parts.branches();

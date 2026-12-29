@@ -56,7 +56,7 @@ async fn runtime_forwarding_to_a_departed_owner() -> (Runtime, Arc<RelayBoundary
 
 /// The boundary of relay `orders` in domain `default` on `runtime`, which belongs to a cluster. Its
 /// single unit is owned by `node-2`.
-fn orders_owned_by_node_2(runtime: &Runtime) -> Arc<RelayBoundaryServices> {
+pub(super) fn orders_owned_by_node_2(runtime: &Runtime) -> Arc<RelayBoundaryServices> {
     install_unpaced_test_domain(runtime, &domain("default"));
     let dispatcher = runtime
         .inner
@@ -105,13 +105,25 @@ impl ForwardingNode {
 fn acknowledged_batch() -> (RelayRecordBatch, AckSet, AckCompletion) {
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks.clone()];
+    batch.acks = vec![acks.clone()].into();
     (batch, acks, completion)
+}
+
+/// Starts `node-1` over `executor` forwarding relay `orders` to a live `node-2`.
+pub(super) async fn node_forwarding_to_a_live_owner(
+    executor: nervix_execution::Executor,
+) -> (DeliveringNode, Arc<RelayBoundaryServices>, ReceivingRun) {
+    let node = DeliveringNode::start_with(executor).await;
+    let owner = node
+        .run_of(&named("node-2"), TransportOptions::default())
+        .await;
+    let services = orders_owned_by_node_2(&node.runtime);
+    (node, services, owner)
 }
 
 /// A producer of relay `orders` on this node, as a processor or reingestor holds one, whose own
 /// branch ends when `lifetime` is cancelled.
-fn relay_producer(
+pub(super) fn relay_producer(
     runtime: &Runtime,
     services: &Arc<RelayBoundaryServices>,
     lifetime: &CancellationToken,
@@ -130,13 +142,13 @@ fn relay_producer(
 /// The forced recovery installation that moves the relay's unit from `node-2` to this node,
 /// `node-1`, once it has begun: it holds the relay's gates, and the route that names `node-2` is
 /// still in force.
-struct FailoverInstallation {
+pub(super) struct FailoverInstallation {
     route: RelayOwnerRoutes,
     hold: Vec<RelayDispatchGateLease>,
 }
 
 impl FailoverInstallation {
-    fn begin(services: &RelayBoundaryServices) -> Self {
+    pub(super) fn begin(services: &RelayBoundaryServices) -> Self {
         let route = RelayOwnerRoutes::single(named::<ClusterNodeName>("node-1"));
         let hold = services.fanout.engage_hold(
             None,
@@ -149,7 +161,7 @@ impl FailoverInstallation {
 
     /// Waits, as the installation does before it replaces what reads the relay, until every sender
     /// that passed the gates before is done.
-    async fn wait_quiescent(&mut self) {
+    pub(super) async fn wait_quiescent(&mut self) {
         wait_quiescent(
             &mut self.hold,
             "a delivery on its way to a stopped owner holds up no installation",
@@ -159,7 +171,7 @@ impl FailoverInstallation {
 
     /// Registers the relay's one attached reader on this node, then replaces the route to the owner
     /// that was lost with the one that names this node, and opens the gates.
-    fn complete(self, services: &Arc<RelayBoundaryServices>) -> NewOwner {
+    pub(super) fn complete(self, services: &Arc<RelayBoundaryServices>) -> NewOwner {
         let consumer = services
             .fanout
             .register_reader(&test_reader("consumer"), AckMode::Attached);
@@ -170,7 +182,7 @@ impl FailoverInstallation {
 }
 
 /// Waits until `hold` is in force everywhere. `expectation` says why no sender keeps it waiting.
-async fn wait_quiescent(hold: &mut [RelayDispatchGateLease], expectation: &str) {
+pub(super) async fn wait_quiescent(hold: &mut [RelayDispatchGateLease], expectation: &str) {
     for gate in hold {
         let fenced = timeout(Duration::from_secs(1), gate.wait_quiescent())
             .await
@@ -180,8 +192,8 @@ async fn wait_quiescent(hold: &mut [RelayDispatchGateLease], expectation: &str) 
 }
 
 /// The unit's owner on this node once the failover installed it, seen by the relay's reader.
-struct NewOwner {
-    consumer: RelayRuntimeFanIn,
+pub(super) struct NewOwner {
+    pub(super) consumer: RelayRuntimeFanIn,
 }
 
 impl NewOwner {
@@ -208,7 +220,7 @@ impl NewOwner {
             .await;
     }
 
-    async fn assert_receives_nothing_more(&mut self, expectation: &str) {
+    pub(super) async fn assert_receives_nothing_more(&mut self, expectation: &str) {
         sleep(Duration::from_secs(1)).await;
         assert!(
             matches!(self.consumer.try_recv(), RelayTryRecv::Empty),
@@ -624,7 +636,7 @@ async fn a_stopping_node_fails_a_batch_its_owner_gives_back_at_once() {
     };
     assert!(
         reason.contains("this node is stopping")
-            && reason.contains("another node owns the relay by now"),
+            && reason.contains("another node owns its relay unit by now"),
         "the failure names the stop and why the owner took nothing: {reason}"
     );
     former.stop_with_nothing_more().await;
@@ -684,8 +696,8 @@ async fn a_batch_given_back_fails_while_an_installation_waits_for_work_in_hand(
         panic!("a batch that awaits no route fails its record");
     };
     assert!(
-        reason.contains("only after work it has in hand ended")
-            && reason.contains("another node owns the relay by now"),
+        reason.contains("while an installation waits for work in hand")
+            && reason.contains("another node owns its relay unit by now"),
         "the failure names the installation and why the owner took nothing: {reason}"
     );
     former.stop_with_nothing_more().await;
@@ -707,7 +719,7 @@ fn publish_membership(runtime: &Runtime, live: &[&str]) {
 }
 
 /// Forwards `batch` to the owner of relay `orders` from the ingest path, in its own task.
-fn spawn_forward(
+pub(super) fn spawn_forward(
     runtime: &Runtime,
     services: &Arc<RelayBoundaryServices>,
     batch: RelayRecordBatch,

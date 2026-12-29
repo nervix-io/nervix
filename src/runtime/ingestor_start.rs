@@ -159,18 +159,19 @@ impl Runtime {
             return;
         }
         let domain = &plan.ingestor.domain;
-        let reusable =
-            self.inner.executions.get(domain).is_some_and(|execution| {
-                execution.revision.entrypoints.ingestor(ingestor, unit).is_some_and(|before| {
+        let reusable = self.inner.executions.get(domain).is_some_and(|execution| {
+            execution.revision.entrypoints.ingestor(ingestor, unit).is_some_and(|before| {
                 // The original copy still owns its allowance and the error routes for a rejected
                 // payload. A stand-in that only takes input into the pause buffer cannot apply it.
                 before.ingestor.rate_limit.is_empty()
                     && matches!(
                         &before.input,
-                        IngestorInputPlan::Transport(input) if input.source == transport.source
+                        IngestorInputPlan::Transport(input)
+                            if input.source.listener_replacement_compatibility(&transport.source)
+                                != ingestors::ListenerReplacementCompatibility::Incompatible
                     )
             })
-            });
+        });
         if reusable
             && let Some(control) = self.ingestor_quiesce_control(domain, ingestor, unit)
             && let Some(mode) = control.listener_replacement_mode()
@@ -587,7 +588,7 @@ impl Runtime {
             parametrized,
             tasks,
             endpoint_intake,
-            domain_offsets: _,
+            domain_offsets,
         } = runtime;
         if route_stop == RouteStop::Now
             && let Some(intake) = &endpoint_intake
@@ -600,6 +601,15 @@ impl Runtime {
                 ingestor = ingestor.as_str(),
                 "ingestor shutdown signal had no receiver"
             );
+        }
+        // Once the schedule took the unit from this node, the replicas of its domain offsets confirm
+        // nothing more to it, and a source that waits for them would never end. The stop comes first
+        // here too: the source gives up the position it waits for, finds the stop and reads nothing
+        // again.
+        if let Some(offsets) = &domain_offsets
+            && self.run_lost_unit(&key)
+        {
+            offsets.end_waits_for_replicas();
         }
         // The cut follows the stop, so a source whose work it ends finds the stop behind it.
         let enforced = self
@@ -897,6 +907,7 @@ mod tests {
                     })),
                     scheduled_model(nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: relay.clone(),
                         schema: schema.clone(),
                         buffer: nonzero!(2usize),
@@ -921,6 +932,7 @@ mod tests {
                     })),
                     scheduled_model(nervix_models::Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: self.ingestor.clone(),
                         output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
                             .with_flush_policy(FlushPolicy::Each {

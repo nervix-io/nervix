@@ -103,7 +103,6 @@ impl ClientConsumerConnector {
                 retry_max_backoff: retry.max_backoff,
                 give_up_after,
             },
-            context.runtime.executor().clone(),
             context
                 .runtime
                 .inner

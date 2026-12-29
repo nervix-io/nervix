@@ -45,6 +45,7 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
         relay: RelayName::parse("records").expect("relay"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: executor
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1; 16])
             .expect("body charge"),
@@ -191,6 +192,7 @@ async fn a_grant_asked_while_the_relay_budget_is_full_waits_and_is_granted_once_
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
@@ -262,6 +264,7 @@ async fn a_grant_request_larger_than_the_free_relay_room_waits_and_is_granted_on
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
@@ -353,6 +356,7 @@ async fn a_grant_still_without_room_when_its_wait_ends_is_refused_for_capacity_a
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
@@ -430,6 +434,7 @@ pub(super) fn registered_rows(
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
         branch: None,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
@@ -648,11 +653,13 @@ async fn a_delivery_with_no_room_beside_the_parts_its_receiver_sends_is_asked_fo
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// Several batches in parts at once can leave their node room for deliveries of a few rows only. A
-/// sender never asks for more rows of a batch again than it was asked for once, so such a delivery
-/// waits whole, and is granted whole once the parts are answered.
+/// Under the unified Data limit, a node sending a batch in parts also holds the unsent batch and
+/// any retained graph state in Data beside `RelayPartsMemory`. When that combined occupancy leaves
+/// room to decode a smaller delivery (even below one whole operation) but not the incoming batch,
+/// the receiver asks for fewer rows instead of waiting on memory that only those returning rows can
+/// free. Once no batch is in parts, the same non-parts occupancy causes ordinary waiting.
 #[nervix_primitives::test]
-async fn a_delivery_beside_parts_that_leave_no_room_for_an_operation_waits_whole() {
+async fn a_delivery_with_no_room_beside_parts_and_other_held_data_is_asked_for_in_parts() {
     let ConnectedTransports {
         transport_a,
         transport_b,
@@ -662,11 +669,37 @@ async fn a_delivery_beside_parts_that_leave_no_room_for_an_operation_waits_whole
         mut incoming_b,
         ..
     } = transports_receiving_within(small_relay_executor()).await;
-    // A whole operation takes 160 KiB, and the parts leave 152: enough for some 50 of the rows.
-    let parts = parts_sent_by(&transport_b, &executor_b, 360 * 1024);
+    // Data is 512 KiB, decoding is 96 KiB, and one whole operation is 160 KiB.
+    // Parts hold 64 KiB and other Data holds 296 KiB (360 KiB total), leaving 152 KiB free:
+    // below one whole operation (160 KiB) yet above the decoding + watermark + single-watch floor.
+    let parts = parts_sent_by(&transport_b, &executor_b, 64 * 1024);
+    let other_held = executor_b
+        .try_reserve(nervix_execution::DataKind::Source, 296 * 1024)
+        .expect("Data holds the other batch beside the sent parts");
+    assert_refused_for_its_rows(
+        &transport_a,
+        &node_b,
+        registered_rows(12, 100, 1, &node_a),
+        "100 rows need ~205 KiB and only 152 KiB remain free while parts are out",
+    )
+    .await;
+    transport_a
+        .send(
+            &node_b,
+            Envelope::RelayPayload(registered_rows(12, 40, 1, &node_a)),
+        )
+        .await
+        .expect("a smaller delivery fits in the 152 KiB remaining beside parts and other Data");
+    assert_eq!(rows_received(&mut incoming_b).await, 40);
+
+    // Once no batch is in parts, the same other Data occupancy is ordinary backpressure and waits.
+    drop(parts);
     let sender = transport_a.clone();
     let receiver = node_b.clone();
-    let delivery = registered_rows(12, 100, 1, &node_a);
+    let delivery = RelayPayload {
+        admission: Some(registration(4, &node_a)),
+        ..registered_rows(13, 220, 1, &node_a)
+    };
     let sending = nervix_primitives::task::spawn(async move {
         sender
             .send(&receiver, Envelope::RelayPayload(delivery))
@@ -675,7 +708,47 @@ async fn a_delivery_beside_parts_that_leave_no_room_for_an_operation_waits_whole
     nervix_primitives::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !sending.is_finished(),
-        "the delivery is held back until the parts are answered"
+        "without parts out, a delivery that fits Data waits for the other held memory"
+    );
+
+    drop(other_held);
+    sending
+        .await
+        .expect("the sending task is joined")
+        .expect("the delivery is granted once the other held memory returns");
+    assert_eq!(rows_received(&mut incoming_b).await, 220);
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// When the parts a node sends and other Data occupancy leave no room above the fixed floor needed
+/// to decode even a single-row part, splitting cannot produce a fitting delivery, so the delivery
+/// waits whole and is granted once room returns.
+#[nervix_primitives::test]
+async fn a_delivery_beside_parts_that_leave_no_room_to_decode_a_part_waits_whole() {
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_a,
+        node_b,
+        executor_b,
+        mut incoming_b,
+        ..
+    } = transports_receiving_within(small_relay_executor()).await;
+    // Decoding alone takes 96 KiB, and 420 KiB held leaves 92 KiB: no part can fit.
+    let parts = parts_sent_by(&transport_b, &executor_b, 420 * 1024);
+    let sender = transport_a.clone();
+    let receiver = node_b.clone();
+    let delivery = registered_rows(14, 100, 1, &node_a);
+    let sending = nervix_primitives::task::spawn(async move {
+        sender
+            .send(&receiver, Envelope::RelayPayload(delivery))
+            .await
+    });
+    nervix_primitives::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !sending.is_finished(),
+        "the delivery is held back when free Data cannot decode even a single-row part"
     );
 
     drop(parts);

@@ -15,7 +15,7 @@ use nervix_recovery::Discarded as _;
 #[cfg(doc)]
 use crate::AdmissionError;
 use crate::{
-    Cancellation, Charge, CpuForm, ExecutionFailure, Executor, INLINE_JOB_BYTES, MemoryClass,
+    Cancellation, Charge, CpuForm, DataKind, ExecutionFailure, Executor, INLINE_JOB_BYTES,
     Reservation, Shortfall, memory::GrowthCeiling,
 };
 
@@ -73,18 +73,18 @@ struct RanAttempt<T, I, J> {
 }
 
 impl Executor {
-    /// Run `operation` within an allowance of `class` ([`Self::reserve_allowance`]), starting from
+    /// Run `operation` within an allowance of `charge` ([`Self::reserve_allowance`]), starting from
     /// a share of `initial` bytes.
     ///
     /// An operation that runs short of its share gives everything back, and runs again within a
     /// share of everything it needed and at least twice its last share, which it waits for while
-    /// holding nothing. So the operation never waits behind its own charges, a full class only
+    /// holding nothing. So the operation never waits behind its own charges, a full budget only
     /// holds it back, and an operation that grows step by step runs a few times rather than once
     /// per step. It returns the operation's own outcome, or the refusal of a share larger than the
-    /// whole class.
+    /// whole budget.
     pub async fn within_allowance<T, C, F, Fut>(
         &self,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
         initial: u64,
         mut operation: F,
     ) -> Result<Result<T, Report<C>>, Report<crate::AdmissionError>>
@@ -92,16 +92,17 @@ impl Executor {
         F: FnMut(Executor) -> Fut,
         Fut: std::future::Future<Output = Result<T, Report<C>>>,
     {
+        let charge = charge.into();
         let mut share = initial;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let allowance = self.reserve_allowance(class, share).await?;
+            let allowance = self.reserve_allowance(charge, share).await?;
             let watch = allowance.clone();
             let outcome = operation(allowance).await;
             // A charge the operation needed and its share had no room for means the attempt ran
             // short, however the operation reported it: a degraded answer is not the operation's
-            // answer. Only a shortfall of the allowance's own class is one a larger share can end.
-            let needed = match watch.allowance_shortfall(class) {
+            // answer. Only a shortfall of the allowance's own kind is one a larger share can end.
+            let needed = match watch.allowance_shortfall(charge) {
                 Some(needed) => needed,
                 None => {
                     let Err(failure) = &outcome else {
@@ -110,7 +111,7 @@ impl Executor {
                     let Some(shortfall) = Shortfall::beneath(failure) else {
                         return Ok(outcome);
                     };
-                    if shortfall.charge != Charge::Class(class) {
+                    if shortfall.charge != charge {
                         return Ok(outcome);
                     }
                     shortfall.needed
@@ -121,7 +122,7 @@ impl Executor {
                  not the operation's answer",
             );
             drop(watch);
-            share = next_charge(share, needed, self.budget_capacity(class));
+            share = next_charge(share, needed, self.budget_capacity(charge));
         }
     }
 
@@ -202,7 +203,7 @@ impl Executor {
     pub async fn run_growing_beside<I, T, J>(
         &self,
         form: CpuForm,
-        memory: MemoryClass,
+        memory: DataKind,
         charge: ChargeBeside,
         input: I,
         job: J,

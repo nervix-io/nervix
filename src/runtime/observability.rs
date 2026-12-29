@@ -132,6 +132,8 @@ pub(crate) struct IngestorDescribe {
 pub(crate) struct IngestorRateLimitTotals {
     /// How many times the unit paused its source.
     pub(crate) paused_total: u64,
+    /// Messages returned unconsumed to their transport or answered not taken by a `PAUSE` clause.
+    pub(crate) returned_total: u64,
     /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub(crate) throttled_total: u64,
     /// How long it paused its source, in milliseconds of the physical clock.
@@ -176,6 +178,7 @@ impl Runtime {
         );
         Some(IngestorRateLimitTotals {
             paused_total: counters.paused.get(),
+            returned_total: counters.returned.get(),
             throttled_total: counters.throttled.get(),
             pause_millis_total,
             rejected_total: counters.rejected.get(),
@@ -238,6 +241,30 @@ impl Runtime {
             window,
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             branches,
+        );
+    }
+
+    /// Count `rows` rows that rested in `window` when the parametrizer partition removed their
+    /// branch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a removed branch reports the rows of its window once"
+        )
+    )]
+    pub(super) fn observe_dropped_window_rows(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        rows: usize,
+    ) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.record_dropped_window_rows(
+            domain,
+            window,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+            rows,
         );
     }
 

@@ -304,6 +304,8 @@ pub enum IngestorError {
     Acknowledge { connector: &'static str },
     #[error("failed to reject {connector} ingestor positions")]
     Reject { connector: &'static str },
+    #[error("failed to return {connector} ingestor positions")]
+    Return { connector: &'static str },
     #[error("failed to suspend {connector} ingestor")]
     Suspend { connector: &'static str },
     #[error("failed to resume {connector} ingestor")]
@@ -339,6 +341,7 @@ impl IngestorError {
             | Self::Read { .. }
             | Self::Acknowledge { .. }
             | Self::Reject { .. }
+            | Self::Return { .. }
             | Self::Suspend { .. }
             | Self::Resume { .. }
             | Self::ResumeRequired { .. }
@@ -442,6 +445,19 @@ pub trait IngestorReadHold: Send {
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError>;
 }
 
+/// How a broker ingestor leaves its subscription when suspending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestorSuspendDrain {
+    /// Unsubscribe and drain an ephemeral or unacknowledged subscription, while keeping a
+    /// persistent broker session subscribed so the broker retains undelivered messages while
+    /// this instance is suspended.
+    PreservePersistentSession,
+    /// Unsubscribe and drain even a persistent broker session (for example, an instance departing
+    /// because an `ALTER` lowered `INSTANCES`, or an overlap handover retiring a previous client
+    /// identity).
+    LeaveSubscription,
+}
+
 /// Broker operations the host drives between ingestor lifecycle transitions.
 #[async_trait]
 #[cfg_attr(
@@ -464,6 +480,19 @@ pub trait BrokerIngestorConnector: IngestorConnector {
     /// a route writes into. A transport that stays usable without it has no work during the hold.
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         None
+    }
+
+    /// Unsubscribes from the broker and returns any messages the broker had already pushed before
+    /// the unsubscribe took effect, leaving the connection usable for acknowledging those messages
+    /// until [`IngestorConnector::suspend`] runs.
+    ///
+    /// Connectors that do not need an explicit broker unsubscribe-and-drain keep the default and
+    /// return no extra messages.
+    async fn drain_before_suspend(
+        &mut self,
+        _mode: IngestorSuspendDrain,
+    ) -> IngestorResult<Vec<Self::Message>> {
+        Ok(Vec::new())
     }
 
     /// Reads the next batch, up to `request.max_messages`.
@@ -498,6 +527,19 @@ pub trait BrokerIngestorConnector: IngestorConnector {
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()>;
 
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()>;
+
+    /// Returns `positions` to the transport unconsumed because a `RATE LIMIT … PAUSE` clause
+    /// stopped the batch before them.
+    ///
+    /// Unlike [`reject`](Self::reject), returning positions reports no failure, is not paced by
+    /// `RETRY POLICY`, raises no error, and is not counted as a transport redelivery. The operation
+    /// answers only once the transport has taken the positions back in the sense the entity
+    /// declares, because the host's next read relies on it.
+    async fn return_positions(&mut self, _positions: &[Self::Position]) -> IngestorResult<()> {
+        Err(Report::new(IngestorError::Return {
+            connector: Self::KIND.connector().keyword(),
+        }))
+    }
 }
 
 /// One owned message returned by a paced poll: its payload, its transport headers and the values
@@ -808,6 +850,26 @@ pub trait IngestorTransportReports: Send + Sync + 'static {
     fn record_failed_service(&self, error: &Report<IngestorError>, retry_after: Duration);
 }
 
+/// What a stop-and-return intake did with one batch read from a returning transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IngestorRateLimitSplit {
+    /// How many leading messages (accepted and skipped) were consumed and must be settled on the
+    /// transport. Every message at or after this index must be returned unconsumed via
+    /// [`BrokerIngestorConnector::return_positions`].
+    pub consumed: usize,
+    /// When a `PAUSE` clause stopped the batch, the instant the limiter gave for the first
+    /// returned message.
+    pub pause_until: Option<Instant>,
+}
+
+/// What an acknowledged stop-and-return intake produced.
+pub struct SplitAcknowledgedIntake {
+    pub split: IngestorRateLimitSplit,
+    /// Present whenever at least one message in the consumed prefix needs acknowledgement
+    /// settlement; absent when `split.consumed == 0`.
+    pub acknowledgement: Option<IngestorBatchAcknowledgement>,
+}
+
 /// Every runtime service the host's own loop drives one ingestor instance through.
 #[async_trait]
 #[cfg_attr(
@@ -861,12 +923,53 @@ pub trait IngestorLoopServices: Send + 'static {
         messages: Vec<IngestorIntakeMessage<'_>>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement>;
 
+    /// Takes in an unacknowledged batch on a returning transport, stopping at the first `PAUSE`
+    /// refusal so only `0..consumed` are taken in and `consumed..` return to the transport.
+    async fn intake_unacknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<IngestorRateLimitSplit> {
+        let consumed = messages.len();
+        self.intake_unacknowledged(messages).await?;
+        Ok(IngestorRateLimitSplit {
+            consumed,
+            pause_until: None,
+        })
+    }
+
+    /// Takes in an acknowledged batch on a returning transport, stopping at the first `PAUSE`
+    /// refusal so only `0..consumed` are taken in and settled while `consumed..` return to the
+    /// transport.
+    async fn intake_acknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
+        let consumed = messages.len();
+        let acknowledgement = self.intake_acknowledged(messages).await?;
+        Ok(SplitAcknowledgedIntake {
+            split: IngestorRateLimitSplit {
+                consumed,
+                pause_until: None,
+            },
+            acknowledgement: Some(acknowledgement),
+        })
+    }
+
     async fn flush(&mut self) -> IngestorIntakeResult<()>;
     async fn replay_buffered(&mut self) -> IngestorIntakeResult<bool>;
     /// When the open ingest group is due for a flush, absent while it holds no row. A quiesced host
     /// answers with the present instant, because what quiesced it waits for the group's rows.
     fn next_flush(&self) -> Option<Instant>;
     fn should_suspend_intake(&self) -> bool;
+    /// How this ingestor should leave its broker subscription when suspending.
+    fn suspend_drain_mode(&self) -> IngestorSuspendDrain {
+        IngestorSuspendDrain::PreservePersistentSession
+    }
+    /// Marks that the connector holds an active broker subscription that must be unsubscribed and
+    /// drained before suspension finishes admitting.
+    fn mark_subscription_active(&mut self) {}
+    /// Marks that the connector no longer holds an active broker subscription.
+    fn mark_subscription_inactive(&mut self) {}
     /// Begins the loop's next read and answers whether the loop may ask its transport. The loop
     /// calls it right before each read, because whoever suspends the ingestor waits for every read
     /// that began before, and none begins after.
@@ -920,6 +1023,8 @@ pub trait IngestorLoopServices: Send + 'static {
     fn record_rate_limit_hold_started(&self) {}
     /// Observes how long one hold of the transport for the allowance lasted, once it ended.
     fn record_rate_limit_hold_ended(&self, _held: Duration) {}
+    /// Counts messages that a `RATE LIMIT … PAUSE` clause returned unconsumed to the transport.
+    fn record_rate_limit_returned(&self, _messages: usize) {}
 }
 
 /// Task-local host services an ingestor loop drives without exposing a runtime type.
@@ -996,6 +1101,22 @@ impl IngestorLoopHost {
         self.services.intake_acknowledged(messages).await
     }
 
+    pub async fn intake_unacknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<IngestorRateLimitSplit> {
+        self.services
+            .intake_unacknowledged_splitting(messages)
+            .await
+    }
+
+    pub async fn intake_acknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
+        self.services.intake_acknowledged_splitting(messages).await
+    }
+
     pub async fn flush(&mut self) -> IngestorIntakeResult<()> {
         self.services.flush().await
     }
@@ -1010,6 +1131,18 @@ impl IngestorLoopHost {
 
     pub fn should_suspend_intake(&self) -> bool {
         self.services.should_suspend_intake()
+    }
+
+    pub fn suspend_drain_mode(&self) -> IngestorSuspendDrain {
+        self.services.suspend_drain_mode()
+    }
+
+    pub fn mark_subscription_active(&mut self) {
+        self.services.mark_subscription_active();
+    }
+
+    pub fn mark_subscription_inactive(&mut self) {
+        self.services.mark_subscription_inactive();
     }
 
     pub fn begin_read(&mut self) -> bool {
@@ -1096,6 +1229,10 @@ impl IngestorLoopHost {
 
     pub fn record_rate_limit_hold_ended(&self, held: Duration) {
         self.services.record_rate_limit_hold_ended(held);
+    }
+
+    pub fn record_rate_limit_returned(&self, messages: usize) {
+        self.services.record_rate_limit_returned(messages);
     }
 
     pub fn record_unconfirmed_stop(&self, positions: usize) {

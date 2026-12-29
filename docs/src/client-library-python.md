@@ -169,6 +169,18 @@ Inspection](client-session-protocol.md#node-inspection) describes the projection
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
 ```
 
+### Inspect Cluster Users
+
+`outcome.user_inspection` holds a `UserInspection` for `SHOW USERS`, `SHOW CURRENT USER`,
+`DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`UserInspectionRefusal`). It returns
+`None` for unrelated commands. The object outlives the outcome and exposes `kind`, lossless `json`,
+ordered directory `users` and `next_after`, distinct `current_user` vs inspected `name`, `status`,
+exact `labels` with captured policy limits, password-redacted `declaration`, and refusal details.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:user_inspection}}
+```
+
 ### Read The Cluster Status
 
 `outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `None`
@@ -237,6 +249,56 @@ package never sends one again by itself, and an `UPDATE` whose session was lost 
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:state_change}}
+```
+
+### Read Sync Reports
+
+`outcome.sync_report` holds a `SyncReport` after a `SYNC` that began, whether its outcome completed
+or failed, and is `None` otherwise. `level` is a `SyncLevel`, and `level_replicas` the number of
+replicas of a level that names one. Each `PartitionSync` in `partitions` has its entity's kind as
+Plexus names it, its name, its unit as an `InspectionUnitKind` with an index, the `owner` that ran
+it, or `None` while no server did, how many replicas `confirmed` it and how many the level `asked`
+for, and its `outcome`. An ingestor that runs on every server has one partition for each of them.
+`unsaved` lists, as `UnsavedStates`, the graph nodes that keep a state with no saved form, which no
+`SYNC` covers. The report outlives the outcome.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:sync_report}}
+```
+
+A `SYNC` that was called off, or that a partition can no longer fulfil, is a `FAILED` outcome whose
+report says how far each partition came. `ending` says what ended it, and `cancel_after_nanos` is
+its own `CANCEL AFTER` when that did. A `CANCELLED` partition has a `SyncWait` in `waiting_for`: its
+`kind` says what the partition still waited for, with the `states` its server had yet to save, the
+number of servers `assigned` to keep a copy, or the `nodes` that had not confirmed theirs. The ones
+its kind does not name are `None`. A `FAILED` partition has a `SyncFailure` in `failure`. [Sync
+Reports](client-session-protocol.md#sync-reports) describes every ending and every wait.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:sync_report_cancelled}}
+```
+
+### Read Memory Warnings
+
+`outcome.memory_warnings` holds a `MemoryWarnings` after a change that Nervix made although the memory
+it is planned to need does not fit, or cannot be told yet, and is `None` otherwise. The disposition is
+`COMPLETED` in both cases, so a program that ignores the warnings loses nothing but the advice
+([When Nervix Warns](memory-planning.md#when-nervix-warns)).
+
+Each `ServerShortfall` names a `server`, its `room`, what the change is `planned` to add to it and what
+it is `short_by`. Its `nodes` are the graph nodes the change adds there: each `NodeShortfall` has the
+`entity_kind` as Plexus names it, the `entity`, the `units` the server gets, what they are `planned` to
+hold together, the `basis` of that figure, and `elsewhere`, another server that has the room, or
+`None`. A `PlannedMemory` counts `bytes`; with `at_least` set, something it counts has no size limit and
+the figure is a lower bound. A `MemoryRoom` says what `bound` the room, with the `control_group` when it
+was one, and is not `complete` when the server could not read a figure its room depends on.
+
+`awaiting` lists the graph nodes whose input has not reported how many partitions it has, with what is
+planned for all of them together. `crowded` lists each `CrowdedParametrizer` whose input has more
+`partitions` than its `max_branches`. The object outlives the outcome.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:memory_warnings}}
 ```
 
 ### Inspect Materialized State
@@ -580,9 +642,12 @@ A program that writes canonical Arrow IPC itself submits the bytes; the server c
 
 Every outcome has a `result`. `NOT_ADMITTED` gives its refusal and the defect of an invalid batch.
 `ROW_OUTCOMES` gives the `row_count` and `incomplete` rows, each with a zero-based index, typed
-result and message. Rows absent from the list completed. `OUTCOME_UNKNOWN` gives the uncertainty
-for the whole batch. Reading a batch-wide cause the class does not carry raises
-`TypeMismatchError` (N-4).
+result (`ACK_TIMED_OUT`, `REJECTED`, `INTERRUPTED`, `THROTTLED`, or `NOT_TAKEN`), message, and
+optional `retry_after_nanos` (populated for `THROTTLED`). Under `RATE LIMIT … PAUSE`, the producer
+keeps `NOT_TAKEN` rows and resends them ahead of later batches once admission opens, exposing
+`NOT_TAKEN` if the producer ends before they can be admitted. Rows absent from the list completed.
+`OUTCOME_UNKNOWN` gives the uncertainty for the whole batch. Reading a batch-wide cause the class
+does not carry raises `TypeMismatchError` (N-4).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:outcome_classes}}
@@ -675,6 +740,8 @@ for the statements.
 ```
 
 ## Errors
+
+`AuthenticationRevokedError` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
 
 Every failure raises one subclass of `ClientError`, named after its `kind`, a `FailureKind`. Branch on
 the class or the kind, never on the message, which is the whole chain of the failure's report (N-3).

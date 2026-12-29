@@ -184,7 +184,7 @@ impl Runtime {
             let rejected = self.inner.rejected_forced_recovery_round.clone();
             let charge = self
                 .executor()
-                .charge_nothing(nervix_execution::MemoryClass::Bulk);
+                .charge_nothing(nervix_execution::DataKind::Quiesce);
             let recorded = self
                 .executor()
                 .run_blocking(charge, move |_charge, cancellation| {
@@ -252,10 +252,7 @@ impl Runtime {
                 .attach_printable("the requested node is not a replica of the former owner"));
         }
         let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
-        let source_lineage = match self.inner.checkpoint_lineages.get(&key) {
-            Some(lineages) => lineages.of(UnitHistory::CommittedOwner).current(),
-            None => nervix_models::CheckpointLineage::new(0),
-        };
+        let source_lineage = self.owner_lineage_of_unit(&key);
         self.inner
             .replica_acknowledgement_gates
             .begin(
@@ -296,7 +293,7 @@ impl Runtime {
             let request = request.clone();
             let charge = self
                 .executor()
-                .charge_nothing(nervix_execution::MemoryClass::Bulk);
+                .charge_nothing(nervix_execution::DataKind::Quiesce);
             self.executor()
                 .run_blocking(charge, move |_charge, cancellation| {
                     cancellation
@@ -332,10 +329,7 @@ impl Runtime {
             recovery_sources,
         } = &target;
         let unit_ref = DomainNodeUnitRef::new(request.entity.in_domain(domain), unit);
-        let source_lineage = match self.inner.checkpoint_lineages.get(&unit_ref) {
-            Some(lineages) => lineages.of(UnitHistory::CommittedOwner).current(),
-            None => nervix_models::CheckpointLineage::new(0),
-        };
+        let source_lineage = self.owner_lineage_of_unit(&unit_ref);
         // Close the unit's confirmation path before reading even its first lifecycle copy. The
         // selection may then safely span branch lists, branch state and a guest's own state.
         self.inner
@@ -615,7 +609,7 @@ impl Runtime {
         let charge = self
             .inner
             .executor
-            .reserve(MemoryClass::RestoreMetadata, copy.length().max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, copy.length().max(1))
             .await
             .change_context(OwnershipHandoffError::Persistence)?;
         let revision = copy.metadata().revision();
@@ -808,7 +802,7 @@ impl Runtime {
                 let limit = executor.limits().snapshot_section_bytes.as_u64();
                 let charge = executor
                     .reserve(
-                        nervix_execution::MemoryClass::Bulk,
+                        nervix_execution::DataKind::Quiesce,
                         crate::inferencer_state_snapshot::footprint([])
                             .change_context(OwnershipHandoffError::Persistence)?,
                     )
@@ -1298,7 +1292,9 @@ impl Runtime {
             .write_held_copy(
                 placement,
                 snapshot,
-                self.inner.executor.charge_nothing(MemoryClass::Bulk),
+                self.inner
+                    .executor
+                    .charge_nothing(nervix_execution::DataKind::Quiesce),
             )
             .await
             .change_context(OwnershipHandoffError::Persistence)

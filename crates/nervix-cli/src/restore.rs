@@ -28,9 +28,12 @@ use nervix_client_core::{
 };
 use nervix_models::{DomainName, RestoreLifecycle, RestoreState, Statement};
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statements};
-use nervix_primitives::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use nervix_primitives::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::uuid_v7,
 };
 use nervix_recovery::{Discarded as _, Reported as _};
 use serde_json::{Value, json};
@@ -86,6 +89,7 @@ pub(super) struct RestoreRequest {
     pub(super) resume: bool,
     pub(super) without_state: bool,
     pub(super) without_source_offsets: bool,
+    pub(super) execution_reference: Option<CommandExecutionReference>,
     pub(super) format: CliReportFormat,
 }
 
@@ -143,7 +147,9 @@ impl RestoreRequest {
 }
 
 /// Runs one restore and reports it.
-pub(super) async fn run_restore(request: RestoreRequest) -> Result<(), StackReport<ClientError>> {
+pub(super) async fn run_restore(
+    request: RestoreRequest,
+) -> Result<RunEnd, StackReport<ClientError>> {
     let format = request.format;
     let restore = match request.restore() {
         Ok(restore) => restore,
@@ -166,16 +172,31 @@ pub(super) async fn run_restore(request: RestoreRequest) -> Result<(), StackRepo
             return Err(error.change_context(ClientError::Connect));
         }
     };
+    let reference = match request.execution_reference {
+        Some(reference) => reference,
+        None => CommandExecutionReference::parse(uuid_v7().to_string())
+            .assured("a hyphenated UUID fits the execution reference grammar"),
+    };
     let progress = ProgressLine::start(&restore.source);
-    let restored = client.restore(&restore, progress.counter()).await;
+    let restored = client
+        .restore_with_reference(&restore, &reference, progress.counter())
+        .await;
     progress.finish().await;
     let outcome = match restored {
         Ok(outcome) => outcome,
         Err(error) => {
+            if let CoreClientError::UncertainCommand { reference } = error.current_context() {
+                report_uncertain(format, reference, &format!("{error:#}"));
+                return Ok(RunEnd::Uncertain);
+            }
             report_failure(format, "RESTORE_FAILED", &format!("{error:#}"), None);
             return Err(error.change_context(ClientError::Request));
         }
     };
+    if RunEnd::of_command(&outcome.disposition) == RunEnd::Uncertain {
+        report_uncertain(format, &reference, &outcome.message);
+        return Ok(RunEnd::Uncertain);
+    }
     if !outcome.succeeded() {
         let (code, report) = match outcome.restore.as_deref() {
             Some(report) => (
@@ -199,7 +220,7 @@ pub(super) async fn run_restore(request: RestoreRequest) -> Result<(), StackRepo
             println!("{document}");
         }
     }
-    Ok(())
+    Ok(RunEnd::Completed)
 }
 
 /// The `RESTORE` statement `query` consists of, when it is one.
@@ -236,7 +257,7 @@ pub(super) fn print_restore_outcome(outcome: &CommandOutcome) -> RunEnd {
         return RunEnd::Completed;
     }
     println!("error: {}", report_text(outcome));
-    RunEnd::Failed
+    RunEnd::of_command(&outcome.disposition)
 }
 
 /// How much of an archive a restore has sent, and whether it is done sending.
@@ -373,6 +394,26 @@ fn report_failure(format: CliReportFormat, code: &str, message: &str, report: Op
     }
 }
 
+/// Prints the identity that a new signed-in session can use to recover the restore.
+fn report_uncertain(format: CliReportFormat, reference: &CommandExecutionReference, message: &str) {
+    match format {
+        CliReportFormat::Text => eprintln!(
+            "error: {message}\nRecover with --execution-reference {reference} and the same \
+             archive and restore options."
+        ),
+        CliReportFormat::Json => println!(
+            "{}",
+            json!({
+                "error": {
+                    "code": "RESTORE_OUTCOME_UNKNOWN",
+                    "message": message,
+                    "execution_reference": reference.as_str(),
+                }
+            })
+        ),
+    }
+}
+
 /// The report of a restore as one JSON document.
 fn report_json(restore: &Restore, outcome: &CommandOutcome, report: &RestoreReport) -> Value {
     let execution_reference = match &outcome.execution_reference {
@@ -394,6 +435,11 @@ fn report_json(restore: &Restore, outcome: &CommandOutcome, report: &RestoreRepo
                 .assured("a transaction impact report serializes to JSON with string keys"),
             None => Value::Null,
         };
+        let memory_warnings = match domain.memory_warnings() {
+            Some(warnings) => serde_json::to_value(warnings)
+                .assured("memory warnings serialize to JSON with string keys"),
+            None => Value::Null,
+        };
         domains.push(json!({
             "source": domain.source.as_str(),
             "domain": domain.domain.as_str(),
@@ -402,6 +448,7 @@ fn report_json(restore: &Restore, outcome: &CommandOutcome, report: &RestoreRepo
             "status": domain.status.as_ref(),
             "start_version": domain.start_version,
             "planned_models": planned_models,
+            "memory_warnings": memory_warnings,
         }));
     }
     let mut steps = Vec::with_capacity(report.steps.len());
@@ -457,6 +504,7 @@ mod tests {
             resume: false,
             without_state: false,
             without_source_offsets: false,
+            execution_reference: None,
             format: CliReportFormat::Json,
         }
     }

@@ -76,6 +76,7 @@ impl EmptyRelayHandoffFixture {
         let relay = NodeSchedule::new(
             nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: RelayName::from(&identifier),
                 schema,
                 buffer: nonzero!(4usize),
@@ -496,6 +497,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
             NodeSchedule::new(
                 nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(name),
                     schema: named("counted_event"),
                     buffer: nonzero!(4usize),
@@ -680,6 +682,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
     let mut scheduled = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::from(&identifier),
             schema,
             buffer: nonzero!(4usize),
@@ -910,6 +913,7 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
     let mut scheduled = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::from(&identifier),
             schema: SchemaName::from(&identifier),
             buffer: nonzero!(4usize),
@@ -1345,8 +1349,9 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
@@ -1409,8 +1414,9 @@ async fn deduplicator_snapshot_task_persists_published_keys_after_the_branch_tas
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
@@ -2205,18 +2211,13 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
         &local,
     );
     assert_eq!(placement.checkpoint_lineage.current(), former);
-    let histories = runtime
-        .inner
-        .checkpoint_lineages
-        .get(&unit)
-        .expect("the node keeps the histories of a unit it lost");
     assert_eq!(
-        histories.of(UnitHistory::CommittedOwner).current(),
+        runtime.owner_lineage_of_unit(&unit),
         current,
         "whatever this node keeps for the new owner is in the new owner's history"
     );
     assert_eq!(
-        histories.of(UnitHistory::LocalRun).current(),
+        runtime.run_lineage_of_unit(&unit),
         former,
         "whatever the replaced run still forms or looks up is in its own history"
     );
@@ -2496,6 +2497,7 @@ fn reinstalling_schema_fingerprints_never_exposes_a_node_without_one() {
             NodeSchedule::new(
                 nervix_models::Model::Relay(nervix_models::CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: nervix_models::RelayName::from(&identifier.clone()),
                     schema: nervix_models::SchemaName::from(&identifier.clone()),
                     buffer: nonzero!(4usize),
@@ -2644,6 +2646,7 @@ fn graph_and_schedule_key_materialized_relay_state_alike() {
         }),
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: relay.clone(),
             schema,
             buffer: nonzero!(4usize),
@@ -2708,6 +2711,7 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
             let mut node = NodeSchedule::new(
                 nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(relay),
                     schema: schema.clone(),
                     buffer: nonzero!(4usize),
@@ -2879,6 +2883,7 @@ fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> 
     NodeSchedule::new(
         nervix_models::Model::Deduplicator(nervix_models::CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name: nervix_models::DeduplicatorName::from(identifier),
             from: nervix_models::ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: nervix_models::ProcessorOutputs::new(Vec::new()),
@@ -2911,6 +2916,7 @@ fn wasm_processor_node() -> NodeSchedule {
     NodeSchedule::new(
         nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named("counting_guest"),
             from: nervix_models::ProcessorInputs::single(named("counted_input")),
             output_routes: nervix_models::ProcessorOutputs::single(named("counted_output")),
@@ -2957,3 +2963,6 @@ mod returned_identity_tests;
 
 #[path = "tests/placement_tests.rs"]
 mod placement_tests;
+
+#[path = "tests/staging_tests.rs"]
+mod staging_tests;

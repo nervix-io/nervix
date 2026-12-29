@@ -5,8 +5,9 @@
 //!
 //! - **Owns.** Tests of the unit's supervisor loop with a checkpoint or a claimant's release held
 //!   by a branch whose batch waits for a place on a full data class, with a release, a handoff or a
-//!   drop that comes while a new branch's build waits for memory, and with a WASM reset's
-//!   preparation held for longer than the unit's lifecycle snapshot interval.
+//!   drop that comes while a new branch's build waits for memory, with a planned move that ends
+//!   while the unit's branches hand over to it, and with a WASM reset's preparation held for longer
+//!   than the unit's lifecycle snapshot interval.
 //! - **Depends on.** The window fixture of the processor restore tests, the production supervisor
 //!   loop, the runtime's executor fixtures and the reset preparation's scenario barrier.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -24,6 +25,7 @@ use crate::runtime::{
     entity_drop::DiscardedWorkCounts,
     partition_holdings::HolderReply,
     processor_partition_moves::{HolderKeyRequest, HolderStep},
+    test_fixtures::TestUnitFreeze,
 };
 
 /// Whether a branch's batch waits for a data-path permit of `executor`, which a [`FilledCpuPlace`]
@@ -34,13 +36,57 @@ fn a_batch_waits_for_the_data_class(executor: &Executor) -> bool {
 
 /// Waits until a branch's batch waits for the data-path permit a [`FilledCpuPlace`] holds.
 async fn until_a_batch_waits_for_the_data_class(executor: &Executor) {
+    until_batches_wait_for_the_data_class(executor, 1).await;
+}
+
+/// The same for `batches` of them, each of a branch of its own.
+async fn until_batches_wait_for_the_data_class(executor: &Executor, batches: usize) {
     timeout(WAIT, async {
-        while !a_batch_waits_for_the_data_class(executor) {
+        // The job that fills the place has one more of its kind waiting behind it.
+        while executor.snapshot().data_path.waiting <= batches {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the branch's batch waits for the held data-path permit");
+    .expect("the branches' batches wait for a held data-path permit");
+}
+
+/// Asks the processor for a checkpoint, and leaves its answer to the test. The processor's commands
+/// hold one at a time, so this ends once the processor took the command before this one.
+async fn ask_for_checkpoint(
+    processor: &RunningProcessor,
+    purpose: UnitCheckpointPurpose,
+) -> oneshot::Receiver<OwnershipHandoffResult<PersistedRuntimeStateEntry>> {
+    let (response, checkpoint) = oneshot::channel();
+    timeout(
+        WAIT,
+        processor
+            .commands
+            .send(ProcessorNodeCommand::Checkpoint { purpose, response }),
+    )
+    .await
+    .expect("the processor takes the command before this one")
+    .expect("the processor runs");
+    checkpoint
+}
+
+/// Waits until the processor took every command it was sent.
+async fn until_commands_are_taken(processor: &RunningProcessor) {
+    let place = timeout(WAIT, processor.commands.reserve())
+        .await
+        .expect("the processor takes its commands")
+        .expect("the processor runs");
+    drop(place);
+}
+
+/// What the processor answers to `checkpoint`.
+async fn answer_to(
+    checkpoint: oneshot::Receiver<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
+) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+    timeout(WAIT, checkpoint)
+        .await
+        .expect("the processor answers its checkpoint")
+        .expect("the processor keeps the checkpoint's response")
 }
 
 /// Waits until the processor's inspection names exactly `branches`, reading it again while it
@@ -103,28 +149,9 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
         .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await;
     until_a_batch_waits_for_the_data_class(&executor).await;
-    let (response, checkpoint) = oneshot::channel();
-    processor
-        .commands
-        .send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
-            response,
-        })
-        .await
-        .expect("the processor takes its checkpoint");
-    // The processor's commands hold one at a time, so a second command is taken only once the
-    // processor took the checkpoint, which then waits for alpha.
-    let (response, second_checkpoint) = oneshot::channel();
-    timeout(
-        WAIT,
-        processor.commands.send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
-            response,
-        }),
-    )
-    .await
-    .expect("the processor takes the checkpoint while alpha is busy")
-    .expect("the processor takes its command");
+    let checkpoint = ask_for_checkpoint(&processor, UnitCheckpointPurpose::BackupCut).await;
+    // The processor takes this command only once it took the checkpoint, which then waits for alpha.
+    let second_checkpoint = ask_for_checkpoint(&processor, UnitCheckpointPurpose::BackupCut).await;
     assert_eq!(
         processor
             .inspected_branches()
@@ -139,21 +166,134 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     );
 
     filled.release().await;
-    let checkpointed = timeout(WAIT, checkpoint)
+    let checkpointed = answer_to(checkpoint)
         .await
-        .expect("the checkpoint is answered once alpha took its batch")
-        .expect("the processor keeps the checkpoint's response")
-        .expect("the processor checkpoints its branches");
+        .expect("the processor checkpoints its branches once alpha took its batch");
     assert_eq!(
         branch_lifetimes(&checkpointed),
         vec![(alpha.clone(), 1)],
         "the checkpoint names the branch it waited for"
     );
-    timeout(WAIT, second_checkpoint)
+    answer_to(second_checkpoint)
         .await
-        .expect("the command taken behind the checkpoint is answered after it")
-        .expect("the processor keeps the second checkpoint's response")
         .expect("the processor checkpoints its branches again");
+    processor.stop().await;
+}
+
+/// The command a planned move sent a unit can still wait there when the move ends. The unit then
+/// refuses it and has no branch hand over, because nobody takes what a branch would leave.
+#[nervix_primitives::test]
+async fn a_checkpoint_that_outlasts_its_move_has_no_branch_hand_over() {
+    let fixture = OpenWindowFixture::offloaded();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let executor = single_worker_executor();
+    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
+    let alpha = string_branch_key("tenant", "alpha");
+    let input = fixture.feed(&runtime, &domain);
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    processor.restored_lifecycle().await;
+    begin_branch(
+        &fixture,
+        &processor,
+        &input,
+        &alpha,
+        std::slice::from_ref(&alpha),
+    )
+    .await;
+
+    // A backup's checkpoint waits for alpha, and the move's checkpoint waits behind it.
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
+    input
+        .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
+        .await;
+    until_a_batch_waits_for_the_data_class(&executor).await;
+    let backup = ask_for_checkpoint(&processor, UnitCheckpointPurpose::BackupCut).await;
+    let freeze = TestUnitFreeze::of(&runtime, fixture.unit(&domain));
+    let handed_over = ask_for_checkpoint(&processor, freeze.checkpoint()).await;
+    until_commands_are_taken(&processor).await;
+    freeze.lift();
+
+    filled.release().await;
+    answer_to(backup)
+        .await
+        .expect("a backup has no part in the move");
+    let refused = answer_to(handed_over)
+        .await
+        .expect_err("the move is over before the unit comes to it");
+    assert!(
+        matches!(
+            refused.current_context(),
+            OwnershipHandoffError::MoveEnded { .. }
+        ),
+        "found {refused:?}"
+    );
+    processor.stop().await;
+}
+
+/// A planned move can end while the unit's branches hand over to it one after another. The branch
+/// the unit waits for finishes, no further one begins, and until then the unit stays frozen:
+/// whatever it did as a running unit in between, the hand-over could undo.
+#[nervix_primitives::test]
+async fn a_hand_over_ends_with_the_branch_it_waits_for_once_its_move_is_over() {
+    let fixture = OpenWindowFixture::offloaded();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let executor = single_worker_executor();
+    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
+    let alpha = string_branch_key("tenant", "alpha");
+    let beta = string_branch_key("tenant", "beta");
+    let both = [alpha.clone(), beta.clone()];
+    let input = fixture.feed(&runtime, &domain);
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    processor.restored_lifecycle().await;
+    begin_branch(
+        &fixture,
+        &processor,
+        &input,
+        &alpha,
+        std::slice::from_ref(&alpha),
+    )
+    .await;
+    begin_branch(&fixture, &processor, &input, &beta, &both).await;
+
+    // Whichever branch the unit visits first is busy.
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
+    for key in &both {
+        input
+            .publish(fixture.input_batch(key, 20, AckSet::empty()))
+            .await;
+    }
+    until_batches_wait_for_the_data_class(&executor, both.len()).await;
+    let unit = fixture.unit(&domain);
+    let watch = OwnershipHandoffFreezeWatch::for_unit(&runtime, unit.clone());
+    let freeze = TestUnitFreeze::of(&runtime, unit);
+    let handed_over = ask_for_checkpoint(&processor, freeze.checkpoint()).await;
+    // The processor takes this command only once it began the hand-over.
+    let backup = ask_for_checkpoint(&processor, UnitCheckpointPurpose::BackupCut).await;
+    until_commands_are_taken(&processor).await;
+    freeze.lift();
+    assert!(
+        watch.observe().is_frozen(),
+        "a branch still hands over to the move that ended"
+    );
+
+    filled.release().await;
+    let refused = answer_to(handed_over)
+        .await
+        .expect_err("the second branch hands nothing over to a move that ended");
+    assert!(
+        matches!(
+            refused.current_context(),
+            OwnershipHandoffError::MoveEnded { .. }
+        ),
+        "found {refused:?}"
+    );
+    timeout(WAIT, watch.thawed())
+        .await
+        .expect("the unit goes on once the first branch is done");
+    let backed_up = answer_to(backup)
+        .await
+        .expect("a backup has no part in the move");
+    assert_eq!(branch_lifetimes(&backed_up).len(), both.len());
     processor.stop().await;
 }
 
@@ -397,7 +537,7 @@ async fn a_release_that_comes_while_its_keys_branch_is_built_waits_for_that_bran
     let processor = unit.start(&input);
     processor.restored_lifecycle().await;
 
-    let filled = HeldBulkMemory::hold(&unit.executor);
+    let filled = HeldQuiesceMemory::hold(&unit.executor);
     let (acks, completion) = AckSet::root();
     input
         .publish(unit.fixture.input_batch(&gamma, 20, acks))
@@ -437,7 +577,7 @@ async fn a_release_that_comes_while_its_keys_branch_is_built_waits_for_that_bran
 struct BuildingUnit {
     processor: RunningProcessor,
     _input: ProcessorFeed,
-    filled: HeldBulkMemory,
+    filled: HeldQuiesceMemory,
     alpha: Option<BranchKey>,
     /// How the batch ends.
     batch: AckCompletion,
@@ -461,7 +601,7 @@ impl BuildingUnit {
         let processor = fixture.start(&runtime, &domain, &input, Vec::new());
         processor.restored_lifecycle().await;
 
-        let filled = HeldBulkMemory::hold(&executor);
+        let filled = HeldQuiesceMemory::hold(&executor);
         let (acks, batch) = AckSet::root();
         input.publish(fixture.input_batch(&alpha, 20, acks)).await;
         filled.until_it_has_a_waiter().await;

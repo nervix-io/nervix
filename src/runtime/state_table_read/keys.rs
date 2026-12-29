@@ -683,6 +683,10 @@ impl TableBranches {
     /// come from or go to. The new owner shows a branch before the old one forgets it, and a key
     /// moves at most once in an epoch, so a branch missing from a table that was read before the
     /// move and from one read after it stands in the second reading of the first.
+    ///
+    /// A node out of reach of the new owner hears only that the old one forgot the branch. Its table
+    /// of the old unit notes that the branch left, and the page passes such a branch too. It adds
+    /// rows only where a unit still has the branch's state.
     pub(in crate::runtime) fn published(
         &self,
         runtime: &Runtime,
@@ -709,7 +713,7 @@ impl TableBranches {
         }
         Ok(PageBranches {
             branches: UnitBranches {
-                keys: UnitKeys::Tables(BranchWalk::over(views, range)),
+                keys: UnitKeys::Tables(BranchWalk::across_change(views, range)),
                 copies,
             },
             after,

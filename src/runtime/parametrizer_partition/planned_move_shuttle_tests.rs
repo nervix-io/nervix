@@ -27,7 +27,7 @@ use nervix_models::{CoordinationIdentity, EntityGateTargets, NodeUnitRef};
 use nervix_primitives::task::JoinHandle;
 
 use super::super::{
-    tests::{at, ordered, subject, tenant},
+    tests::{at, clock_at, ordered, subject, tenant},
     *,
 };
 use crate::runtime::decode_branch_lru_snapshot;
@@ -115,23 +115,15 @@ impl MovingPartition {
 
     /// Installs on `runtime` the service of a schedule that gives the partition to `scheduled`.
     fn install(runtime: &Runtime, scheduled: &str, owner: Option<ParametrizerPartition>) {
-        let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject()));
-        let subject = subject();
-        let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
-        runtime.install_partition_service(
-            &ParametrizerPartitionService::new(
-                subject,
-                owner,
-                node(scheduled),
-                RelayPartitioning::Whole,
-                tenant_order(),
-                runtime.next_branch_place_request(),
-                freeze,
-                None,
-                changes,
-            ),
-            None,
-        );
+        runtime.install_partition_service(&ParametrizerPartitionService::new(
+            subject(),
+            owner,
+            node(scheduled),
+            tenant_order(),
+            runtime.next_branch_place_request(),
+            clock_at(at(0)),
+            ServiceOrigin::on(runtime, &subject()),
+        ));
     }
 
     /// Asks for a branch of `key` once, at the owner that the schedule installed on `node-1` names.
@@ -194,6 +186,7 @@ impl MovingPartition {
             &subject.domain,
             &[],
             &Self::targets(),
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
         assert!(
             drained.is_drained(),
@@ -392,25 +385,18 @@ impl SwitchingPartition {
         subject: &BranchPartitionSubject,
         owner: Option<ParametrizerPartition>,
     ) {
-        let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(subject));
-        let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
-        let replaced = runtime.installed_branch_partition(
-            &subject.domain,
-            &subject.parametrizer,
-            subject.unit,
-        );
-        let service = ParametrizerPartitionService::new(
+        let clock = runtime
+            .domain_clock_lifecycle(&subject.domain)
+            .unwrap_or_else(|_| DomainClockLifecycle::new(subject.domain.clone()));
+        runtime.install_partition_service(&ParametrizerPartitionService::new(
             subject.clone(),
             owner,
             node("node-1"),
-            RelayPartitioning::Whole,
             tenant_order(),
             runtime.next_branch_place_request(),
-            freeze,
-            replaced.as_deref(),
-            changes,
-        );
-        runtime.install_partition_service(&service, replaced.as_deref());
+            clock,
+            ServiceOrigin::on(runtime, subject),
+        ));
     }
 
     /// Installs epoch 2 on `owner_node`: locks epoch 1's owner, snapshots its registry and sets
@@ -425,9 +411,7 @@ impl SwitchingPartition {
             .inner
             .parametrizer_partitions
             .get(&service_key)
-            .expect("epoch 1 is installed on owner_node")
-            .value()
-            .clone();
+            .expect("epoch 1 is installed on owner_node");
         let (entries, version) = {
             let mut guard = existing.owner.lock().await;
             let current = guard.as_mut().expect("owner_node owns epoch 1");
@@ -474,9 +458,7 @@ impl SwitchingPartition {
             .inner
             .parametrizer_partitions
             .get(&service_key)
-            .expect("late_node has a partition service")
-            .value()
-            .clone();
+            .expect("late_node has a partition service");
         let owner_service = self
             .owner_node
             .branch_partition_service(&late_service.subject)?;
@@ -602,6 +584,10 @@ fn a_place_racing_a_rolled_back_partition_count_switch() {
                  {known:?}"
             );
         }
+        nodes
+            .owner_node
+            .retire_parametrizer_partition_service(&partition_key(&subject()), false)
+            .await;
     });
 }
 

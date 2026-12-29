@@ -267,6 +267,7 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                         relay: RelayName::parse("records").assured("fixture relay"),
                         unit: Unit::SINGLE,
                         branch: None,
+                        key: nervix_models::RemoteBranchKey::Unparametrized,
                         batch_ipc: Executor::default()
                             .try_charge_owned(DataKind::Transfer, bytes)
                             .assured("bounded fixture body"),

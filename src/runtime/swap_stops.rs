@@ -519,6 +519,9 @@ impl Runtime {
                 .await?;
             self.hold_routed_batches(domain, &changing_readers, &stage.holds, holds)
                 .await?;
+            // Signal any busy part in this stage before emptying processors so a batch given back
+            // by a former owner stops waiting for a newer route instead of deadlocking the flush.
+            let _stage_waiting = self.wait_for_stage_end(domain, revision, stops, stage);
             // Kept until the parts below have ended: a unit that is still there when this goes away
             // learns that it stays.
             let _leaving = self
@@ -600,6 +603,24 @@ impl Runtime {
             self.swap_hold_lease(),
             RelayHold::StateReads,
         )
+    }
+
+    /// Signals that this node waits for the end of a busy part in `stage`, or answers `None` when
+    /// every part in `stage` is idle.
+    fn wait_for_stage_end(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+        stage: &SwapStopStage,
+    ) -> Option<BusyEnd<'_>> {
+        for part in &stage.stops {
+            let waiting = self.wait_for_reader_end(domain, revision, stops, part);
+            if waiting.is_some() {
+                return waiting;
+            }
+        }
+        None
     }
 
     /// Says that this node waits for the end of `part` when one of its units can wait for work in
@@ -885,7 +906,7 @@ impl Runtime {
             relays,
             stops.targets,
             self.swap_hold_lease(),
-            RelayHold::EntriesAndArrivals,
+            RelayHold::SwappedEntries,
         );
         Self::fence_swap_hold(domain, hold, holds).await
     }

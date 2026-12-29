@@ -97,6 +97,33 @@ pub(super) trait ListedBranch {
     fn claimed_copy(&self) -> Option<&ClaimedCopy>;
 }
 
+/// The branch lifecycle an entity snapshots: its revision, the branches it names, and the
+/// partition transition with claimed copies it records for those branches.
+pub(in crate::runtime) trait BranchLifecycle {
+    fn version(&self) -> u64;
+
+    /// Every branch the entity holds, least recently active first.
+    fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<Option<BranchKey>>>;
+
+    /// The partition transition `epoch` beside the claimed copy of each branch in the order
+    /// [`Self::snapshot_entries`] returns them.
+    fn stored_transition(&self, epoch: PartitionEpochNumber) -> StoredTransition;
+}
+
+impl<V: ListedBranch> BranchLifecycle for BranchRegistry<Option<BranchKey>, V> {
+    fn version(&self) -> u64 {
+        self.version()
+    }
+
+    fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
+        self.snapshot_entries()
+    }
+
+    fn stored_transition(&self, epoch: PartitionEpochNumber) -> StoredTransition {
+        StoredTransition::naming(epoch, self)
+    }
+}
+
 /// What a lifecycle says about the partition transition that its unit stored it in.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(super) struct StoredTransition {
@@ -1638,7 +1665,7 @@ mod tests {
             encode_branch_lru_snapshot(&entries, None).assured("a current lifecycle encodes");
         let executor = nervix_execution::Executor::default();
         let reservation = executor
-            .reserve_admission(nervix_execution::MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .assured("the job is admitted");
         let walked = executor
@@ -1722,7 +1749,7 @@ mod tests {
             .to_vec();
         let executor = nervix_execution::Executor::default();
         let reservation = executor
-            .reserve_admission(nervix_execution::MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .assured("the job is admitted");
         executor

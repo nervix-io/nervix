@@ -361,6 +361,7 @@ fn engagement_during_dispatch(family: IngestorFamily, cause: IngestorQuiesceCaus
                             nervix_models::DataPlaneSettings::default(),
                         ),
                         position_class: PositionClass::None,
+                        supports_rate_limit_return: false,
                     },
                     shutdown_rx,
                     nervix_connector::RetryBackoffSettings::default(),
@@ -1044,6 +1045,7 @@ fn drain_observing_a_confirmation() {
             },
             retry,
             position_class: PositionClass::Replayable,
+            supports_rate_limit_return: false,
         };
         let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
             ConfirmingChannelIngestor {
@@ -1294,6 +1296,7 @@ fn drain_observing_a_batch_with_a_refused_payload(queue: &'static [u64]) {
             },
             retry,
             position_class: PositionClass::Replayable,
+            supports_rate_limit_return: false,
         };
         let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
             ConfirmingChannelIngestor {
@@ -1446,6 +1449,7 @@ fn instance_unit_handoff() {
                         nervix_models::DataPlaneSettings::default(),
                     ),
                     position_class: PositionClass::None,
+                    supports_rate_limit_return: false,
                 },
                 shutdown_rx,
                 nervix_connector::RetryBackoffSettings::default(),
@@ -1799,5 +1803,433 @@ fn shuttle_a_waiting_broker_resume_ends_only_for_its_announcement_a_quiesce_chan
     ] {
         check_random(move || a_waiting_resume_meets(ends), 200);
         check_pct(move || a_waiting_resume_meets(ends), 200, 3);
+    }
+}
+
+/// Which concurrent lifecycle event meets a broker loop while it settles, returns and pauses.
+#[derive(Clone, Copy, Debug)]
+enum PauseReturnDisturbance {
+    /// A stop ends the pause wait at once without waiting for the pacing timer.
+    Stop,
+    /// A quiesce suspends and resumes during the pause, then the pacing timer releases the rest.
+    Quiesce,
+    /// An alteration suspends and stops the retiring copy during the pause.
+    Alter,
+}
+
+#[derive(Debug, Default)]
+struct ReturnLoopState {
+    return_in_flight: bool,
+    return_answered_before_next_read: bool,
+    read_while_return_in_flight: bool,
+    dispatched: Vec<u64>,
+    acknowledged: Vec<u64>,
+    returned: Vec<Vec<u64>>,
+    returned_counter: usize,
+    hold_started: usize,
+    hold_ended: usize,
+    read_underway_during_hold: bool,
+    read_underway: bool,
+}
+
+struct ReturningBrokerIngestor {
+    queue: std::collections::VecDeque<ChannelMessage>,
+    state: Arc<nervix_primitives::sync::blocking::Mutex<ReturnLoopState>>,
+    return_started: Arc<Notify>,
+}
+
+impl nervix_connector::ConnectorDeclarations for ReturningBrokerIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(nervix_models::ConnectorKind::Kafka);
+}
+
+impl IngestorConnector for ReturningBrokerIngestor {
+    const KIND: nervix_models::IngestorEntityKind =
+        nervix_models::IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic);
+    type Plan = ();
+
+    async fn open(
+        _plan: Self::Plan,
+        _host: &nervix_connector::IngestorHost,
+        _instance_index: u64,
+    ) -> IngestorResult<Self> {
+        Err(Report::new(IngestorError::Open {
+            connector: "returning",
+        }))
+    }
+}
+
+#[async_trait]
+impl BrokerIngestorConnector for ReturningBrokerIngestor {
+    type Message = ChannelMessage;
+    type Position = u64;
+
+    async fn next_batch(
+        &mut self,
+        _host: &nervix_connector::IngestorHost,
+        request: IngestorBatchRequest,
+        _cancellation: &IngestorReadCancellation,
+    ) -> IngestorResult<IngestorBatch<Self::Message>> {
+        {
+            let mut state = self.state.lock();
+            if state.return_in_flight {
+                state.read_while_return_in_flight = true;
+            }
+            if !state.returned.is_empty() && !state.return_in_flight {
+                state.return_answered_before_next_read = true;
+            }
+        }
+        nervix_primitives::task::yield_now().await;
+        if self.queue.is_empty() {
+            return Ok(IngestorBatch::Closed);
+        }
+        let take = self.queue.len().min(request.max_messages.get());
+        let batch = self.queue.drain(..take).collect();
+        Ok(IngestorBatch::Messages(batch))
+    }
+
+    async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        nervix_primitives::task::yield_now().await;
+        self.state.lock().acknowledged.extend_from_slice(positions);
+        Ok(())
+    }
+
+    async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        panic!("a pause return must never reject returned positions: {positions:?}");
+    }
+
+    async fn return_positions(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        {
+            let mut state = self.state.lock();
+            state.return_in_flight = true;
+        }
+        self.return_started.notify_one();
+        nervix_primitives::task::yield_now().await;
+        for &position in positions.iter().rev() {
+            self.queue.push_front(ChannelMessage::new(
+                position,
+                vec![u8::try_from(position).verified("test positions fit in u8")],
+            ));
+        }
+        {
+            let mut state = self.state.lock();
+            state.returned.push(positions.to_vec());
+            state.return_in_flight = false;
+        }
+        Ok(())
+    }
+}
+
+struct SplittingReturnHost {
+    state: Arc<nervix_primitives::sync::blocking::Mutex<ReturnLoopState>>,
+    quiesce_rx: watch::Receiver<(u64, bool)>,
+    hold_started: Arc<Notify>,
+    split_once: bool,
+}
+
+struct ImmediateAck;
+
+#[async_trait]
+impl nervix_connector::IngestorBatchAcknowledgementServices for ImmediateAck {
+    async fn wait(&mut self, _timeout: Duration) -> IngestorAcknowledgementOutcome {
+        nervix_primitives::task::yield_now().await;
+        IngestorAcknowledgementOutcome::Acknowledged
+    }
+}
+
+#[async_trait]
+impl IngestorLoopServices for SplittingReturnHost {
+    fn connector_host(&self) -> nervix_connector::IngestorHost {
+        nervix_connector_fake::FakeIngestorHost::default().host()
+    }
+
+    fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
+    fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
+
+    async fn intake_unacknowledged(
+        &mut self,
+        _messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<()> {
+        unreachable!("this check drives acknowledged splitting intake")
+    }
+
+    async fn intake_acknowledged(
+        &mut self,
+        _messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
+        unreachable!("a returning transport drives intake_acknowledged_splitting")
+    }
+
+    async fn intake_acknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
+        let should_pause = !self.split_once;
+        self.split_once = true;
+        let pause_deadline = Instant::now() + Duration::from_secs(60);
+        let split = nervix_rate_limit::split_read::<(), Instant, std::convert::Infallible>(
+            messages.len(),
+            |index| {
+                if should_pause && index >= 2 {
+                    Ok(nervix_rate_limit::ReadMessageVerdict::Paused(
+                        pause_deadline,
+                    ))
+                } else {
+                    Ok(nervix_rate_limit::ReadMessageVerdict::Accepted)
+                }
+            },
+        )
+        .assured("infallible test split never fails");
+        {
+            let mut state = self.state.lock();
+            for &index in &split.accepted {
+                let position = u64::from(messages[index].payload[0]);
+                state.dispatched.push(position);
+            }
+        }
+        let consumed = split.prefix_len();
+        let pause_until = split.returned.map(|suffix| suffix.pause);
+        let acknowledgement =
+            (consumed > 0).then(|| IngestorBatchAcknowledgement::new(ImmediateAck));
+        Ok(SplitAcknowledgedIntake {
+            split: IngestorRateLimitSplit {
+                consumed,
+                pause_until,
+            },
+            acknowledgement,
+        })
+    }
+
+    async fn flush(&mut self) -> IngestorIntakeResult<()> {
+        Ok(())
+    }
+
+    async fn replay_buffered(&mut self) -> IngestorIntakeResult<bool> {
+        Ok(false)
+    }
+
+    fn next_flush(&self) -> Option<Instant> {
+        None
+    }
+
+    fn should_suspend_intake(&self) -> bool {
+        self.quiesce_rx.borrow().1
+    }
+
+    fn begin_read(&mut self) -> bool {
+        if self.should_suspend_intake() {
+            return false;
+        }
+        self.state.lock().read_underway = true;
+        true
+    }
+
+    fn end_read(&mut self) {
+        self.state.lock().read_underway = false;
+    }
+
+    async fn wait_for_quiesce_change(&mut self) {
+        self.quiesce_rx
+            .changed()
+            .await
+            .discarded("the driver owns the quiesce channel for the test lifetime");
+    }
+
+    async fn wait_until_not_suspended(&mut self) {
+        self.quiesce_rx
+            .wait_for(|(_, suspended)| !*suspended)
+            .await
+            .discarded("the driver owns the quiesce channel for the test lifetime");
+    }
+
+    async fn wait_until_active(&mut self) -> bool {
+        true
+    }
+
+    fn mark_ready(&self) {}
+    fn mark_unready(&self) {}
+    fn record_transport_failure(&self, error: &Report<IngestorError>, _retry_after: Duration) {
+        panic!("unexpected transport failure: {error:#}");
+    }
+    fn clear_transient_error(&self) {}
+    fn report_error(&self, message: String) {
+        panic!("unexpected error: {message}");
+    }
+    fn record_acknowledgement(&self, _outcome: &IngestorAcknowledgementOutcome) {}
+    fn record_transport_settlement(
+        &self,
+        _operation: IngestorSettlementOperation,
+        _outcome: IngestorSettlementOutcome,
+        _elapsed: Duration,
+    ) {
+    }
+    fn record_resume(&self, _outcome: IngestorResumeOutcome) {}
+    fn record_suspend(&self, _cause: IngestorSuspendCause) {}
+    fn record_transport_redeliveries(&self, positions: usize) {
+        panic!("pause return must not count {positions} transport redeliveries");
+    }
+    fn record_oversized_payloads(&self, payloads: NonZeroUsize) {
+        panic!("unexpected oversized payloads: {payloads}");
+    }
+    fn record_unconfirmed_stop(&self, _positions: usize) {}
+
+    fn record_rate_limit_hold_started(&self) {
+        let mut state = self.state.lock();
+        state.hold_started += 1;
+        if state.read_underway {
+            state.read_underway_during_hold = true;
+        }
+        drop(state);
+        self.hold_started.notify_one();
+    }
+
+    fn record_rate_limit_hold_ended(&self, _held: Duration) {
+        self.state.lock().hold_ended += 1;
+    }
+
+    fn record_rate_limit_returned(&self, messages: usize) {
+        self.state.lock().returned_counter += messages;
+    }
+}
+
+fn pause_and_return_meets(disturbance: PauseReturnDisturbance) {
+    shuttle::future::block_on(async move {
+        clear_triggers();
+        let state = Arc::new(nervix_primitives::sync::blocking::Mutex::new(
+            ReturnLoopState::default(),
+        ));
+        let (quiesce_tx, quiesce_rx) = watch::channel((0u64, false));
+        let hold_started = Arc::new(Notify::new());
+        let return_started = Arc::new(Notify::new());
+        let connector = ReturningBrokerIngestor {
+            queue: [1u64, 2, 3, 4]
+                .into_iter()
+                .map(|p| ChannelMessage::new(p, vec![u8::try_from(p).verified("fits")]))
+                .collect(),
+            state: state.clone(),
+            return_started: return_started.clone(),
+        };
+        let host = SplittingReturnHost {
+            state: state.clone(),
+            quiesce_rx,
+            hold_started: hold_started.clone(),
+            split_once: false,
+        };
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let retry = ParsedRetryPolicy {
+            backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        };
+        let policy = BrokerIngestorPolicy {
+            unacknowledged_poll_batch: NonZeroUsize::MIN,
+            acknowledgement: IngestorAckPolicy::Parallel {
+                max_in_flight: NonZeroUsize::new(4).assured("4 is nonzero"),
+                batch_timeout: Duration::from_millis(1),
+                timeout: Duration::from_secs(1),
+                retry,
+            },
+            retry,
+            position_class: PositionClass::Replayable,
+            supports_rate_limit_return: true,
+        };
+        let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
+            connector,
+            IngestorLoopHost::new(host),
+            policy,
+            shutdown_rx,
+            nervix_connector::RetryBackoffSettings::default(),
+        ));
+        let driver = nervix_primitives::task::spawn(async move {
+            match disturbance {
+                PauseReturnDisturbance::Stop => {
+                    return_started.notified().await;
+                    nervix_primitives::task::yield_now().await;
+                    // Stopping must end the pause wait immediately without triggering timers.
+                    shutdown.send_replace(true);
+                }
+                PauseReturnDisturbance::Quiesce => {
+                    hold_started.notified().await;
+                    quiesce_tx.send_modify(|(generation, suspended)| {
+                        *generation += 1;
+                        *suspended = true;
+                    });
+                    nervix_primitives::task::yield_now().await;
+                    quiesce_tx.send_modify(|(generation, suspended)| {
+                        *generation += 1;
+                        *suspended = false;
+                    });
+                    trigger_timeouts(|labels| labels.get::<AllowanceDeadline>().is_some());
+                }
+                PauseReturnDisturbance::Alter => {
+                    hold_started.notified().await;
+                    quiesce_tx.send_modify(|(generation, suspended)| {
+                        *generation += 1;
+                        *suspended = true;
+                    });
+                    nervix_primitives::task::yield_now().await;
+                    shutdown.send_replace(true);
+                }
+            }
+            (shutdown, quiesce_tx)
+        });
+        loop_task.await.assured(JOIN);
+        let (_shutdown, _quiesce_tx) = driver.await.assured("driver task completes");
+
+        let observed = state.lock();
+        assert!(
+            !observed.read_while_return_in_flight,
+            "the next read must never start before return_positions has answered"
+        );
+        assert!(
+            !observed.read_underway_during_hold,
+            "no read may be counted underway during the pause wait"
+        );
+        assert_eq!(
+            observed.hold_started, observed.hold_ended,
+            "every started pause wait ends cleanly"
+        );
+        match disturbance {
+            PauseReturnDisturbance::Stop | PauseReturnDisturbance::Alter => {
+                assert_eq!(
+                    observed.dispatched,
+                    vec![1, 2],
+                    "only the accepted prefix is dispatched; returned records 3 and 4 are never \
+                     dispatched when stopped or altered during pause"
+                );
+                assert_eq!(
+                    observed.acknowledged,
+                    vec![1, 2],
+                    "only accepted prefix positions are acknowledged; returned positions never are"
+                );
+                assert_eq!(observed.returned, vec![vec![3, 4]]);
+                assert_eq!(observed.returned_counter, 2);
+            }
+            PauseReturnDisturbance::Quiesce => {
+                assert_eq!(
+                    observed.dispatched,
+                    vec![1, 2, 3, 4],
+                    "every accepted message is dispatched exactly once after quiesce ends"
+                );
+                assert_eq!(observed.acknowledged, vec![1, 2, 3, 4]);
+                assert_eq!(observed.returned, vec![vec![3, 4]]);
+                assert_eq!(observed.returned_counter, 2);
+                assert!(
+                    observed.return_answered_before_next_read,
+                    "return_positions answered before the next read began"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn shuttle_a_pause_and_return_preserve_prefix_return_order_and_immediate_stop() {
+    for disturbance in [
+        PauseReturnDisturbance::Stop,
+        PauseReturnDisturbance::Quiesce,
+        PauseReturnDisturbance::Alter,
+    ] {
+        check_random(move || pause_and_return_meets(disturbance), 200);
+        check_pct(move || pause_and_return_meets(disturbance), 200, 3);
     }
 }

@@ -89,7 +89,7 @@ impl SteppedUnit {
                 domain: domain.clone(),
                 parametrizer: parametrizer.clone(),
                 stop: stopped,
-                tenure: context.tenure.clone(),
+                partition_transition: template.partition_transition.clone(),
             })),
             None => None,
         };
@@ -179,7 +179,7 @@ impl SteppedUnit {
         if self.steps.pauses_input() {
             return;
         }
-        'look: while let Some(found) = self.found() {
+        while let Some(found) = self.found() {
             nervix_primitives::task::consume_budget().await;
             match self.attend(&found) {
                 Attention::Settled => {}
@@ -194,8 +194,6 @@ impl SteppedUnit {
                         match self.go_on(opening, progress).await {
                             OpeningTurn::GoesOn(next) => opening = next,
                             OpeningTurn::Over(_) => break,
-                            // The look finds the batch again at once.
-                            OpeningTurn::AskAgain => continue 'look,
                             OpeningTurn::Superseded(_) => {
                                 panic!(
                                     "the test ends a replaced lifetime before the next one opens"

@@ -30,7 +30,7 @@
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, CooperativeUnits, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
+    AdmissionError, CooperativeUnits, CpuForm, CpuSemaphore, Executor, Reservation,
 };
 use nervix_primitives::{
     sync::{CancellationToken, StdArc},
@@ -202,8 +202,8 @@ pub(super) enum LifecycleSaveEnd {
     },
     /// The unit ended while the save still waited for its place.
     Withdrawn,
-    /// The lifecycle is too large for a save, which holds no more at once than the whole bulk class
-    /// has. No later attempt can store it either, but the unit's own snapshot can.
+    /// The lifecycle is too large for one save using Data and the Quiesce Extra. The unit's own
+    /// snapshot can still write it.
     Oversized(Report<BranchLruSnapshotError>),
     Failed(Report<BranchLruSnapshotError>),
 }
@@ -356,7 +356,7 @@ struct EncodedLifecycle {
 }
 
 /// Encodes the lifecycle that `branches` form at `revision`, beside what `transition` says, in the
-/// owner history `lineage` names by then, once the bulk class has room for all the save holds.
+/// owner history `lineage` names by then, once Data and the Quiesce Extra can hold the save.
 async fn encode_lifecycle(
     executor: &Executor,
     lineage: CheckpointLineageHandle,
@@ -377,7 +377,7 @@ async fn encode_lifecycle(
     }
     let working = saving_bytes(&footprint, &branches, transition.as_ref())?;
     let charge = executor
-        .reserve(MemoryClass::Bulk, working)
+        .reserve(nervix_execution::DataKind::Quiesce, working)
         .await
         .change_context(BranchLruSnapshotError::Admission { entries })?;
     executor

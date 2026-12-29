@@ -6,7 +6,7 @@
 //! - **Depends on.** The relay boundary harness and its production owners.
 //! - **Must not know.** Production control-plane orchestration or external connectors.
 
-use nervix_interconnect::RoutedReader;
+use nervix_interconnect::{RoutedReader, RoutedSessions};
 use nervix_relay_channel::PlacesUsage;
 
 use super::*;
@@ -73,6 +73,17 @@ impl RelayUnderTest {
         batch: &RelayRecordBatch,
         readers: &[RoutedReader],
     ) -> Result<Reached, NotEntered> {
+        self.route_with_sessions(batch, readers, RoutedSessions::Served)
+            .await
+    }
+
+    /// Hands `batch` to `readers` with explicit session delivery handling.
+    pub(in crate::runtime::relay_boundary) async fn route_with_sessions(
+        &self,
+        batch: &RelayRecordBatch,
+        readers: &[RoutedReader],
+        sessions: RoutedSessions,
+    ) -> Result<Reached, NotEntered> {
         RoutedTestBatch {
             runtime: &self.runtime,
             domain: &self.domain,
@@ -81,7 +92,7 @@ impl RelayUnderTest {
             batch,
             readers,
         }
-        .enter()
+        .enter_with_sessions(sessions)
         .await
     }
 

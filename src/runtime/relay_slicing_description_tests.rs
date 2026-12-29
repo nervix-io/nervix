@@ -309,7 +309,8 @@ impl TwoNodes {
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
-            branch: nervix_interconnect::RelayPayloadBranch::new(key.clone(), None),
+            branch: None,
+            key: key.clone(),
             batch_ipc: encoded.batch_ipc,
             metadata: RecordMetadataColumns::from_nanos(ingested.clone(), ingested.clone())
                 .to_remote(),

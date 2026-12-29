@@ -152,7 +152,6 @@ async fn a_claimed_copy_comes_back_before_any_owner_answers() {
 async fn a_claimed_copy_goes_on_while_only_its_former_partition_lists_it() {
     let [beta, zeta] = ["beta", "zeta"].map(tenant);
     let mut claimant = RestartedClaimant::claimed(&[&beta, &zeta], &[&beta, &zeta]).await;
-    claimant.owner.take_activity();
     let processor = claimant.start();
     let both = [(Some(beta.clone()), LIFETIME), (Some(zeta), LIFETIME)];
     claimant.owner.until_asked_about_its_table().await;
@@ -203,7 +202,6 @@ async fn a_claimed_copy_goes_on_while_only_its_former_partition_lists_it() {
 async fn a_claimed_copy_is_handed_over_before_its_list_is_confirmed() {
     let beta = tenant("beta");
     let mut claimant = RestartedClaimant::claimed(&[&beta], &[&beta]).await;
-    claimant.owner.take_activity();
     let processor = claimant.start();
     let completion = claimant.send(&beta, 20).await;
     claimant.owner.until_asked_about_its_table().await;

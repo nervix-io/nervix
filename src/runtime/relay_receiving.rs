@@ -23,7 +23,7 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_interconnect::{RelayPayloadBranch, RemoteAckWatchCharge, SessionHandOver};
+use nervix_interconnect::{RemoteAckWatchCharge, SessionHandOver};
 use nervix_relay_channel::Places;
 
 #[cfg(feature = "testing")]
@@ -740,7 +740,12 @@ impl Runtime {
                     dispatcher.executor(),
                 );
         }
-        let arrival = self.decode_arrival(&mut remote, &target).await?;
+        let Some(arrival) = self
+            .decode_arrival(&mut remote, &target, delivery.sender)
+            .await?
+        else {
+            return Ok(());
+        };
         self.pause_before_admission(&remote, &arrival.batch).await;
         #[cfg(feature = "testing")]
         if matches!(remote.route, RelayPayloadRoute::Routed(_))
@@ -916,17 +921,16 @@ impl Runtime {
         drop(taken_in);
     }
 
-    /// Decodes the batch of a delivery and prepares what reports its rows.
+    /// Decodes the batch of a delivery and prepares what reports its rows. Returns `Ok(None)` if
+    /// the sender withdrew the delivery while waiting to bind the branch's work count.
     async fn decode_arrival(
         &self,
         remote: &mut RelayPayload,
         target: &RemoteRelayTarget,
-    ) -> error_stack::Result<Arrival, RuntimeError> {
+        sender: Sender<'_>,
+    ) -> error_stack::Result<Option<Arrival>, RuntimeError> {
         let not_decoded = RuntimeError::decode_remote_relay(&remote.domain, &remote.relay);
-        let incarnation = remote
-            .branch
-            .as_ref()
-            .and_then(RelayPayloadBranch::incarnation);
+        let incarnation = remote.branch.map(|branch| branch.incarnation);
         let decoded = trace_relay_admission_step(
             "relay row decode",
             self.decode_remote_rows(&target.schema, remote),
@@ -947,6 +951,24 @@ impl Runtime {
             }
             RelayPayloadRoute::Ingress { .. } | RelayPayloadRoute::SubscriptionFanout(_) => None,
         };
+        // The sender counts the rows in their branch until this node has admitted them, so this
+        // node counts them before it does. From then on it counts them, and each row's answer until
+        // the sender has it.
+        let branch = nervix_primitives::select! {
+            biased;
+            () = sender.gone() => return Ok(None),
+            branch = trace_relay_admission_step(
+                "branch of the rows",
+                self.branch_of_received_rows(
+                    remote,
+                    target.parametrizer.as_ref(),
+                    decoded.key.as_ref(),
+                ),
+            ) => branch,
+        };
+        let work = branch
+            .zip(remote.branch)
+            .map(|(branch, rows)| branch.carry_on(rows.origin.into()));
         let mut watches = Vec::with_capacity(remote.acks.iter().flatten().count());
         let mut acks = Vec::with_capacity(remote.acks.len());
         for registration in std::mem::take(&mut remote.acks) {
@@ -956,9 +978,8 @@ impl Runtime {
             };
             // The row is finished for a stop only once the node that forwarded it took its outcome,
             // so its root stays counted here until the watch that sends the outcome ends.
-            let (record_acks, completion) = AckSet::confirmed_roots(RootCounts::Domain(
-                target.services.domain_ack_tracker.clone(),
-            ));
+            let (record_acks, completion) =
+                AckSet::answered_root(target.services.domain_ack_tracker.clone(), work.as_ref());
             watches.push(RemoteAckWatch::new(
                 completion,
                 registration,
@@ -971,16 +992,16 @@ impl Runtime {
             decoded.key,
             decoded.batch,
             RecordMetadataColumns::from_remote(std::mem::take(&mut remote.metadata)),
-            acks,
+            RowAcks::new(acks, work),
         )
         .change_context(RemoteRelayDecodeError::Batch)
         .change_context(not_decoded)?;
-        Ok(Arrival {
+        Ok(Some(Arrival {
             batch,
             incarnation,
             span,
             watches,
-        })
+        }))
     }
 
     /// Hands a batch to the session subscriptions here, on a node that runs no reader of the relay's
@@ -997,8 +1018,11 @@ impl Runtime {
         delivery: Delivery<'_>,
         routing: &mut DomainRoutingCache,
     ) -> error_stack::Result<(), RuntimeError> {
-        let RemoteRelayTarget { services, schema } =
-            self.remote_stream_target(routing.load(), &remote.domain, &remote.relay)?;
+        let RemoteRelayTarget {
+            services,
+            schema,
+            parametrizer,
+        } = self.remote_stream_target(routing.load(), &remote.domain, &remote.relay)?;
         let not_decoded = RuntimeError::decode_remote_relay(&remote.domain, &remote.relay);
         if remote.acks.iter().any(Option::is_some) {
             return Err(
@@ -1009,12 +1033,16 @@ impl Runtime {
             Ok(decoded) => decoded,
             Err(report) => return Err(report.change_context(not_decoded)),
         };
+        // Before this node admits the rows, because the sender tells it of their branch's end next.
+        let branch =
+            self.branch_of_session_rows(&remote, parametrizer.as_ref(), decoded.key.as_ref());
+        let rows = RowAcks::unanswered(remote.acks.len(), branch);
         let batch = RelayRecordBatch::from_runtime_batch(
             schema,
             decoded.key,
             decoded.batch,
             RecordMetadataColumns::from_remote(std::mem::take(&mut remote.metadata)),
-            vec![AckSet::empty(); remote.acks.len()],
+            rows,
         )
         .change_context(RemoteRelayDecodeError::Batch)
         .change_context(not_decoded)?;
@@ -1040,7 +1068,8 @@ impl Runtime {
     }
 
     /// Hands `batch` to every session here and waits until each has taken it or left. Once `sender`
-    /// waits no longer, what a session has not taken is offered to it instead.
+    /// waits no longer, or the batch's branch drains, what a session has not taken is offered to it
+    /// instead.
     async fn hand_to_reading_sessions(
         services: &RelayBoundaryServices,
         batch: RelayRecordBatch,
@@ -1052,6 +1081,7 @@ impl Runtime {
             .await
             .assured("nobody else closes or takes a place of the line made here")
             .occupy();
+        let branch_work = batch.acks.branch().cloned();
         let mut shares = Vec::new();
         {
             let stored = StoredBatch::new(batch, None);
@@ -1061,10 +1091,21 @@ impl Runtime {
             }
         }
         drop(place);
+        let branch_drains = async {
+            match branch_work {
+                Some(branch) => branch.drains().await,
+                None => std::future::pending().await,
+            }
+        };
         nervix_primitives::select! {
             biased;
             all_taken = line.take() => {
                 let _ = all_taken.assured("nobody else closes the line made here");
+            }
+            () = branch_drains => {
+                for share in &shares {
+                    drop(share.offer());
+                }
             }
             () = sender.gone() => {
                 for share in &shares {

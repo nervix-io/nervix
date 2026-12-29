@@ -65,7 +65,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
 
   @ownership-state-handoff
-  Scenario: A relocated materialized relay's install waits for state-read memory while it holds no bulk memory
+  Scenario: A relocated relay releases its Transfer Extra before waiting to open stored state
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -121,18 +121,21 @@ Feature: Relocating runtime nodes onto a named cluster node
       {"branch":{"tenant":"acme"},"fields":{"id":1,"tenant":"acme"}}
       {"branch":{"tenant":"beta"},"fields":{"id":2,"tenant":"beta"}}
       """
-    # The scenario stands for an operation that holds the destination's state-read memory and needs
-    # its whole bulk memory to finish. The install of the rows the owner hands over waits for
-    # state-read memory meanwhile. It must hold no bulk memory while it waits, or neither of the two
-    # could ever go on.
-    When state-read memory on node "node-2" keeps only "1" bytes free
+    # With Data full, the relocation uses the Transfer Extra for its receive. The received
+    # checkpoint goes to disk before the destination waits for state-read room to open it.
+    When data memory on node "node-2" keeps only "0" bytes free
+    And state-read memory on node "node-2" keeps only "1" bytes free
     And these Plexus commands begin executing in the background
       """
       RELOCATE RELAY moving_state ONTO NODE node-2 IGNORE PREFERENCES;
       """
     Then within "60s" a charge waits for state-read memory on node "node-2"
-    And within "30s" node "node-2" grants its whole bulk memory
-    When state-read memory on node "node-2" is released
+    And within "30s" node "node-2" observability metric "nervix_data_extra_used_bytes" with labels eventually equals 0
+      """
+      extra="transfer"
+      """
+    When data memory on node "node-2" is released
+    And state-read memory on node "node-2" is released
     Then within "60s" the background Plexus execution reaches a successful outcome
     And within "30s" node "node-2" eventually reports materialized state for relay "moving_state" containing
       """
@@ -2465,9 +2468,9 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE JUNCTION abort_route FROM abort_input UNPARAMETRIZED
         TO abort_staged INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT abort_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM abort_staged
         TO abort_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms

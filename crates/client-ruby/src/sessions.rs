@@ -601,6 +601,14 @@ impl Outcome {
         })
     }
 
+    fn user_inspection(&self) -> Result<Option<crate::user_inspection::UserInspection>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .user_inspection()
+                .map(crate::user_inspection::UserInspection::new)
+        })
+    }
+
     fn drop_report(&self) -> Result<Option<crate::command_reports::DropReport>, Error> {
         crate::errors::guarded_value(None, || {
             self.outcome
@@ -625,11 +633,27 @@ impl Outcome {
         })
     }
 
+    fn memory_warnings(&self) -> Result<Option<crate::memory_warnings::MemoryWarnings>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .memory_warnings()
+                .map(crate::memory_warnings::MemoryWarnings::new)
+        })
+    }
+
     fn cluster_status(&self) -> Result<Option<crate::cluster_status::ClusterStatus>, Error> {
         crate::errors::guarded_value(None, || {
             self.outcome
                 .cluster_status()
                 .map(crate::cluster_status::ClusterStatus::new)
+        })
+    }
+
+    fn sync_report(&self) -> Result<Option<crate::command_reports::SyncReport>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .sync_report()
+                .map(crate::command_reports::SyncReport::new)
         })
     }
 
@@ -887,10 +911,13 @@ impl Outcome {
         outcome.define_method("entity_labels", method!(Outcome::entity_labels, 0))?;
         outcome.define_method("state_inspection", method!(Outcome::state_inspection, 0))?;
         outcome.define_method("node_inspection", method!(Outcome::node_inspection, 0))?;
+        outcome.define_method("user_inspection", method!(Outcome::user_inspection, 0))?;
         outcome.define_method("drop_report", method!(Outcome::drop_report, 0))?;
         outcome.define_method("stop_report", method!(Outcome::stop_report, 0))?;
         outcome.define_method("state_change", method!(Outcome::state_change, 0))?;
+        outcome.define_method("memory_warnings", method!(Outcome::memory_warnings, 0))?;
         outcome.define_method("cluster_status", method!(Outcome::cluster_status, 0))?;
+        outcome.define_method("sync_report", method!(Outcome::sync_report, 0))?;
         outcome.define_method("message", method!(Outcome::message, 0))?;
         outcome.define_method(
             "execution_reference",

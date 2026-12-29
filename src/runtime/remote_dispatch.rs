@@ -383,6 +383,8 @@ pub(super) enum RelayAdmissionUpdate {
 /// One row's receiver-side acknowledgement, owned by the batch that admitted it. The batch
 /// multiplexes progress and keepalive polls so a wide relay frame does not create a task per row.
 pub(super) struct RemoteAckWatch {
+    /// Keeps the row's answer counted in the row's branch once there is one, so the watch ends only
+    /// when the registrar has the answer or can take it no more.
     pub(super) completion: AckCompletion,
     pub(super) registration: RemoteAckRegistration,
     pub(super) registrar: RegistrarPresence,
@@ -783,6 +785,27 @@ impl RemoteDispatcher {
         M: nervix_interconnect::InterconnectStreamRequest,
     {
         self.interconnect.request_stream(node_id, message).await
+    }
+
+    /// Opens a stream with the reader's buffer admitted alongside its receive window.
+    pub(super) async fn request_stream_with_buffer<M>(
+        &self,
+        node_id: &ClusterNodeName,
+        message: M,
+        buffer_bytes: u64,
+    ) -> error_stack::Result<
+        (
+            nervix_interconnect::IncomingByteStream,
+            nervix_execution::Reservation,
+        ),
+        nervix_interconnect::RequestError,
+    >
+    where
+        M: nervix_interconnect::InterconnectStreamRequest,
+    {
+        self.interconnect
+            .request_stream_with_buffer(node_id, message, buffer_bytes)
+            .await
     }
 
     /// Send `payload` to `node_id` and wait for its runtime admission there, and return the
@@ -1509,6 +1532,11 @@ impl RemoteDispatcher {
         }
     }
 
+    /// Which nodes have a session that reads which relay, as the cluster last announced it.
+    pub(super) fn subscription_interests(&self) -> StdArc<SubscriptionInterestIndex> {
+        StdArc::clone(&self.cluster.subscription_interest_index())
+    }
+
     /// Send `payload` to `node_id` until its receiver takes it in, under the retry policy of
     /// [`RelaySendAttempts`]: a capacity refusal or a failed send holds the delivery back and asks
     /// again, every time with `question`, so asking again takes no memory, until a permanent
@@ -1706,10 +1734,12 @@ impl RemoteDispatcher {
 }
 
 /// The instantiated relay a remote payload is delivered into: the boundary services that own it,
-/// and the schema its Arrow batch must decode against.
+/// the schema its Arrow batch must decode against, and the parametrizer whose partitions decide
+/// about its branches.
 pub(in crate::runtime) struct RemoteRelayTarget {
     pub(super) services: Arc<RelayBoundaryServices>,
     pub(super) schema: Arc<CompiledSchema>,
+    pub(super) parametrizer: Option<ParametrizerName>,
 }
 
 impl Runtime {
@@ -1833,7 +1863,15 @@ impl Runtime {
         let Some(schema) = routing.relay_schemas.get(relay).cloned() else {
             return Err(not_instantiated());
         };
-        Ok(RemoteRelayTarget { services, schema })
+        let parametrizer = routing
+            .relay_parametrizations
+            .get(relay)
+            .and_then(|parametrization| parametrization.parametrizer().cloned());
+        Ok(RemoteRelayTarget {
+            services,
+            schema,
+            parametrizer,
+        })
     }
 
     /// The rows `remote` carries, decoded against `schema` and checked against the metadata and
@@ -1881,11 +1919,8 @@ impl Runtime {
                 rows,
             }));
         }
-        let key = match remote.branch.take() {
-            Some(branch) => BranchKey::from_remote_key(branch.into_key())
-                .change_context(RemoteRelayDecodeError::BranchKey)?,
-            None => None,
-        };
+        let key = BranchKey::from_remote_key(remote.key.clone())
+            .change_context(RemoteRelayDecodeError::BranchKey)?;
         Ok(DecodedRemoteRows { batch, key })
     }
 
@@ -1903,6 +1938,47 @@ impl Runtime {
             return Err(Report::new(RemoteRelayDecodeError::Unit { addressed }));
         }
         Ok(())
+    }
+
+    /// The branch that has the rows of `remote`, received under `key`, as this node counts it.
+    ///
+    /// `None` when no partition decides about the rows, or when the branch the sender knew is over.
+    /// The first rows of a branch can arrive before the partition's decision to create it does. So
+    /// the owner's table is read for a branch this node does not know, and while the owner cannot
+    /// be reached, the rows count ahead of this node's table.
+    pub(super) async fn branch_of_received_rows(
+        &self,
+        remote: &RelayPayload,
+        parametrizer: Option<&ParametrizerName>,
+        key: Option<&BranchKey>,
+    ) -> Option<BranchWork> {
+        let incarnation = remote.branch?.incarnation;
+        self.received_branch_work(
+            &remote.domain,
+            parametrizer?,
+            remote.unit,
+            key?,
+            incarnation,
+        )
+        .await
+    }
+
+    /// The branch that has the rows of `remote`, received under `key` for the sessions here, as
+    /// this node counts it. `None` when no partition decides about the rows.
+    pub(super) fn branch_of_session_rows(
+        &self,
+        remote: &RelayPayload,
+        parametrizer: Option<&ParametrizerName>,
+        key: Option<&BranchKey>,
+    ) -> Option<BranchWork> {
+        let incarnation = remote.branch?.incarnation;
+        self.branch_work_for_readers(
+            &remote.domain,
+            parametrizer?,
+            remote.unit,
+            key?,
+            incarnation,
+        )
     }
 
     /// Applies the outcome `resolver` returned for a registration of this node, for the loop that
@@ -2015,80 +2091,9 @@ impl Runtime {
             }
         });
     }
-
-    /// The graph nodes that read each relay on other cluster nodes, as `revision` places them.
-    ///
-    /// They are planned for every relay, whether this node owns a unit of it or not: the parts of a
-    /// unit that left this node still hand their batches to the unit's readers.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the typed revision supplies bounded iteration over its \
-                                   installed emitter and entrypoint plans")
-    )]
-    pub(in crate::runtime) fn remote_runtime_consumers_for_revision(
-        revision: &ExecutionRevision,
-        local_node_id: &ClusterNodeName,
-    ) -> HashMap<RelayName, RemoteRuntimeConsumers> {
-        let mut consumers = HashMap::<RelayName, RemoteRuntimeConsumers>::new();
-        // Edge nodes read every unit of a relay; a processor unit reads its matching one.
-        for spec in &revision.processors.processors {
-            let identity = NodeRef::new(spec.spec.kind, spec.spec.processor.clone());
-            let Some(node) = revision.nodes.get(&identity) else {
-                continue;
-            };
-            if node.units.is_empty() {
-                for relay in &spec.spec.input_relays {
-                    consumers.entry(relay.clone()).or_default().add(
-                        None,
-                        &identity,
-                        spec.spec.mode,
-                        ReadUnits::Every,
-                    );
-                }
-                continue;
-            }
-            for unit in node.units.keys().copied() {
-                // A unit retained from the previous partition count takes no new input.
-                if node.is_holding_unit(unit) {
-                    continue;
-                }
-                let target_node = node.unit_execution_node(unit);
-                if target_node == Some(local_node_id) {
-                    continue;
-                }
-                for relay in &spec.spec.input_relays {
-                    consumers.entry(relay.clone()).or_default().add(
-                        target_node,
-                        &identity,
-                        spec.spec.mode,
-                        ReadUnits::one(unit),
-                    );
-                }
-            }
-        }
-        Self::add_emitter_remote_consumers(revision, local_node_id, &mut consumers);
-        for plan in revision.entrypoints.reingestors() {
-            let identity = NodeRef::new(ModelKind::Reingestor, ModelName::from(&plan.name));
-            let node = revision
-                .nodes
-                .get(&identity)
-                .assured("every caller passes the entrypoint plans decided from this schedule");
-            let target_node = node.execution_node();
-            if target_node == Some(local_node_id) {
-                continue;
-            }
-            for input in &plan.inputs {
-                consumers.entry(input.relay.clone()).or_default().add(
-                    target_node,
-                    &identity,
-                    plan.mode,
-                    ReadUnits::Every,
-                );
-            }
-        }
-        consumers
-    }
 }
+
+mod revision_consumers;
 
 #[cfg(test)]
 #[path = "remote_dispatch_properties.rs"]
@@ -2104,6 +2109,10 @@ mod tests;
 #[cfg(test)]
 #[path = "remote_dispatch_receiver_restart_tests.rs"]
 mod receiver_restart_tests;
+
+#[cfg(test)]
+#[path = "remote_dispatch_awaited_answer_tests.rs"]
+mod awaited_answer_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "remote_dispatch_shuttle_tests.rs"]

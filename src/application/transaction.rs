@@ -28,12 +28,11 @@ use nervix_consensus::{
     TransactionStatementRequest, TransactionStepEffect, TransactionStepResult,
 };
 use nervix_models::{
-    CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState,
-    DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis, Model,
-    ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName, ResourceUploads, ScheduledDomain,
-    StateChangeOperation, Statement, Timestamp, TransactionOperationAdmission,
-    TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
-    UserName,
+    CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState, DomainStatus,
+    ExecutionStepImpactReport, ImpactPlanningBasis, MemoryWarnings, Model, ModelIndex, ResourceId,
+    ResourceName, ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
+    TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
+    TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
@@ -55,7 +54,6 @@ use super::{
         LatestResolutionReport, append_command_output, command_error, command_ok,
         command_ok_already_existed, quiesce_level_message, rebind_resource_message,
     },
-    ownership_handoff::planned_ownership_moves,
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
     subscription::{PendingSessionCommand, SessionBinding, SessionSubscriptions},
@@ -63,7 +61,6 @@ use super::{
 use crate::registry::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind, Registry,
     RegistryError, TransactionPlanningError, TransactionPlanningSnapshot,
-    TransactionScheduleDecision,
 };
 
 mod application;
@@ -309,6 +306,17 @@ impl TransactionModelStepContext<'_> {
         )));
     }
 }
+
+/// Whether a plan is checked against the memory of the servers, which asks each live one of them
+/// for the room it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::application) enum MemoryCheck {
+    /// The plan is shown or carried out, so it says what it adds to each server.
+    Made,
+    /// The plan only tells whether its statements can be accepted, or what they leave.
+    Skipped,
+}
+
 pub(in crate::application) struct CapturedTransactionPlan {
     pub(in crate::application) plan: PlannedTransaction,
     pub(in crate::application) inputs: DomainPlanningInputs,
@@ -604,6 +612,23 @@ pub(in crate::application) fn transaction_commit_result(
         transaction: Some(transaction_status(transaction)),
         ..CommandResult::new(disposition, message)
     }
+    .with_memory_warnings(applied_memory_warnings(transaction))
+}
+
+/// What the operator is warned about for the memory of what a commit applied. The check a step was
+/// admitted with covers the change from its start up to that step, so the last applied one that
+/// made it answers for all of them.
+fn applied_memory_warnings(transaction: &ReplicatedTransaction) -> Option<MemoryWarnings> {
+    for step in transaction.commit_results().iter().rev() {
+        if !step.result.success {
+            continue;
+        }
+        if let Some(assessment) = step.impact.memory() {
+            let warnings = assessment.warnings();
+            return (!warnings.is_empty()).then_some(warnings);
+        }
+    }
+    None
 }
 
 /// The attachment a finished transaction answers with: it stays unattached, and its final status
@@ -702,6 +727,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::RotateLicenseClusterKey(_) => "ROTATE LICENSE CLUSTER KEY",
         Statement::RotateContinuationSecret(_) => "ROTATE CONTINUATION SECRET",
         Statement::CreateUser(_) => "CREATE USER",
+        Statement::SetUserPassword(_) => "ALTER USER SET PASSWORD",
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
@@ -716,8 +742,12 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::DrainNode(_) => "DRAIN",
         Statement::Relocate(_) => "RELOCATE",
         Statement::ResolveOperation(resolve) => resolve.resolution.keyword(),
+        Statement::SyncDomain(_) => "SYNC",
         Statement::LookupQuery(_) => "LOOKUP",
         Statement::ShowLabels(_)
+        | Statement::ShowUsers(_)
+        | Statement::ShowCurrentUser(_)
+        | Statement::ShowCreateUser(_)
         | Statement::ShowCreate(_)
         | Statement::ShowUdfs(_)
         | Statement::ShowIngestors(_)
@@ -752,7 +782,8 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         | Statement::DescribeRelocation(_)
         | Statement::DescribeTransaction(_)
         | Statement::DescribeCluster(_)
-        | Statement::DescribeLicense(_) => "DESCRIBE",
+        | Statement::DescribeLicense(_)
+        | Statement::DescribeUser(_) => "DESCRIBE",
         _ => "statement",
     }
 }
@@ -1108,8 +1139,8 @@ impl SessionServiceImpl {
         domain: &DomainName,
         statements: &[Statement],
         operation_references: &[CommandExecutionReference],
-        first_operation_index: usize,
         allow_incomplete_final_model_run: bool,
+        memory: MemoryCheck,
     ) -> Result<CapturedTransactionPlan, Report<TransactionPlanningError>> {
         let mutates_domain = statements
             .iter()
@@ -1130,8 +1161,8 @@ impl SessionServiceImpl {
             .plan_transaction_statements_against(
                 statements,
                 operation_references,
-                first_operation_index,
                 allow_incomplete_final_model_run,
+                memory,
                 control,
                 |_, _| (),
             )
@@ -1173,8 +1204,8 @@ impl SessionServiceImpl {
         &self,
         statements: &[Statement],
         operation_references: &[CommandExecutionReference],
-        first_operation_index: usize,
         allow_incomplete_final_model_run: bool,
+        memory: MemoryCheck,
         control: nervix_consensus::TransactionControlSnapshot,
         inspect: impl FnOnce(&ModelIndex, &BTreeMap<ResourceName, nervix_models::EntityLabels>) -> T,
     ) -> Result<(CapturedTransactionPlan, T), Report<TransactionPlanningError>> {
@@ -1187,7 +1218,7 @@ impl SessionServiceImpl {
                 .collect(),
             None => Default::default(),
         };
-        let schedule_inputs = self
+        let mut schedule_inputs = self
             .capture_domain_schedule_planning_snapshot(&control.planning_inputs)
             .await;
         let domain_state = control.planning_inputs.state().cloned().ok_or_else(|| {
@@ -1221,36 +1252,59 @@ impl SessionServiceImpl {
             operation_references: operation_references.to_vec(),
             hostname_owners: control.hostname_owners.clone(),
         };
-        let planning_domain = domain.clone();
-        let (plan, inspected) = Registry::plan_transaction_captured(
-            snapshot,
-            statements,
-            first_operation_index,
-            allow_incomplete_final_model_run,
-            |graph, current, attribution| {
-                let prepared = schedule_inputs.prepare(
-                    &control.planning_inputs,
-                    &planning_domain,
-                    graph,
-                    current,
+        // A unit that waits for a server holds nothing yet, and any change of the graph can give it
+        // one.
+        let can_add_memory = match control.planning_inputs.scheduled() {
+            Some(scheduled) if scheduled.placement.has_unassigned_unit() => {
+                statements.iter().any(Statement::asks_placement)
+            }
+            Some(_) | None => statements.iter().any(Statement::can_add_memory),
+        };
+        // The room of the servers is no part of the basis above: it changes with every batch.
+        let mut promised = None;
+        if memory == MemoryCheck::Made && can_add_memory {
+            // The plan of the last queued statement read nothing, and its report is retained. The
+            // room decides nothing such a report names of one step, but a later step names, or
+            // refuses, the servers an earlier one chose.
+            if Registry::schedules_in_several_steps(statements) {
+                promised = Some((schedule_inputs.clone(), snapshot.clone()));
+            }
+            self.read_server_rooms(&mut schedule_inputs).await;
+        }
+        let inputs = &control.planning_inputs;
+        let (plan, inspected) = match promised {
+            None => schedule_inputs.plan_transaction(
+                inputs,
+                snapshot,
+                statements,
+                allow_incomplete_final_model_run,
+                inspect,
+            )?,
+            Some((unread, captured)) => {
+                let (promised, inspected) = unread.plan_transaction(
+                    inputs,
+                    captured,
+                    statements,
+                    allow_incomplete_final_model_run,
+                    inspect,
                 )?;
-                let ownership_moves = planned_ownership_moves(current, prepared.schedule.as_ref())
-                    .into_iter()
-                    .map(|moved| OwnershipMoveImpact {
-                        node: ImpactNodeCoverage::all_executions(moved.entity),
-                        unit: moved.unit,
-                        source: moved.former_owner,
-                        destination: moved.destination,
-                        attribution: attribution.clone(),
-                    });
-                Ok(TransactionScheduleDecision {
-                    schedule: prepared.schedule,
-                    ownership_moves: CanonicalImpactSet::new(ownership_moves),
-                    depends_on: prepared.depends_on,
-                })
-            },
-            inspect,
-        )?;
+                let by_room = schedule_inputs.plan_transaction(
+                    inputs,
+                    snapshot,
+                    statements,
+                    allow_incomplete_final_model_run,
+                    |_, _| (),
+                );
+                let plan = match by_room {
+                    Ok((by_room, ())) if by_room.reports_the_same_as(&promised) => by_room,
+                    Ok(_) | Err(_) => promised,
+                };
+                (plan, inspected)
+            }
+        };
+        let plan = plan.with_assessed_memory(|graph, schedule| {
+            schedule_inputs.assess_memory(control.planning_inputs.scheduled(), graph, schedule)
+        })?;
         Ok((
             CapturedTransactionPlan {
                 plan,
@@ -1372,8 +1426,8 @@ impl SessionServiceImpl {
                 &transaction.domain,
                 &statements,
                 &operation_references,
-                0,
                 true,
+                MemoryCheck::Skipped,
             )
             .await
             .change_context(TransactionPreflightError::Plan)?;
@@ -1416,8 +1470,8 @@ impl SessionServiceImpl {
                 &transaction.domain,
                 &statements,
                 &operation_references,
-                0,
                 false,
+                MemoryCheck::Made,
             )
             .await
             .change_context(TransactionCommitError::PreparePlan {
@@ -1493,8 +1547,8 @@ impl SessionServiceImpl {
                 &transaction.domain,
                 &statements,
                 &operation_references,
-                0,
                 true,
+                MemoryCheck::Skipped,
             )
             .await
         {
@@ -2039,7 +2093,6 @@ impl SessionServiceImpl {
                         actual: &actual,
                         outcome: &outcome,
                     }),
-                    None,
                     None,
                 ))
                 .await;

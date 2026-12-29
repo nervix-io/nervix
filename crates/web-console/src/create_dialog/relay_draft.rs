@@ -170,6 +170,7 @@ impl RelayDraft {
             .map_err(|cause| Report::new(cause).change_context(RelayDraftError::Capacity))?;
         Ok(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name,
             schema: schema.clone(),
             buffer,

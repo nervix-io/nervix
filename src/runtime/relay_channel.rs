@@ -645,6 +645,24 @@ impl RelayDispatchGateLease {
         Self { gate, generation }
     }
 
+    /// Engages `gate` for dispatches only: reads of the relay's materialized state stay open so
+    /// swapped parts can finish reading state before it changes hands.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the gate reason or a delivery callback; local callback \
+                      bodies remain analyzed"
+        )
+    )]
+    pub(in crate::runtime) fn engage_dispatch_only(
+        gate: Arc<RelayDispatchGate>,
+        deadline: Instant,
+        reason: impl Into<String>,
+    ) -> Self {
+        let generation = gate.engage_holding(deadline, reason, RelayDispatchGateHold::DispatchOnly);
+        Self { gate, generation }
+    }
+
     /// Engages `gate` for reads of the state its relay keeps, and for nothing else: while the lease
     /// lasts such a read finds nothing. The lease has no fence to wait for.
     #[cfg_attr(

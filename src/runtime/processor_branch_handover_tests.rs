@@ -40,10 +40,10 @@ use crate::{
 /// How long the window is in its domain's time, and how long a hold may take to be taken up.
 /// Shuttle ends a wait of less than a year at once, so a branch that waits for this window goes on
 /// only once the check moves the domain's clock.
-const TWO_YEARS: Duration = Duration::from_secs(2 * 365 * 24 * 60 * 60);
+pub(super) const TWO_YEARS: Duration = Duration::from_secs(2 * 365 * 24 * 60 * 60);
 
 /// The lifetime of the one branch, which every branch that continues it keeps.
-const INCARNATION: u64 = 5;
+pub(super) const INCARNATION: u64 = 5;
 
 /// Room in the relay for more results than any check may see, so no branch waits for a reader.
 const RELAY_ROOM: usize = 4;
@@ -65,29 +65,29 @@ fn destination() -> ClusterNodeName {
 }
 
 /// The instant the window's one row came at, as the fixture stamps it.
-fn opened_at() -> Timestamp {
+pub(super) fn opened_at() -> Timestamp {
     Timestamp::from_unix_nanos(1_000)
 }
 
 /// The instant the window's time runs out at.
-fn due_at() -> Timestamp {
+pub(super) fn due_at() -> Timestamp {
     opened_at()
         .checked_add(TWO_YEARS)
         .assured("two years after the epoch is a timestamp")
 }
 
-fn coordination() -> CoordinationIdentity {
+pub(super) fn coordination() -> CoordinationIdentity {
     CoordinationIdentity::new(named("coordinator"), 7, 11)
 }
 
 /// The one result of the window: how many rows it counted.
-fn one_result() -> Vec<RuntimeValue> {
+pub(super) fn one_result() -> Vec<RuntimeValue> {
     vec![RuntimeValue::I64(1)]
 }
 
 impl OpenWindowFixture {
     /// The same processor with windows that are `width` long instead of three messages.
-    fn timed(width: Duration) -> Self {
+    pub(super) fn timed(width: Duration) -> Self {
         let mut fixture = Self::new();
         let window = fixture
             .template
@@ -112,7 +112,7 @@ impl OpenWindowFixture {
     }
 
     /// Builds the relay the window writes to on `node` anew, as a build of the domain does.
-    fn build_output(&mut self, node: &Runtime, domain: &DomainName) -> WindowOutput {
+    pub(super) fn build_output(&mut self, node: &Runtime, domain: &DomainName) -> WindowOutput {
         let fanout =
             RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(RELAY_ROOM));
         let results = fanout.register_reader(&test_reader("results"), AckMode::Attached);
@@ -173,12 +173,14 @@ impl OpenWindowFixture {
         )
         .await
         .assured("the node has the window its branch restores");
-        Arc::new(ProcessorBranchSlot::Live(branch.start(VecDeque::new())))
+        Arc::new(ProcessorBranchSlot::Live(
+            branch.start(VecDeque::new(), None),
+        ))
     }
 }
 
 /// The relay the window writes to, and the one reader that takes the results.
-struct WindowOutput {
+pub(super) struct WindowOutput {
     services: Arc<RelayBoundaryServices>,
     results: RelayRuntimeFanIn,
 }
@@ -186,7 +188,16 @@ struct WindowOutput {
 impl WindowOutput {
     /// Ends the relay as the stop of its domain does, and returns every result it handed on until
     /// then: it takes nothing more in, its reader takes what it holds, and then it ends.
-    fn close(self) -> Vec<RuntimeValue> {
+    pub(super) fn close(self) -> Vec<RuntimeValue> {
+        self.close_by_branch()
+            .into_iter()
+            .map(|(_, samples)| samples)
+            .collect()
+    }
+
+    /// Ends the relay as the stop of its domain does, and returns every emitted
+    /// `(branch_key, samples)` pair.
+    pub(super) fn close_by_branch(self) -> Vec<(Option<BranchKey>, RuntimeValue)> {
         let Self {
             services,
             mut results,
@@ -194,7 +205,7 @@ impl WindowOutput {
         services.stop_taking();
         let mut counts = Vec::new();
         while let RelayTryRecv::Batch(batch) = results.try_recv() {
-            counts.append(&mut Self::counted_rows(batch));
+            counts.append(&mut Self::counted_branch_rows(batch));
         }
         services.fanout.end_execution(RelayEnd::Stopped);
         counts
@@ -202,10 +213,20 @@ impl WindowOutput {
 
     /// How many rows each result in `batch` counted.
     fn counted_rows(batch: RelayRecordBatch) -> Vec<RuntimeValue> {
+        Self::counted_branch_rows(batch)
+            .into_iter()
+            .map(|(_, samples)| samples)
+            .collect()
+    }
+
+    /// How many rows each result in `batch` counted, paired with its branch key.
+    fn counted_branch_rows(batch: RelayRecordBatch) -> Vec<(Option<BranchKey>, RuntimeValue)> {
         let mut counts = Vec::new();
         for index in 0..batch.record_batch().num_rows() {
+            let key = batch.branch_keys().get(index).cloned().flatten();
             let row = batch.runtime_row(index).assured("the batch has this row");
-            counts.push(row_value(&row, "samples").assured("a result counts its rows"));
+            let samples = row_value(&row, "samples").assured("a result counts its rows");
+            counts.push((key, samples));
         }
         batch.ack_success();
         counts
@@ -444,11 +465,15 @@ impl ChangedWindow {
 
     /// Copies the frozen window for its next owner, as the move of its unit does.
     async fn copy(&self) -> PersistedRuntimeStateEntry {
+        let hand_over =
+            OwnershipHandoffFreezeWatch::for_unit(&self.node, self.fixture.unit(&self.domain))
+                .begin_hand_over(&coordination())
+                .assured("the check copies the window while its move freezes the unit");
         let (response, published) = oneshot::channel();
         self.branch()
             .commands
             .send(ProcessorBranchCommand::Checkpoint {
-                purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+                purpose: ProcessorCheckpointPurpose::OwnershipHandoff(hand_over),
                 response,
             })
             .await

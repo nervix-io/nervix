@@ -364,6 +364,29 @@ fn a_node_is_assigned_only_to_the_nodes_its_units_name() {
     );
 }
 
+/// A listener's units run on each of several nodes, so no single one executes them. They wait for
+/// none either.
+#[test]
+fn a_domain_has_an_unassigned_unit_only_while_no_node_has_it() {
+    let orders = placed_relay("orders", "node-a", &["node-a"]);
+    let on_several = orders
+        .clone()
+        .placed_on(None, vec![named("node-a"), named("node-b")]);
+    let waiting = orders.clone().placed_on(None, Vec::new());
+    let beside_another = |orders: NodeSchedule| {
+        ScheduledDomain::new(
+            domain("alpha"),
+            vec![orders, placed_relay("payments", "node-b", &["node-b"])],
+            Vec::new(),
+        )
+        .placement
+    };
+
+    assert!(!beside_another(orders).has_unassigned_unit());
+    assert!(!beside_another(on_several).has_unassigned_unit());
+    assert!(beside_another(waiting).has_unassigned_unit());
+}
+
 #[test]
 fn a_node_has_a_single_assignment_only_when_exactly_one_node_is_present() {
     let node = placed_relay("orders", "node-a", &["node-a"]);
@@ -428,6 +451,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
     let replicated_junction = NodeSchedule::new(
         Model::Junction(CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_merge"),
             from: ProcessorInputs::new(
                 vec![named("orders_in_a"), named("orders_in_b")],
@@ -458,6 +482,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
     let endpoint_ingestor = NodeSchedule::new(
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_http"),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
                 named("orders_out"),
@@ -494,6 +519,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
     let syslog_ingestor = NodeSchedule::new(
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("orders_syslog"),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
                 named("orders_out"),
@@ -601,6 +627,7 @@ fn placed_relay(raw: &str, primary: &str, assigned: &[&str]) -> NodeSchedule {
     NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(raw),
             schema: named("event"),
             buffer: nonzero!(1usize),
@@ -639,6 +666,7 @@ fn units_wait_for_moved_keys_only_while_an_external_topic_moves_them() {
         };
         let relay = Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("profiles"),
             schema: named("event"),
             buffer: nonzero!(1usize),

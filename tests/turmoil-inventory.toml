@@ -47,6 +47,7 @@ tests = [
 ignored = ["failing_check_after_the_simulation", "process_dependent_trace"]
 name = "interconnect-simulation"
 tests = [
+  "a_completed_run_ends_a_hosts_software_on_its_host",
   "bounded_cpu_job_runs_on_the_simulated_scheduler",
   "diverged_and_panicked_runs_leave_records",
   "injected_failure_is_recorded_and_replayed_in_a_fresh_process",
@@ -147,11 +148,13 @@ tests = [
   "whole_nodes_complete_waiting_barriers_through_held_progress_exchanges",
   "whole_nodes_confirm_a_copy_again_once_its_owner_is_back",
   "whole_nodes_confirm_https_listeners_through_their_progress_records",
+  "whole_nodes_count_every_live_branch_or_name_the_partitions_nobody_counted",
   "whole_nodes_count_on_through_a_partition_of_a_guests_replica",
   "whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away",
   "whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link",
   "whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached",
   "whole_nodes_end_a_pending_backup_section_when_its_owner_leaves",
+  "whole_nodes_end_a_superseded_sign_in_when_the_isolated_node_installs_a_snapshot",
   "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
   "whole_nodes_finish_an_ingestors_move_once_the_node_holding_its_row_is_reachable_again",
   "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
@@ -163,9 +166,11 @@ tests = [
   "whole_nodes_ignore_a_partitioned_former_owners_higher_checkpoint",
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
   "whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives",
+  "whole_nodes_keep_a_branch_until_the_answer_it_waits_for_arrives_from_another_node",
   "whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover",
   "whole_nodes_keep_the_records_a_correlator_holds_across_a_partition_and_failover",
   "whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost",
+  "whole_nodes_never_report_a_sync_level_that_was_not_reached",
   "whole_nodes_never_show_a_memory_reading_for_another_run_of_its_node",
   "whole_nodes_offer_copies_again_to_a_replica_that_was_ready_while_its_owner_was_away",
   "whole_nodes_offer_copies_to_a_healthy_replica_while_another_replica_is_cut_off",
@@ -173,6 +178,7 @@ tests = [
   "whole_nodes_read_filtered_state_table_from_remote_owner",
   "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
   "whole_nodes_release_a_parked_message_through_its_held_question_across_link_loss_failover_and_moves",
+  "producer_rows::whole_nodes_deliver_paused_rows_after_partition_between_serving_and_owning_nodes",
   "producer_rows::whole_nodes_report_forwarded_producer_rows_through_reply_loss_and_partition",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
   "whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin",
@@ -182,5 +188,6 @@ tests = [
   "whole_nodes_retry_a_topology_publication_once_a_node_answers_or_returns",
   "whole_nodes_run_the_graph_through_client_sessions",
   "whole_nodes_send_a_moves_requests_again_when_their_link_returns_and_end_them_with_membership",
+  "whole_nodes_sync_a_domain_across_broken_links_to_its_owner_and_replica",
   "whole_nodes_trust_a_leader_that_reloaded_renewed_credentials",
 ]

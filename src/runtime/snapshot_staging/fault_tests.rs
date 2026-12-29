@@ -11,11 +11,15 @@
     nervix::layer(harness, reason = "snapshot staging storage fault regressions")
 )]
 
-use meticulous::ResultExt as _;
-use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
-use nervix_primitives::sync::{StdArc, blocking::Mutex};
+use error_stack::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::{DataKind, ExecutionConfig, Executor};
+use nervix_primitives::sync::{Arc, StdArc, blocking::Mutex};
 
-use super::{SnapshotStaging, SnapshotStagingError, SnapshotStagingLimits};
+use super::{
+    SnapshotStaging, SnapshotStagingError, SnapshotStagingLimits, StagedAssemblyBuilder,
+    StagedSnapshotWriter,
+};
 use crate::node_files::{NodeFile, NodeFileFault, NodeFileOperation, NodeFiles};
 
 type Recorded = StdArc<Mutex<Vec<NodeFileFault>>>;
@@ -44,7 +48,7 @@ async fn a_failed_staged_write_reaches_the_owner_and_keeps_its_typed_report() {
     let mut writer = staging.stage(5).await.assured("a healthy disk stages");
     files.fail_next(NodeFile::StagedArtifact, NodeFileOperation::Write);
     let chunk = executor
-        .charge_owned(MemoryClass::Bulk, b"bytes".to_vec())
+        .charge_owned(nervix_execution::DataKind::Source, b"bytes".to_vec())
         .await
         .assured("a small test chunk is admitted");
     let error = writer
@@ -64,24 +68,17 @@ async fn a_failed_staged_write_reaches_the_owner_and_keeps_its_typed_report() {
 #[cfg(target_os = "linux")]
 #[nervix_primitives::test]
 async fn a_full_device_write_reports_the_kernel_error_to_the_owner() {
-    use meticulous::OptionExt as _;
-
     let directory = tempfile::tempdir().assured("the staging directory opens");
     let (staging, _files, executor, recorded) = owned_staging(directory.path(), 1024 * 1024);
     let mut writer = staging.stage(5).await.assured("a healthy disk stages");
-    let (_, path) = writer
-        .file
-        .take()
-        .assured("the admitted writer owns its temporary path")
-        .into_parts();
-    // Keep the staging file's cleanup while exercising Linux's real ENOSPC write.
+    // Linux's full device refuses a write as a full disk does.
     let full = std::fs::OpenOptions::new()
         .write(true)
         .open("/dev/full")
         .assured("the Linux full device opens for writing");
-    writer.file = Some(tempfile::NamedTempFile::from_parts(full, path));
+    writer.go_on_in(full);
     let chunk = executor
-        .charge_owned(MemoryClass::Bulk, b"bytes".to_vec())
+        .charge_owned(nervix_execution::DataKind::Source, b"bytes".to_vec())
         .await
         .assured("a small test chunk is admitted");
 
@@ -107,7 +104,7 @@ async fn a_failed_read_of_a_staged_artifact_reaches_the_owner() {
     let (staging, files, executor, recorded) = owned_staging(directory.path(), 1024 * 1024);
     let mut writer = staging.stage(5).await.assured("a healthy disk stages");
     let chunk = executor
-        .charge_owned(MemoryClass::Bulk, b"bytes".to_vec())
+        .charge_owned(nervix_execution::DataKind::Source, b"bytes".to_vec())
         .await
         .assured("a small test chunk is admitted");
     writer
@@ -140,7 +137,7 @@ async fn a_staging_quota_on_healthy_storage_reaches_no_owner() {
     ));
     let mut writer = staging.stage(3).await.assured("a healthy disk stages");
     let chunk = executor
-        .charge_owned(MemoryClass::Bulk, b"too long".to_vec())
+        .charge_owned(nervix_execution::DataKind::Source, b"too long".to_vec())
         .await
         .assured("a small test chunk is admitted");
     let longer = writer
@@ -152,4 +149,130 @@ async fn a_staging_quota_on_healthy_storage_reaches_no_owner() {
         SnapshotStagingError::LengthMismatch { .. }
     ));
     assert!(recorded.lock().is_empty(), "{:?}", recorded.lock());
+}
+
+/// Each storage step of a volume and of an output over it is attempted through the node's files:
+/// writing an admitted part, encoding one, synchronizing the volume, and reading it back.
+#[nervix_primitives::test]
+async fn a_fault_of_each_step_of_a_volume_reaches_the_owner() {
+    let directory = tempfile::tempdir().assured("the staging directory opens");
+    let (staging, files, executor, recorded) = owned_staging(directory.path(), 8 * 1024 * 1024);
+    let mut volume = staging.volume();
+    let charged = |bytes: &'static [u8]| {
+        let executor = executor.clone();
+        async move {
+            executor
+                .charge_owned(DataKind::Source, bytes.to_vec())
+                .await
+                .assured("a small test chunk is admitted")
+        }
+    };
+
+    files.fail_next(NodeFile::StagedArtifact, NodeFileOperation::Write);
+    let refused = volume
+        .append(charged(b"lost").await)
+        .await
+        .expect_err("the failing disk refuses the part");
+    assert!(matches!(
+        refused.current_context(),
+        SnapshotStagingError::Write
+    ));
+    files.fail_next(NodeFile::StagedArtifact, NodeFileOperation::Write);
+    let charge = executor
+        .reserve(
+            DataKind::Source,
+            StagedSnapshotWriter::encoding_buffer_bytes(&executor),
+        )
+        .await
+        .assured("an untouched class grants the encoding buffer");
+    let refused = volume
+        .encode(u64::MAX, charge, |output, _| {
+            output
+                .write_all(b"lost as well")
+                .change_context(SnapshotStagingError::Encode)
+        })
+        .await
+        .expect_err("the failing disk refuses the encoded part");
+    assert!(!SnapshotStagingError::no_room_now_beneath(&refused));
+    let part = volume
+        .append(charged(b"kept").await)
+        .await
+        .assured("a healthy disk takes the part");
+    let volume = Arc::new(
+        volume
+            .finish()
+            .await
+            .assured("a healthy disk completes the volume")
+            .assured("a volume with parts has a file"),
+    );
+
+    let mut output = StagedAssemblyBuilder::around(staging.volume());
+    output
+        .place(volume.clone(), part)
+        .assured("the output addresses the part");
+    let output = output
+        .finish(&executor)
+        .await
+        .assured("a healthy disk reads the part back");
+    files.fail_next(NodeFile::StagedArtifact, NodeFileOperation::Read);
+    let refused = output
+        .reader()
+        .next_chunk(64)
+        .await
+        .expect_err("the failing disk refuses the read");
+    assert!(matches!(
+        refused.current_context(),
+        SnapshotStagingError::Read
+    ));
+
+    let mut unsynchronized = staging.volume();
+    unsynchronized
+        .append(charged(b"never synchronized").await)
+        .await
+        .assured("a healthy disk takes the part");
+    files.fail_next(NodeFile::StagedArtifact, NodeFileOperation::Sync);
+    let refused = unsynchronized
+        .finish()
+        .await
+        .expect_err("the failing disk refuses to synchronize the volume");
+    assert!(matches!(
+        refused.current_context(),
+        SnapshotStagingError::Write
+    ));
+
+    let operations: Vec<NodeFileOperation> = recorded
+        .lock()
+        .iter()
+        .map(|fault| fault.operation)
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            NodeFileOperation::Write,
+            NodeFileOperation::Write,
+            NodeFileOperation::Read,
+            NodeFileOperation::Sync,
+        ]
+    );
+}
+
+/// An area that has no room now is healthy storage.
+#[nervix_primitives::test]
+async fn a_volume_without_room_reaches_no_owner() {
+    let directory = tempfile::tempdir().assured("the staging directory opens");
+    let (staging, _files, executor, recorded) = owned_staging(directory.path(), 1024 * 1024);
+    let held = staging.stage(1).await.assured("an empty area has room");
+    let refused = staging
+        .volume()
+        .append(
+            executor
+                .charge_owned(DataKind::Source, b"part".to_vec())
+                .await
+                .assured("a small test chunk is admitted"),
+        )
+        .await
+        .expect_err("the area is full");
+    assert!(SnapshotStagingError::no_room_now_beneath(&refused));
+    assert!(recorded.lock().is_empty(), "{:?}", recorded.lock());
+    drop(held);
 }

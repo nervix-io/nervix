@@ -106,15 +106,20 @@ pub(super) enum OpeningTurn {
     Over(FoundInput),
     /// The unit still holds another lifetime of the key, which ends first.
     Superseded(FoundInput),
-    /// The batch waited for a planned move of its key's partition, and that wait is over. The unit
-    /// finds the batch again and accepts it anew.
-    AskAgain,
 }
 
 impl BranchOpening {
     /// The key of the branch that is being opened.
     pub(super) fn key(&self) -> &Option<BranchKey> {
         &self.found.key
+    }
+
+    /// Whether this in-flight branch opening is for the key with `fingerprint`.
+    pub(super) fn matches_fingerprint(&self, fingerprint: BranchKeyFingerprint) -> bool {
+        self.found
+            .key
+            .as_ref()
+            .is_some_and(|key| key.fingerprint() == fingerprint)
     }
 
     /// Waits for what the opening does now. Dropping the wait loses nothing.
@@ -190,11 +195,15 @@ impl WaitingInput<'_> {
         };
         if task.reads_for_itself() {
             // The batch came through an earlier lifetime of the key, or while the branch's task is
-            // being attached, which takes it over.
-            return if !self.relays.hand_on(found, part.incarnation) && task.commands.is_closed() {
-                Attention::TaskEnded
-            } else {
-                Attention::Settled
+            // being attached, which takes it over. When the relay no longer holds a part for the
+            // branch's lifetime, ask the partition so a superseded lifetime can give way to the
+            // renewed one.
+            return match self.relays.hand_on(found, part.incarnation) {
+                HandOn::HandedOn => Attention::Settled,
+                HandOn::NotReading if task.commands.is_closed() => Attention::TaskEnded,
+                HandOn::NotReading => Attention::Settled,
+                HandOn::MissingPart if task.commands.is_closed() => Attention::TaskEnded,
+                HandOn::MissingPart => Attention::Unopened,
             };
         }
         if task.commands.is_closed() {
@@ -206,8 +215,12 @@ impl WaitingInput<'_> {
         if task.has_let_go() {
             return Attention::Unopened;
         }
-        self.relays
-            .begin_reading(key, part.incarnation, part.activity.clone(), task);
+        if !self
+            .relays
+            .begin_reading(key, part.incarnation, part.activity.clone(), task)
+        {
+            return Attention::Unopened;
+        }
         Attention::Settled
     }
 
@@ -223,7 +236,8 @@ impl WaitingInput<'_> {
                 (Some(question), Some(key)) => {
                     let question = Arc::clone(question);
                     let key = key.clone();
-                    Box::pin(async move { question.learn_branch(&key, accepted_at).await })
+                    let work = found.work.clone();
+                    Box::pin(async move { question.learn_branch(&key, work.as_ref()).await })
                 }
                 // Unparametrized work has nobody to ask: its one branch begins in the unit's next
                 // lifetime.
@@ -257,7 +271,6 @@ impl WaitingInput<'_> {
                 return self.enter(parts, found, incarnation, accepted_at).await;
             }
             OpeningProgress::Learned(BatchBranch::Ended(error)) => self.refuse(&found, &error),
-            OpeningProgress::Learned(BatchBranch::AskAgain) => return OpeningTurn::AskAgain,
             OpeningProgress::Learned(BatchBranch::UnnamedAtStop(error)) => {
                 debug!(
                     domain = self.context.domain.as_str(),
@@ -398,7 +411,7 @@ impl WaitingInput<'_> {
             );
         }
         let entry = parts.install_appeared(&found.key, incarnation, accepted_at, || {
-            ProcessorBranchSlot::Live(prepared.start(VecDeque::new()))
+            ProcessorBranchSlot::Live(prepared.start(VecDeque::new(), None))
         });
         match entry {
             Some(BranchEntry::Entered) => {}

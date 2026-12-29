@@ -36,7 +36,7 @@
 
 use std::ops::Range;
 
-use nervix_interconnect::{RelayDelivery, RelayPayload, RelayPayloadBranch, RelayPayloadRoute};
+use nervix_interconnect::{RelayDelivery, RelayPayload, RelayPayloadRoute};
 
 use super::*;
 use crate::runtime::{
@@ -158,10 +158,6 @@ impl OwnerDeliveryContext<'_> {
     + Sync
     + 'a {
         let unit = self.part.unit().unit();
-        let branch = RelayPayloadBranch::new(
-            BranchKey::to_remote_key(&batch.key),
-            self.part.incarnation(),
-        );
         move |rows, encoded, acks, delivery| RelayPayload {
             ack_timing: timing,
             decoded_bytes: encoded.decoded_bytes,
@@ -172,7 +168,8 @@ impl OwnerDeliveryContext<'_> {
             domain: self.domain.clone(),
             relay: self.relay.clone(),
             unit,
-            branch: branch.clone(),
+            branch: payload_branch(batch),
+            key: BranchKey::to_remote_key(&batch.key),
             batch_ipc: encoded.batch_ipc,
             metadata: batch.metadata.slice(rows.start, rows.len()).to_remote(),
             acks,
@@ -864,4 +861,67 @@ impl RemoteDispatcher {
 /// [`RelayRejection::refused`] does for any dispatch.
 fn reject_owner_delivery(batch: &RelayRecordBatch, refusal: RelayRefusal) -> OwnerDelivery {
     OwnerDelivery::Failed(RelayRejection::refused(batch, refusal))
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    /// Almost every task of the data plane holds such a delivery for what it hands on, so keeping
+    /// the batch's records alive while the delivery waits takes no room for a second copy of it.
+    #[nervix_primitives::test]
+    async fn a_delivery_to_the_relay_owner_is_stored_once() {
+        let runtime = Runtime::default();
+        let services = test_relay_boundary_services();
+        let batch = quiesce_test_batch();
+        let domain = domain("default");
+        let relay = named::<RelayName>("orders");
+        let part = services
+            .bind_part(&batch.key, None)
+            .expect("an unparametrized relay binds its part");
+        let way = part.part().unit().owner_route();
+
+        let delivery = size_of_val(&services.deliver_to_owner(
+            Sending {
+                runtime: &runtime,
+                domain: &domain,
+                relay: &relay,
+                part: part.part(),
+                batch: &batch,
+                producer: None,
+                departure: None,
+            },
+            &way,
+        ));
+        let sent = size_of_val(&services.send(Sending {
+            runtime: &runtime,
+            domain: &domain,
+            relay: &relay,
+            part: part.part(),
+            batch: &batch,
+            producer: None,
+            departure: None,
+        }));
+        assert!(
+            sent < 2 * delivery,
+            "a delivery of {delivery} bytes takes {sent} bytes while a sender's records are kept \
+             alive"
+        );
+        let deferred = size_of_val(&services.deliver_deferred_to_owner(
+            &runtime,
+            &domain,
+            &relay,
+            Unit::SINGLE,
+            &batch,
+        ));
+        assert!(
+            deferred < 2 * delivery,
+            "a delivery of {delivery} bytes takes {deferred} bytes while a deferred delivery \
+             keeps its records alive"
+        );
+    }
 }

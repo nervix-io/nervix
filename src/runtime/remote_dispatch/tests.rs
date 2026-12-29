@@ -78,6 +78,7 @@ fn a_reingestor_on_another_node_consumes_the_relays_this_node_owns() {
     };
     let reingestor = nervix_models::CreateReingestor {
         labels: Default::default(),
+        memory_request: None,
         name: named("repartition"),
         from: nervix_models::ProcessorInputs::single(named("incoming")),
         output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(named("outgoing")))
@@ -945,6 +946,7 @@ fn unplaced_runtime_consumers_are_recorded_for_owned_relays() {
     };
     let reingestor = nervix_models::CreateReingestor {
         labels: Default::default(),
+        memory_request: None,
         name: named("repartition"),
         from: nervix_models::ProcessorInputs::single(named("incoming")),
         output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(named("outgoing")))

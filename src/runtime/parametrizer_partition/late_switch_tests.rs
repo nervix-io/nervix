@@ -72,7 +72,6 @@ async fn a_former_owner_refuses_place_and_forwards_report_once_its_successor_is_
                 subject: subject_epoch_1,
                 key: BranchKey::to_remote_key(&Some(warm.clone())),
                 incarnation,
-                source: BranchActivitySource::EntrypointInput,
                 accepted_at: at(3),
             },
         )

@@ -357,7 +357,7 @@ async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_ne
     );
 
     let looked_for = former.park_older_record(20).await;
-    assert_ne!(work.outstanding_work(), 0);
+    assert_ne!(work.queued() + work.outstanding_work(), 0);
     let lost = Report::new(PartitionClaimError::OwnerLost {
         entity: former.unit.fixture.template.owner.node.clone(),
     });
@@ -368,7 +368,7 @@ async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_ne
     };
     report(&former.processor, unlocated).await;
     assert_refused(looked_for, LOST_OWNER_REFUSAL).await;
-    assert_eq!(work.outstanding_work(), 0);
+    assert_eq!(work.queued() + work.outstanding_work(), 0);
 
     let handed_over = former.hand_older_record(30).await;
     let abandoned = ClaimProgress::HandedOver(EndedHandover {
@@ -377,7 +377,7 @@ async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_ne
     });
     report(&former.processor, abandoned).await;
     assert_refused(handed_over, LOST_OWNER_REFUSAL).await;
-    assert_eq!(work.outstanding_work(), 0);
+    assert_eq!(work.queued() + work.outstanding_work(), 0);
 
     former.claim_moved_branch().await;
     former.processor.stop().await;
@@ -403,14 +403,14 @@ async fn an_older_record_is_refused_while_a_swap_ends_its_unit_that_was_taken_aw
         .checkpoint()
         .await
         .expect("the processor checkpoints its branches");
-    assert_ne!(work.outstanding_work(), 0);
+    assert_ne!(work.queued() + work.outstanding_work(), 0);
     let _taken_away = former.take_away();
     assert_refused(waiting, TAKEN_AWAY_REFUSAL).await;
-    assert_eq!(work.outstanding_work(), 0);
+    assert_eq!(work.queued() + work.outstanding_work(), 0);
 
     let arrived_later = former.hand_older_record(30).await;
     assert_refused(arrived_later, TAKEN_AWAY_REFUSAL).await;
-    assert_eq!(work.outstanding_work(), 0);
+    assert_eq!(work.queued() + work.outstanding_work(), 0);
 
     former.claim_moved_branch().await;
     former.processor.stop().await;

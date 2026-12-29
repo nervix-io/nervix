@@ -111,8 +111,8 @@ impl ParametrizerBranchChanges {
         ParametrizerBranchChangesReceiver { rx, cursor }
     }
 
-    /// Records every `Remove` or `Drain` entry from `changes` into the recent-change ring, falling
-    /// back to a rescan if a key fails to decode. Returns whether any removal or drain was found.
+    /// Records every `Remove` or `Release` entry from `changes` into the recent-change ring, falling
+    /// back to a rescan if a key fails to decode. Returns whether any removal or release was found.
     pub(in crate::runtime) fn announce_publication_removals(
         &self,
         changes: &[BranchDecisionChange],
@@ -120,7 +120,7 @@ impl ParametrizerBranchChanges {
         let has_removal = changes.iter().any(|change| {
             matches!(
                 change.kind,
-                BranchDecisionKind::Remove | BranchDecisionKind::Drain
+                BranchDecisionKind::Remove | BranchDecisionKind::Release
             )
         });
         if !has_removal {
@@ -130,7 +130,7 @@ impl ParametrizerBranchChanges {
             for change in changes {
                 if !matches!(
                     change.kind,
-                    BranchDecisionKind::Remove | BranchDecisionKind::Drain
+                    BranchDecisionKind::Remove | BranchDecisionKind::Release
                 ) {
                     continue;
                 }

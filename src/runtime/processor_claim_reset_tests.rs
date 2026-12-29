@@ -208,7 +208,6 @@ impl CountingUnit {
             INPUT_CAPACITY,
             unit.transition.current,
         );
-        input.run_on_node();
         let processor = unit.start(&input).await;
         Self {
             unit,
@@ -481,16 +480,9 @@ impl CountingUnit {
     /// Has the partition end each of its branches, as its owner does once a branch had no input for
     /// longer than it lives.
     async fn end_idle_branches(&self) {
-        let mut owner = self.partition.service.owner.lock().await;
-        let ended = owner
-            .as_mut()
-            .expect("the unit's node owns the partition")
-            .expire(Timestamp::from_unix_nanos(i64::MAX))
-            .expect("the partition has branches to end");
-        assert!(
-            self.partition.service.publish(&ended),
-            "the owner's decision applies to the table it published"
-        );
+        self.partition
+            .expire_at(Timestamp::from_unix_nanos(i64::MAX))
+            .await;
     }
 
     /// Waits until the unit took every row and every claim report that was queued before.
@@ -1384,13 +1376,13 @@ fn asks_again(report: &ClaimProgress, key: &BranchKey) -> bool {
 /// key, and the unit builds the branch once the reset let go of the key.
 #[nervix_primitives::test]
 async fn a_claimed_branch_that_waits_for_memory_gives_way_to_a_reset() {
-    let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
+    let unit = RepartitionedUnit::on(small_quiesce_executor(), SNAPSHOTS_LATER);
     let beta = tenant("beta");
     unit.store_crashed_unit(&beta).await;
     let mut claims = DrivenClaims::begin(&unit, unit.parts());
     assert!(!claims.runs(&beta));
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
-    let held = HeldBulkMemory::hold(&unit.executor);
+    let held = HeldQuiesceMemory::hold(&unit.executor);
     let Some(install) = claims.progress(installed_claim(&beta, 4)).install else {
         panic!("a claim that brought its key's state asks for the key's branch");
     };
