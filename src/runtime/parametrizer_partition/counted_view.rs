@@ -337,6 +337,7 @@ impl BranchTableView {
         // key, and a count with a second handle looks used.
         let mut swept = Self {
             branches: LinkedBranches::with_order_of(&self.branches),
+            released: self.released,
             version: self.version,
             owner: self.owner.clone(),
             heard: self.heard,

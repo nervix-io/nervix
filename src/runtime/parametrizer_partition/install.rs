@@ -750,7 +750,7 @@ impl Runtime {
                             owner.table.take_staged_given(),
                         );
                         if pending.carried_catalog_done {
-                            begun.catalog_done = true;
+                            begun.mark_inherited_catalogs_finished();
                         }
                         owner.transition = Some(if pending.resumed {
                             begun.resumed()
