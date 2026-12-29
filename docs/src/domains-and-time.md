@@ -203,16 +203,15 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    the resting units wake up with the domain and send what fell due meanwhile, once.
 3. **Held work is cut and reported.** Work that cannot move on does not hold the stop open: messages
    a `REQUIRED WAIT` retains, records an emitter holds for a retry with those that waited behind
-   them, and rows a reorderer or correlator holds until their time or their partner. Until each kind
-   has a saved form, the stop cuts it as stopping always has: its sources hear "not processed", so
-   an acknowledged source delivers it again after `START` and a `MODE NO ACK` source loses it. The
-   rows a window retains are not held work: the window confirmed each as it admitted it, so they
-   stay in its saved state, nothing about them is cut and no source sends them again. Because
-   windows and WASM guests rest once confirmation begins, a result that falls due between
-   confirmation and teardown stays in that saved state too, so the stop cuts nothing for it and
-   `START` sends it once. A reorderer
-   saves the rows it holds only so that a crash does not lose them: the stop cuts them, and its last
-   copy is an empty one, so no row returns beside the one its source sends again. What an
+   them, and rows a reorderer or correlator holds until their time or their partner. The stop cuts
+   all of it: its sources hear "not processed", so an acknowledged source delivers it again after
+   `START` and a `MODE NO ACK` source loses it. The rows a window retains are not held work: the
+   window confirmed each as it admitted it, so they stay in its saved state, nothing about them is
+   cut and no source sends them again. Because windows and WASM guests rest once confirmation
+   begins, a result that falls due between confirmation and teardown stays in that saved state too,
+   so the stop cuts nothing for it and `START` sends it once. A reorderer and a correlator save what
+   they hold only so that a crash does not lose it: the stop cuts it, and the last copy of each of
+   their branches is empty, so nothing returns beside what its source sends again. What an
    ingestor's pause buffer still retains at the stop is discarded.
 4. **The domain's tasks end** and the final snapshot is written. Apart from what step 3 cuts, a
    graceful stop negatively acknowledges nothing and drops nothing.
@@ -518,156 +517,33 @@ maximum batch size releases a buffer that has reached it as soon as no retry is 
 
 ### Saving A Domain On Request
 
-A running domain saves what it remembers, and copies it to other servers, on a schedule: most states
-once every [`RUNTIME_STATE_SNAPSHOT_INTERVAL`](sizing.md#membership-and-replication), 30 seconds by
-default. Until then a change is in the memory of one server only, and a crash of that server loses
-it. `SYNC` has the state of the active domain saved and copied now, and answers once all of it is as
-safe as the statement asks. Use it before work that could cut a server off without warning, or when
-what the domain just took in must survive a crash from now on:
+A running domain saves what it remembers, and copies it to other servers, on a schedule. A crash can
+lose what changed last. `SYNC` has the state of the active domain saved and copied now, and answers
+once all of it is as safe as the statement asks. Use it before work that could cut a server off
+without warning, or when what the domain remembers now must survive a crash:
 
 ```plexus,ignore
 SYNC { DURABLE | IN MEMORY } TO { OWNER | <n> REPLICAS | ALL REPLICAS } [CANCEL AFTER <duration>];
 ```
 
-The level counts for every partition of every graph node on its own, and a graph node without
-partitions counts as one. The server that runs a partition is its owner, and the servers that keep a
-copy of its state are its replicas:
+For example, `SYNC DURABLE TO 1 REPLICAS;` answers once the server that runs each partition, its
+owner, and at least one of the servers that keep a copy of it, its replicas, have the partition's
+state on disk. That state then survives a power failure of both servers and the loss of either one.
 
-| Level | A partition reaches it once |
-| --- | --- |
-| `DURABLE TO OWNER` | its owner has its state on disk |
-| `DURABLE TO <n> REPLICAS` | its owner and at least `<n>` of its replicas have its state on disk |
-| `IN MEMORY TO <n> REPLICAS` | at least `<n>` of its replicas hold its state, if only in memory |
+[Saving State](shutdown.md#saving-state) describes saving from end to end: [what each level protects
+against](shutdown.md#what-each-level-protects-against), [what a `SYNC`
+covers](shutdown.md#what-a-sync-covers), [which state has no saved
+form](shutdown.md#what-has-no-saved-form), [what the statement waits
+for](shutdown.md#what-a-sync-waits-for) and [how it ends](shutdown.md#how-a-sync-ends).
 
-On disk means that the state was written and synchronized, so it survives a power failure. `ALL
-REPLICAS` asks for as many replicas as the cluster keeps of every partition, its
-[`RUNTIME_STATE_REPLICA_COUNT`](sizing.md#membership-and-replication). Different partitions can have
-their replicas on different servers. `IN MEMORY` is the least the statement waits for: a replica
-stores its copy as it always does, and the statement does not wait until the disk has it. Both parts
-of the level are always written, since neither has a default. There is no `IN MEMORY TO OWNER`,
-because the owner's memory is where the state already is.
+Both parts of the level are always written, since neither has a default. `ALL REPLICAS` asks for as
+many replicas as the cluster keeps of every partition, its
+[`RUNTIME_STATE_REPLICA_COUNT`](sizing.md#membership-and-replication). There is no `IN MEMORY TO
+OWNER`, because the owner's memory is where the state already is.
 
-The domain runs on while a `SYNC` waits. No input is paused, no other change of the domain has to
-wait for it, and the regular saves keep their schedule.
-
-#### What A Sync Covers
-
-A `SYNC` covers every change the domain's graph nodes had made to their state before the statement
-was sent. A branch that had only just appeared is covered as well, and so is what an operator
-[changed in the state](state-inspection.md#changing-state): no loss that the level covers brings
-back a row that a `DELETE ... STATE` removed, or undoes what an `UPDATE ... STATE` corrected. What
-changes after the statement was sent may be saved with it or not. Each partition is saved at a
-moment of its own, so the saves together are no picture of the domain at one instant; a
-[backup](backup-and-restore.md) takes one. A graph node created after the request is not covered,
-and one that is dropped meanwhile is left out of the answer. [What Each Graph Node
-Keeps](control-plane.md#what-each-graph-node-keeps) lists the states.
-
-A graph node that runs on every server, such as the ingestor of an HTTP endpoint, keeps a state of
-its own on each of them, and no other server copies it. No replica is asked for it, whatever the
-level: `DURABLE` saves it on its own server, and `IN MEMORY` has nothing to do. The answer has one
-entry for each server that ran the graph node at the request. A cordoned server goes on running it,
-so it saves its part like every other one. A server that leaves meanwhile takes its part with it,
-and that part fails, whether the server crashed or was shut down.
-
-A relay's materialized state is covered as a read would show it. A row the relay took and still has
-queued for the state is not in it yet, so the statement does not cover that row.
-
-The rows a reorderer holds back are covered too, and a crash or a lost server leaves them as it
-leaves its regular copies. A `STOP` or a move cuts them all the same, whatever was saved before: a
-source that waits for their acknowledgement sends them again, and a `MODE NO ACK` source loses them
-([Held Rows When A Node Is Lost](processors.md#held-rows-when-a-node-is-lost)).
-
-Of a WASM guest a `SYNC` covers what the guest [saved of
-itself](wasm-state.md#what-survives-a-failure) after each of its callbacks. Input that a guest keeps
-for later without putting it into its save is in no copy. If the guest is lost, a source that waits
-for the acknowledgement of that input sends it again, and a `MODE NO ACK` source loses it.
-
-Some states have no saved form, so neither the schedule nor a `SYNC` saves them. The last line of
-the answer names each graph node that keeps one, and the statement succeeds beside it:
-
-| In the answer | What the graph node keeps |
-| --- | --- |
-| `correlator_records` | Records a correlator holds until their partner arrives |
-| `required_wait_messages` | Messages a `REQUIRED WAIT` holds until their state is present |
-| `emitter_uncommitted_records` | Records an emitter has not completed |
-| `iceberg_staged_rows` | Rows an Iceberg emitter staged for its next commit |
-| `rate_limit_allowances` | What an ingestor's `RATE LIMIT` still allows |
-
-What an emitter has delivered is no state of the graph, and the answer does not name it. The series
-that a [Prometheus exposition emitter](emitters.md#prometheus) serves are such output: they start
-from nothing when its server restarts or another server takes the emitter over.
-
-#### What A Sync Waits For
-
-A `SYNC` has no time limit of its own. What cannot be saved or copied yet is waited for, and the
-statement goes on by itself once it can be. It follows a partition that moves to another server, and
-a replica that takes the place of another. `CANCEL AFTER <duration>` calls the statement off once
-its time has passed, counted from when it was admitted.
-
-[`SHOW OPERATIONS`](#ending-a-waiting-operation-by-hand) lists what a `SYNC` waits for, one row for
-each graph node, server and reason with the number of its partitions. `DESCRIBE DOMAIN` lists the
-same as `sync waits for`, below the `sync` with its id, and `SHOW CLUSTER STATUS` under `[syncs]`.
-The leader runs every `SYNC`, so another node answers `known to the leader` there.
-
-| What it waits for | When |
-| --- | --- |
-| `a server to run it` | No server runs the partition |
-| `its owner to begin` | The owner takes the partition over, starts it or hands it to another server, has not answered yet, or is no longer among the servers the cluster sees as live. Or another server is being prepared to take the partition over |
-| `its owner to save <states>` | The owner saves these states. A processor that could not bring its branches back on that server has nothing to save there: the server's log says why, and the statement waits until the processor moves |
-| `capacity on its owner to save <states>` | The owner has no free worker or no memory for the save until other work returns some |
-| `more servers to keep copies (<n> assigned)` | The cluster has too few servers for the replicas the level asks for. A cluster of one server waits for a second one, for example |
-| `replicas on <servers>` | These servers have not confirmed their copies |
-| `a majority of the cluster to confirm its leader` | Every partition reached the level, and the leader makes sure that it still leads before it answers |
-
-What a partition waits for is what its owner said last. The leader keeps showing it while it cannot
-reach that server, until the server answers again or the cluster no longer sees it as live.
-
-A server that the cluster [counts as lost](interconnect.md#judging-a-run-lost) may still answer
-while another one is being prepared to take its partitions over. That one goes on from a copy which
-may be older than what the first server saves now, so these partitions wait. If the first server
-keeps them after all, the statement goes on with it. If the other one takes a partition over, the
-statement fails.
-
-A replica counts from its confirmation until the cluster no longer sees it as live. One that is lost
-just before the answer may therefore still be counted, like one that is lost right after it. A
-replica stores its copy before it confirms, so one that only restarts still has it.
-
-While the keys of a repartitioned parametrizer move to their new partitions, the partitions they
-leave are covered as well. A key could move from a partition that has not saved it yet to one that
-already did, so the statement then asks the partitions once more. A key that moves after the answer
-is as safe as [its move](partitioned-branches.md#guarantees-and-failures) leaves it.
-
-#### How A Sync Ends
-
-A `SYNC` succeeds once every partition has reached the level. It fails in two cases, and its answer
-then says how far each partition came:
-
-- **It is called off.** `CANCEL '<id>'` does that, and so does its `CANCEL AFTER`. The client that
-  sent it calls it off by interrupting it or by closing its session. It also ends when the domain
-  begins to stop, because a `STOP` does not wait for a `SYNC`, and when the server that runs it
-  loses the leadership.
-- **A partition can no longer reach the level.** The first such partition ends the statement. The
-  answer says of each other partition whether it had reached the level or what it still waited for.
-
-A partition fails for one of two reasons:
-
-- `its owner was lost`: the server that ran the partition left or restarted, or a failover or a
-  forced recovery put another one in its place. What took its place may have started from an older
-  copy, one without a change the `SYNC` covers. The statement cannot know, so it fails even when
-  nothing is missing: it may fail without need, but it never reports a safety that was not reached.
-  No other server has a copy of the part a graph node keeps on every server, so that part fails with
-  its server: once the server restarted, or once the cluster counts it as lost. A server that [runs
-  no graph](control-plane.md#a-node-that-runs-no-graph) loses its partitions like one that is down.
-  A planned move hands the whole state over and fails nothing, unless the server that the partition
-  left restarts at the same moment. A server that cannot write to its disk stops itself
-  ([Local Database Failures](shutdown.md#local-database-failures)), so a failed disk shows as a lost
-  owner as well.
-- `its owner could not save it`: the save failed on a server that goes on. The log of that server
-  says why.
-
-Whichever way it ends, what was saved stays saved, and running the statement again is safe. Nothing
-of a `SYNC` is stored, neither the request nor how it ended. A client that lost its connection to a
-running `SYNC` sends the statement again.
+The domain runs on while a `SYNC` waits, for as long as that takes. `CANCEL AFTER <duration>` calls
+the statement off once its time has passed, counted from when it was admitted, and [`CANCEL
+'<id>'`](#ending-a-waiting-operation-by-hand) does so at any time.
 
 A `SYNC` that can never succeed is refused at once:
 
@@ -675,8 +551,8 @@ A `SYNC` that can never succeed is refused at once:
   domain that another command has paused for a moment counts as running.
 - `SYNC asks for 2 replicas of every partition, and the cluster keeps 1
   (RUNTIME_STATE_REPLICA_COUNT)`
-- `SYNC asks for all replicas, and the cluster keeps none (RUNTIME_STATE_REPLICA_COUNT is 0)`. That
-  is the default, and `DURABLE TO OWNER` is the only level such a cluster can reach.
+- `SYNC asks for all replicas, and the cluster keeps none (RUNTIME_STATE_REPLICA_COUNT is 0)`.
+  `DURABLE TO OWNER` is the only level such a cluster can reach.
 
 It never runs inside a transaction. Queuing one is refused with `SYNC cannot be queued in a
 transaction`, and the open transaction keeps its other statements. It takes no `ENFORCE AFTER`, and

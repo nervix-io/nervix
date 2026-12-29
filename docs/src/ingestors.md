@@ -710,13 +710,13 @@ including endpoint ingestors, which serve on every node, and ingestors whose sch
 move. It also ignores `ON QUIESCE`. Already admitted payloads continue through their routes, route
 buffers are force-flushed whatever their `FLUSH EACH` cadence, and Nervix waits for their ACK roots
 to resolve before the ingestor session stops, so offsets, acknowledgements, and deletes complete for
-work that reached its emitters. The save waits for those roots with no limit of its own; a root
-that waits on held work with no saved form yet is cut with that work and negatively acknowledged,
-and the ingestor's redelivery contract applies. A raw quiesce buffer is outside runtime
-graph work, so a shutdown discards what it retained instead of replaying it. See
-[Planned Ownership Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover)
-and [Shutdown And Recovery](shutdown.md#connector-contracts) for the per-ingestor acknowledgement and
-redelivery contract at shutdown.
+work that reached its emitters. The save waits for those roots with no limit of its own; a root that
+waits on held work is cut with that work and negatively acknowledged, and the ingestor's redelivery
+contract applies. A raw quiesce buffer is outside runtime graph work, so a shutdown discards what it
+retained instead of replaying it. See [Planned Ownership Handoffs And
+Failover](control-plane.md#planned-ownership-handoffs-and-failover) and [Shutdown And
+Recovery](shutdown.md#connector-contracts) for the per-ingestor acknowledgement and redelivery
+contract at shutdown.
 
 Ordinary model-alteration quiesce still does not wait for downstream ACK chains. Already admitted
 route batches continue downstream, and an ingestor item not yet acknowledged, committed, or deleted is
@@ -2297,9 +2297,8 @@ librdkafka reconnects to a broker it lost by itself, first after `reconnect.back
 then at most `reconnect.backoff.max.ms` (10 s) apart, which the client's `CONFIG` can set; the
 cadence paces when the ingestor calls it again.
 
-`OFFSET BY DOMAIN` is at-least-once. A commit records the partition's next offset in memory. Nervix
-persists the offsets on the runtime state snapshot interval, whenever a node stops executing the
-domain and when a [`SYNC`](domains-and-time.md#saving-a-domain-on-request) asks for it. When the
+`OFFSET BY DOMAIN` is at-least-once. A commit records the partition's next offset in memory, and
+Nervix saves the offsets [like every other state](shutdown.md#when-state-is-saved). When the
 ingestor has state replicas, a commit completes only after every replica has acknowledged it. Crash
 recovery may therefore restart from a slightly stale persisted offset snapshot. The leader watches
 Kafka partition topology and commits any rebalance through the strongly consistent domain schedule,
