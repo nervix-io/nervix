@@ -704,9 +704,10 @@ own contract.
   [Backup And Restore Architecture](docs/src/backup-and-restore-architecture.md) Statements, CLI
   and console, archive section and record tables, operator limits and failure reports belong in
   [Backup And Restore](docs/src/backup-and-restore.md).
-- Shutdown phases and deadlines, signals, terminating placement eligibility, intake stop, graph
-  drain and force flush, terminal teardown and startup recovery. Extend the single canonical
-  [Shutdown And Recovery](docs/src/shutdown.md) chapter.
+- When runtime state is saved, copied and forced to disk, what each level of a `SYNC` protects
+  against and what survives a loss, plus shutdown phases and deadlines, signals, terminating
+  placement eligibility, intake stop, graph drain and force flush, terminal teardown and startup
+  recovery. Extend the single canonical [Shutdown And Recovery](docs/src/shutdown.md) chapter.
 - Modeling and validating missing values, state variants, required identities, conversion
   failures and boundary representations. [Typed States And Validation Boundaries](docs/src/typed-states.md)
 - Label vocabulary and owners, captured policy and checks, owner commit paths, inspection and
@@ -1277,6 +1278,15 @@ apply throughout the transition.
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
+
+### Saving state
+
+- Each kind of runtime state has one way to be saved and one way to be copied. The regular save,
+  `SYNC` and the last save of a stop all use them, and a new kind of state joins them in the change
+  that adds it, by [Adding A Kind Of State](docs/src/shutdown.md#adding-a-kind-of-state).
+- Nothing reports state as durable before it is forced to disk, and no replica confirms a copy it
+  does not hold.
+- A statement that waits for a save never holds up messages, transactions or a stop.
 
 ### Branch-local runtime state
 
@@ -2312,6 +2322,8 @@ without being a fix itself, keeps that scenario green before and after.
   Playwright-facing steps and public browser flow.
 - Use explicit conditions with generous bounded timeouts and useful failure messages. Use short
   polling intervals only within these waits. A bound that works only on an idle host is a test defect.
+- A test that needs saved state calls `SYNC`. Only a test of the regular save waits for its
+  interval. [Saving State](docs/src/shutdown.md#saving-state)
 - Run all scenarios alongside the rest, with no isolation or blocking through tags, locks or
   harness modes such as `@exclusive`. Use only declared weights and retry shares. `@slots_N` on a
   feature, rule, scenario or examples block declares measured load. Use the largest inherited
