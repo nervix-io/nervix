@@ -3714,7 +3714,7 @@ The node's client emitter endpoint owns competing consumer attempts and physical
 continues to own flush, branch routing, quiesce, ingestor ACK propagation and message errors. No
 connector crate reads the native output or chooses its graph semantics.
 
-The host prepares one write for one of four emitter contracts. A **record emitter** receives
+The host prepares one write for one of five emitter contracts. A **record emitter** receives
 keys, prepared payloads, headers, optional ordering groups, envelopes, timestamps, and the identity
 the host assigned each record of the write. For each new payload, the host calls
 `RecordEmitter::prepare_payload` with the codec's bytes and the payload's execution time.
@@ -3729,18 +3729,22 @@ acknowledgements; it encodes its external representation from those columns. A *
 emitter** receives the same projected columns one carrier at a time and prepares requests from them
 once: each prepared request is the exact bytes the connector will send and the source positions of
 the rows it carries. The host retains every prepared request and hands it back, under an identity
-it assigns for the write, until the connector answers for it. An **HTTP request emitter** opens
+it assigns for the write, until the connector answers for it. A **row write emitter** receives the
+same run of projected carriers as a row emitter and answers with the writes it would make of them;
+the host then hands each write over under a key, with the mapped columns of its rows, until the
+connector learns what became of it ([Row write emitters](#row-write-emitters)). An **HTTP request
+emitter** opens
 with the request head its statement fixes, the validated method, the target normalized on the
 client's origin and the declared headers, and receives prepared requests: each carries the identity
 the host assigned it, its admission time, and the exact body bytes the codec produced or no body at
 all, which the connector sends with that head. The host evaluates `VALUES` once per
-batch and excludes rows with mapping errors before calling a row emitter or a row request emitter. It
+batch and excludes rows with mapping errors before calling an emitter that takes mapped rows. It
 retains the ACKs of the source rows every record, mapped row or request carries, so no runtime ACK
 map enters the connector. Each publish is one call per write, never a virtual call per row. An HTTP
 request emitter's write is one request: the host resolves its record from the response before it
 hands over the next request.
 
-The host compiles a row or row request emitter's `VALUES` projection before opening that emitter. A failed VM
+The host compiles the `VALUES` projection of an emitter that takes mapped rows before opening that emitter. A failed VM
 inference or compilation retains its typed VM report beneath a `MappedValuesError` that names the
 connector and the emitter, then the emitter-initialization context. The emitter follows its existing
 initialization retry policy; the connector never receives a partially compiled mapping.
@@ -4393,6 +4397,54 @@ the row, a `refused` error of the `publish` operation. Every request answers for
 rows and every later request's unresolved for the host to retry. The host retains per-row outcomes,
 while the connector divides the unresolved rows on the next attempt.
 
+### Row write emitters
+
+A store that recognizes a request it already took needs more than a row emitter's contract gives. A
+row emitter's rows are mapped and divided again on every attempt, so the request after a lost answer
+can carry other rows, or other values where `VALUES` calls a volatile function. A **row write
+emitter** implements `RowWriteEmitter` instead, and the host keeps each of its writes whole:
+
+1. `prepare(rows)` receives every run of successive carriers of one source relay and branch, plans
+   the writes and names the rows no write can carry. It measures candidates with the encoder it
+   sends with, under the shared division rule, and performs no external write. The host refuses a
+   plan that leaves a row out, names one twice, names one it was not given or changes their order.
+2. `publish(writes)` receives at most `outstanding_writes()` writes, each with an
+   `EmitterRowWriteKey`, its rows and their mapped columns. The host retains a write before it hands
+   it over, so an attempt cut short at any point still leaves the write to be repeated.
+3. The connector answers each write with one `RowWriteAnswer`, or leaves it without an answer.
+
+| What the connector learned | Answer | What the host does |
+| --- | --- | --- |
+| The destination applied the write | `Delivered` | Confirms its rows |
+| It applied nothing, and named the rows it refuses | `RowsRefused` | Rejects those rows and makes one new write of the others |
+| It applied nothing because of the write's rows, and named none | `Refused` | Divides the write into halves; rejects the row of a write that holds one |
+| The write was never made, or proved to have changed nothing for another reason | `NotWritten` | Returns its rows to the pending rows, to be planned again |
+| Nothing the connector can prove | no answer | Hands over the same write under the same key at the next attempt, alone, before it plans another |
+
+A key names one write and its exact content. The host never gives it to other rows, to other values
+or to the same rows in another order, and a write made from part of another one gets a key of its
+own. A connector whose store takes a request identity sends the key as that identity; one whose
+store has none ignores it and still gets the same rows again. What a connector must also keep to
+repeat a request, such as the statement's text, the values a guard compares or the handle of a
+request the store runs, it keeps in its own memory under the key, from before its first network
+call for that key until it answers for it. A key that arrives without such a record was never sent.
+The write stays with the connector instance that took it, across `suspend` and `resume` too, so
+settings that changed since never reach it.
+
+`RowsRefused` and `Refused` state that the destination applied no row of the write. A connector that
+cannot prove that leaves the write unanswered and reports the failure with
+`RowWriteOutcome::fail`. It never divides such a write and never sends its rows under another
+identity.
+
+Dividing a refused write into halves finds one refused row among a thousand in about twenty writes,
+where writing the rows one at a time takes a thousand. Every part is a write of its own, sent in
+source order ahead of the rows after it. With one outstanding write the destination therefore takes
+all rows in source order; with several, the parts of a refused write follow the writes that were
+already handed over beside it.
+
+An emitter whose entity takes a write whole declares no partial transfer, so this contract has no
+answer for a write that was partly applied.
+
 ### Database emitters
 
 The database emitters divide the whole run. ClickHouse measures the complete binary body,
@@ -4470,8 +4522,10 @@ shrink with a candidate: `connector-row-request-division` the division rule and 
 envelope grouping and the exact container bytes, `codec-bounded-encodings` and
 `bounded-write-limits` the exact sizes under `MAX SIZE`, `emitter-row-preparations` and
 `emitter-retained-payloads` the membership and byte-for-byte retry, text and typed headers
-included, `sqs-batch-requests`, `mqtt-publish-packets`, `postgres-insert-measures` and
-`mysql-insert-measures` the connector-specific measures. `prometheus-sample-encoding` checks the
+included, `emitter-row-writes` the writes a row write emitter makes whole, under one key and with
+one content each until they are answered for, `sqs-batch-requests`, `mqtt-publish-packets`,
+`postgres-insert-measures` and `mysql-insert-measures` the connector-specific measures.
+`prometheus-sample-encoding` checks the
 bytes of the object a query ingestor delivers for a sample against the vocabulary's declaration. The
 MySQL property compares the complete statement and bound parameters with the driver's binary
 serializer, including qualified table names, quoted column keys, nulls and nonempty slices of a

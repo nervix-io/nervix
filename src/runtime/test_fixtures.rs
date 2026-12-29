@@ -2321,6 +2321,77 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
     }
 }
 
+/// One buffered batch whose rows hold `values`, each with an acknowledgement root of its own, and
+/// the completions of those roots in row order.
+pub(super) fn acknowledged_batch(
+    values: &[i64],
+    execution_now: i64,
+) -> (EmitterPublishBatch, Vec<AckCompletion>) {
+    acknowledged_batch_from("test_relay", values, execution_now)
+}
+
+/// The batch and completions of [`acknowledged_batch`], from the source relay `relay`.
+pub(super) fn acknowledged_batch_from(
+    relay: &str,
+    values: &[i64],
+    execution_now: i64,
+) -> (EmitterPublishBatch, Vec<AckCompletion>) {
+    let mut messages = Vec::with_capacity(values.len());
+    let mut completions = Vec::with_capacity(values.len());
+    for value in values {
+        let (acks, completion) = AckSet::root();
+        messages.push(RelayMessage {
+            key: None,
+            record: test_runtime_row([("value".to_string(), RuntimeValue::I64(*value))]),
+            acks,
+        });
+        completions.push(completion);
+    }
+    let batch = RelayRecordBatch::from_messages(input_schema(), messages)
+        .assured("the fixture's rows match the emitter input schema");
+    (
+        EmitterPublishBatch::from_input(
+            named(relay),
+            batch,
+            Timestamp::from_unix_nanos(execution_now),
+        ),
+        completions,
+    )
+}
+
+/// The projection of an emitter of `kind` whose `VALUES` map each named column to its expression
+/// over rows of `schema`.
+pub(super) fn values_projection(
+    kind: nervix_models::ConnectorKind,
+    schema: &CompiledSchema,
+    values: &[(&str, &str)],
+) -> MappedValuesProjection {
+    let emitter: EmitterName = named("test_emitter");
+    let mut mappings = Vec::with_capacity(values.len());
+    for (column, raw) in values {
+        mappings.push(nervix_models::EmitterValueMapping {
+            column: (*column).to_string(),
+            expression: expression(raw),
+        });
+    }
+    let mapping = MappedValuesPlan::decide(
+        &emitter,
+        &crate::emitter_start_plan::EmitterPlanLabel::new(kind),
+        &mappings,
+        None,
+    )
+    .assured("the fixture's mapping lowers");
+    MappedValuesProjection::compile(MappedValuesProjectionInit {
+        vm_settings: nervix_vm::VmSettings::default(),
+        emitter: &emitter,
+        mapping: &mapping,
+        input_schema: schema.arrow_schema(),
+        input_sensitivity: schema.vm_sensitivity(),
+        udfs: None,
+    })
+    .assured("the fixture's mapping compiles over its schema")
+}
+
 /// A completed owner must leave no runtime event queued. Refresh the task's cooperative budget
 /// before polling the shared asynchronous receive API, so budget exhaustion cannot hide an event.
 pub(crate) async fn assert_no_runtime_events(events: &mut broadcast::Receiver<RuntimeEvent>) {

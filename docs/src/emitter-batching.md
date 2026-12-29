@@ -249,6 +249,10 @@ members the transport actually identifies.
 | The destination definitively refuses a payload the emitter does not divide | Reject every included member with one shared `refused` / `publish` error reference |
 | The destination refuses a row request of several members as a whole, in an answer that names none of them, and the emitter divides it | Replace the request with the parts the emitter prepared from its bytes, each a run of its members with the request's execution time, and send them at once ahead of later requests; each part's answer settles only its own members |
 | A native row write reports row-specific refusal | Preserve identified successes; isolate rows where the native contract requires it and reject only refused members |
+| The destination proves that a row write under a key applied nothing, and names the rows it refuses | Reject those rows; put the write's other rows into one new write under a new key |
+| The destination proves that a row write under a key applied nothing, and names no row | Divide the write into two halves in source order, each under a new key, and send them ahead of later rows; reject the row of a write that holds one |
+| A row write under a key was never made, or proved to have changed nothing for a reason that is not its rows | Return its rows to the pending rows; the next attempt plans new writes for them, together with rows that arrived since |
+| No answer tells whether a row write under a key was applied | Keep the write whole: its key, its rows in their order and the values its `VALUES` gave them. The next attempt sends exactly that write again, alone, before it plans any other |
 | The answer is missing or an infrastructure attempt fails | Keep unresolved membership and prepared bytes; apply physical retry backoff |
 | An OTLP response, over gRPC or HTTP, exceeds Nervix's declared receive limit after the collector may have accepted the export | End that request without an automatic resend; report each member as `unavailable` / `publish` with one shared error reference and no collector code, keeping the members for error handling even if a drain is interrupted; send later requests after that handling finishes |
 | A transfer breaks after it wrote some payloads | Settle the payloads it wrote by the emitter's `ON LOST IN FLIGHT`: `RESEND` keeps their membership and prepared bytes, `ASSUME DELIVERED` delivers every member and releases the payload, `FAIL` releases the payload and fails each member as `unavailable` / `publish` with its outcome unknown; the payloads it never wrote stay unresolved, and the attempt is retried |
@@ -259,6 +263,34 @@ uses its original bytes and members. It does not rerun transforms, refresh obser
 regroup the payload, resend an already confirmed member or add later arrivals. Native row paths
 that reconstruct a request retain their unresolved row set and accepted execution snapshot;
 MongoDB's identified successes are excluded even when the write concern was not met.
+
+### Row writes that are repeated whole
+
+Some stores recognize a write they already took by an identity sent with it, and answer the second
+request with the outcome of the first. That helps only if the second request says exactly what the
+first one said. An emitter for such a store hands its rows over as **row writes**: the host gives
+each write a key, and keeps the write whole until its outcome is known.
+
+For example, three rows arrive and go out as one write under key `A`. The connection breaks before
+the store answers, and two more rows arrive meanwhile. The next attempt sends key `A` again with
+the same three rows, and nothing else. Once the store has answered for `A`, the two later rows go
+out in a write of their own, under key `B`.
+
+The host retains the mapped Arrow columns of the write, not only the source rows, because
+evaluating `VALUES` again can give other values: `uuid_v4()`, `uuid_v7()` and a UDF declared
+`VOLATILE` give a new value each time. A column that `VALUES` passes through shares its memory with
+the source carrier, and a computed column is the only copy of its values. Its bytes count in
+`nervix_held_memory_by_holder_bytes{holder="emitters"}` from the moment the rows are mapped until
+the last write that shares the column is settled. The host keeps no encoded request beside the
+columns: the connector encodes the same columns again.
+
+A key belongs to one write for as long as the write lives. A smaller write made from a refused one,
+and rows planned again, get new keys, so a key never stands for two different contents. A write
+that has no answer never moves to another connector instance: an alteration, a move and a stop
+finish it first, as they finish every prepared payload.
+
+Keys are volatile. A process loss forgets them, so the rows a source sends again after it go out
+under new keys, and the store cannot tell them from new rows.
 
 A transfer that breaks partway leaves the members of what it wrote with no outcome at all. Its
 connector names, in the order it wrote them, every payload or request the transfer had at least
@@ -330,6 +362,9 @@ for exact family names, labels and observation units:
   include additional content, such as a Sentry envelope.
 - A retry of retained bytes adds attempts, not another payload preparation. A native row path
   that reconstructs its request observes its new preparation. Neither count alone proves delivery.
+- `nervix_emitter_records_unanswered_total` counts the source records of row writes whose attempt
+  ended without an answer. It separates an uncertain outcome from a retry, a confirmation and a
+  failure, and it is no count of duplicates: the store may not have applied any of them.
 - Retry record totals count unresolved source records presented again, including the first forced
   flush or live drain of an already pending retry. Confirmed, rejected and staged members stay
   outside that total.

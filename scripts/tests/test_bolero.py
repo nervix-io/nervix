@@ -643,6 +643,7 @@ class InventoryTests(unittest.TestCase):
             "codec-bounded-encodings",
             "emitter-row-preparations",
             "emitter-retained-payloads",
+            "emitter-row-writes",
             "sqs-batch-requests",
             "sqs-queue-plans",
             "iceberg-declared-outcomes",

@@ -5922,10 +5922,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__emitter_record_writes__tests__bolero_preparations_are_kept_exactly_when_every_row_is_answered_once_in_order/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "emitter-row-preparations"
-invariant = "A generated row request preparation, spoiled by repeated, swapped, dropped, foreign or refused members or an empty request, is kept request by request and byte for byte exactly when every selected row is one request's member or refused, no request is empty and members follow source order, and otherwise fails without a retry with the first violation a reference finds."
+invariant = "A generated preparation of the rows one batch or a run of up to three hands over, spoiled by repeated, swapped, dropped, foreign or refused members or an empty request, is kept request by request and, for a row request emitter, byte for byte exactly when every row handed over is one request's member or refused, no request is empty and members follow source order, and otherwise fails without a retry with the first violation a reference finds."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"
@@ -5947,6 +5947,21 @@ package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/emitter_record_writes.rs"
 test = "runtime::emitter_record_writes::tests::bolero_retained_payloads_are_written_unchanged_until_answered"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__emitter_row_writes__tests__bolero_row_writes_reach_a_table_that_recognizes_their_keys_exactly_once/corpus"
+domain_version = 1
+features = []
+id = "emitter-row-writes"
+invariant = "Against a model table that takes each key once and refuses whole writes, across lost requests, lost answers, writes not made, batches that arrive between attempts and batches given up, every key comes with the content it first came with and never returns once answered for, no new write is made beside an unanswered one, every row the table can take is written once and acknowledged, every refused row is rejected and never written, a row of a batch given up is written at most once, and nothing stays held at the end."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_row_writes_tests.rs"
+test = "runtime::emitter_row_writes::tests::bolero_row_writes_reach_a_table_that_recognizes_their_keys_exactly_once"
 test_target = "lib"
 
 [[target]]
