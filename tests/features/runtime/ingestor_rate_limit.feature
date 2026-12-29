@@ -2220,10 +2220,10 @@ Feature: Ingestor rate limits
       """
 
     Examples:
-      | entity         | body                                                                                                             |
-      | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE NO ACK        |
-      | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                  |
-      | SQS QUEUE      | sqs_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                     |
+      | entity         | body                                                                                                      |
+      | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE NO ACK |
+      | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s           |
+      | SQS QUEUE      | sqs_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s              |
 
   @kafka_pause_return
   Scenario Outline: A Kafka ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every record once in order
@@ -2691,10 +2691,10 @@ Feature: Ingestor rate limits
       """
     Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
       """
-      "seq":1,
-      "seq":2,
-      "seq":3,
-      "seq":4,
+      "seq":1}
+      "seq":2}
+      "seq":3}
+      "seq":4}
       """
     And arrival 4 came no sooner than "1500ms" after the recorded rate limit start
     And within "30s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_bytes_{{test_id}}" acknowledges through stream sequence 4 with nothing pending
@@ -2792,12 +2792,12 @@ Feature: Ingestor rate limits
       domain="{{domain}}"
       ingestor="limited"
       """
-    And within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_pending_{{test_id}}" holds 4 messages for delivery, 0 awaiting acknowledgement, and no waiting pull request
+    And within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_pending_{{test_id}}" acknowledges through stream sequence 2 with 0 undelivered, 4 awaiting acknowledgement, and no waiting pull request
     When NATS JetStream message is published to subject "rate_nats_pending_{{test_id}}.events"
       """
       {"seq":7}
       """
-    Then within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_pending_{{test_id}}" holds 5 messages for delivery, 0 awaiting acknowledgement, and no waiting pull request
+    Then within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_pending_{{test_id}}" acknowledges through stream sequence 2 with 1 undelivered, 4 awaiting acknowledgement, and no waiting pull request
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
@@ -2933,7 +2933,7 @@ Feature: Ingestor rate limits
       domain="{{domain}}"
       ingestor="limited"
       """
-    And within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_interrupt_{{test_id}}" holds 2 messages for delivery, 0 awaiting acknowledgement, and no waiting pull request
+    And within "15s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_nats_interrupt_{{test_id}}" acknowledges through stream sequence 2 with 0 undelivered, 2 awaiting acknowledgement, and no waiting pull request
     Then <prepare_target>
     When these Plexus commands are executed
       """

@@ -4151,14 +4151,14 @@ impl Cluster {
         .map_err(io::Error::other)?
     }
 
-    /// Waits for a JetStream consumer to hold `pending` undelivered messages,
-    /// `awaiting_acknowledgement` unacknowledged deliveries, and no waiting pull request.
+    /// Waits for a JetStream consumer to stand at `expected` (acknowledgement floor, undelivered
+    /// count, and unacknowledged deliveries including any returned via `-NAK` and queued for
+    /// redelivery) with no waiting pull request.
     pub(crate) async fn wait_for_nats_consumer_paused(
         &self,
         stream: &str,
         consumer: &str,
-        pending: u64,
-        awaiting_acknowledgement: usize,
+        expected: NatsConsumerPosition,
         duration: Duration,
     ) -> io::Result<()> {
         let deadline = Instant::now() + duration;
@@ -4171,23 +4171,26 @@ impl Cluster {
             nervix_primitives::task::consume_budget().await;
             let last_observation = match stream_handle.consumer_info(consumer).await {
                 Ok(state)
-                    if state.num_pending == pending
-                        && state.num_ack_pending == awaiting_acknowledgement
+                    if state.ack_floor.stream_sequence == expected.acknowledged_through
+                        && state.num_pending == expected.pending
+                        && state.num_ack_pending == expected.awaiting_acknowledgement
                         && state.num_waiting == 0 =>
                 {
                     return Ok(());
                 }
                 Ok(state) => format!(
-                    "num_pending={}, num_ack_pending={}, num_waiting={}",
-                    state.num_pending, state.num_ack_pending, state.num_waiting
+                    "ack_floor={}, num_pending={}, num_ack_pending={}, num_waiting={}",
+                    state.ack_floor.stream_sequence,
+                    state.num_pending,
+                    state.num_ack_pending,
+                    state.num_waiting
                 ),
                 Err(error) => format!("error {error}"),
             };
             if Instant::now() >= deadline {
                 return Err(io::Error::other(format!(
                     "timed out waiting for NATS JetStream consumer '{consumer}' of stream \
-                     '{stream}' to hold num_pending={pending}, \
-                     num_ack_pending={awaiting_acknowledgement}, num_waiting=0; last observation: \
+                     '{stream}' to hold {expected:?} with num_waiting=0; last observation: \
                      {last_observation}"
                 )));
             }

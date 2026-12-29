@@ -248,23 +248,30 @@ async fn consumer_has_a_waiting_pull(
 }
 
 #[then(
-    expr = "within {string} NATS JetStream consumer {string} of stream {string} holds {int} \
-            messages for delivery, {int} awaiting acknowledgement, and no waiting pull request"
+    expr = "within {string} NATS JetStream consumer {string} of stream {string} acknowledges \
+            through stream sequence {int} with {int} undelivered, {int} awaiting acknowledgement, \
+            and no waiting pull request"
 )]
 async fn consumer_holds_paused_without_pull(
     world: &mut ScenarioWorld,
     duration: String,
     consumer: String,
     stream: String,
+    acknowledged_through: u64,
     pending: u64,
     awaiting_acknowledgement: usize,
 ) {
     let consumer = expand_placeholders(world, &consumer);
     let stream = expand_placeholders(world, &stream);
     let bound = parse_duration_text(&duration).assured("the step supplies a valid duration");
+    let expected = NatsConsumerPosition {
+        pending,
+        awaiting_acknowledgement,
+        acknowledged_through,
+    };
     world
         .cluster()
-        .wait_for_nats_consumer_paused(&stream, &consumer, pending, awaiting_acknowledgement, bound)
+        .wait_for_nats_consumer_paused(&stream, &consumer, expected, bound)
         .await
         .assured("the NATS JetStream consumer holds only the expected pending state while paused");
 }
