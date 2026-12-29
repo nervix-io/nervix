@@ -92,6 +92,8 @@ pub enum PreflightError {
     RuntimeDeadlines,
     #[error("the committed node-unavailability timeout does not fit this node’s health probes")]
     HealthProbeInterval,
+    #[error("the cluster WebSocket limits do not fit this node's listener capacity")]
+    EndpointWebsocketCapacity,
     #[error("the derived memory pressure configuration is invalid")]
     MemoryPressure,
     #[error("the preflight's filesystem work could not be admitted")]
@@ -609,9 +611,9 @@ mod tests;
 
 /// Validate the selected bootstrap or live committed policy against this run of the node before it
 /// runs a domain or publishes readiness, in order: the database volume every resource quota must
-/// fit, the lifecycle budgets this node's shutdown needs, and the health rounds the
-/// node-unavailability timeout must fit. Local defaults and command-line seeds on a returning node
-/// never substitute for its committed policy.
+/// fit, the lifecycle budgets this node's shutdown needs, the health rounds the
+/// node-unavailability timeout must fit and the WebSocket limits its listeners must support.
+/// A returning node uses the live committed policy here.
 pub(in crate::application) fn validate_selected_policy(
     parameters: &nervix_models::ClusterParameterValues,
     node: &nervix_models::ClusterNodeName,
@@ -629,7 +631,10 @@ pub(in crate::application) fn validate_selected_policy(
         parameters,
         node,
         operational.control_plane.health_probe_interval(),
-    )
+    )?;
+    parameters
+        .validate_endpoint_websocket_capacity(node, capabilities)
+        .change_context(PreflightError::EndpointWebsocketCapacity)
 }
 
 /// Validate resource promises only after choosing the actual bootstrap or live committed policy.

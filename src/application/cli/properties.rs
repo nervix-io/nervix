@@ -498,8 +498,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             http_body_copy_bytes: Some(ByteUnit::Byte(self.entropy.between(8192..=67108864))),
             http_body_timeout: Some(Duration::from_secs(self.entropy.between(1..=120))),
             http_refusal_drain_timeout: Some(Duration::from_secs(self.entropy.between(1..=120))),
-            websocket_message_bytes: Some(ByteUnit::Byte(self.entropy.between(8192..=67108864))),
-            websocket_frame_bytes: Some(ByteUnit::Byte(self.entropy.between(8192..=67108864))),
             websocket_write_buffer_bytes: Some(ByteUnit::Byte(self.entropy.between(1..=67108864))),
             grpc_header_bytes: Some(ByteUnit::Byte(self.entropy.between(8192..=67108864))),
             grpc_concurrency: Some(
@@ -721,6 +719,8 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 tls_cipher_suites: Some(tls_cipher_suites),
                 tls_key_exchange_groups: Some(tls_key_exchange_groups),
                 udf_compile_budget: Some(self.cluster_duration()),
+                endpoint_websocket_max_message_bytes: Some(self.entropy.between(1..=67_108_864)),
+                endpoint_websocket_max_frame_bytes: Some(self.entropy.between(1..=16_777_216)),
                 ..Default::default()
             },
             raft,

@@ -284,6 +284,8 @@ Feature: Large state copies move in bounded chunks
 
   Scenario: A relocation is refused before it commits if the checkpoint cannot fit at its destination
     Given node-3 starts with execution-data-memory-bytes = 3MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-3 starts with execution-quiesce-extra-bytes = 512KiB
     And node-3 starts with execution-relay-encoded-bytes = 512KiB
     And node-3 starts with execution-relay-decoded-bytes = 512KiB
