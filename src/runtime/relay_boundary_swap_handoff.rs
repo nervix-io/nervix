@@ -1108,16 +1108,15 @@ async fn deliver_front_batch(
         .await;
     }
 
-    if dispatcher.is_none() {
+    let Some(dispatcher) = dispatcher.as_deref() else {
         let reason = RelayRefusal::OwnerDispatcherUnavailable.to_string();
         for ack in &batch.acks {
             ack.no_ack(reason.clone());
         }
         deferred.pop_front(queue_unit, false);
         return FrontDeliveryStep::Continue;
-    }
+    };
 
-    let executor = services.executor_for_relay(dispatcher.executor());
     let executor = services.executor_for_relay(dispatcher.executor());
     let delivery = services
         .remote_ack_timing

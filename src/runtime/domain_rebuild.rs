@@ -235,6 +235,7 @@ impl Runtime {
         }
 
         // One fan-out holds the rows of all the relay's partitions on this node.
+        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone());
         let held = self.unit_memory(&DomainNodeUnitRef::single(key.clone()));
         let fanout = match definition.parametrizer() {
             Some(parametrizer) => {
@@ -244,10 +245,9 @@ impl Runtime {
             None => RelayBoundaryFanout::unparametrized(capacity, &held),
         };
         fanout.subscriptions().declare(definition);
-        self.inner.relay_boundary_fanouts.insert(
-            DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
-            fanout.clone(),
-        );
+        self.inner
+            .relay_boundary_fanouts
+            .insert(key, fanout.clone());
         fanout
     }
 

@@ -89,11 +89,6 @@ impl RelayHeldMessages {
         self.pool.memory()
     }
 
-    /// The held memory this relay counts in, which work done for the relay alone counts in too.
-    pub(super) fn memory(&self) -> &nervix_execution::HeldMemory {
-        self.pool.memory()
-    }
-
     /// Count `batch` as waiting for this relay to take it, until the returned guard is dropped:
     /// in the relay's line for what waits, and through its buffers in the total.
     pub(super) fn wait_for_room(&self, batch: &RelayRecordBatch) -> nervix_execution::HeldBytes {
