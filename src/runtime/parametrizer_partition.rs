@@ -196,6 +196,11 @@ pub(super) struct ParametrizerPartition {
     /// earlier partition epoch goes on here even after this node took the unit over anew.
     checkpoint_lineage: CheckpointLineageHandle,
     pub(super) last_persisted_lsm: u64,
+    /// The highest registry revision that carries a decision other than a pure creation outside a
+    /// transition (a removal, drain, release, origin update, transition step, WASM record or
+    /// restored rewrite), which must be stored before a complete table is shown or sent to a
+    /// follower.
+    must_persist_lsm: u64,
     /// What became of the last save of this owner's registry, or nothing before the first. The one
     /// a restarted owner began with was offered to no replica since.
     last_save: Option<RegistrySave>,
@@ -402,6 +407,7 @@ impl ParametrizerPartition {
             followers: PartitionFollowers::new(followers),
             checkpoint_lineage,
             last_persisted_lsm: 0,
+            must_persist_lsm: 0,
             last_save: None,
             has_successor: false,
             successor: None,
@@ -461,6 +467,20 @@ impl ParametrizerPartition {
     fn renew_registry(&mut self) {
         let revision = self.registry.next_incarnation();
         self.registry.set_version(revision);
+        self.must_persist_lsm = self.must_persist_lsm.max(revision);
+    }
+
+    /// Whether this owner holds an unstored decision that must reach storage before this node's
+    /// view or any follower receives the complete table: a removal, drain, release, origin update,
+    /// transition step, WASM record or restored rewrite. Pure creations outside a transition wait
+    /// for the partition's lifecycle offers, snapshot interval or a sync.
+    pub(super) fn needs_store_before_table(&self) -> bool {
+        self.must_persist_lsm > self.last_persisted_lsm
+    }
+
+    #[cfg(test)]
+    pub(super) fn must_persist_lsm(&self) -> u64 {
+        self.must_persist_lsm
     }
 
     /// The registry as it stands, as a checkpoint of the history this owner forms it in.
@@ -561,6 +581,13 @@ impl ParametrizerPartition {
             follows < version,
             "every decision about a branch advances the registry's revision"
         );
+        if self.transition.is_some()
+            || changes
+                .iter()
+                .any(|change| change.kind != BranchDecisionKind::Create)
+        {
+            self.must_persist_lsm = self.must_persist_lsm.max(version);
+        }
         BranchTablePublication {
             subject: self.subject.clone(),
             follows,
@@ -956,6 +983,7 @@ impl ParametrizerPartition {
         }
         // Every follower gets the complete table with the schedule that dropped the processor.
         self.table.version = self.registry.version();
+        self.must_persist_lsm = self.must_persist_lsm.max(self.table.version);
     }
 
     /// Change what `key`'s lifetime `incarnation` records about WASM guest state through `change`,

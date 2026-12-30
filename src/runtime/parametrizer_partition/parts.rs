@@ -78,6 +78,17 @@ impl BranchStanding {
     }
 }
 
+fn parts_map() -> ahash::HashMap<NodeRef, HeldNodePart> {
+    #[cfg(any(feature = "shuttle", feature = "turmoil"))]
+    {
+        ahash::HashMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0))
+    }
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    {
+        ahash::HashMap::default()
+    }
+}
+
 /// What one branch incarnation holds on this node.
 struct HeldParts {
     /// One part (or in-flight build reservation) for each graph node that serves the partition on
@@ -103,6 +114,17 @@ impl HeldParts {
             }
         }
         relays
+    }
+}
+
+impl Default for HeldParts {
+    fn default() -> Self {
+        Self {
+            by_node: parts_map(),
+            earlier: None,
+            standing: BranchStanding::Undecided,
+            standing_sequence: 0,
+        }
     }
 }
 
@@ -211,7 +233,7 @@ impl BranchParts {
         Self(Arc::new(BranchPartsInner {
             incarnation,
             held: blocking::Mutex::new(HeldParts {
-                by_node: ahash::HashMap::default(),
+                by_node: parts_map(),
                 earlier,
                 standing: BranchStanding::Undecided,
                 standing_sequence: 0,

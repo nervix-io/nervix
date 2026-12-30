@@ -224,15 +224,17 @@ struct Sent {
 /// The way from the owner to its followers in one round.
 struct Way<'a> {
     nodes: &'a Nodes,
+    must_persist: u64,
     store_fails: bool,
     fates: blocking::Mutex<std::vec::IntoIter<Fate>>,
     sent: blocking::Mutex<Vec<Sent>>,
 }
 
 impl<'a> Way<'a> {
-    fn new(nodes: &'a Nodes, troubles: Troubles) -> Self {
+    fn new(nodes: &'a Nodes, must_persist: u64, troubles: Troubles) -> Self {
         Self {
             nodes,
+            must_persist,
             store_fails: troubles.store_fails,
             fates: blocking::Mutex::new(troubles.fates.into_iter()),
             sent: blocking::Mutex::default(),
@@ -252,10 +254,12 @@ impl FollowerNews for Way<'_> {
                 "the model's store has no room",
             ));
         }
+        let version = owner.registry.version();
         *self.nodes.stored.lock() = Stored {
             entries: owner.registry.snapshot_entries(),
-            version: owner.registry.version(),
+            version,
         };
+        owner.last_persisted_lsm = version;
         Ok(())
     }
 
@@ -266,10 +270,11 @@ impl FollowerNews for Way<'_> {
     ) -> Result<HeldBranchTable, FollowerTellRefusal> {
         let complete = match &news {
             BranchPublicationRequest::Publish(_) => false,
-            BranchPublicationRequest::ReplaceTable { version, .. } => {
+            BranchPublicationRequest::ReplaceTable { .. } => {
                 assert!(
-                    self.nodes.stored.lock().version >= *version,
-                    "the registry is stored before a follower gets the complete table"
+                    self.nodes.stored.lock().version >= self.must_persist,
+                    "every removal, drain, release, transition step or WASM record is stored \
+                     before a follower gets the complete table"
                 );
                 true
             }
@@ -375,6 +380,7 @@ pub(in crate::runtime::parametrizer_partition) fn owner_from(
     }
     owner.registry.set_version(stored.version);
     owner.table.version = stored.version;
+    owner.last_persisted_lsm = stored.version;
     let home = service(Some(owner));
     let owner = home
         .owner
@@ -503,7 +509,8 @@ impl Partition {
         let Some(change) = remove_drained(&mut self.owner) else {
             return;
         };
-        let stored = Way::new(&self.nodes, troubles.clone()).store(&mut self.owner);
+        let stored = Way::new(&self.nodes, self.owner.must_persist_lsm(), troubles.clone())
+            .store(&mut self.owner);
         if stored.is_ok() {
             self.publish(Some(change), troubles);
         } else {
@@ -514,7 +521,11 @@ impl Partition {
     /// A record comes for a branch the table names already. The owner answers at once, unless
     /// somebody it waits for missed a decision.
     fn report(&mut self, troubles: Troubles) {
-        let way = Way::new(&self.nodes, Troubles::default());
+        let way = Way::new(
+            &self.nodes,
+            self.owner.must_persist_lsm(),
+            Troubles::default(),
+        );
         if !self.nodes.home.table_is_current(&self.owner, &way) {
             self.publish(None, troubles);
         }
@@ -522,7 +533,11 @@ impl Partition {
 
     /// The owner took no decision, and looks whether somebody missed one.
     fn look_after_followers(&mut self, troubles: Troubles) {
-        let way = Way::new(&self.nodes, Troubles::default());
+        let way = Way::new(
+            &self.nodes,
+            self.owner.must_persist_lsm(),
+            Troubles::default(),
+        );
         if self.nodes.home.owes_news(&self.owner, &way) {
             self.publish(None, troubles);
         }
@@ -541,7 +556,7 @@ impl Partition {
         let misses_nothing =
             held.version.is_some() && self.owner.followers.tables.get(&asking) == Some(&present);
         let store_fails = troubles.store_fails;
-        let way = Way::new(&self.nodes, troubles);
+        let way = Way::new(&self.nodes, self.owner.must_persist_lsm(), troubles);
         let answer = self
             .nodes
             .home
@@ -610,7 +625,7 @@ impl Partition {
             }
         }
         let store_fails = troubles.store_fails;
-        let way = Way::new(&self.nodes, troubles);
+        let way = Way::new(&self.nodes, self.owner.must_persist_lsm(), troubles);
         let round = self
             .nodes
             .home
@@ -810,7 +825,11 @@ fn a_follower_that_runs_no_graph_holds_nobody_back() {
         let version = partition.owner.table.version;
         assert_eq!(partition.known("node-2"), FollowerTable::Confirmed(version));
         assert_eq!(partition.known("node-3"), FollowerTable::WithoutGraphs);
-        let way = Way::new(&partition.nodes, Troubles::default());
+        let way = Way::new(
+            &partition.nodes,
+            partition.owner.must_persist_lsm(),
+            Troubles::default(),
+        );
         assert!(
             partition
                 .nodes
@@ -878,7 +897,11 @@ fn a_follower_that_answers_with_another_table_stays_behind() {
         .owner
         .place(ordered(&tenant("acme")), at(1))
         .publication;
-    let way = HoldsNone(Way::new(&partition.nodes, Troubles::default()));
+    let way = HoldsNone(Way::new(
+        &partition.nodes,
+        partition.owner.must_persist_lsm(),
+        Troubles::default(),
+    ));
     let round = partition
         .nodes
         .home
@@ -1116,7 +1139,11 @@ fn a_follower_that_leaves_during_a_round_is_passed_over_and_stays_behind() {
         .place(ordered(&tenant("beta")), at(2))
         .publication;
     let way = DepartingFollower {
-        inner: Way::new(&partition.nodes, Troubles::default()),
+        inner: Way::new(
+            &partition.nodes,
+            partition.owner.must_persist_lsm(),
+            Troubles::default(),
+        ),
         departing: node("node-2"),
     };
     let round = partition
@@ -1147,5 +1174,51 @@ fn a_follower_that_leaves_during_a_round_is_passed_over_and_stays_behind() {
 
     // Once node-2 is reachable again, settling brings it the complete table.
     partition.settle();
+    partition.assert_followers_hold_tables_of_the_owner();
+}
+
+/// Pure creations outside a transition wait for the partition's lifecycle offers, snapshot
+/// interval or a sync rather than storing on a follower's first complete table, whereas an
+/// unstored removal still blocks both the owner's view and every follower until stored.
+#[test]
+fn a_pure_creation_sends_the_complete_table_without_storing_while_a_removal_stores_first() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    assert_eq!(partition.nodes.stored.lock().version, 0);
+    assert_eq!(
+        Table::held_by(&partition.follower("node-2").service),
+        Some(Table::of_owner(&partition.owner))
+    );
+
+    partition.now += 10;
+    partition.drain_idle_branches(Troubles::default());
+    let before_removal = Table::of_owner(&partition.owner);
+    partition.remove_drained_branches(Troubles {
+        fates: Vec::new(),
+        store_fails: true,
+    });
+    assert_eq!(
+        Table::held_by(&partition.nodes.home),
+        Some(before_removal.clone())
+    );
+
+    partition.place(
+        "beta",
+        Troubles {
+            fates: Vec::new(),
+            store_fails: true,
+        },
+    );
+    assert_eq!(Table::held_by(&partition.nodes.home), Some(before_removal));
+
+    partition.look_after_followers(Troubles::default());
+    assert_eq!(
+        partition.nodes.stored.lock().version,
+        partition.owner.table.version
+    );
+    assert_eq!(
+        Table::held_by(&partition.nodes.home),
+        Some(Table::of_owner(&partition.owner))
+    );
     partition.assert_followers_hold_tables_of_the_owner();
 }

@@ -583,6 +583,7 @@ impl Runtime {
             owner.restore_entry(key, last_ingestion, incarnation, wasm, claimed_in);
         }
         owner.finish_restore(former.registry.version());
+        owner.must_persist_lsm = former.must_persist_lsm;
         if former.transition_epoch() != transition {
             owner.renew_registry();
         }

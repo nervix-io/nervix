@@ -327,8 +327,11 @@ impl ParametrizerPartition {
                     }
                 }
             }
-            // A registry that cannot be stored holds the complete table back from every follower.
-            news.store(self)?;
+            // A registry with an unstored removal, transition step or WASM record holds the
+            // complete table back from every follower until it is stored.
+            if self.needs_store_before_table() {
+                news.store(self)?;
+            }
             if let Err(error) = self.send_table(&follower, news).await
                 && news.reaches(&follower)
             {
@@ -368,7 +371,9 @@ impl ParametrizerPartition {
         if held.version.is_some() && self.followers.table_of(follower) == current {
             return Ok(());
         }
-        news.store(self)?;
+        if self.needs_store_before_table() {
+            news.store(self)?;
+        }
         self.followers.question(follower);
         self.send_table(follower, news).await?;
         if self.followers.table_of(follower) == current {
